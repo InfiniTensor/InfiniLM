@@ -1,0 +1,13 @@
+Bounded-hash V3 routing adaptation
+
+Source: https://github.com/nhcf/InfiniLM/tree/c6f1005f3e81d0799229d66bb6db6c37f1d257ac/examples/bounded_hash
+Original experiment module digests are recorded in SOURCE_MANIFEST.json at that commit.
+The experiment package has no separate top-level license file. Repository metadata declares MIT.
+The vendored routing_manager.py carries Apache-2.0 and Copyright 2026 InfiniLM Contributors; its original LICENSE is retained.
+
+Modified modules use normal package imports. The adaptation adds explicit virtual-node configuration, strict token contracts, backend-instance-scoped observations, cancellation cleanup and bounded diagnostics.
+The historical native cache monkey patches and old native binaries are not included.
+
+The upstream-formatted routing_manager.py has the same Python AST as the archived source
+(SHA256 ec65247a78c01272bef9c4d51ebdc2bc0b6a1e1383a53d61e1ba5b5c0de56118). The loader verifies the
+formatted distribution bytes (SHA256 1a8a4acef2fa6b91d253a32cb838277e942927ae83c0c1f1a9c5b0971baf08f0).
