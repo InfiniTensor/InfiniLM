@@ -3,12 +3,13 @@ Scheduler - Request scheduling and batch management with Paged Attention KV Cach
 """
 
 import logging
+import os
 import queue
 import threading
 from contextlib import ExitStack, contextmanager
 from typing import List, Optional
 
-import janus
+from infinilm.llm.priority_request_queue import PriorityRequestQueue
 
 from infinilm.llm.cache_manager import BlockManager
 from infinilm.llm.mamba_snapshot_pool import build_mamba_caches
@@ -25,6 +26,7 @@ class _SpeculativeCacheReservation:
     def __init__(self, ops):
         self.ops = ops
         self.rows = []  # (request, base length, original table, provisional table, draft count)
+        self.scratch_pages = ()
         self.submitted = False
         self.completed = False
 
@@ -41,10 +43,80 @@ class _SpeculativeCacheReservation:
             raise RuntimeError("verification reservation cannot be submitted twice")
         self.submitted = True
 
+    def permits_packed_direct_target(self, tables):
+        self._assert_active()
+        scheduler = self.ops._scheduler
+        owner_limit = scheduler.max_batch_size if scheduler.max_batch_size in (8, 16) and os.getenv("INFINILM_MTP_GRAPH_C8") == "1" else 3
+        if (not self.submitted or self.completed or self.scratch_pages
+                or not 1 <= len(self.rows) <= min(scheduler.max_batch_size, owner_limit)
+                or scheduler.enable_prefix_caching or not all(tables)
+                or tables != tuple(provisional for _, _, _, provisional, _ in self.rows)):
+            return False
+        for req, base, original, _, _ in self.rows:
+            if (scheduler._active_requests.get(req.request_id) is not req
+                    or req._paged_completion_state != "active" or req.is_aborted()
+                    or req.num_local_cached_tokens != base - 1 or req.get_total_length() != base
+                    or tuple(req.block_table) != original):
+                return False
+        pages = tuple(page for table in tables for page in table)
+        return self.ops._cache_manager.has_private_unpublished_pages(pages)
+
+    def reserve_branch_tables(self, ends):
+        """Give candidates private page tables within this single-owner verify."""
+        self._assert_active()
+        if self.submitted or self.scratch_pages or len(self.rows) != 1:
+            raise RuntimeError("packed NextN branches require an unused single-owner reservation")
+        _, base, _, _, draft_count = self.rows[0]
+        if not 2 <= len(ends) <= 3 or any(not base < end <= base + draft_count for end in ends):
+            raise ValueError("packed NextN branch exceeds its verification reservation")
+        return self._allocate_branch_tables(ends)
+
+    def require_exclusive_branch_parents(self):
+        self._assert_active()
+        manager = self.ops._cache_manager
+        pages = [page for _, _, _, table, _ in self.rows for page in table]
+        if (self.submitted or self.ops._scheduler.enable_prefix_caching
+                or not manager.has_private_unpublished_pages(pages)):
+            raise RuntimeError("Shared-prefix verification requires exclusively leased parent pages")
+
+    def reserve_owner_branch_tables(self, ends_by_owner):
+        """Reserve all candidate pages together before any owner's Draft writes."""
+        self._assert_active()
+        if self.submitted or self.scratch_pages or len(self.rows) != len(ends_by_owner):
+            raise RuntimeError("Invalid multi-owner branch reservation")
+        for row, ends in zip(self.rows, ends_by_owner):
+            _, base, _, _, count = row
+            if not 1 <= len(ends) <= 3 or any(not base < end <= base + count for end in ends):
+                raise ValueError("Branch depth exceeds its owner's reservation")
+        tables = iter(self._allocate_branch_tables([end for ends in ends_by_owner for end in ends]))
+        return tuple(tuple(next(tables) for _ in ends) for ends in ends_by_owner)
+
+    def _allocate_branch_tables(self, ends):
+        manager = self.ops._cache_manager
+        page_size = manager.block_size
+        counts = [(end + page_size - 1) // page_size for end in ends]
+        required = sum(counts)
+        available = manager.get_total_usable_blocks()
+        if required > available:
+            raise RuntimeError(f"No available cache blocks for packed NextN branches: need {required}, have {available}")
+        self.scratch_pages = manager.allocate_private_blocks(required)
+        tables = []
+        offset = 0
+        for count in counts:
+            tables.append(tuple(self.scratch_pages[offset:offset + count]))
+            offset += count
+        return tuple(tables)
+
+    def release_branch_tables(self):
+        if self.scratch_pages:
+            self.ops._cache_manager.release_private_blocks(self.scratch_pages)
+            self.scratch_pages = ()
+
     def mark_completed(self):
         self._assert_active()
         if not self.submitted or self.completed:
             raise RuntimeError("verification has no unfinished submitted reservation")
+        self.release_branch_tables()
         self.completed = True
 
     def commit(self, keep_lengths):
@@ -120,7 +192,9 @@ class SpeculativeCacheOps:
         try:
             for candidate in candidates:
                 req, base = candidate["req"], candidate["base_len"]
-                count = len(candidate["draft_tokens"])
+                count = candidate.get("draft_count")
+                if count is None:
+                    count = len(candidate["draft_tokens"])
                 original = tuple(req.block_table)
                 table, slots = self._cache_manager.append_slots(
                     list(original), base + 1, count
@@ -143,6 +217,7 @@ class SpeculativeCacheOps:
                     self._scheduler._completion_failed = True
                 else:
                     try:
+                        batch.release_branch_tables()
                         self._cache_manager.truncate_blocks_many(
                             [table for _, _, _, table, _ in batch.rows],
                             [base for _, base, _, _, _ in batch.rows],
@@ -199,14 +274,23 @@ class Scheduler:
         nsa_owner_pool_epoch: int | None = None,
         chunked_prefill_size: int = 0,
         enable_mixed_batching: bool = False,
+
+        enable_deepseek_v4_mtp: bool = False,
+        serial_requests: bool = False,
+        on_aborted_request=None,
     ):
         if nsa_owner_pool_epoch is not None and (
             connector is not None or has_mamba_cache
         ):
             raise ValueError("NSA owner slice excludes connectors and recurrent cache")
-        self.waiting_queue = janus.Queue()
-        self.running_queue = janus.Queue()
+        if serial_requests and max_batch_size != 1:
+            raise ValueError("serial paged scheduling requires max_batch_size=1")
+        self.waiting_queue = PriorityRequestQueue()
+        self.running_queue = PriorityRequestQueue()
         self.max_batch_size = max_batch_size
+        self.enable_deepseek_v4_mtp = enable_deepseek_v4_mtp
+        self.serial_requests = serial_requests
+        self._on_aborted_request = on_aborted_request
 
         self.finished_receiving_kv_req_ids: set[str] = set()
         self.failed_receiving_kv_req_ids: set[str] = set()
@@ -271,7 +355,7 @@ class Scheduler:
         self._paused_running_requests: List[InferenceRequest] = []
         self._kv_admission_reserve_blocks = (
             max(4, self.max_batch_size // 4)
-            if self.cache_manager.num_blocks >= 4 * self.max_batch_size
+            if not enable_deepseek_v4_mtp and self.cache_manager.num_blocks >= 4 * self.max_batch_size
             else 0
         )
         self.connector = connector
@@ -326,6 +410,12 @@ class Scheduler:
         # The separate-batch policy alternates between
         # prefill and decode batches so a long chunked prompt
         # cannot starve decode work already in the running queue.
+
+        # Bound the waiting time for existing requests, even for a stream of new arrivals.
+        self._mtp_burst_limit = 8 if (self.max_batch_size == 16 and not self.chunked_prefill_size
+            and os.getenv("INFINILM_MTP_GRAPH_C8") == "1" and os.getenv("IND03_BURST") == "1") else 1
+        self._mtp_prefills = 0
+        # Alternate prefill and decode when both phases have runnable work.
         self._last_batch_was_prefill = False
 
     def add_request(self, request: InferenceRequest):
@@ -452,17 +542,13 @@ class Scheduler:
         self._nsa_pending_handoff = None
         return batch
 
-    def _exceeds_token_budget(
+    def _prefill_batch_full(
         self,
         current_num_batched_tokens: int,
         num_tokens_this_step: int,
         num_scheduled_requests: int,
     ) -> bool:
-        """Return True when adding this request should be deferred for token budget.
-
-        A single request is always allowed to make progress, even if it is larger
-        than max_num_batched_tokens.
-        """
+        """Limit prefill by the token budget."""
         if num_scheduled_requests == 0:
             return False
         return (
@@ -505,20 +591,39 @@ class Scheduler:
         # These decode rows have left the running queue. Admission must still
         # reserve their remaining KV pages when admitting a new prefill.
         current_prefill_extra_blocks = sum(
-            self._get_prefill_extra_blocks(req) for req in scheduled_requests
+            self._get_remaining_kv_blocks(req) for req in scheduled_requests
         )
 
-        # With chunked prefill enabled, a long prompt is split
-        # over several prefill batches. Always returning the
-        # prefill batch first would delay every running decode
-        # by one step per chunk. Alternate: after a prefill
-        # batch, run decode first if any decode work exists.
-        skip_waiting = (
-            self.chunked_prefill_size is not None
-            and not self.enable_mixed_batching
-            and self._last_batch_was_prefill
-            and self.running_queue.sync_q.qsize() > 0
+        running_decode_blocks = None
+
+        # Alternate phases even without chunking so continuous arrivals cannot
+        # indefinitely delay running requests or completed remote transfers.
+        # Serial requests keep the current owner until it finishes.
+        ready_remote = self.remote_kv_requests.keys() & (
+            self.finished_receiving_kv_req_ids | self.failed_receiving_kv_req_ids
         )
+        has_running = self.running_queue.sync_q.qsize() > 0
+        skip_waiting = (self.serial_requests and has_running) or (
+            self._last_batch_was_prefill and (has_running or bool(ready_remote))
+            and (self._mtp_burst_limit == 1 or ready_remote or self.remote_kv_requests
+                 or self._mtp_prefills >= self._mtp_burst_limit
+                 or self.running_queue.sync_q.qsize() + self.waiting_queue.sync_q.qsize() > self.max_batch_size)
+        )
+
+        if self.enable_mixed_batching:
+            skip_waiting = False
+        elif not self.enable_deepseek_v4_mtp:
+            skip_waiting = (
+                self.chunked_prefill_size is not None
+                and self._last_batch_was_prefill
+                and has_running
+            )
+        elif not self.serial_requests:
+            waiting_priority = self.waiting_queue.peek_priority()
+            running_priority = self.running_queue.peek_priority()
+            if (waiting_priority is not None and running_priority is not None
+                    and waiting_priority != running_priority):
+                skip_waiting = running_priority < waiting_priority
 
         # Process Waiting queue (prefill phase)
         waiting_to_inspect = 0 if skip_waiting else self.waiting_queue.sync_q.qsize()
@@ -546,6 +651,12 @@ class Scheduler:
             self._claim_request(req)
             self._dequeued_request = None
             # Skip requests that were already finished (e.g., timed out/canceled while waiting)
+            if (
+                self._on_aborted_request is not None
+                and req.is_aborted()
+                and not req.is_finished()
+            ):
+                self._on_aborted_request(req)
             if req.is_finished():
                 self.complete_requests([req])
                 continue
@@ -594,6 +705,17 @@ class Scheduler:
                     break
 
             if req.num_computed_tokens == 0:
+                if req.speculative_page_budget:
+                    # Reserve logical headroom before prefill gives this request
+                    # an owner and pages. Existing owners must be able to finish
+                    # together even if all of them reach their longest suffix.
+                    active_pages = sum(
+                        other.speculative_page_budget for other in self._active_requests.values()
+                        if other is not req and other.block_table
+                    )
+                    if active_pages + req.speculative_page_budget > self.cache_manager.num_blocks:
+                        deferred_requests.append(req)
+                        continue
                 if self.has_mamba_cache:
                     # A hybrid request may only reuse a KV prefix up to a
                     # block boundary whose recurrent state snapshot exists:
@@ -664,7 +786,7 @@ class Scheduler:
                         if num_scheduled_tokens is not None
                         else req.get_prompt_length() - num_computed_tokens
                     )
-                    if self._exceeds_token_budget(
+                    if self._prefill_batch_full(
                         current_num_batched_tokens,
                         num_tokens_this_step,
                         len(scheduled_requests),
@@ -677,10 +799,18 @@ class Scheduler:
                             deferred_requests.append(req)
                         break
 
+                if (
+                    running_decode_blocks is None
+                    and self.connector is None
+                    and self.mamba_cache_manager is None
+                ):
+                    running_decode_blocks = self._get_running_decode_blocks()
+
                 if not self.can_accept_request(
                     req,
                     num_local_computed_tokens,
                     current_prefill_extra_blocks,
+                    running_decode_blocks=running_decode_blocks,
                 ):
                     logger.debug(
                         "Insufficient KV cache blocks for request %s, deferring.",
@@ -763,7 +893,7 @@ class Scheduler:
                 num_scheduled = self._prefill_step_size(
                     remaining, current_num_batched_tokens
                 )
-                if self._exceeds_token_budget(
+                if self._prefill_batch_full(
                     current_num_batched_tokens,
                     num_scheduled,
                     len(scheduled_requests),
@@ -799,7 +929,7 @@ class Scheduler:
                 num_tokens_this_step = (
                     req.get_prompt_length() - req.num_local_cached_tokens
                 )
-                if self._exceeds_token_budget(
+                if self._prefill_batch_full(
                     current_num_batched_tokens,
                     num_tokens_this_step,
                     len(scheduled_requests),
@@ -816,7 +946,7 @@ class Scheduler:
                 ) // self.block_size
                 continue
 
-            current_prefill_extra_blocks += self._get_prefill_extra_blocks(req)
+            current_prefill_extra_blocks += self._get_remaining_kv_blocks(req)
             scheduled_requests.append(req)
 
             if req.chunked_prefill_pending:
@@ -842,6 +972,7 @@ class Scheduler:
 
         is_prefill = len(scheduled_requests) > num_decode_requests
         if is_prefill:
+            self._mtp_prefills = self._mtp_prefills + 1 if self._last_batch_was_prefill else 1
             for scheduled in scheduled_requests:
                 if scheduled.num_scheduled_tokens is not None:
                     self._stats.record_prefill(scheduled.num_scheduled_tokens)
@@ -911,6 +1042,12 @@ class Scheduler:
             self._maybe_log_stats()
             return self._publish_nsa_handoff(scheduler_output)
 
+        if skip_waiting:
+            # Canceled decodes and failed transfers must not leave runnable
+            # waiting work idle. Reset first so this retry is bounded.
+            self._last_batch_was_prefill = False
+            return self.schedule()
+
         if self.connector is not None:
             scheduler_output = SchedulerOutput(
                 scheduled_requests=[],
@@ -965,6 +1102,8 @@ class Scheduler:
             seen_request_objects.add(id(req))
             self._claim_request(req)
             self._dequeued_request = None
+            if self._on_aborted_request and req.is_aborted() and not req.is_finished():
+                self._on_aborted_request(req)
             # Skip requests that were already finished (e.g., timed out/canceled while running)
             if req.is_finished():
                 self.complete_requests([req])
@@ -1208,11 +1347,24 @@ class Scheduler:
             self._completion_failed = True
             raise RuntimeError("paged shutdown left cache ownership active")
 
+    def _get_running_decode_blocks(self) -> int:
+        """Read running reservations without changing their queue order."""
+        total_required_blocks = 0
+
+        # Calculate blocks needed for running requests
+        for req in self.running_queue.snapshot():
+            # Existing KV pages can still hold future decode tokens.
+            total_required_blocks += self._get_remaining_kv_blocks(req)
+
+        return total_required_blocks
+
     def can_accept_request(
         self,
         request: InferenceRequest,
         num_local_computed_tokens: int,
         current_prefill_extra_blocks: int = 0,
+        *,
+        running_decode_blocks: Optional[int] = None,
     ) -> bool:
         if (
             self.mamba_cache_manager is not None
@@ -1221,38 +1373,18 @@ class Scheduler:
         ):
             return False
 
-        total_required_blocks = 0
-
-        # Calculate blocks needed for running requests
-        running_queue_size = self.running_queue.sync_q.qsize()
-        for _ in range(running_queue_size):
-            req = self.running_queue.sync_q.get()
-            if self.chunked_prefill_size is not None:
-                remaining_tokens = (
-                    req.sampling_params.max_tokens - req.get_num_generated_tokens()
-                )
-                num_blocks_needed = (
-                    remaining_tokens + self.block_size - 1
-                ) // self.block_size
-            else:
-                total_sequence_length = (
-                    req.get_prompt_length() + req.sampling_params.max_tokens
-                )
-                num_blocks_needed = (
-                    total_sequence_length + self.block_size - 1
-                ) // self.block_size
-            total_required_blocks += num_blocks_needed
-            self.running_queue.sync_q.put(req)
+        total_required_blocks = (
+            self._get_running_decode_blocks()
+            if running_decode_blocks is None
+            else running_decode_blocks
+        )
 
         # Reserve capacity for incomplete chunked requests in the
         # waiting queue: they already hold blocks for earlier chunks
         # and will need more to finish their prompt and decode. Without
         # this, several chunked requests can each pass admission and
         # together hold every free block, deadlocking the scheduler.
-        waiting_queue_size = self.waiting_queue.sync_q.qsize()
-        for _ in range(waiting_queue_size):
-            other = self.waiting_queue.sync_q.get()
-            self.waiting_queue.sync_q.put(other)
+        for other in self.waiting_queue.snapshot():
             if other is request or not other.chunked_prefill_pending:
                 continue
             total_for_completion = (
@@ -1277,10 +1409,12 @@ class Scheduler:
                 ) // self.block_size
 
         # Calculate blocks needed for the new request
-        total_length = request.get_prompt_length() - num_local_computed_tokens
-        total_length += request.sampling_params.max_tokens
-        num_blocks_needed = (total_length + self.block_size - 1) // self.block_size
-        total_required_blocks += num_blocks_needed
+        if request.speculative_page_budget:
+            total_required_blocks += request.speculative_page_budget
+        else:
+            total_length = request.get_prompt_length() - num_local_computed_tokens
+            total_length += request.sampling_params.max_tokens
+            total_required_blocks += (total_length + self.block_size - 1) // self.block_size
 
         # Include decode headroom for WAITING_FOR_REMOTE_KVS requests, which
         # hold prompt blocks but will also need decode blocks once promoted.
@@ -1297,7 +1431,9 @@ class Scheduler:
         )
         return total_required_blocks <= admission_limit
 
-    def _get_prefill_extra_blocks(self, request: InferenceRequest) -> int:
+    def _get_remaining_kv_blocks(self, request: InferenceRequest) -> int:
+        if request.speculative_page_budget:
+            return max(request.speculative_page_budget - len(request.block_table), 0)
         total_length = request.get_prompt_length()
         total_length += request.sampling_params.max_tokens
         total_required_blocks = (total_length + self.block_size - 1) // self.block_size

@@ -7,13 +7,19 @@
 #include "../layers/quantization/w4_model_plan.hpp"
 #include "../weights/weights.hpp"
 #include "runtime/tensor.hpp"
+#include "execution/graph/graph.hpp"
 
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace infinilm {
 namespace engine::distributed {
 struct RankInfo;
+}
+namespace engine {
+class RankBarrier;
+class DeepSeekV4HostBatch;
 }
 namespace global_state {
 struct ForwardContext;
@@ -24,6 +30,17 @@ public:
     struct Config {
         std::string model_type;
         virtual ~Config() = default;
+    };
+
+    struct EagerPackedTargetModes {
+        bool packed_collectives{false};
+        bool shared_plan{false};
+        bool packed_mhc_pre{false};
+        bool short_c4_index{false};
+        bool operator==(const EagerPackedTargetModes &other) const {
+            return packed_collectives == other.packed_collectives && shared_plan == other.shared_plan
+                && packed_mhc_pre == other.packed_mhc_pre && short_c4_index == other.short_c4_index;
+        }
     };
 
     struct Input {
@@ -67,6 +84,20 @@ public:
         /// Preserve logits for every packed position for speculative/MTP callers.
         bool sample_all_positions{false};
         size_t logical_kv_upper_bound{0};
+        bool return_draft_hidden_states{false};
+        bool rollback_v4_cache{false};
+        bool mtp_draft_cache_only{false};
+        bool mtp_eager_c3_draft_repair_cache_only{false};
+        std::shared_ptr<const engine::DeepSeekV4HostBatch> deepseek_v4_host_batch;
+        bool mtp_scratch_step{false};
+        bool mtp_last_logits{false};
+        // Token-only callers need logits only at the sampled positions.
+        bool sampled_logits_only{false};
+        bool mtp_graph_direct_commit{false};
+        bool mtp_share_flashmla_schedule{false};
+        bool mtp_graph_draft_seed{false};
+        bool mtp_eager_packed_direct_commit{false};
+        EagerPackedTargetModes mtp_eager_target_modes{};
     };
 
     struct Output {
@@ -74,6 +105,12 @@ public:
         infinilm::runtime::Tensor logits;
         /// Optional final hidden states, used by MTP/Eagle draft models.
         infinilm::runtime::Tensor hidden_states;
+        std::optional<execution::graph::Graph::ExecutionReport> model_graph_execution;
+        // Rank 0 may produce greedy token IDs in its model-owned decode graph.
+        infinilm::runtime::Tensor model_sampled_ids{};
+        bool mtp_draft_cache_only_used{false};
+        bool mtp_last_logits_used{false};
+        std::optional<EagerPackedTargetModes> mtp_eager_target_receipt{};
     };
 
     virtual ~InfinilmModel() = default;
@@ -84,6 +121,10 @@ public:
                              global_state::ForwardContext &forward_context,
                              backends::AttentionBackend attention_backend,
                              const engine::distributed::RankInfo &rank);
+    virtual void clone_v4_cache_pages(
+        const std::vector<std::pair<size_t, size_t>> &copies,
+        global_state::ForwardContext &forward_context,
+        engine::RankBarrier &barrier) const;
     virtual const cache::CacheConfig *get_cache_config() const {
         return cache_config_.get();
     }
@@ -95,6 +136,8 @@ public:
     // ordinary ForwardContext KV caches. Recurrent/vision/MLA models must
     // provide their own write-set contract before graph preparation is enabled.
     virtual bool supports_kv_only_prepare() const { return false; }
+    // Stateful models can own their decode plans and retain their full write set.
+    virtual bool owns_paged_decode_graph() const { return false; }
 
     void process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
     // Validation consumes worker-owned values; no implicit rank/config snapshot.

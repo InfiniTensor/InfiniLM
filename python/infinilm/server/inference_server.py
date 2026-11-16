@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import sys
+import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -20,6 +21,7 @@ from infinilm.base_config import BaseConfig
 from infinilm.config import KVTransferConfig
 from infinilm.llm import AsyncLLMEngine, FinishReason, SamplingParams
 from infinilm.llm.request import RequestBudgetError
+from infinilm.llm.sampling_params import validate_stop_strings, validate_stop_token_ids
 from infinilm.moe_config import configure_moe_ep_backend
 from infinilm.server.agent_protocol import (
     AgentProtocolError,
@@ -153,6 +155,11 @@ class InferenceServer:
         tool_call_parser: str = "none",
         chunked_prefill_size: int = 0,
         enable_mixed_batching: bool = False,
+        draft_model_path: Optional[str] = None,
+        num_draft_tokens: int = 4,
+        enable_deepseek_v4_mtp: bool = False,
+        nextn_branch_draft_lengths: Optional[tuple[int, ...]] = None,
+        nextn_branch_execution: str = "serial",
     ):
         """Initialize inference server.
 
@@ -224,13 +231,35 @@ class InferenceServer:
         # Set during lifespan after the engine (and its tokenizer) is up;
         # None until then, which makes prepare_agent_request use its fallback.
         self.template_variables: Optional[frozenset] = None
+        self.draft_model_path = draft_model_path
+        self.num_draft_tokens = num_draft_tokens
+        self.enable_deepseek_v4_mtp = enable_deepseek_v4_mtp
+        self.nextn_branch_draft_lengths = nextn_branch_draft_lengths
+        self.nextn_branch_execution = nextn_branch_execution
 
-    def start(self):
+        self._standalone_mtp = False
+
+    def start(self, *, standalone=False):
         """Start the HTTP server."""
-        app = self._create_app()
-        logger.info(f"Starting API Server at {self.host}:{self.port}...")
-        uvicorn.run(app, host=self.host, port=self.port)
+        self._standalone_mtp = standalone and self.enable_deepseek_v4_mtp
+        try:
+            app = self._create_app()
+            logger.info(f"Starting API Server at {self.host}:{self.port}...")
+            uvicorn.run(app, host=self.host, port=self.port)
+        finally:
+            self._standalone_mtp = False
         logger.info("Inference Server stopped")
+
+    def _exit_failed_standalone_mtp(self, error):
+        # This hook runs once, after the engine latches failure and queues ERROR.
+        # Leave a short window for HTTP/SSE errors before exiting the failed process.
+        timer = threading.Timer(1.0, os._exit, args=(70,))
+        timer.daemon = True
+        try:
+            timer.start()
+        except Exception:
+            os._exit(70)
+        logger.critical("Fatal classic MTP failure, standalone server exiting with code 70: %s", error)
 
     def _create_app(self):
         """Create FastAPI application."""
@@ -239,6 +268,11 @@ class InferenceServer:
         async def lifespan(app: FastAPI):
             self.engine = AsyncLLMEngine(
                 model_path=self.model_path,
+                draft_model_path=self.draft_model_path,
+                num_draft_tokens=self.num_draft_tokens,
+                enable_deepseek_v4_mtp=self.enable_deepseek_v4_mtp,
+                nextn_branch_draft_lengths=self.nextn_branch_draft_lengths,
+                nextn_branch_execution=self.nextn_branch_execution,
                 device=self.device,
                 dtype=self.dtype,
                 tensor_parallel_size=self.tensor_parallel_size,
@@ -268,6 +302,8 @@ class InferenceServer:
                 chunked_prefill_size=self.chunked_prefill_size,
                 enable_mixed_batching=self.enable_mixed_batching,
             )
+            if self._standalone_mtp:
+                self.engine._fatal_error_handler = self._exit_failed_standalone_mtp
             self.engine.start()
             # Discover which thinking switch (if any) the model's chat template
             # references, so protocol translation injects only what the
@@ -470,9 +506,13 @@ class InferenceServer:
             self.max_tokens,
         )
         if max_tokens is not None:
-            max_tokens = int(max_tokens)
-            if max_tokens <= 0:
-                raise ValueError("max_tokens must be greater than 0")
+            if self.enable_deepseek_v4_mtp:
+                if type(max_tokens) is not int or max_tokens < 0:
+                    raise ValueError("classic MTP max_tokens must be a non-negative integer")
+            else:
+                max_tokens = int(max_tokens)
+                if max_tokens <= 0:
+                    raise ValueError("max_tokens must be greater than 0")
 
         ignore_eos = pick("ignore_eos", self.ignore_eos)
         if not isinstance(ignore_eos, bool):
@@ -481,15 +521,53 @@ class InferenceServer:
         stop = pick("stop", None)
         if isinstance(stop, str):
             stop = [stop]
-
-        return SamplingParams(
-            temperature=float(pick("temperature", self.temperature)),
-            top_p=float(pick("top_p", self.top_p)),
-            top_k=int(pick("top_k", self.top_k)),
+        stop_token_ids = None
+        nextn_options = {}
+        temperature, top_p, top_k = (
+            pick("temperature", self.temperature), pick("top_p", self.top_p), pick("top_k", self.top_k)
+        )
+        if self.enable_deepseek_v4_mtp:
+            n = pick("n", 1)
+            if type(n) is not int or n != 1:
+                raise ValueError("classic NextN supports integer n=1 only")
+            if stop is not None:
+                validate_stop_strings(stop)
+            stop_token_ids = pick("stop_token_ids", [])
+            validate_stop_token_ids(stop_token_ids)
+            nextn_options = {
+                "do_sample": pick("do_sample", False),
+                "seed": pick("seed", None),
+                "presence_penalty": pick("presence_penalty", 0.0),
+                "frequency_penalty": pick("frequency_penalty", 0.0),
+                "repetition_penalty": pick("repetition_penalty", 1.0),
+            }
+            if nextn_options["do_sample"] is True:
+                if self.enable_graph:
+                    raise ValueError("classic stochastic MTP requires eager execution")
+                if getattr(self, "nextn_branch_draft_lengths", None):
+                    raise ValueError("classic stochastic MTP requires a single draft chain")
+                for key, default in (("min_p", 0), ("typical_p", 1), ("min_tokens", 0), ("min_new_tokens", 0)):
+                    if pick(key, default) != default:
+                        raise ValueError(f"classic stochastic MTP does not support nondefault {key}")
+                if pick("logit_bias", {}):
+                    raise ValueError("classic stochastic MTP does not support logit_bias")
+        if nextn_options.get("do_sample") is not True:
+            temperature, top_p, top_k = float(temperature), float(top_p), int(top_k)
+        params = SamplingParams(
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
             max_tokens=max_tokens,
             stop=stop,
+            stop_token_ids=stop_token_ids,
             ignore_eos=ignore_eos,
+            **nextn_options,
         )
+        if self.enable_deepseek_v4_mtp:
+            from infinilm.llm.model_runner.deepseek_v4_mtp_sampling import validate_request_sampling
+
+            validate_request_sampling(params)
+        return params
 
     async def _stream_chat(self, request_id: str, data: dict, http_request: Request):
         """Handle streaming chat request."""
@@ -944,6 +1022,8 @@ def parse_kv_transfer_config(kv_transfer_config_str: str) -> KVTransferConfig:
 def main():
     cfg = BaseConfig()
     setup_logging(cfg.log_level)
+    if cfg.enable_deepseek_v4_mtp and cfg.pp != 1:
+        raise ValueError("classic DeepSeek V4 MTP does not support pipeline parallelism")
     if cfg.pp > 1 and cfg.node_rank > 0:
         from infinilm.server.pipeline_worker import run_worker
 
@@ -969,6 +1049,11 @@ def main():
 
     server = InferenceServer(
         model_path=cfg.model,
+        draft_model_path=cfg.draft_model if cfg.enable_deepseek_v4_mtp else None,
+        num_draft_tokens=cfg.num_draft_tokens if cfg.enable_deepseek_v4_mtp else 4,
+        enable_deepseek_v4_mtp=cfg.enable_deepseek_v4_mtp,
+        nextn_branch_draft_lengths=cfg.nextn_branch_draft_lengths,
+        nextn_branch_execution=cfg.nextn_branch_execution,
         device=device,
         dtype=cfg.dtype,
         tensor_parallel_size=cfg.tp,
@@ -1002,7 +1087,7 @@ def main():
         chunked_prefill_size=cfg.chunked_prefill_size,
         enable_mixed_batching=cfg.enable_mixed_batching,
     )
-    server.start()
+    server.start(standalone=True)
 
 
 if __name__ == "__main__":

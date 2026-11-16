@@ -31,6 +31,7 @@ from infinilm.llm.request import (
     InferenceRequest,
     RequestBudgetError,
     RequestOutput,
+    RequestStatus,
     TokenOutput,
 )
 from infinilm.llm.sampling_params import SamplingParams
@@ -65,6 +66,17 @@ def _resolve_sampling_params(sampling_params, config):
         sampling_params = sampling_params.clone()
         sampling_params.max_tokens = config.max_tokens
     return sampling_params
+
+
+def _stable_text_end(text: str, stop_strings) -> int:
+    """Exclude a suffix that can still become a stop marker."""
+    held = 0
+    for marker in stop_strings:
+        for size in range(min(len(text), len(marker) - 1), held, -1):
+            if text.endswith(marker[:size]):
+                held = size
+                break
+    return len(text) - held
 
 
 def _finalize_aborted_request(
@@ -161,6 +173,8 @@ class LLMEngine:
         # Initialize processor
         self.processor = self.model_runner.processor
         self.tokenizer = self.processor.get_tokenizer()
+        self._piece_decoder = None
+        self._token_pieces = {}
 
         # Initialize KV cache based on cache type
         if config.cache_type == "static":
@@ -173,7 +187,7 @@ class LLMEngine:
                 max_cache_len=config.max_cache_len,
                 enable_prefix_caching=config.enable_prefix_caching,
                 cache_capacity=config.static_cache_capacity,
-                on_aborted_request=self._on_static_scheduler_abort,
+                on_aborted_request=self._on_scheduler_abort,
             )
             logger.info(
                 f"Using Static KV Cache with max_cache_len={config.max_cache_len}"
@@ -243,6 +257,14 @@ class LLMEngine:
                 ),
                 chunked_prefill_size=config.chunked_prefill_size,
                 enable_mixed_batching=config.enable_mixed_batching,
+
+                enable_deepseek_v4_mtp=config.enable_deepseek_v4_mtp,
+                serial_requests=(
+                    config.enable_deepseek_v4_mtp and config.max_batch_size == 1
+                ),
+                on_aborted_request=(
+                    self._on_scheduler_abort if config.enable_deepseek_v4_mtp else None
+                ),
             )
             if model_engine.model_type == "videonsa":
                 self.model_runner.bind_nsa_scheduler(self.scheduler)
@@ -283,6 +305,22 @@ class LLMEngine:
 
     def add_request(self, request: InferenceRequest):
         """Add a request to the scheduler."""
+        mtp_runner = getattr(self.model_runner, "deepseek_v4_mtp_runner", None)
+        if mtp_runner is not None:
+            if mtp_runner.failed:
+                raise RuntimeError(
+                    "classic DeepSeek V4 MTP must be closed after a failed step"
+                )
+            mtp_runner.validate_request(request)
+            if request.sampling_params.max_tokens == 0:
+                self._finish_empty_mtp_request(request)
+                return
+        elif request.sampling_params.do_sample or (
+            request.sampling_params.presence_penalty,
+            request.sampling_params.frequency_penalty,
+            request.sampling_params.repetition_penalty,
+        ) != (0, 0, 1):
+            raise ValueError("explicit do_sample and sampling penalties require classic MTP")
         self.scheduler.add_request(request)
 
     def check_request_budget(self, prompt_len: int, max_tokens: int) -> None:
@@ -302,6 +340,28 @@ class LLMEngine:
                 f"({prompt_len + max_tokens} in total), which exceeds the limit. "
                 f"Please reduce the length of the input prompt or max_tokens."
             )
+
+    @staticmethod
+    def _finish_empty_mtp_request(request: InferenceRequest) -> None:
+        # This request never owns a scheduler slot, block table or native state.
+        with request._terminal_lock:
+            if (
+                request._paged_submitted
+                or request.status != RequestStatus.WAITING
+                or request.is_aborted()
+            ):
+                raise ValueError("classic MTP requires a new waiting request")
+            if request._output_queue is not None:
+                request.output_queue.sync_q.put_nowait(
+                    TokenOutput(
+                        request_id=request.request_id,
+                        token_id=-1,
+                        token_text="",
+                        finished=True,
+                        finish_reason=FinishReason.LENGTH,
+                    )
+                )
+            request.mark_finished(FinishReason.LENGTH)
 
     def close(self):
         self.model_runner.close()
@@ -377,6 +437,15 @@ class LLMEngine:
         if not self._async_abort_owner:
             _finalize_aborted_request(req, FinishReason.CANCELED)
 
+    def _on_scheduler_abort(self, req: InferenceRequest) -> None:
+        with req._terminal_lock:
+            # Preserve the async queue's terminal reason once it owns the abort.
+            # Classic MTP also permits a caller to abort the request directly.
+            if not self._async_abort_owner or (
+                self.config.enable_deepseek_v4_mtp and not req._abort_enqueued
+            ):
+                _finalize_aborted_request(req, FinishReason.CANCELED)
+
     def step(self) -> bool:
         """Run one inference step.
 
@@ -384,6 +453,37 @@ class LLMEngine:
             Whether work was scheduled or a KV transfer completed. Token
             outputs are published to request queues before step() returns.
         """
+        mtp_runner = getattr(self.model_runner, "deepseek_v4_mtp_runner", None)
+        if mtp_runner is None:
+            return self._step()
+        if mtp_runner.failed:
+            raise RuntimeError(
+                "classic DeepSeek V4 MTP must be closed after a failed step"
+            )
+        try:
+            mtp_runner.retire()
+            did_work = self._step(mtp_runner)
+            # Scheduling can consume a canceled running owner without producing
+            # a model batch. Retire that owner before any new prefill.
+            mtp_runner.retire()
+            return did_work
+        except BaseException:
+            mtp_runner.failed = True
+            if not self._async_abort_owner:
+                # Notification and resource retirement are distinct. Preserve
+                # the first error and keep unresolved cache ownership in place.
+                try:
+                    self.scheduler.notify_failed_requests(self._notify_mtp_failure)
+                except Exception:
+                    logger.exception("Failed to notify classic MTP requests")
+            raise
+
+    @staticmethod
+    def _notify_mtp_failure(req: InferenceRequest) -> None:
+        reason = FinishReason.CANCELED if req.is_aborted() else FinishReason.ERROR
+        _finalize_aborted_request(req, reason)
+
+    def _step(self, mtp_runner=None) -> bool:
         # Schedule the next unit of work, which may be model execution,
         # connector control metadata, or both.
         scheduler_output = self.scheduler.schedule()
@@ -391,6 +491,21 @@ class LLMEngine:
             return False
 
         requests = tuple(scheduler_output.scheduled_requests)
+        if mtp_runner is not None:
+            aborted = []
+            for req in requests:
+                if req.is_aborted():
+                    self._on_scheduler_abort(req)
+                    if req.is_finished():
+                        aborted.append(req)
+            if aborted:
+                self.scheduler.complete_requests(aborted)
+                requests = tuple(req for req in requests if req not in aborted)
+                if not requests:
+                    return True
+                mtp_runner.retire()
+                scheduler_output.scheduled_requests = list(requests)
+                scheduler_output.num_requests = len(requests)
         request_ids = tuple(req.request_id for req in requests)
         computed_lengths = tuple(req.get_total_length() for req in requests)
         generations = tuple(req._static_cache_lease_generation for req in requests)
@@ -437,7 +552,9 @@ class LLMEngine:
         )
         self.scheduler.accept_model_output(requests, generations, physical_rows)
         self.scheduler.update_from_output(runner_output)
-        self._update_requests(requests, sampled_token_ids)
+        self._update_requests(
+            requests, sampled_token_ids, finalize_abort=mtp_runner is not None
+        )
 
         # Return False (no immediate work) only when no requests were scheduled
         # and no KV transfers completed in this step.
@@ -484,11 +601,11 @@ class LLMEngine:
         self,
         requests: List[InferenceRequest],
         sampled_token_ids: list[int | list[int]],
+        *,
+        finalize_abort: bool = False,
     ) -> None:
         """Apply sampled tokens and publish their target-model KV boundary."""
-        sampled_token_ids = self._validate_sampled_token_ids(
-            requests, sampled_token_ids
-        )
+        # _step has already validated and frozen every output row.
         for req, token_ids in zip(requests, sampled_token_ids):
             # A chunked prefill step computes prompt tokens only;
             # its sampled row predicts a mid-prompt position and is
@@ -499,8 +616,7 @@ class LLMEngine:
                     logger.info(
                         f"Request {req.request_id} aborted by client, skipping update"
                     )
-                    if not self._async_abort_owner:
-                        _finalize_aborted_request(req, FinishReason.CANCELED)
+                    self._on_scheduler_abort(req)
                     continue
                 req.num_computed_tokens = (
                     req.num_local_cached_tokens + req.num_scheduled_tokens
@@ -516,8 +632,7 @@ class LLMEngine:
                 logger.info(
                     f"Request {req.request_id} aborted by client, skipping update"
                 )
-                if not self._async_abort_owner:
-                    _finalize_aborted_request(req, FinishReason.CANCELED)
+                self._on_scheduler_abort(req)
                 continue
 
             if isinstance(token_ids, (list, tuple)):
@@ -526,6 +641,9 @@ class LLMEngine:
                 num_computed_output_tokens = 0
                 token_ids = [token_ids]
 
+            text_stops = (
+                req.sampling_params.stop if self.config.enable_deepseek_v4_mtp else ()
+            )
             num_appended_tokens = 0
             for token_id in token_ids:
                 # Decode a prospective token without changing request state.
@@ -536,7 +654,7 @@ class LLMEngine:
                     pending_tokens = list(
                         req.generated_token_ids[req._token_decode_offset :]
                     ) + [token_id]
-                delta = self.tokenizer.decode(pending_tokens)
+                delta = self._decode_generated_piece(pending_tokens)
                 holds_back = bool(delta) and delta.endswith("\ufffd")
 
                 # Token, text, finish reason, and output form one commit.
@@ -554,7 +672,12 @@ class LLMEngine:
                     if not holds_back:
                         req.generated_text = last_committed_text + delta
                         req._token_decode_offset = len(req.generated_token_ids)
-                    is_finished = self._check_request_finished(req, token_id)
+                    pending_text = (
+                        delta.rstrip("\ufffd") if holds_back and text_stops else ""
+                    )
+                    is_finished = self._check_request_finished(
+                        req, token_id, pending_text=pending_text
+                    )
                     if is_finished and req.finish_reason == FinishReason.EOS_TOKEN:
                         req.generated_text = last_committed_text
                     # vLLM-style replacement character handling is primarily
@@ -563,12 +686,17 @@ class LLMEngine:
                         if is_finished:
                             req.mark_finished(req.finish_reason)
                     else:
+                        text_end = len(req.generated_text)
+                        if text_stops and not is_finished:
+                            text_end = _stable_text_end(req.generated_text, text_stops)
                         if holds_back and not is_finished:
                             token_text = ""
                         else:
-                            token_text = req.generated_text[req._text_output_offset :]
+                            token_text = req.generated_text[
+                                req._text_output_offset : text_end
+                            ]
                             if token_text:
-                                req._text_output_offset = len(req.generated_text)
+                                req._text_output_offset = text_end
 
                         output = TokenOutput(
                             request_id=req.request_id,
@@ -576,7 +704,7 @@ class LLMEngine:
                             token_text=token_text,
                             finished=is_finished,
                             finish_reason=req.finish_reason if is_finished else None,
-                            generated_text=req.generated_text,
+                            generated_text=req.generated_text[:text_end],
                         )
                         # Queue delivery and terminal state share one commit
                         # boundary. A failed put must stop this step, not leave
@@ -591,11 +719,41 @@ class LLMEngine:
             )
             if post_output_computed_tokens > pre_output_computed_tokens:
                 self.scheduler.commit_computed_tokens(req, post_output_computed_tokens)
+            if finalize_abort and req.is_aborted():
+                self._on_scheduler_abort(req)
 
+        # A textual stop is discovered after verification. The finished MTP
+        # owner retires all of its private KV, including any unissued suffix
+        # verified by that step. Prefix caching is disabled for classic MTP.
         self.scheduler.complete_requests(requests)
 
-    def _check_request_finished(self, req: InferenceRequest, token_id: int) -> bool:
+    def _decode_generated_piece(self, pending_tokens):
+        decoder = self.tokenizer.decode
+        if not self.config.enable_deepseek_v4_mtp or len(pending_tokens) != 1:
+            return decoder(pending_tokens)
+        if decoder != self._piece_decoder:
+            self._token_pieces.clear()
+            self._piece_decoder = decoder
+        token = pending_tokens[0]
+        piece = self._token_pieces.get(token)
+        if piece is None:
+            piece = decoder(pending_tokens)
+            if len(self._token_pieces) == 4096:
+                self._token_pieces.pop(next(iter(self._token_pieces)))
+            self._token_pieces[token] = piece
+        return piece
+
+    def _check_request_finished(
+        self, req: InferenceRequest, token_id: int, *, pending_text: str = ""
+    ) -> bool:
         """Check if request generation is finished."""
+        if (
+            req.sampling_params.stop_token_ids
+            and self.config.enable_deepseek_v4_mtp
+            and token_id in req.sampling_params.stop_token_ids
+        ):
+            req.finish_reason = FinishReason.EOS_TOKEN
+            return True
         if not req.sampling_params.ignore_eos:
             # Check EOS token - only stop if ignore_eos is False
             eos_ids = req.eos_token_ids or self.eos_token_ids
@@ -603,10 +761,18 @@ class LLMEngine:
                 req.finish_reason = FinishReason.EOS_TOKEN
                 return True
 
-            # While ignoring EOS, stop strings are also ignored to avoid requiring additional arguments for benchmarking.
-            # Check stop strings
-            # Remove stop string from generated_text if STOP_STRING is the finishing reason
-            stop_strings = req.sampling_params.stop or []
+        stop_strings = req.sampling_params.stop or []
+        if self.config.enable_deepseek_v4_mtp:
+            if stop_strings:
+                text = req.generated_text + pending_text
+                positions = [text.find(marker) for marker in stop_strings]
+                first = min((pos for pos in positions if pos >= 0), default=None)
+                if first is not None:
+                    req.generated_text = text[:first]
+                    req.finish_reason = FinishReason.STOP_STRING
+                    return True
+        elif not req.sampling_params.ignore_eos:
+            # Preserve the ordinary engine's legacy suffix and ignore_eos rules.
             for stop_str in stop_strings:
                 if req.generated_text.endswith(stop_str):
                     req.generated_text = req.generated_text[: -len(stop_str)]
@@ -709,6 +875,10 @@ class LLM:
         static_cache_capacity: int = 1,
         chunked_prefill_size: int = 0,
         enable_mixed_batching: bool = False,
+
+        enable_deepseek_v4_mtp: bool = False,
+        nextn_branch_draft_lengths: Optional[tuple[int, ...]] = None,
+        nextn_branch_execution: str = "serial",
     ):
         """Initialize LLM.
 
@@ -750,6 +920,10 @@ class LLM:
             static_cache_capacity=static_cache_capacity,
             chunked_prefill_size=chunked_prefill_size,
             enable_mixed_batching=enable_mixed_batching,
+
+            enable_deepseek_v4_mtp=enable_deepseek_v4_mtp,
+            nextn_branch_draft_lengths=nextn_branch_draft_lengths,
+            nextn_branch_execution=nextn_branch_execution,
             max_tokens=max_tokens,
             num_blocks=num_blocks,
             block_size=block_size,
@@ -956,6 +1130,10 @@ class AsyncLLMEngine:
         static_cache_capacity: int = 1,
         chunked_prefill_size: int = 0,
         enable_mixed_batching: bool = False,
+
+        enable_deepseek_v4_mtp: bool = False,
+        nextn_branch_draft_lengths: Optional[tuple[int, ...]] = None,
+        nextn_branch_execution: str = "serial",
     ):
         """Initialize AsyncLLMEngine.
 
@@ -1001,6 +1179,10 @@ class AsyncLLMEngine:
             static_cache_capacity=static_cache_capacity,
             chunked_prefill_size=chunked_prefill_size,
             enable_mixed_batching=enable_mixed_batching,
+
+            enable_deepseek_v4_mtp=enable_deepseek_v4_mtp,
+            nextn_branch_draft_lengths=nextn_branch_draft_lengths,
+            nextn_branch_execution=nextn_branch_execution,
             max_tokens=max_tokens,
             num_blocks=num_blocks,
             block_size=block_size,
@@ -1031,6 +1213,7 @@ class AsyncLLMEngine:
         self._stop_requested = False
         self._stop_drain_complete = False
         self._stop_drain_error: Optional[str] = None
+        self._fatal_error_handler = None
 
     def is_healthy(self) -> bool:
         return bool(self._healthy)
@@ -1245,6 +1428,8 @@ class AsyncLLMEngine:
                 except Exception:
                     # Logging cannot undo the fault latch or request notifications.
                     pass
+                if self._fatal_error_handler is not None:
+                    self._fatal_error_handler(e)
                 break
 
     def add_request(

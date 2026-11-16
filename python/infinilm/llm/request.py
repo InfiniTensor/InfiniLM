@@ -203,6 +203,8 @@ class InferenceRequest:
         self.finish_reason: Optional[FinishReason] = None
 
         # KV cache state
+        # Upper bound on this owner's parent and private speculative pages during decode.
+        self.speculative_page_budget = 0
         self.block_table: List[int] = []  # Logical block to physical page ID
         self.slot_mapping: List[int] = []
         # Private static-cache row lease token; only the scheduler may update it.

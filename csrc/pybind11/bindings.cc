@@ -20,6 +20,28 @@ PYBIND11_MODULE(_infinilm, m) {
     infinilm::cache::bind_cache(m);
     infinilm::engine::bind_hook_registry(m);
     infinilm::engine::distributed::bind_dist_config(m);
+
+    py::class_<infinilm::engine::MtpHiddenPack>(m, "_MtpHiddenPack");
+    m.def("_mtp_span_pack", [](
+        const std::vector<infinilm::runtime::Tensor> &source,
+        const std::vector<std::pair<size_t,size_t>> &bounds) {
+        if (source.size()!=8 || bounds.empty())
+            throw py::value_error("packed HC requires eight ranks and valid rows");
+        infinilm::engine::MtpHiddenPack result;
+        result.by_rank.reserve(source.size());
+        for (const auto &t: source) {
+            if (!t || t->ndim()!=3)
+                throw py::value_error("packed HC requires a 3D tensor on each rank");
+            auto &rank=result.by_rank.emplace_back();
+            rank.reserve(bounds.size());
+            for (const auto &[start,count]: bounds) {
+                if (!count || start>t->size(0) || count>t->size(0)-start)
+                    throw py::value_error("invalid HC row span");
+                rank.emplace_back(t->narrow({{0,start,count}}));
+            }
+        }
+        return result;
+    });
     infinilm::engine::bind_infer_engine(m);
 
     // Loading-only CPU conversion. Storage stays with the caller; numerical

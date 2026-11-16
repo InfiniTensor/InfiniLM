@@ -6,6 +6,13 @@
 
 namespace py = pybind11;
 
+
+namespace infinilm::engine {
+struct MtpHiddenPack {
+    std::vector<std::vector<infinilm::runtime::Tensor>> by_rank;
+};
+}  // namespace infinilm::engine
+
 namespace infinilm::engine::distributed {
 
 inline void bind_dist_config(py::module &m) {
@@ -69,6 +76,23 @@ inline void bind_hook_registry(py::module &m) {
 inline void bind_infer_engine(py::module &m) {
     py::class_<InferEngine, std::shared_ptr<InferEngine>> infer_engine(
         m, "InferEngine", py::release_gil_before_calling_cpp_dtor());
+    infer_engine.def_property_readonly("deepseek_v4_raw_ring_rows", &InferEngine::deepseek_v4_raw_ring_rows);
+    infer_engine.def_property_readonly("mtp_graph_packed_direct_commit_version", [](const InferEngine &) { return 1; });
+    infer_engine.attr("mtp_graph_batch8_version") = 1;
+    infer_engine.attr("mtp_graph_packed_draft_version") = 1;
+    infer_engine.attr("mtp_graph_packed_draft_reuse_version") = 1;
+    infer_engine.def_property_readonly("mtp_eager_packed_direct_commit_version", [](const InferEngine &) { return 1; });
+    infer_engine.attr("mtp_draft_cache_only_version") = 1;
+    infer_engine.attr("mtp_c3_draft_repair_cache_only_version") = 1;
+    infer_engine.attr("mtp_eager_c3_draft_repair_cache_only_version") = 1;
+    infer_engine.attr("mtp_cpu_metadata_shadow_version") = 1;
+    infer_engine.attr("mtp_shared_compression_plan_version") = 1;
+    infer_engine.attr("mtp_scratch_step_version") = 1;
+    infer_engine.attr("mtp_scratch_hc_version") = 1;
+    infer_engine.attr("mtp_last_logits_version") = 1;
+    infer_engine.attr("mtp_k1_graph_seed_version") = 1;
+    infer_engine.attr("mtp_graph_fresh_prefill_version") = 1;
+    infer_engine.attr("mtp_graph_draft_seed_version") = 1;
 
     infer_engine
         .def(py::init([](
@@ -140,6 +164,9 @@ inline void bind_infer_engine(py::module &m) {
                 py::gil_scoped_release release;
                 return self.forward(frozen_input); }, "Run inference on all ranks with arbitrary arguments")
         .def("reset_cache", [](InferEngine &self, std::shared_ptr<cache::CacheConfig> cfg) { self.reset_cache(cfg ? cfg.get() : nullptr); }, py::arg("cache_config") = py::none(), py::call_guard<py::gil_scoped_release>())
+        .def("clone_v4_cache_pages", &InferEngine::clone_v4_cache_pages, py::arg("copies"),
+             py::call_guard<py::gil_scoped_release>(),
+             "Clone leased V4 physical pages to private destinations, then drain all ranks")
         .def("get_kv_cache", &InferEngine::get_kv_cache, py::call_guard<py::gil_scoped_release>(), "Get per-rank kv cache list")
         .def("copy_mamba_state", &InferEngine::copy_mamba_state, py::call_guard<py::gil_scoped_release>(), "Copy one mamba state pool row to another on every rank")
         .def("get_nsa_pool_epoch", [](InferEngine &self) {
@@ -234,6 +261,20 @@ inline void bind_infer_engine(py::module &m) {
                     "random_values",
                     "sampling_rows",
                     "nsa_owner_snapshot",
+                    "return_draft_hidden_states",
+                    "rollback_v4_cache",
+                    "target_hidden_states_by_rank",
+                    "target_hidden_segments_by_rank",
+                    "mtp_draft_cache_only",
+                    "mtp_eager_c3_draft_repair_cache_only",
+                    "mtp_cpu_metadata_shadow",
+                    "mtp_shared_compression_plan",
+                    "mtp_scratch_step",
+                    "mtp_last_logits",
+                    "mtp_graph_direct_commit",
+                    "mtp_eager_packed_direct_commit",
+                    "mtp_graph_fresh_prefill",
+                    "mtp_graph_draft_seed",
                 };
 
                 for (auto &item : kwargs) {
@@ -262,6 +303,60 @@ inline void bind_infer_engine(py::module &m) {
                     } else if (key == "sampling_rows") {
                         if (!item.second.is_none()) {
                             input.sampling_rows = py::cast<std::vector<std::tuple<float, float, int>>>(item.second);
+                        }
+                    } else if (key == "return_draft_hidden_states") {
+                        input.return_draft_hidden_states = py::cast<bool>(item.second);
+                    } else if (key == "rollback_v4_cache") {
+                        input.rollback_v4_cache = py::cast<bool>(item.second);
+                    } else if (key == "mtp_draft_cache_only") {
+                        input.mtp_draft_cache_only = py::cast<bool>(item.second);
+                    } else if (key == "mtp_eager_c3_draft_repair_cache_only") {
+                        input.mtp_eager_c3_draft_repair_cache_only = py::cast<bool>(item.second);
+                    } else if (key == "mtp_cpu_metadata_shadow" || key == "mtp_shared_compression_plan") {
+                        if (!py::isinstance<py::bool_>(item.second)) {
+                            throw py::value_error(key + " must be a bool");
+                        }
+                        auto &flag = key == "mtp_cpu_metadata_shadow"
+                            ? input.mtp_cpu_metadata_shadow : input.mtp_shared_compression_plan;
+                        flag = py::cast<bool>(item.second);
+                    } else if (key == "mtp_scratch_step") {
+                        if (!py::isinstance<py::bool_>(item.second)) {
+                            throw py::value_error("mtp_scratch_step must be a bool");
+                        }
+                        input.mtp_scratch_step = py::cast<bool>(item.second);
+                    } else if (key == "mtp_last_logits") {
+                        if (!py::isinstance<py::bool_>(item.second)) {
+                            throw py::value_error("mtp_last_logits must be a bool");
+                        }
+                        input.mtp_last_logits = py::cast<bool>(item.second);
+                    } else if (key == "mtp_graph_direct_commit") {
+                        if (!py::isinstance<py::bool_>(item.second)) {
+                            throw py::value_error("mtp_graph_direct_commit must be a bool");
+                        }
+                        input.mtp_graph_direct_commit = py::cast<bool>(item.second);
+                    } else if (key == "mtp_eager_packed_direct_commit") {
+                        if (!py::isinstance<py::bool_>(item.second)) {
+                            throw py::value_error("mtp_eager_packed_direct_commit must be a bool");
+                        }
+                        input.mtp_eager_packed_direct_commit = py::cast<bool>(item.second);
+                    } else if (key == "mtp_graph_fresh_prefill") {
+                        if (!py::isinstance<py::bool_>(item.second)) {
+                            throw py::value_error("mtp_graph_fresh_prefill must be a bool");
+                        }
+                        input.mtp_graph_fresh_prefill = py::cast<bool>(item.second);
+                    } else if (key == "mtp_graph_draft_seed") {
+                        if (!py::isinstance<py::bool_>(item.second)) {
+                            throw py::value_error("mtp_graph_draft_seed must be a bool");
+                        }
+                        input.mtp_graph_draft_seed = py::cast<bool>(item.second);
+                    } else if (key == "target_hidden_states_by_rank" && !item.second.is_none()) {
+                        input.target_hidden_states_by_rank =
+                            py::cast<std::vector<infinilm::runtime::Tensor>>(item.second);
+                    } else if (key == "target_hidden_segments_by_rank" && !item.second.is_none()) {
+                        if (py::isinstance<infinilm::engine::MtpHiddenPack>(item.second)) {
+                            input.target_hidden_segments_by_rank = py::cast<const infinilm::engine::MtpHiddenPack &>(item.second).by_rank;
+                        } else {
+                            input.target_hidden_segments_by_rank = py::cast<std::vector<std::vector<infinilm::runtime::Tensor>>>(item.second);
                         }
                     }
                 }
@@ -304,6 +399,7 @@ inline void bind_infer_engine(py::module &m) {
         .def_readwrite("visual_token_ranges", &InferEngine::Input::visual_token_ranges)
         .def_readwrite("target_hidden_states", &InferEngine::Input::target_hidden_states)
         .def_readwrite("sample_all_positions", &InferEngine::Input::sample_all_positions)
+        .def_readwrite("_sampled_logits_only", &InferEngine::Input::sampled_logits_only)
         .def_readwrite("temperature", &InferEngine::Input::temperature)
         .def_readwrite("top_k", &InferEngine::Input::top_k)
         .def_readwrite("top_p", &InferEngine::Input::top_p)
@@ -314,6 +410,11 @@ inline void bind_infer_engine(py::module &m) {
         .def_readwrite("output_ids", &InferEngine::Output::output_ids, "Sampled token IDs")
         .def_readwrite("logits", &InferEngine::Output::logits, "Raw logits tensor")
         .def_readwrite("hidden_states", &InferEngine::Output::hidden_states, "Raw hidden states tensor")
+        .def_readonly("hidden_states_by_rank", &InferEngine::Output::hidden_states_by_rank)
+        .def_readonly("mtp_draft_cache_only_used", &InferEngine::Output::mtp_draft_cache_only_used)
+        .def_readonly("mtp_cpu_metadata_shadow_used", &InferEngine::Output::mtp_cpu_metadata_shadow_used)
+        .def_readonly("mtp_shared_compression_plan_used", &InferEngine::Output::mtp_shared_compression_plan_used)
+        .def_readonly("mtp_last_logits_used", &InferEngine::Output::mtp_last_logits_used)
         .def_property_readonly("execution_report", [](const InferEngine::Output &output) {
             py::dict result;
             const auto *graph = output.graph_execution ? &*output.graph_execution : nullptr;
@@ -327,6 +428,37 @@ inline void bind_infer_engine(py::module &m) {
             result["host_segments"] = host_segments;
             result["operator_count"] = graph ? graph->operator_count : 0;
             result["fallback_reason"] = graph ? graph->fallback_reason : output.eager_reason;
+            if (graph && graph->mtp_graph_plan) {
+                result["mtp_graph_plan"] = graph->mtp_graph_plan;
+                result["mtp_c128_state_only"] = graph->mtp_c128_state_only;
+                result["mtp_flashmla_schedules_prepared"] = graph->mtp_flashmla_schedules_prepared;
+            }
+            if (const auto &receipt = output.mtp_eager_target_receipt) {
+                result["mtp_eager_packed_direct_commit"] = true;
+                result["mtp_eager_packed_target_collectives_used"] = receipt->packed_collectives;
+                result["mtp_eager_shared_target_plan_used"] = receipt->shared_plan;
+                result["mtp_eager_packed_mhc_pre_used"] = receipt->packed_mhc_pre;
+                result["mtp_eager_short_c4_index_used"] = receipt->short_c4_index;
+            }
+            if (!output.mtp_graph_direct_rank_reports.empty()) {
+                py::list rank_reports;
+                for (size_t rank = 0; rank < output.mtp_graph_direct_rank_reports.size(); ++rank) {
+                    const auto &report = output.mtp_graph_direct_rank_reports[rank];
+                    py::dict entry;
+                    entry["rank"] = rank;
+                    entry["device_graph_segments"] = report.device_graph_segments;
+                    entry["host_segments"] = report.host_segments;
+                    entry["operator_count"] = report.operator_count;
+                    if (report.mtp_graph_plan) {
+                        entry["mtp_graph_plan"] = report.mtp_graph_plan;
+                        entry["mtp_packed_mhc_calls"] = report.mtp_packed_mhc_calls;
+                        entry["mtp_c128_state_only"] = report.mtp_c128_state_only;
+                        entry["mtp_flashmla_schedules_prepared"] = report.mtp_flashmla_schedules_prepared;
+                    }
+                    rank_reports.append(std::move(entry));
+                }
+                result["mtp_graph_direct_rank_reports"] = std::move(rank_reports);
+            }
             return result;
         });
 }

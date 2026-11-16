@@ -7,6 +7,8 @@ import os
 import re
 import time
 import zipfile
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
 
 from tqdm import tqdm
@@ -207,7 +209,7 @@ def _normalize_checkpoint_tensor(tensor, eps=1e-12):
     return normalized
 
 
-def _load_checkpoint_shard(file_path, dtype, preserve_fp32_suffixes, *, raw, keys=None):
+def _load_checkpoint_shard(file_path, dtype, preserve_fp32_suffixes, *, raw, keys=None, read_mode="mmap"):
     """Borrow checkpoint storage; an explicit dtype requests CPU float conversion."""
     if raw:
         types = {
@@ -222,7 +224,7 @@ def _load_checkpoint_shard(file_path, dtype, preserve_fp32_suffixes, *, raw, key
             "F64": infinicore.float64,
         }
         cast_types = (infinicore.float32, infinicore.float16, infinicore.bfloat16)
-        with SafeTensorsMmap(file_path) as shard:
+        with SafeTensorsMmap(file_path, read_mode=read_mode) as shard:
             if shard.metadata is not None and shard.metadata.get("format") not in (
                 "pt",
                 "tf",
@@ -279,6 +281,35 @@ def _load_checkpoint_shard(file_path, dtype, preserve_fp32_suffixes, *, raw, key
     )
 
 
+def _prefetch_checkpoint_shards(paths, read_shard, *, enabled=True, depth=1):
+    """Read ahead up to depth shards and yield them in checkpoint order."""
+    if not enabled:
+        for path in paths:
+            params, read_s = read_shard(path)
+            try:
+                yield path, params, read_s, read_s
+            finally:
+                del params
+        return
+    with ThreadPoolExecutor(max_workers=depth, thread_name_prefix="weight-reader") as pool:
+        pending = deque(pool.submit(read_shard, path) for path in paths[:depth])
+        try:
+            for index, path in enumerate(paths):
+                started = time.perf_counter()
+                params, read_s = pending.popleft().result()
+                wait_s = time.perf_counter() - started
+                next_index = index + depth
+                if next_index < len(paths):
+                    pending.append(pool.submit(read_shard, paths[next_index]))
+                try:
+                    yield path, params, read_s, wait_s
+                finally:
+                    del params
+        finally:
+            for future in pending:
+                future.cancel()
+
+
 def load_model_state_dict_by_file(
     model: InferEngine,
     model_path: str,
@@ -287,10 +318,26 @@ def load_model_state_dict_by_file(
     """Load through one publication/tie/finalization transaction."""
     print(" load weights ......")
     t1 = time.time()
+    load_started = time.perf_counter()
+    profile_path = os.environ.get("INFINILM_WEIGHT_LOAD_PROFILE")
+
+    def log_stage(stage, **fields):
+        record = dict(stage=stage, elapsed_s=time.perf_counter() - load_started, **fields)
+        print("WEIGHT_LOAD_STAGE " + json.dumps(record), flush=True)
+        if profile_path:
+            with open(profile_path, "a", encoding="utf-8") as stream:
+                stream.write(json.dumps(record) + "\n")
 
     model_type = model.hf_config.get("model_type", "")
+    is_v4_mtp = model_type == "deepseek_v4_mtp"
+    read_mode = os.environ.get(
+        "INFINILM_WEIGHT_READ_MODE",
+        "auto" if model_type == "deepseek_v4" and os.environ.get("HYGON_ARCH") else "mmap",
+    )
+    if read_mode not in ("mmap", "buffered", "auto", "readahead"):
+        raise ValueError(f"Unknown INFINILM_WEIGHT_READ_MODE: {read_mode!r}")
     is_ernie = model_type == "ernie4_5_moe_vl"
-    tie_word_embeddings = _declares_tied_embeddings(model.hf_config)
+    tie_word_embeddings = not is_v4_mtp and _declares_tied_embeddings(model.hf_config)
     model_keys = model.state_dict_keyname()
     model_key_set = set(model_keys)
     parameter_dtypes = {
@@ -329,6 +376,7 @@ def load_model_state_dict_by_file(
                 _remap_qwen3_5,
                 _remap_qwen3_5_moe,
                 _remap_kimi_k3,
+                _remap_deepseek_v4,
             )
             or (
                 remapper is _remap_baichuan
@@ -390,7 +438,28 @@ def load_model_state_dict_by_file(
         file_list = sorted(glob.glob(os.path.join(model_path, "*.safetensors")))
     is_bin = not file_list
 
+    batch_timing = {}
+
     def checkpoint_batches():
+        if is_v4_mtp:
+            for file_path, weight_names in _plan_deepseek_v4_mtp_weights(
+                file_list, model_key_set
+            ).items():
+                started = time.perf_counter()
+                # Buffered mode reads the entire shard, including unselected weights.
+                source = _load_checkpoint_shard(
+                    file_path, None, (), raw=True, keys=weight_names, read_mode="mmap"
+                )
+                batch_timing.clear()
+                batch_timing["read_s"] = time.perf_counter() - started
+                params = {
+                    target: source.pop(name) for name, target in weight_names.items()
+                }
+                try:
+                    yield os.path.basename(file_path), params, False
+                finally:
+                    params.clear()
+            return
         if is_ernie:
             if file_list:
                 catalog = _ernie_checkpoint_catalog(file_list, weight_map)
@@ -434,7 +503,8 @@ def load_model_state_dict_by_file(
                     del params
             return
         if file_list:
-            for file_path in file_list:
+            def read_shard(file_path):
+                started = time.perf_counter()
                 shard_raw = raw_checkpoint
                 selection = {}
                 if shard_raw and (
@@ -467,8 +537,23 @@ def load_model_state_dict_by_file(
                             if _is_qwen_offset_norm(name)
                         )
                 params = _load_checkpoint_shard(
-                    file_path, None, (), raw=shard_raw, **selection
+                    file_path, None, (), raw=shard_raw, read_mode=read_mode, **selection
                 )
+                return params, time.perf_counter() - started
+
+            prefetch = model_type == "deepseek_v4"
+            prefetch_depth = 2 if read_mode == "readahead" else 1
+            print(
+                f"Weight read mode: {read_mode}; prefetch={prefetch}; "
+                f"prefetch_depth={prefetch_depth if prefetch else 0}",
+                flush=True,
+            )
+            for file_path, params, read_s, wait_s in _prefetch_checkpoint_shards(
+                file_list, read_shard, enabled=prefetch, depth=prefetch_depth
+            ):
+                batch_timing.clear()
+                batch_timing.update(read_s=read_s, wait_s=wait_s)
+                remap_started = time.perf_counter()
                 if remapper is not None:
                     if remapper in (
                         _remap_mamba,
@@ -481,6 +566,7 @@ def load_model_state_dict_by_file(
                         )
                     else:
                         params = remapper(params, config=model.hf_config)
+                batch_timing["remap_s"] = time.perf_counter() - remap_started
                 try:
                     yield os.path.basename(file_path), params, False
                 finally:
@@ -505,6 +591,7 @@ def load_model_state_dict_by_file(
         checkpoint_batches(), desc="Processing files"
     ):
         tqdm.write(f"Processing: {label}")
+        prepare_started = time.perf_counter()
         embedding_key = (
             "model.embed_tokens.weight"
             if is_bin and not is_qwen35
@@ -538,7 +625,11 @@ def load_model_state_dict_by_file(
             )
         if model_param:
             del tensor
+        batch_keys = len(model_param_infini)
+        prepare_s = time.perf_counter() - prepare_started + batch_timing.get("remap_s", 0.0)
+        copy_started = time.perf_counter()
         model.load_state_dict(model_param_infini, strict=strict)
+        copy_s = time.perf_counter() - copy_started
         # Native load joins each rank's copy before these acyclic owners are released.
         del model_param_infini
         del model_param
@@ -548,6 +639,10 @@ def load_model_state_dict_by_file(
             and "lm_head.weight" not in already_loaded_keys
         ):
             embed_tokens_torch_unscaled = None
+        log_stage("shard", file=label, keys=batch_keys,
+                  read_s=batch_timing.get("read_s", 0.0),
+                  wait_s=batch_timing.get("wait_s", 0.0),
+                  prepare_s=prepare_s, copy_s=copy_s)
 
     if (
         tie_word_embeddings
@@ -564,7 +659,9 @@ def load_model_state_dict_by_file(
             embed_tokens_torch_unscaled = None
 
     # Native finalization remains the sole required-name/Ready boundary.
+    log_stage("postprocess_start")
     model.process_weights_after_loading()
+    log_stage("complete", loaded_keys=len(set(already_loaded_keys)))
     t2 = time.time()
     print(f" load weights over! {(t2 - t1) * 1000} ms \n")
 
@@ -1328,6 +1425,86 @@ def _remap_kimi_k3(state_dict, config):
     return state_dict
 
 
+def _remap_deepseek_v4(state_dict, config=None):
+    """Map V4 target weights while preserving checkpoint storage and dtype."""
+    remapped = {}
+    aliases = {
+        "embed.weight": "model.embed_tokens.weight",
+        "head.weight": "lm_head.weight",
+        "norm.weight": "model.norm.weight",
+    }
+    for name, tensor in state_dict.items():
+        if name.startswith("mtp."):
+            continue
+        target = aliases.get(name, name)
+        if name.startswith(("layers.", "hc_head_")):
+            target = "model." + name
+        if target.endswith(".scale"):
+            target = target.removesuffix(".scale") + ".weight_scale"
+        if target in remapped:
+            raise ValueError(f"DeepSeek V4 checkpoint alias collision: {target}")
+        remapped[target] = tensor
+    return remapped
+
+
+_V4_MTP_SHARED_WEIGHTS = {
+    "embed.weight": "model.embed_tokens.weight",
+    "head.weight": "lm_head.weight",
+}
+
+
+def _deepseek_v4_mtp_weight_name(name):
+    aliases = {
+        "emb.tok_emb.weight": "model.embed_tokens.weight",
+        "head.weight": "lm_head.weight",
+        "norm.weight": "model.norm.weight",
+    }
+    if name in aliases:
+        return aliases[name]
+    prefix = "model.layers.0."
+    if name.startswith(("enorm.", "hnorm.", "e_proj.", "h_proj.", "hc_head_")):
+        prefix = "model."
+    if name.endswith(".scale"):
+        name = name.removesuffix(".scale") + ".weight_scale"
+    return prefix + name
+
+
+def _plan_deepseek_v4_mtp_weights(file_list, model_keys):
+    """Select classic mtp.0 from actual shard headers before any weight copy."""
+    draft = {}
+    shared = {}
+    prefix = "mtp.0."
+    for file_path in file_list:
+        with SafeTensorsMmap(file_path) as shard:
+            for name in shard.tensors:
+                if name.startswith(prefix):
+                    target = _deepseek_v4_mtp_weight_name(name.removeprefix(prefix))
+                    weights = draft
+                elif name in _V4_MTP_SHARED_WEIGHTS:
+                    target = _V4_MTP_SHARED_WEIGHTS[name]
+                    weights = shared
+                else:
+                    continue
+                if target in weights:
+                    raise ValueError(
+                        f"Duplicate DeepSeek V4 MTP checkpoint weight: {target}"
+                    )
+                weights[target] = (file_path, name)
+    if not draft:
+        raise ValueError("DeepSeek V4 MTP requires safetensors with mtp.0 weights")
+
+    # Checkpoint-local embedding/head override the shared Target versions,
+    # including when the fallback name appears in an earlier shard.
+    selected = shared | draft
+    unexpected = sorted(selected.keys() - model_keys)
+    if unexpected:
+        raise ValueError(f"Unexpected DeepSeek V4 MTP checkpoint weights: {unexpected}")
+    by_file = {}
+    for target, (file_path, name) in selected.items():
+        by_file.setdefault(file_path, {})[name] = target
+    return by_file
+
+
 _WEIGHT_REMAPPER = {
     "glm4": _remap_glm4,
     "chatglm": _remap_chatglm,
@@ -1339,4 +1516,5 @@ _WEIGHT_REMAPPER = {
     "qwen3_5_moe": _remap_qwen3_5_moe,
     "qwen3_next": _remap_qwen3_next,
     "kimi_k3": _remap_kimi_k3,
+    "deepseek_v4": _remap_deepseek_v4,
 }

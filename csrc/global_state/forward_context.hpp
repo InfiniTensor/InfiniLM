@@ -8,6 +8,10 @@ namespace infinilm::runtime {
 class Runtime;
 }
 
+namespace infinilm::engine {
+class RankBarrier;
+}
+
 namespace infinilm::global_state {
 
 // Proven once from host decode metadata before a static forward. The generic
@@ -115,6 +119,10 @@ struct ForwardContext {
     }
     // Worker-owned; the context is used only while that worker is alive.
     infinilm::runtime::Runtime *runtime{nullptr};
+    engine::RankBarrier *model_decode_barrier{nullptr};
+    engine::RankBarrier *mtp_snapshot_barrier{nullptr};
+    engine::RankBarrier *mtp_graph_barrier{nullptr};
+    bool model_decode_greedy{false};
     std::shared_ptr<const engine::nsa::Proof> nsa_owner;
     // Dense NZ/packed layouts require contiguous FlashAttention prefill inputs.
     // Keep the layout policy explicit instead of inferring it from the device.
