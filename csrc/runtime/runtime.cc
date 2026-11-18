@@ -162,7 +162,16 @@ void Runtime::syncStream() {
 
 void Runtime::syncDevice() {
     infini::rt::DeviceGuard device_guard{device_.type(), device_.index(), true};
-    INFINILM_CHECK_ERROR(infini::rt::runtime::DeviceSynchronize());
+    // XRE has no whole-device synchronize: on kunlun `DeviceSynchronize()`
+    // waits on the default stream only, while every kernel this Runtime
+    // submits (ops and graph capture alike) runs on the pool-owned stream.
+    // Other backends keep the device-wide `DeviceSynchronize()` semantics so
+    // cross-runtime work (e.g. a torch reference) is still awaited.
+    if (device_.type() == infini::rt::Device::Type::kKunlun) {
+        INFINILM_CHECK_ERROR(infini::rt::runtime::StreamSynchronize(stream()));
+    } else {
+        INFINILM_CHECK_ERROR(infini::rt::runtime::DeviceSynchronize());
+    }
 }
 
 void Runtime::syncStreamForCleanup() noexcept {

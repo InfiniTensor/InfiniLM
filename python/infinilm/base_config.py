@@ -179,7 +179,7 @@ class BaseConfig:
             default="auto",
             help=(
                 "device platform: auto, cpu, nvidia, metax, moore, iluvatar, "
-                "cambricon, ascend, hygon, or backend name "
+                "cambricon, ascend, hygon, kunlun, or backend name "
                 "(cuda/mlu/musa/npu)"
             ),
         )
@@ -522,6 +522,7 @@ class BaseConfig:
                 "metax",
                 "hygon",
                 "iluvatar",
+                "kunlun",
                 "nvidia",
             ):
                 if infinicore.get_device_count(device_name) > 0:
@@ -541,6 +542,7 @@ class BaseConfig:
         env_checks = [
             ("metax", ["MACA_PATH", "MACA_HOME", "MACA_ROOT"]),
             ("hygon", ["DTK_HOME", "DTK_PATH"]),
+            ("kunlun", ["XPU_VISIBLE_DEVICES", "KUNLUN_HOME"]),
         ]
         for device_name, env_names in env_checks:
             if any(os.getenv(env_name) for env_name in env_names):
@@ -553,6 +555,7 @@ class BaseConfig:
             ("metax", ["mx-smi", "ht-smi"]),
             ("hygon", ["hy-smi"]),
             ("iluvatar", ["ixsmi"]),
+            ("kunlun", ["xpu-smi"]),
             ("nvidia", ["nvidia-smi"]),
         ]
         for device_name, commands in command_checks:
@@ -579,6 +582,7 @@ class BaseConfig:
             "moore": "musa",
             "iluvatar": "iluvatar",
             "hygon": "hygon",
+            "kunlun": "kunlun",
         }
         device = device.lower()
         if device == "auto":
