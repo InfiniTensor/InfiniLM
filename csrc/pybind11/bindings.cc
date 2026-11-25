@@ -4,6 +4,7 @@
 
 #include "cache/cache.hpp"
 #include "engine/engine.hpp"
+#include "serving_v2/bindings.hpp"
 
 namespace py = pybind11;
 
@@ -21,6 +22,7 @@ PYBIND11_MODULE(_infinilm, m) {
     infinilm::engine::bind_hook_registry(m);
     infinilm::engine::distributed::bind_dist_config(m);
     infinilm::engine::bind_infer_engine(m);
+    infinilm::serving_v2::bind_native_serving_engine(m);
 
     // Loading-only CPU conversion. Storage stays with the caller; numerical
     // conversion and validation belong to Ops, not a second LM implementation.
