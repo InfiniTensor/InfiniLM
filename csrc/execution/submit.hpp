@@ -76,9 +76,7 @@ void check_owner(infinilm::runtime::Runtime &runtime, const T &value) {
 }
 
 inline auto view(const infinilm::runtime::Tensor &tensor) {
-    return infini::ops::Tensor(const_cast<std::byte *>(tensor->data()),
-                               tensor->shape(), tensor->dtype(), tensor->device(),
-                               tensor->strides());
+    return tensor->as_tensor_view();
 }
 inline auto view(const infinilm::execution::graph::GraphTensor &tensor) {
     return view(static_cast<const infinilm::runtime::Tensor &>(tensor));

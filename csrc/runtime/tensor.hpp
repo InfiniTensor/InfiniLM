@@ -11,6 +11,7 @@
 #include <vector>
 
 #include <infini/rt.h>
+#include <infini/rt/tensor_base.h>
 namespace infinilm::runtime {
 
 using Size = std::size_t;
@@ -124,7 +125,8 @@ protected:
     friend std::ostream &operator<<(std::ostream &out, const Tensor &tensor);
 };
 
-class TensorImpl : public std::enable_shared_from_this<TensorImpl> {
+class TensorImpl : public std::enable_shared_from_this<TensorImpl>,
+                   public infini::rt::TensorBase<TensorImpl> {
 
 public:
     TensorImpl(const Shape &shape, const DataType &dtype);

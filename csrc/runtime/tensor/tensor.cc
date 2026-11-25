@@ -246,7 +246,7 @@ Device TensorImpl::device() const {
 }
 
 infini::rt::TensorView TensorImpl::view() {
-    return infini::rt::TensorView{data(), shape(), dtype(), device(), strides()};
+    return as_tensor_view();
 }
 
 bool TensorImpl::is_pinned() const {
