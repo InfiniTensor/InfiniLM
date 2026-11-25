@@ -1,0 +1,100 @@
+#include "bindings.hpp"
+
+#include "native_serving_engine.hpp"
+
+#include <pybind11/stl.h>
+
+namespace py = pybind11;
+
+namespace infinilm::serving_v2 {
+
+void bind_native_serving_engine(py::module_ &module) {
+    py::class_<NativeServingEngine, engine::InferEngine, std::shared_ptr<NativeServingEngine>>(
+        module,
+        "NativeServingEngine",
+        py::release_gil_before_calling_cpp_dtor())
+        .def(
+            py::init([](
+                         const std::string &config_str,
+                         const engine::distributed::DistConfig &distributed_config,
+                         runtime::Device::Type device_type,
+                         std::shared_ptr<const cache::CacheConfig> cache_config,
+                         bool enable_graph_compiling,
+                         const std::string &attention_backend,
+                         std::optional<runtime::DataType> kv_cache_dtype,
+                         bool use_mla,
+                         const std::string &weight_load_mode,
+                         bool pre_transpose,
+                         std::size_t max_num_batched_tokens) {
+                const auto *paged_cache = dynamic_cast<const cache::PagedKVCacheConfig *>(cache_config.get());
+                if (paged_cache == nullptr) {
+                    throw py::value_error("NativeServingEngine requires PagedKVCacheConfig");
+                }
+                const auto frozen_dist = distributed_config;
+                py::gil_scoped_release release;
+                return std::make_shared<NativeServingEngine>(
+                    config_str,
+                    frozen_dist,
+                    device_type,
+                    paged_cache,
+                    enable_graph_compiling,
+                    backends::parse_attention_backend(attention_backend),
+                    kv_cache_dtype,
+                    use_mla,
+                    weight_load_mode,
+                    pre_transpose,
+                    max_num_batched_tokens);
+            }),
+            py::arg("config_str"),
+            py::arg("distributed_config"),
+            py::arg("device_type"),
+            py::arg("cache_config"),
+            py::arg("enable_graph_compiling") = false,
+            py::arg("attention_backend") = "default",
+            py::arg("kv_cache_dtype") = py::none(),
+            py::arg("use_mla") = false,
+            py::arg("weight_load_mode") = "async",
+            py::arg("pre_transpose") = false,
+            py::arg("max_num_batched_tokens") = 8192)
+        .def("start", &NativeServingEngine::start, py::call_guard<py::gil_scoped_release>())
+        .def("close", &NativeServingEngine::close, py::call_guard<py::gil_scoped_release>())
+        .def(
+            "submit",
+            &NativeServingEngine::submit,
+            py::arg("request_id"),
+            py::arg("prompt_token_ids"),
+            py::arg("max_new_tokens"),
+            py::arg("eos_token_ids"),
+            py::arg("ignore_eos") = false,
+            py::arg("temperature") = 0.0f,
+            py::arg("top_p") = 1.0f,
+            py::arg("top_k") = 1,
+            py::call_guard<py::gil_scoped_release>())
+        .def("abort", &NativeServingEngine::abort, py::call_guard<py::gil_scoped_release>())
+        .def(
+            "poll",
+            [](NativeServingEngine &engine, std::size_t max_events, std::size_t timeout_ms) {
+                std::vector<NativeServingEngine::Event> events;
+                {
+                    py::gil_scoped_release release;
+                    events = engine.poll(max_events, timeout_ms);
+                }
+                py::list result;
+                for (const auto &event : events) {
+                    py::dict item;
+                    item["request_id"] = event.request_id;
+                    item["token_id"] = event.token_id;
+                    item["finished"] = event.finished;
+                    item["finish_reason"] = event.finish_reason;
+                    item["prompt_tokens"] = event.prompt_tokens;
+                    item["completion_tokens"] = event.completion_tokens;
+                    result.append(std::move(item));
+                }
+                return result;
+            },
+            py::arg("max_events") = 256,
+            py::arg("timeout_ms") = 100)
+        .def("stats", &NativeServingEngine::stats);
+}
+
+} // namespace infinilm::serving_v2
