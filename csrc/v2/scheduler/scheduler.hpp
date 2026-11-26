@@ -1,6 +1,6 @@
 #pragma once
 
-#include "block_allocator.hpp"
+#include "cache_manager.hpp"
 #include "schedule_batch.hpp"
 #include "scheduler_metrics.hpp"
 
@@ -31,7 +31,7 @@ public:
         double admission_to_first_schedule_ms{-1.0};
     };
 
-    Scheduler(std::size_t blocks, std::size_t page_size, std::size_t max_batch, std::size_t budget);
+    Scheduler(std::size_t blocks, std::size_t page_size, std::size_t max_batch, std::size_t budget, bool prefix_cache, const std::string &policy, std::size_t chunk_size);
 
     void submit(
         std::string request_id,
@@ -42,7 +42,7 @@ public:
         float temperature,
         float top_p,
         int top_k,
-        double server_pre_submit_ms = 0.0);
+        double server_pre_submit_ms = 0.0, std::string cache_salt = "");
 
     bool abort(const std::string &request_id);
     std::vector<Event> poll(std::size_t max_events, std::size_t timeout_ms);
@@ -60,7 +60,6 @@ private:
         std::chrono::steady_clock::duration forward_time,
         std::chrono::steady_clock::duration scheduling_gap);
 
-    bool ensure_blocks_locked(const std::shared_ptr<Request> &request, std::size_t token_count);
     void retire_request_locked(const std::shared_ptr<Request> &request, bool aborted = false);
     void finish_aborted_locked();
     void publish_event_locked(Event event);
@@ -77,7 +76,9 @@ private:
     std::deque<std::shared_ptr<Request>> waiting_queue_;
     std::vector<std::shared_ptr<Request>> running_batch_;
     std::unordered_map<std::string, std::shared_ptr<Request>> requests_;
-    BlockAllocator block_allocator_;
+    CacheManager cache_;
+    const bool longest_prefix_;
+    const std::size_t chunk_size_;
     std::deque<Event> events_;
     std::exception_ptr scheduler_failure_;
     bool scheduler_started_{false};

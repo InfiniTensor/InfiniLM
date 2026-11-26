@@ -12,7 +12,7 @@ NativeServingEngine::NativeServingEngine(
     bool use_mla,
     const std::string &weight_load_mode,
     bool pre_transpose,
-    std::size_t max_num_batched_tokens)
+    std::size_t max_num_batched_tokens, bool prefix_cache, const std::string &policy, std::size_t chunk_size)
     : InferEngine(
         config_str,
         distributed_config,
@@ -24,7 +24,7 @@ NativeServingEngine::NativeServingEngine(
         use_mla,
         weight_load_mode,
         pre_transpose),
-      scheduler_(cache_config ? cache_config->num_blocks() : 0, cache_config ? cache_config->block_size() : 0, cache_config ? cache_config->max_batch_size() : 0, max_num_batched_tokens),
+      scheduler_(cache_config ? cache_config->num_blocks() : 0, cache_config ? cache_config->block_size() : 0, cache_config ? cache_config->max_batch_size() : 0, max_num_batched_tokens, prefix_cache, policy, chunk_size),
       loop_(scheduler_, [this](const Input &input) { return forward(input); }) {
     if (distributed_config.pp_size != 1) {
         throw std::invalid_argument("NativeServingEngine V2 does not support pipeline parallelism yet");
@@ -52,8 +52,8 @@ void NativeServingEngine::submit(
     float temperature,
     float top_p,
     int top_k,
-    double server_pre_submit_ms) {
-    scheduler_.submit(std::move(request_id), std::move(prompt_token_ids), max_new_tokens, std::move(eos_token_ids), ignore_eos, temperature, top_p, top_k, server_pre_submit_ms);
+    double server_pre_submit_ms, std::string cache_salt) {
+    scheduler_.submit(std::move(request_id), std::move(prompt_token_ids), max_new_tokens, std::move(eos_token_ids), ignore_eos, temperature, top_p, top_k, server_pre_submit_ms, std::move(cache_salt));
 }
 
 } // namespace infinilm::v2

@@ -35,7 +35,7 @@ public:
         bool use_mla,
         const std::string &weight_load_mode,
         bool pre_transpose,
-        std::size_t max_num_batched_tokens);
+        std::size_t max_num_batched_tokens, bool prefix_cache, const std::string &policy, std::size_t chunk_size);
 
     ~NativeServingEngine();
 
@@ -51,7 +51,7 @@ public:
         float temperature,
         float top_p,
         int top_k,
-        double server_pre_submit_ms = 0.0);
+        double server_pre_submit_ms = 0.0, std::string cache_salt = "");
 
     bool abort(const std::string &request_id);
     std::vector<Event> poll(std::size_t max_events, std::size_t timeout_ms);

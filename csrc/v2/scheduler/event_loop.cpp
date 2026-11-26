@@ -2,6 +2,7 @@
 #include "../engine/batch_input_builder.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -60,6 +61,7 @@ void EventLoop::close() {
 }
 
 void EventLoop::run() noexcept {
+    const bool trace = std::getenv("INFINILM_V2_TRACE_SCHEDULER") != nullptr;
     try {
         for (;;) {
             bool woke_from_idle = false;
@@ -110,6 +112,9 @@ void EventLoop::run() noexcept {
                 forward_start - preparation_start,
                 forward_end - forward_start,
                 scheduling_gap);
+            if (trace) {
+                spdlog::info("V2ROUND rows={} tokens={} decode={} plan_us={} build_us={}", batch.requests.size(), batch.input_token_count, batch.num_decode_requests, milliseconds(schedule_end - preparation_start) * 1000, milliseconds(forward_start - schedule_end) * 1000);
+            }
             scheduler_.previous_step_end_ = Clock::now();
         }
     } catch (...) {
