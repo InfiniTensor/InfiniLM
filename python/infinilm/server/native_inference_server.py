@@ -203,6 +203,9 @@ class NativeServer:
             top_p = float(self.option(body, "top_p", self.args.top_p))
             top_k = int(self.option(body, "top_k", self.args.top_k))
             stream = bool(body.get("stream", False))
+            include_usage = bool(
+                (body.get("stream_options") or {}).get("include_usage", False)
+            )
             request_id = "chatcmpl-" + uuid.uuid4().hex
             queue = asyncio.Queue()
             self.request_queues[request_id] = queue
@@ -251,6 +254,23 @@ class NativeServer:
                         ],
                     }
                     yield "data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n"
+                if include_usage:
+                    usage_chunk = {
+                        "id": request_id,
+                        "object": "chat.completion.chunk",
+                        "model": self.model_id,
+                        "choices": [],
+                        "usage": {
+                            "prompt_tokens": len(prompt_token_ids),
+                            "completion_tokens": len(generated),
+                            "total_tokens": len(prompt_token_ids) + len(generated),
+                        },
+                    }
+                    yield (
+                        "data: "
+                        + json.dumps(usage_chunk, ensure_ascii=False)
+                        + "\n\n"
+                    )
                 yield "data: [DONE]\n\n"
 
             if stream:
