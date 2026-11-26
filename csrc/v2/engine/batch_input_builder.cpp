@@ -42,8 +42,8 @@ engine::InferEngine::Input BatchInputBuilder::build(const ScheduleBatch &batch, 
     storage->cu_seqlens.push_back(0);
 
     std::size_t table_width = 0;
-    for (const auto &request : batch.requests) {
-        table_width = std::max(table_width, request->block_table.size());
+    for (auto end : batch.ends) {
+        table_width = std::max(table_width, (end - 1) / block_size + 1);
     }
     if (table_width == 0) {
         throw std::logic_error("native scheduler produced an empty block table");
@@ -90,10 +90,11 @@ engine::InferEngine::Input BatchInputBuilder::build(const ScheduleBatch &batch, 
         storage->total_lengths.push_back(static_cast<std::int32_t>(total_length));
         storage->input_offsets.push_back(static_cast<std::int32_t>(storage->input_ids.size()));
         storage->cu_seqlens.push_back(storage->cu_seqlens.back() + static_cast<std::int32_t>(total_length));
+        const auto used_pages = (total_length - 1) / block_size + 1;
         storage->block_tables.insert(
-            storage->block_tables.end(), request->block_table.begin(), request->block_table.end());
+            storage->block_tables.end(), request->block_table.begin(), request->block_table.begin() + used_pages);
         storage->block_tables.insert(
-            storage->block_tables.end(), table_width - request->block_table.size(), -1);
+            storage->block_tables.end(), table_width - used_pages, -1);
     }
 
     const auto owner = std::static_pointer_cast<void>(storage);
