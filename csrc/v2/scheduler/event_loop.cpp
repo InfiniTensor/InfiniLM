@@ -1,5 +1,7 @@
 #include "event_loop.hpp"
 #include "../engine/batch_input_builder.hpp"
+#include "../engine/completion_worker.hpp"
+#include "../engine/execution_ticket.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -63,6 +65,28 @@ void EventLoop::close() {
 void EventLoop::run() noexcept {
     const bool trace = std::getenv("INFINILM_V2_TRACE_SCHEDULER") != nullptr;
     try {
+        std::array<std::shared_ptr<ExecutionTicket>, 2> slots;
+        std::unique_ptr<CompletionWorker> completions;
+        if (tickets_) {
+            for (auto &slot : slots) {
+                slot = std::make_shared<ExecutionTicket>();
+            }
+            completions = std::make_unique<CompletionWorker>();
+        }
+        size_t sequence = 0;
+        ScheduleBatch previous;
+        auto attach = [&](auto &input, const ScheduleBatch &batch, const ScheduleBatch &source) {
+            auto ticket = slots[sequence++ % slots.size()];
+            ticket->source_rows.clear();
+            for (size_t i = 0; i < batch.num_decode_requests; ++i) {
+                auto it = std::find(source.requests.begin(), source.requests.end(), batch.requests[i]);
+                if (it == source.requests.end()) {
+                    break;
+                }
+                ticket->source_rows.push_back(static_cast<size_t>(it - source.requests.begin()));
+            }
+            input.v2_ticket = ticket;
+        };
         for (;;) {
             bool woke_from_idle = false;
             {
@@ -82,23 +106,91 @@ void EventLoop::run() noexcept {
                 }
             }
 
-            const auto preparation_start = Clock::now();
+            auto preparation_start = Clock::now();
             auto batch = scheduler_.get_next_batch_to_run();
-            const auto schedule_end = Clock::now();
+            auto schedule_end = Clock::now();
             if (batch.empty()) {
                 std::this_thread::yield();
                 continue;
             }
             auto input = BatchInputBuilder::build(batch, scheduler_.block_size_);
-            const auto forward_start = Clock::now();
+            if (tickets_) {
+                attach(input, batch, previous);
+            }
+            auto forward_start = Clock::now();
             {
                 std::lock_guard<std::mutex> lock(scheduler_.scheduler_mutex_);
                 scheduler_.timing_metrics_.schedule_round.record(milliseconds(schedule_end - preparation_start));
                 scheduler_.timing_metrics_.input_build.record(milliseconds(forward_start - schedule_end));
             }
-            const auto scheduling_gap = forward_start - scheduler_.previous_step_end_;
+            auto scheduling_gap = forward_start - scheduler_.previous_step_end_;
             auto output = forward_(input);
             const auto forward_end = Clock::now();
+            if (tickets_) {
+                std::future<Clock::time_point> done;
+                for (;;) {
+                    if (done.valid()) {
+                        // Submission may precede host completion. Report only the exposed gap.
+                        scheduling_gap = std::max(Clock::duration::zero(), forward_start - done.get());
+                    }
+                    if (trace) {
+                        spdlog::info("V2ROUND rows={} tokens={} decode={} end_ns={} plan_us={} build_us={}", batch.requests.size(), batch.input_token_count, batch.num_decode_requests, std::chrono::duration_cast<std::chrono::nanoseconds>(schedule_end.time_since_epoch()).count(), milliseconds(schedule_end - preparation_start) * 1000, milliseconds(forward_start - schedule_end) * 1000);
+                    }
+                    const auto next_start = Clock::now();
+                    // Reserve no new pages ahead of completion. At most one
+                    // already-owned decode position can be in flight per row.
+                    bool ahead = !batch.has_prefill();
+                    {
+                        std::lock_guard lock(scheduler_.scheduler_mutex_);
+                        ahead = ahead && !scheduler_.stopping_ && scheduler_.waiting_queue_.empty()
+                             && batch.requests.size() == scheduler_.running_batch_.size();
+                    }
+                    for (size_t i = 0; ahead && i < batch.requests.size(); ++i) {
+                        auto &r = *batch.requests[i];
+                        ahead = !r.is_terminal() && (r.ignore_eos || r.eos_token_ids.empty()) && !r.aborted.load()
+                             && r.generated_token_ids.size() + 1 < r.max_new_tokens
+                             && batch.ends[i] / scheduler_.block_size_ < r.block_table.size();
+                    }
+                    ScheduleBatch next;
+                    engine::InferEngine::Input next_input;
+                    auto next_planned = next_start;
+                    if (ahead) {
+                        next = batch;
+                        for (auto &end : next.ends) {
+                            ++end;
+                        }
+                        next_planned = Clock::now();
+                        next_input = BatchInputBuilder::build(next, scheduler_.block_size_);
+                        attach(next_input, next, batch);
+                    }
+                    done = completions->submit([this, batch, ticket = input.v2_ticket, ids = output.output_ids, prep = forward_start - preparation_start, forward_start, scheduling_gap] {
+                        ticket->wait();
+                        if (!ids || ids->numel() != batch.requests.size() || ids->dtype() != runtime::DataType::kInt64) {
+                            throw std::logic_error("invalid V2 completion");
+                        }
+                        scheduler_.process_batch_result(batch, reinterpret_cast<const int64_t *>(ids->data()), prep, Clock::now() - forward_start, scheduling_gap);
+                        return Clock::now();
+                    });
+                    previous = batch;
+                    if (!ahead) {
+                        done.get();
+                        break;
+                    }
+                    batch = std::move(next);
+                    input = std::move(next_input);
+                    preparation_start = next_start;
+                    schedule_end = next_planned;
+                    forward_start = Clock::now();
+                    {
+                        std::lock_guard lock(scheduler_.scheduler_mutex_);
+                        scheduler_.timing_metrics_.schedule_round.record(milliseconds(schedule_end - preparation_start));
+                        scheduler_.timing_metrics_.input_build.record(milliseconds(forward_start - schedule_end));
+                    }
+                    output = forward_(input);
+                }
+                scheduler_.previous_step_end_ = Clock::now();
+                continue;
+            }
             if (!output.output_ids || output.output_ids->device().type() != runtime::Device::Type::kCpu
                 || output.output_ids->dtype() != runtime::DataType::kInt64
                 || output.output_ids->numel() != batch.requests.size()) {
