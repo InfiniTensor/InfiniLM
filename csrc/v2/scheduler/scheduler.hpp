@@ -91,6 +91,7 @@ private:
     std::uint64_t forward_steps_{0};
     std::uint64_t prefill_tokens_{0};
     std::uint64_t generated_tokens_{0};
+    std::uint64_t admissions_{0};
     std::uint64_t last_log_generated_tokens_{0};
     std::size_t decode_steps_since_log_{0};
     std::uint64_t preemptions_{0};

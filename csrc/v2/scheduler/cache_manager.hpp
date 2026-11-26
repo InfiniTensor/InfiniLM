@@ -100,6 +100,9 @@ public:
             n->accessed = ++tick_;
         }
     }
-    void release(RequestState &r) { pool_.release_all(r.block_table); }
+    void release(RequestState &r) {
+        pool_.release_all(r.block_table);
+        ++r.kv_epoch;
+    }
 };
 } // namespace infinilm::v2
