@@ -2,6 +2,7 @@
 
 #include "cache_manager.hpp"
 #include "schedule_batch.hpp"
+#include "schedule_policy.hpp"
 #include "scheduler_metrics.hpp"
 
 #include <atomic>
@@ -77,7 +78,7 @@ private:
     std::vector<std::shared_ptr<Request>> running_batch_;
     std::unordered_map<std::string, std::shared_ptr<Request>> requests_;
     CacheManager cache_;
-    const bool longest_prefix_;
+    const SchedulePolicy policy_;
     const std::size_t chunk_size_;
     std::deque<Event> events_;
     std::exception_ptr scheduler_failure_;
