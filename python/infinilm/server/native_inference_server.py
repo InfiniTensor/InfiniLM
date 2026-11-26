@@ -189,6 +189,7 @@ class NativeServer:
 
         @app.post("/v1/chat/completions")
         async def chat_completions(http_request: Request):
+            admitted_at = time.perf_counter()
             body = await http_request.json()
             prompt_token_ids = self.tokenize(body)
             max_tokens = int(
@@ -219,6 +220,7 @@ class NativeServer:
                     temperature,
                     top_p,
                     top_k,
+                    (time.perf_counter() - admitted_at) * 1000.0,
                 )
             except Exception:
                 self.request_queues.pop(request_id, None)

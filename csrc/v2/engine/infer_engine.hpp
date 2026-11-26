@@ -1,7 +1,10 @@
 #pragma once
 
-#include "../cache/kv_cache.hpp"
-#include "../engine/infer_engine.hpp"
+#include "../../cache/kv_cache.hpp"
+#include "../../engine/infer_engine.hpp"
+#include "../scheduler/block_allocator.hpp"
+#include "../scheduler/schedule_batch.hpp"
+#include "../scheduler/scheduler_metrics.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -16,7 +19,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace infinilm::serving_v2 {
+namespace infinilm::v2 {
 
 class NativeServingEngine final : public engine::InferEngine {
 public:
@@ -27,6 +30,7 @@ public:
         std::string finish_reason;
         std::size_t prompt_tokens{0};
         std::size_t completion_tokens{0};
+        double admission_to_first_schedule_ms{-1.0};
     };
 
     NativeServingEngine(
@@ -55,20 +59,18 @@ public:
         bool ignore_eos,
         float temperature,
         float top_p,
-        int top_k);
+        int top_k,
+        double server_pre_submit_ms = 0.0);
 
     bool abort(const std::string &request_id);
     std::vector<Event> poll(std::size_t max_events, std::size_t timeout_ms);
     std::unordered_map<std::string, double> stats() const;
 
 private:
-    struct Request;
-    struct BatchStorage;
-    struct Batch;
-
+    using Request = RequestState;
+    using Batch = ScheduleBatch;
     void scheduler_loop() noexcept;
     Batch get_next_batch_to_run();
-    engine::InferEngine::Input build_model_input(const Batch &batch) const;
     void process_batch_result(
         const Batch &batch,
         const engine::InferEngine::Output &output,
@@ -77,7 +79,7 @@ private:
         std::chrono::steady_clock::duration scheduling_gap);
 
     bool ensure_blocks_locked(const std::shared_ptr<Request> &request, std::size_t token_count);
-    void retire_request_locked(const std::shared_ptr<Request> &request);
+    void retire_request_locked(const std::shared_ptr<Request> &request, bool aborted = false);
     void finish_aborted_locked();
     void publish_event_locked(Event event);
     void rethrow_failure_locked() const;
@@ -93,7 +95,7 @@ private:
     std::deque<std::shared_ptr<Request>> waiting_queue_;
     std::vector<std::shared_ptr<Request>> running_batch_;
     std::unordered_map<std::string, std::shared_ptr<Request>> requests_;
-    std::deque<std::int32_t> free_blocks_;
+    BlockAllocator block_allocator_;
     std::deque<Event> events_;
     std::thread scheduler_thread_;
     std::exception_ptr scheduler_failure_;
@@ -108,6 +110,7 @@ private:
     std::uint64_t generated_tokens_{0};
     std::uint64_t last_log_generated_tokens_{0};
     std::size_t decode_steps_since_log_{0};
+    SchedulerMetrics timing_metrics_;
 };
 
-} // namespace infinilm::serving_v2
+} // namespace infinilm::v2

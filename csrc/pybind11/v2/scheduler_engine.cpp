@@ -1,12 +1,12 @@
-#include "bindings.hpp"
+#include "scheduler_engine.hpp"
 
-#include "native_serving_engine.hpp"
+#include "../../v2/engine/infer_engine.hpp"
 
 #include <pybind11/stl.h>
 
 namespace py = pybind11;
 
-namespace infinilm::serving_v2 {
+namespace infinilm::v2 {
 
 void bind_native_serving_engine(py::module_ &module) {
     py::class_<NativeServingEngine, engine::InferEngine, std::shared_ptr<NativeServingEngine>>(
@@ -69,6 +69,7 @@ void bind_native_serving_engine(py::module_ &module) {
             py::arg("temperature") = 0.0f,
             py::arg("top_p") = 1.0f,
             py::arg("top_k") = 1,
+            py::arg("server_pre_submit_ms") = 0.0,
             py::call_guard<py::gil_scoped_release>())
         .def("abort", &NativeServingEngine::abort, py::call_guard<py::gil_scoped_release>())
         .def(
@@ -88,6 +89,7 @@ void bind_native_serving_engine(py::module_ &module) {
                     item["finish_reason"] = event.finish_reason;
                     item["prompt_tokens"] = event.prompt_tokens;
                     item["completion_tokens"] = event.completion_tokens;
+                    item["admission_to_first_schedule_ms"] = event.admission_to_first_schedule_ms;
                     result.append(std::move(item));
                 }
                 return result;
@@ -97,4 +99,4 @@ void bind_native_serving_engine(py::module_ &module) {
         .def("stats", &NativeServingEngine::stats);
 }
 
-} // namespace infinilm::serving_v2
+} // namespace infinilm::v2
