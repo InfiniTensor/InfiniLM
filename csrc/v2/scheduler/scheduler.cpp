@@ -21,10 +21,7 @@ double milliseconds(Clock::duration duration) {
 } // namespace
 
 Scheduler::Scheduler(std::size_t blocks, std::size_t page_size, std::size_t max_batch, std::size_t budget, bool prefix_cache, const std::string &policy, std::size_t chunk_size)
-    : num_blocks_(blocks), block_size_(page_size), max_batch_size_(max_batch), max_num_batched_tokens_(budget), cache_(blocks, page_size, prefix_cache), longest_prefix_(policy == "lpm"), chunk_size_(chunk_size ? chunk_size : budget) {
-    if (policy != "fcfs" && policy != "lpm") {
-        throw std::invalid_argument("unknown V2 schedule policy");
-    }
+    : num_blocks_(blocks), block_size_(page_size), max_batch_size_(max_batch), max_num_batched_tokens_(budget), cache_(blocks, page_size, prefix_cache), policy_(policy), chunk_size_(chunk_size ? chunk_size : budget) {
     if (!blocks || !page_size || !max_batch || !budget) {
         throw std::invalid_argument("V2 scheduler requires positive cache and batch limits");
     }
@@ -190,17 +187,7 @@ Scheduler::Batch Scheduler::get_next_batch_to_run() {
     }
 
     while (!waiting_queue_.empty() && batch.requests.size() < max_batch_size_ && batch.input_token_count < max_num_batched_tokens_) {
-        auto it = waiting_queue_.begin();
-        if (longest_prefix_ && (*it)->block_table.empty()) {
-            std::size_t best = 0;
-            for (auto candidate = it; candidate != waiting_queue_.end(); ++candidate) {
-                auto hit = cache_.match(**candidate);
-                if (hit > best) {
-                    best = hit;
-                    it = candidate;
-                }
-            }
-        }
+        auto it = policy_.next(waiting_queue_, cache_);
         auto request = *it;
         const bool fresh = request->block_table.empty();
         if (fresh) {

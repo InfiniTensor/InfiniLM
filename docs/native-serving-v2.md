@@ -1,8 +1,15 @@
 # Native serving V2 architecture
 
-Status: design for review. The existing `csrc/serving_v2` implementation is a
-performance prototype, not the intended ownership model. The legacy serving
-path remains available and unchanged while V2 is developed.
+Status: eager single-stage text path implemented under `csrc/v2`; the
+legacy server is unchanged. Start V2 with
+`python -m infinilm.v2.server.inference_server --model MODEL`.
+Use `--chunked-prefill-size N` for the per-request chunk limit,
+`--max-num-batched-tokens N` for the whole step, `--schedule-policy fcfs|lpm`
+and optionally `--disable-prefix-caching`. New tests live in `test/native/v2`.
+`eager_parity.py --model MODEL` checks real-weight greedy parity and cache pressure.
+The eager scheduler protects active references and retracts/replays from token history.
+Execution tickets, persistent device buffers, cache groups beyond paged KV, hierarchical
+cache, and graph/parallel extensions below describe the target design, not shipped features.
 
 ## Goals and boundaries
 
