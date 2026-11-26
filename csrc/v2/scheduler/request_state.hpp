@@ -16,6 +16,7 @@ struct RequestState {
                         kAborted };
 
     std::string request_id;
+    std::string cache_salt;
     std::vector<std::int64_t> prompt_token_ids;
     std::vector<std::int64_t> generated_token_ids;
     std::vector<std::int64_t> eos_token_ids;

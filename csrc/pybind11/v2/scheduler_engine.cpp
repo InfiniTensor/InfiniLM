@@ -25,7 +25,7 @@ void bind_native_serving_engine(py::module_ &module) {
                          bool use_mla,
                          const std::string &weight_load_mode,
                          bool pre_transpose,
-                         std::size_t max_num_batched_tokens) {
+                         std::size_t max_num_batched_tokens, bool prefix_cache, const std::string &policy, std::size_t chunk_size) {
                 const auto *paged_cache = dynamic_cast<const cache::PagedKVCacheConfig *>(cache_config.get());
                 if (paged_cache == nullptr) {
                     throw py::value_error("NativeServingEngine requires PagedKVCacheConfig");
@@ -43,7 +43,7 @@ void bind_native_serving_engine(py::module_ &module) {
                     use_mla,
                     weight_load_mode,
                     pre_transpose,
-                    max_num_batched_tokens);
+                    max_num_batched_tokens, prefix_cache, policy, chunk_size);
             }),
             py::arg("config_str"),
             py::arg("distributed_config"),
@@ -55,7 +55,7 @@ void bind_native_serving_engine(py::module_ &module) {
             py::arg("use_mla") = false,
             py::arg("weight_load_mode") = "async",
             py::arg("pre_transpose") = false,
-            py::arg("max_num_batched_tokens") = 8192)
+            py::arg("max_num_batched_tokens") = 8192, py::arg("prefix_cache") = true, py::arg("policy") = "fcfs", py::arg("chunk_size") = 0)
         .def("start", &NativeServingEngine::start, py::call_guard<py::gil_scoped_release>())
         .def("close", &NativeServingEngine::close, py::call_guard<py::gil_scoped_release>())
         .def(
@@ -69,7 +69,7 @@ void bind_native_serving_engine(py::module_ &module) {
             py::arg("temperature") = 0.0f,
             py::arg("top_p") = 1.0f,
             py::arg("top_k") = 1,
-            py::arg("server_pre_submit_ms") = 0.0,
+            py::arg("server_pre_submit_ms") = 0.0, py::arg("cache_salt") = "",
             py::call_guard<py::gil_scoped_release>())
         .def("abort", &NativeServingEngine::abort, py::call_guard<py::gil_scoped_release>())
         .def(

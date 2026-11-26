@@ -20,8 +20,11 @@ double milliseconds(Clock::duration duration) {
 
 } // namespace
 
-Scheduler::Scheduler(std::size_t blocks, std::size_t page_size, std::size_t max_batch, std::size_t budget)
-    : num_blocks_(blocks), block_size_(page_size), max_batch_size_(max_batch), max_num_batched_tokens_(budget), block_allocator_(blocks) {
+Scheduler::Scheduler(std::size_t blocks, std::size_t page_size, std::size_t max_batch, std::size_t budget, bool prefix_cache, const std::string &policy, std::size_t chunk_size)
+    : num_blocks_(blocks), block_size_(page_size), max_batch_size_(max_batch), max_num_batched_tokens_(budget), cache_(blocks, page_size, prefix_cache), longest_prefix_(policy == "lpm"), chunk_size_(chunk_size ? chunk_size : budget) {
+    if (policy != "fcfs" && policy != "lpm") {
+        throw std::invalid_argument("unknown V2 schedule policy");
+    }
     if (!blocks || !page_size || !max_batch || !budget) {
         throw std::invalid_argument("V2 scheduler requires positive cache and batch limits");
     }
@@ -36,11 +39,11 @@ void Scheduler::submit(
     float temperature,
     float top_p,
     int top_k,
-    double server_pre_submit_ms) {
+    double server_pre_submit_ms, std::string cache_salt) {
     if (request_id.empty() || prompt_token_ids.empty()) {
         throw std::invalid_argument("request_id and prompt_token_ids must be nonempty");
     }
-    if (max_new_tokens == 0 || prompt_token_ids.size() > max_num_batched_tokens_) {
+    if (max_new_tokens == 0 || max_new_tokens > INT32_MAX || prompt_token_ids.size() > INT32_MAX - max_new_tokens) {
         throw std::invalid_argument("request token limits exceed the V2 scheduler budget");
     }
     if (!std::isfinite(temperature) || temperature < 0.0f || !std::isfinite(top_p)
@@ -48,7 +51,7 @@ void Scheduler::submit(
         || server_pre_submit_ms < 0.0) {
         throw std::invalid_argument("invalid sampling parameters");
     }
-    const std::size_t maximum_blocks = (prompt_token_ids.size() + max_new_tokens + block_size_ - 1) / block_size_;
+    const std::size_t maximum_blocks = 1 + (prompt_token_ids.size() + max_new_tokens - 2) / block_size_;
     if (maximum_blocks > num_blocks_) {
         throw std::invalid_argument("request maximum sequence length exceeds the paged cache");
     }
@@ -63,6 +66,7 @@ void Scheduler::submit(
     request->top_p = top_p;
     request->top_k = top_k;
     request->admitted_at = Clock::now();
+    request->cache_salt = std::move(cache_salt);
     request->server_pre_submit_ms = server_pre_submit_ms;
 
     {
@@ -120,7 +124,7 @@ std::unordered_map<std::string, double> Scheduler::stats() const {
     return {
         {"waiting_requests", static_cast<double>(waiting_queue_.size())},
         {"running_requests", static_cast<double>(running_batch_.size())},
-        {"free_blocks", static_cast<double>(block_allocator_.free_count())},
+        {"free_blocks", static_cast<double>(cache_.free_count())},
         {"forward_steps", static_cast<double>(forward_steps_)},
         {"prefill_tokens", static_cast<double>(prefill_tokens_)},
         {"generated_tokens", static_cast<double>(generated_tokens_)},
@@ -146,9 +150,10 @@ Scheduler::Batch Scheduler::get_next_batch_to_run() {
             break;
         }
         const std::size_t total_length = request->total_length();
-        if (!ensure_blocks_locked(request, total_length)) {
+        if (batch.input_token_count == max_num_batched_tokens_) {
             break;
         }
+        batch.ends.push_back(total_length);
         batch.requests.push_back(request);
         if (request->first_scheduled_at == Clock::time_point{}) {
             request->first_scheduled_at = Clock::now();
@@ -159,23 +164,39 @@ Scheduler::Batch Scheduler::get_next_batch_to_run() {
         ++batch.input_token_count;
     }
 
-    while (!waiting_queue_.empty() && batch.requests.size() < max_batch_size_) {
-        const auto &request = waiting_queue_.front();
-        const std::size_t prompt_length = request->prompt_token_ids.size();
-        if (batch.input_token_count + prompt_length > max_num_batched_tokens_) {
-            break;
+    while (!waiting_queue_.empty() && batch.requests.size() < max_batch_size_ && batch.input_token_count < max_num_batched_tokens_) {
+        auto it = waiting_queue_.begin();
+        if (longest_prefix_ && (*it)->block_table.empty()) {
+            std::size_t best = 0;
+            for (auto candidate = it; candidate != waiting_queue_.end(); ++candidate) {
+                auto hit = cache_.match(**candidate);
+                if (hit > best) {
+                    best = hit;
+                    it = candidate;
+                }
+            }
         }
-        if (!ensure_blocks_locked(request, prompt_length)) {
-            break;
+        auto request = *it;
+        if (request->block_table.empty()) {
+            if (!cache_.admit(*request)) {
+                break;
+            }
+            batch.cached_tokens += request->num_computed_tokens;
         }
-        batch.input_token_count += prompt_length;
+        auto start = request->num_computed_tokens;
+        auto count = std::min({chunk_size_, max_num_batched_tokens_ - batch.input_token_count, request->prompt_token_ids.size() - start});
+        batch.ends.push_back(start + count);
+        batch.input_token_count += count;
         batch.requests.push_back(request);
         if (request->first_scheduled_at == Clock::time_point{}) {
             request->first_scheduled_at = Clock::now();
             timing_metrics_.admission_to_schedule.record(
                 request->server_pre_submit_ms + milliseconds(request->first_scheduled_at - request->admitted_at));
         }
-        waiting_queue_.pop_front();
+        waiting_queue_.erase(it);
+        if (batch.ends.back() < request->prompt_token_ids.size()) {
+            break;
+        }
     }
 
     if (batch.empty() && !waiting_queue_.empty() && running_batch_.empty()) {
@@ -214,8 +235,15 @@ void Scheduler::process_batch_result(
         }
 
         const auto token_id = token_ids[row];
-        request->num_computed_tokens = request->total_length();
+        request->num_computed_tokens = batch.ends[row];
         request->num_committed_tokens = request->num_computed_tokens;
+        if (row >= batch.num_decode_requests) {
+            if (request->num_computed_tokens < request->prompt_token_ids.size()) {
+                waiting_queue_.push_front(request);
+                continue;
+            }
+            cache_.publish(*request);
+        }
         request->generated_token_ids.push_back(token_id);
         ++generated_tokens_;
         const bool hit_eos = !request->ignore_eos
@@ -255,17 +283,18 @@ void Scheduler::process_batch_result(
             [](const auto &request) { return request->is_terminal(); }),
         running_batch_.end());
 
-    const double cache_usage = 1.0 - static_cast<double>(block_allocator_.free_count()) / static_cast<double>(num_blocks_);
+    const double cache_usage = 1.0 - static_cast<double>(cache_.free_count()) / static_cast<double>(num_blocks_);
     if (batch.has_prefill()) {
         const auto new_tokens = batch.input_token_count - batch.num_decode_requests;
         const double step_seconds = std::chrono::duration<double>(preparation_time + forward_time).count();
         spdlog::info(
-            "V2 Prefill batch, #new-seq: {}, #new-token: {}, #cached-token: 0, "
+            "V2 Prefill batch, #new-seq: {}, #new-token: {}, #cached-token: {}, "
             "token usage: {:.2f}, #running-req: {}, #queue-req: {}, "
             "input throughput: {:.2f} token/s, prepare: {:.3f} ms, "
             "forward: {:.3f} ms, scheduler gap: {:.3f} ms",
             batch.requests.size() - batch.num_decode_requests,
             new_tokens,
+            batch.cached_tokens,
             cache_usage,
             running_batch_.size(),
             waiting_queue_.size(),
@@ -298,28 +327,12 @@ void Scheduler::process_batch_result(
     event_cv_.notify_all();
 }
 
-bool Scheduler::ensure_blocks_locked(
-    const std::shared_ptr<Request> &request,
-    std::size_t token_count) {
-    const std::size_t required_blocks = (token_count + block_size_ - 1) / block_size_;
-    if (required_blocks <= request->block_table.size()) {
-        return true;
-    }
-    const std::size_t additional = required_blocks - request->block_table.size();
-    auto reservation = block_allocator_.reserve(additional);
-    if (!reservation.has_value()) {
-        return false;
-    }
-    reservation->commit_into(request->block_table);
-    return true;
-}
-
 void Scheduler::retire_request_locked(const std::shared_ptr<Request> &request, bool aborted) {
     if (request->is_terminal()) {
         return;
     }
     request->status = aborted ? Request::Status::kAborted : Request::Status::kFinished;
-    block_allocator_.release_all(request->block_table);
+    cache_.release(*request);
     requests_.erase(request->request_id);
 }
 
