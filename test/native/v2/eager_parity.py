@@ -67,6 +67,17 @@ def run(model, chunk, prefix, pressure=False):
         engine.submit("live", prompt+[103], 8, [], True)
         out, _ = drain(["live"])
         assert out["live"] == tokens["0"]
+        # Same external ID, different prompt and first generated token. Allow EOS
+        # but choose an impossible ID so that both ticket slots become warm.
+        before = engine.stats()
+        engine.submit("live", prompt+[105], 8, [-1], False)
+        out, reasons = drain(["live"])
+        assert out["live"] == tokens["2"] and reasons["live"] == "length"
+        after = engine.stats()
+        if "INFINILM_V2_DISABLE_TICKETS" not in os.environ:
+            assert after["lookahead_submitted_tokens"] == before["lookahead_submitted_tokens"]
+            assert after["lookahead_blocked_eos"] > before["lookahead_blocked_eos"]
+            assert after["ticket_resident_table_hits"] > before["ticket_resident_table_hits"]
         engine.submit("repeat", prompt+[103], 8, [], True)
         out, _ = drain(["repeat"])
         assert out["repeat"] == tokens["0"]

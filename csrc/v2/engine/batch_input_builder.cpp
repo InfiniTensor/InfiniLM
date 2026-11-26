@@ -21,7 +21,6 @@ struct BatchStorage {
     std::vector<std::int32_t> total_lengths;
     std::vector<std::int32_t> input_offsets;
     std::vector<std::int32_t> cu_seqlens;
-    std::vector<std::int32_t> block_tables;
 };
 
 template <typename T>
@@ -36,14 +35,18 @@ runtime::Tensor tensor_from_vector(
 
 } // namespace
 
-engine::InferEngine::Input BatchInputBuilder::build(const ScheduleBatch &batch, std::size_t block_size) {
+engine::InferEngine::Input BatchInputBuilder::build(const ScheduleBatch &batch, std::size_t block_size, PageSnapshot *snapshot) {
     auto storage = std::make_shared<BatchStorage>();
     storage->input_offsets.push_back(0);
     storage->cu_seqlens.push_back(0);
 
     std::size_t table_width = 0;
-    for (auto end : batch.ends) {
-        table_width = std::max(table_width, (end - 1) / block_size + 1);
+    bool reuse = snapshot && snapshot->table && snapshot->rows.size() == batch.requests.size();
+    for (size_t i = 0; i < batch.ends.size(); ++i) {
+        const auto pages = (batch.ends[i] - 1) / block_size + 1;
+        table_width = std::max(table_width, pages);
+        const auto &r = *batch.requests[i];
+        reuse = reuse && snapshot->rows[i] == PageSnapshot::Row{r.admission_id, r.kv_epoch, pages};
     }
     if (table_width == 0) {
         throw std::logic_error("native scheduler produced an empty block table");
@@ -53,7 +56,14 @@ engine::InferEngine::Input BatchInputBuilder::build(const ScheduleBatch &batch, 
     storage->total_lengths.reserve(batch.requests.size());
     storage->input_offsets.reserve(batch.requests.size() + 1);
     storage->cu_seqlens.reserve(batch.requests.size() + 1);
-    storage->block_tables.reserve(batch.requests.size() * table_width);
+    std::shared_ptr<std::vector<std::int32_t>> pages;
+    if (!reuse) {
+        pages = std::make_shared<std::vector<std::int32_t>>();
+        pages->reserve(batch.requests.size() * table_width);
+        if (snapshot) {
+            snapshot->rows.clear();
+        }
+    }
 
     for (std::size_t row = 0; row < batch.requests.size(); ++row) {
         const auto &request = batch.requests[row];
@@ -90,11 +100,14 @@ engine::InferEngine::Input BatchInputBuilder::build(const ScheduleBatch &batch, 
         storage->total_lengths.push_back(static_cast<std::int32_t>(total_length));
         storage->input_offsets.push_back(static_cast<std::int32_t>(storage->input_ids.size()));
         storage->cu_seqlens.push_back(storage->cu_seqlens.back() + static_cast<std::int32_t>(total_length));
-        const auto used_pages = (total_length - 1) / block_size + 1;
-        storage->block_tables.insert(
-            storage->block_tables.end(), request->block_table.begin(), request->block_table.begin() + used_pages);
-        storage->block_tables.insert(
-            storage->block_tables.end(), table_width - used_pages, -1);
+        if (!reuse) {
+            const auto used_pages = (total_length - 1) / block_size + 1;
+            pages->insert(pages->end(), request->block_table.begin(), request->block_table.begin() + used_pages);
+            pages->insert(pages->end(), table_width - used_pages, -1);
+            if (snapshot) {
+                snapshot->rows.emplace_back(request->admission_id, request->kv_epoch, used_pages);
+            }
+        }
     }
 
     const auto owner = std::static_pointer_cast<void>(storage);
@@ -111,11 +124,11 @@ engine::InferEngine::Input BatchInputBuilder::build(const ScheduleBatch &batch, 
         owner, storage->input_offsets, {storage->input_offsets.size()}, runtime::DataType::kInt32);
     input.cu_seqlens = tensor_from_vector(
         owner, storage->cu_seqlens, {storage->cu_seqlens.size()}, runtime::DataType::kInt32);
-    input.block_tables = tensor_from_vector(
-        owner,
-        storage->block_tables,
-        {batch.requests.size(), table_width},
-        runtime::DataType::kInt32);
+    input.block_tables = reuse ? snapshot->table : tensor_from_vector(
+        pages, *pages, {batch.requests.size(), table_width}, runtime::DataType::kInt32);
+    if (snapshot && !reuse) {
+        snapshot->table = *input.block_tables;
+    }
     input.slot_mapping = tensor_from_vector(
         owner, storage->slot_mapping, {storage->slot_mapping.size()}, runtime::DataType::kInt64);
     input.temperature = 0.0f;

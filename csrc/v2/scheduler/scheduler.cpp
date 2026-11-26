@@ -75,6 +75,7 @@ void Scheduler::submit(
         if (requests_.count(request->request_id) != 0) {
             throw std::invalid_argument("duplicate native scheduler request ID");
         }
+        request->admission_id = ++admissions_;
         requests_.emplace(request->request_id, request);
         waiting_queue_.push_back(std::move(request));
     }
@@ -134,6 +135,19 @@ std::unordered_map<std::string, double> Scheduler::stats() const {
         {"schedule_round_mean_ms", timing_metrics_.schedule_round.mean_ms()},
         {"schedule_round_max_ms", timing_metrics_.schedule_round.max_ms},
         {"input_build_mean_ms", timing_metrics_.input_build.mean_ms()},
+        {"ticket_rounds", static_cast<double>(timing_metrics_.ticket_rounds)},
+        {"ticket_decode_tokens", static_cast<double>(timing_metrics_.decode_tokens)},
+        {"lookahead_submitted_tokens", static_cast<double>(timing_metrics_.ahead_tokens)},
+        {"lookahead_blocked_prefill", static_cast<double>(timing_metrics_.prefill)},
+        {"lookahead_blocked_queue", static_cast<double>(timing_metrics_.queued)},
+        {"lookahead_blocked_partial_batch", static_cast<double>(timing_metrics_.incomplete)},
+        {"lookahead_blocked_eos", static_cast<double>(timing_metrics_.eos)},
+        {"lookahead_blocked_terminal_or_abort", static_cast<double>(timing_metrics_.terminal)},
+        {"lookahead_blocked_length", static_cast<double>(timing_metrics_.length)},
+        {"lookahead_blocked_page", static_cast<double>(timing_metrics_.page)},
+        {"lookahead_blocked_shutdown", static_cast<double>(timing_metrics_.stopping)},
+        {"ticket_resident_table_hits", static_cast<double>(timing_metrics_.table_hits)},
+        {"ticket_h2d_bytes", static_cast<double>(timing_metrics_.upload_bytes)},
     };
 }
 

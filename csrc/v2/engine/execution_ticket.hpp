@@ -17,7 +17,11 @@ struct ExecutionTicket {
     using Tensor = runtime::Tensor;
     using Fields = std::array<const std::optional<Tensor> *, 8>;
     std::vector<size_t> source_rows;
-    std::shared_ptr<runtime::Memory> host, result;
+    std::shared_ptr<runtime::Memory> host, result, gpu;
+    Tensor source_table, resident_table;
+    runtime::Shape resident_shape;
+    size_t table_offset{}, upload_bytes{};
+    bool reused_table{};
     infini::rt::runtime::Event event{};
     runtime::Device device{runtime::Device::Type::kCpu};
     bool pending{};
@@ -63,7 +67,9 @@ struct ExecutionTicket {
         std::array<size_t, 8> offsets{};
         std::size_t bytes = 0;
         // Compute the metadata offsets relative to the end of the ID array.
-        for (size_t i = 1; i < fields.size(); ++i) {
+        // Keep the page table last so a hit still needs only one H2D.
+        constexpr size_t table = 6;
+        for (auto i : {1, 2, 3, 4, 5, 7, 6}) {
             bytes = (bytes + 7) & ~size_t{7};
             offsets[i] = bytes;
             bytes += fields[i]->value()->nbytes();
@@ -76,16 +82,31 @@ struct ExecutionTicket {
         if (!host || host->size() < total) {
             host = rt.allocatePinnedHostMemory(total);
         }
-        auto gpu = rt.allocateMemory(total);
+        if (!gpu || gpu->size() < total) {
+            gpu = rt.allocateMemory(total);
+            resident_table.reset();
+        }
+        const auto new_offset = id_bytes + offsets[table];
+        const auto &src_table = fields[table]->value();
+        // The finite paged decode path may repack the same snapshot into a
+        // fresh, padded host table. Its effective width is part of the key.
+        reused_table = resident_table && resident_table->data() == source_table->data()
+                    && resident_shape == src_table->shape() && table_offset == new_offset;
         std::array<Tensor, 8> views;
         for (size_t i = 0; i < fields.size(); ++i) {
             const auto &src = fields[i]->value();
             const auto offset = i ? id_bytes + offsets[i] : 0;
             const auto prefix = i ? 0 : skip;
-            std::memcpy(host->data() + offset + prefix, src->data() + prefix, src->nbytes() - prefix);
+            if (i != table || !reused_table) {
+                std::memcpy(host->data() + offset + prefix, src->data() + prefix, src->nbytes() - prefix);
+            }
             views[i] = Tensor::from_blob(gpu->data() + offset, src->shape(), src->dtype(), rt.device(), gpu);
         }
-        rt.memcpyH2D(gpu->data() + skip, host->data() + skip, total - skip, true);
+        upload_bytes = (reused_table ? new_offset : total) - skip;
+        rt.memcpyH2D(gpu->data() + skip, host->data() + skip, upload_bytes, true);
+        resident_table = source_table;
+        resident_shape = src_table->shape();
+        table_offset = new_offset;
         for (size_t i = 0; i < rows;) {
             size_t j = i + 1;
             while (j < rows && source_rows[j] == source_rows[i] + j - i) {

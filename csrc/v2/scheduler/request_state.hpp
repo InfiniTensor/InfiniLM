@@ -21,6 +21,10 @@ struct RequestState {
     std::vector<std::int64_t> generated_token_ids;
     std::vector<std::int64_t> eos_token_ids;
     std::vector<std::int32_t> block_table;
+    // A reused external request ID or a replay after KV retraction must never
+    // hit the compact page-table snapshot of the previous allocation.
+    std::uint64_t admission_id{};
+    std::uint64_t kv_epoch{};
     std::size_t num_computed_tokens{0};
     std::size_t num_committed_tokens{0};
     std::size_t max_new_tokens{0};
