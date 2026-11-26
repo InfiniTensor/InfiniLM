@@ -1,4 +1,5 @@
 #include "infer_engine.hpp"
+#include <cstdlib>
 
 namespace infinilm::v2 {
 NativeServingEngine::NativeServingEngine(
@@ -25,7 +26,12 @@ NativeServingEngine::NativeServingEngine(
         weight_load_mode,
         pre_transpose),
       scheduler_(cache_config ? cache_config->num_blocks() : 0, cache_config ? cache_config->block_size() : 0, cache_config ? cache_config->max_batch_size() : 0, max_num_batched_tokens, prefix_cache, policy, chunk_size),
-      loop_(scheduler_, [this](const Input &input) { return forward(input); }) {
+      loop_(
+          scheduler_, [this](const Input &input) { return forward(input); },
+          !std::getenv("INFINILM_V2_DISABLE_TICKETS") && !enable_graph_compiling
+              && attention_backend != backends::AttentionBackend::STATIC_ATTN
+              && distributed_config.tp_device_ids.size() == 1 && device_type == runtime::Device::Type::kNvidia
+              && model_config_->get<std::string>("model_type") == "qwen3") {
     if (distributed_config.pp_size != 1) {
         throw std::invalid_argument("NativeServingEngine V2 does not support pipeline parallelism yet");
     }
