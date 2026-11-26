@@ -75,8 +75,10 @@ void EventLoop::run() noexcept {
         }
         size_t sequence = 0;
         ScheduleBatch previous;
+        BatchInputBuilder::PageSnapshot pages;
         auto attach = [&](auto &input, const ScheduleBatch &batch, const ScheduleBatch &source) {
             auto ticket = slots[sequence++ % slots.size()];
+            ticket->source_table = input.block_tables.value();
             ticket->source_rows.clear();
             for (size_t i = 0; i < batch.num_decode_requests; ++i) {
                 auto it = std::find(source.requests.begin(), source.requests.end(), batch.requests[i]);
@@ -113,7 +115,7 @@ void EventLoop::run() noexcept {
                 std::this_thread::yield();
                 continue;
             }
-            auto input = BatchInputBuilder::build(batch, scheduler_.block_size_);
+            auto input = BatchInputBuilder::build(batch, scheduler_.block_size_, tickets_ ? &pages : nullptr);
             if (tickets_) {
                 attach(input, batch, previous);
             }
@@ -128,6 +130,7 @@ void EventLoop::run() noexcept {
             const auto forward_end = Clock::now();
             if (tickets_) {
                 std::future<Clock::time_point> done;
+                bool submitted_ahead = false;
                 for (;;) {
                     if (done.valid()) {
                         // Submission may precede host completion. Report only the exposed gap.
@@ -139,17 +142,36 @@ void EventLoop::run() noexcept {
                     const auto next_start = Clock::now();
                     // Reserve no new pages ahead of completion. At most one
                     // already-owned decode position can be in flight per row.
-                    bool ahead = !batch.has_prefill();
+                    bool ahead;
                     {
                         std::lock_guard lock(scheduler_.scheduler_mutex_);
-                        ahead = ahead && !scheduler_.stopping_ && scheduler_.waiting_queue_.empty()
-                             && batch.requests.size() == scheduler_.running_batch_.size();
-                    }
-                    for (size_t i = 0; ahead && i < batch.requests.size(); ++i) {
-                        auto &r = *batch.requests[i];
-                        ahead = !r.is_terminal() && (r.ignore_eos || r.eos_token_ids.empty()) && !r.aborted.load()
-                             && r.generated_token_ids.size() + 1 < r.max_new_tokens
-                             && batch.ends[i] / scheduler_.block_size_ < r.block_table.size();
+                        const bool prefill = batch.has_prefill(), queued = !scheduler_.waiting_queue_.empty();
+                        const bool incomplete = batch.num_decode_requests != scheduler_.running_batch_.size();
+                        bool eos = false, terminal = false, length = false, page = false;
+                        for (size_t i = 0; i < batch.num_decode_requests; ++i) {
+                            const auto &r = *batch.requests[i];
+                            eos |= !r.ignore_eos && !r.eos_token_ids.empty();
+                            terminal |= r.is_terminal() || r.aborted.load();
+                            length |= r.generated_token_ids.size() + 1 >= r.max_new_tokens;
+                            page |= batch.ends[i] / scheduler_.block_size_ >= r.block_table.size();
+                        }
+                        auto &m = scheduler_.timing_metrics_;
+                        ++m.ticket_rounds;
+                        m.decode_tokens += batch.num_decode_requests;
+                        if (submitted_ahead) {
+                            m.ahead_tokens += batch.num_decode_requests;
+                        }
+                        m.table_hits += input.v2_ticket->reused_table;
+                        m.upload_bytes += input.v2_ticket->upload_bytes;
+                        m.prefill += prefill;
+                        m.queued += queued;
+                        m.incomplete += incomplete;
+                        m.eos += eos;
+                        m.terminal += terminal;
+                        m.length += length;
+                        m.page += page;
+                        m.stopping += scheduler_.stopping_;
+                        ahead = !(prefill || queued || incomplete || eos || terminal || length || page || scheduler_.stopping_);
                     }
                     ScheduleBatch next;
                     engine::InferEngine::Input next_input;
@@ -160,7 +182,7 @@ void EventLoop::run() noexcept {
                             ++end;
                         }
                         next_planned = Clock::now();
-                        next_input = BatchInputBuilder::build(next, scheduler_.block_size_);
+                        next_input = BatchInputBuilder::build(next, scheduler_.block_size_, &pages);
                         attach(next_input, next, batch);
                     }
                     done = completions->submit([this, batch, ticket = input.v2_ticket, ids = output.output_ids, prep = forward_start - preparation_start, forward_start, scheduling_gap] {
@@ -187,6 +209,7 @@ void EventLoop::run() noexcept {
                         scheduler_.timing_metrics_.input_build.record(milliseconds(forward_start - schedule_end));
                     }
                     output = forward_(input);
+                    submitted_ahead = true;
                 }
                 scheduler_.previous_step_end_ = Clock::now();
                 continue;
