@@ -113,7 +113,7 @@ void EventLoop::run() noexcept {
                 forward_end - forward_start,
                 scheduling_gap);
             if (trace) {
-                spdlog::info("V2ROUND rows={} tokens={} decode={} plan_us={} build_us={}", batch.requests.size(), batch.input_token_count, batch.num_decode_requests, milliseconds(schedule_end - preparation_start) * 1000, milliseconds(forward_start - schedule_end) * 1000);
+                spdlog::info("V2ROUND rows={} tokens={} decode={} end_ns={} plan_us={} build_us={}", batch.requests.size(), batch.input_token_count, batch.num_decode_requests, std::chrono::duration_cast<std::chrono::nanoseconds>(schedule_end.time_since_epoch()).count(), milliseconds(schedule_end - preparation_start) * 1000, milliseconds(forward_start - schedule_end) * 1000);
             }
             scheduler_.previous_step_end_ = Clock::now();
         }
