@@ -1,8 +1,10 @@
-#include "native_serving_engine.hpp"
+#include "infer_engine.hpp"
 
-#include "../runtime/device.hpp"
-#include "../runtime/dtype.hpp"
-#include "../runtime/tensor.hpp"
+#include "batch_input_builder.hpp"
+
+#include "../../runtime/device.hpp"
+#include "../../runtime/dtype.hpp"
+#include "../../runtime/tensor.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -14,7 +16,7 @@
 
 #include <spdlog/spdlog.h>
 
-namespace infinilm::serving_v2 {
+namespace infinilm::v2 {
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -23,61 +25,7 @@ double milliseconds(Clock::duration duration) {
     return std::chrono::duration<double, std::milli>(duration).count();
 }
 
-template <typename T>
-runtime::Tensor tensor_from_vector(
-    const std::shared_ptr<void> &owner,
-    std::vector<T> &values,
-    runtime::Shape shape,
-    runtime::DataType dtype) {
-    return runtime::Tensor::from_blob(
-        values.data(),
-        shape,
-        dtype,
-        runtime::Device{runtime::Device::Type::kCpu},
-        owner);
-}
-
 } // namespace
-
-struct NativeServingEngine::Request {
-    std::string request_id;
-    std::vector<std::int64_t> prompt_token_ids;
-    std::vector<std::int64_t> generated_token_ids;
-    std::vector<std::int64_t> eos_token_ids;
-    std::vector<std::int32_t> block_table;
-    std::size_t max_new_tokens{0};
-    float temperature{0.0f};
-    float top_p{1.0f};
-    int top_k{1};
-    bool ignore_eos{false};
-    bool prefilled{false};
-    bool finished{false};
-    std::atomic<bool> aborted{false};
-
-    std::size_t total_length() const {
-        return prompt_token_ids.size() + generated_token_ids.size();
-    }
-};
-
-struct NativeServingEngine::BatchStorage {
-    std::vector<std::int64_t> input_ids;
-    std::vector<std::int64_t> position_ids;
-    std::vector<std::int64_t> slot_mapping;
-    std::vector<std::int32_t> past_lengths;
-    std::vector<std::int32_t> total_lengths;
-    std::vector<std::int32_t> input_offsets;
-    std::vector<std::int32_t> cu_seqlens;
-    std::vector<std::int32_t> block_tables;
-};
-
-struct NativeServingEngine::Batch {
-    std::vector<std::shared_ptr<Request>> requests;
-    std::size_t num_decode_requests{0};
-    std::size_t input_token_count{0};
-
-    bool empty() const { return requests.empty(); }
-    bool has_prefill() const { return requests.size() != num_decode_requests; }
-};
 
 NativeServingEngine::NativeServingEngine(
     const std::string &config_str,
@@ -105,7 +53,8 @@ NativeServingEngine::NativeServingEngine(
       num_blocks_(cache_config == nullptr ? 0 : cache_config->num_blocks()),
       block_size_(cache_config == nullptr ? 0 : cache_config->block_size()),
       max_batch_size_(cache_config == nullptr ? 0 : cache_config->max_batch_size()),
-      max_num_batched_tokens_(max_num_batched_tokens) {
+      max_num_batched_tokens_(max_num_batched_tokens),
+      block_allocator_(num_blocks_) {
     if (cache_config == nullptr || num_blocks_ == 0 || block_size_ == 0 || max_batch_size_ == 0) {
         throw std::invalid_argument("NativeServingEngine requires a nonempty paged KV cache");
     }
@@ -117,9 +66,6 @@ NativeServingEngine::NativeServingEngine(
     }
     if (model_config_->get<std::size_t>("position_id_axes") != 1) {
         throw std::invalid_argument("NativeServingEngine V2 currently supports one-dimensional position IDs");
-    }
-    for (std::size_t block = 0; block < num_blocks_; ++block) {
-        free_blocks_.push_back(static_cast<std::int32_t>(block));
     }
 }
 
@@ -173,7 +119,8 @@ void NativeServingEngine::submit(
     bool ignore_eos,
     float temperature,
     float top_p,
-    int top_k) {
+    int top_k,
+    double server_pre_submit_ms) {
     if (request_id.empty() || prompt_token_ids.empty()) {
         throw std::invalid_argument("request_id and prompt_token_ids must be nonempty");
     }
@@ -181,7 +128,8 @@ void NativeServingEngine::submit(
         throw std::invalid_argument("request token limits exceed the V2 scheduler budget");
     }
     if (!std::isfinite(temperature) || temperature < 0.0f || !std::isfinite(top_p)
-        || top_p < 0.0f || top_p > 1.0f || top_k <= 0) {
+        || top_p < 0.0f || top_p > 1.0f || top_k <= 0 || !std::isfinite(server_pre_submit_ms)
+        || server_pre_submit_ms < 0.0) {
         throw std::invalid_argument("invalid sampling parameters");
     }
     const std::size_t maximum_blocks = (prompt_token_ids.size() + max_new_tokens + block_size_ - 1) / block_size_;
@@ -198,6 +146,8 @@ void NativeServingEngine::submit(
     request->temperature = temperature;
     request->top_p = top_p;
     request->top_k = top_k;
+    request->admitted_at = Clock::now();
+    request->server_pre_submit_ms = server_pre_submit_ms;
 
     {
         std::lock_guard<std::mutex> lock(scheduler_mutex_);
@@ -254,11 +204,18 @@ std::unordered_map<std::string, double> NativeServingEngine::stats() const {
     return {
         {"waiting_requests", static_cast<double>(waiting_queue_.size())},
         {"running_requests", static_cast<double>(running_batch_.size())},
-        {"free_blocks", static_cast<double>(free_blocks_.size())},
+        {"free_blocks", static_cast<double>(block_allocator_.free_count())},
         {"forward_steps", static_cast<double>(forward_steps_)},
         {"prefill_tokens", static_cast<double>(prefill_tokens_)},
         {"generated_tokens", static_cast<double>(generated_tokens_)},
         {"output_throughput", elapsed > 0.0 ? static_cast<double>(generated_tokens_) / elapsed : 0.0},
+        {"admission_to_schedule_count", static_cast<double>(timing_metrics_.admission_to_schedule.count)},
+        {"admission_to_schedule_mean_ms", timing_metrics_.admission_to_schedule.mean_ms()},
+        {"admission_to_schedule_max_ms", timing_metrics_.admission_to_schedule.max_ms},
+        {"schedule_round_count", static_cast<double>(timing_metrics_.schedule_round.count)},
+        {"schedule_round_mean_ms", timing_metrics_.schedule_round.mean_ms()},
+        {"schedule_round_max_ms", timing_metrics_.schedule_round.max_ms},
+        {"input_build_mean_ms", timing_metrics_.input_build.mean_ms()},
     };
 }
 
@@ -285,12 +242,18 @@ void NativeServingEngine::scheduler_loop() noexcept {
 
             const auto preparation_start = Clock::now();
             auto batch = get_next_batch_to_run();
+            const auto schedule_end = Clock::now();
             if (batch.empty()) {
                 std::this_thread::yield();
                 continue;
             }
-            auto input = build_model_input(batch);
+            auto input = BatchInputBuilder::build(batch, block_size_);
             const auto forward_start = Clock::now();
+            {
+                std::lock_guard<std::mutex> lock(scheduler_mutex_);
+                timing_metrics_.schedule_round.record(milliseconds(schedule_end - preparation_start));
+                timing_metrics_.input_build.record(milliseconds(forward_start - schedule_end));
+            }
             const auto scheduling_gap = forward_start - previous_step_end_;
             auto output = forward(input);
             const auto forward_end = Clock::now();
@@ -336,6 +299,11 @@ NativeServingEngine::Batch NativeServingEngine::get_next_batch_to_run() {
             break;
         }
         batch.requests.push_back(request);
+        if (request->first_scheduled_at == Clock::time_point{}) {
+            request->first_scheduled_at = Clock::now();
+            timing_metrics_.admission_to_schedule.record(
+                request->server_pre_submit_ms + milliseconds(request->first_scheduled_at - request->admitted_at));
+        }
         ++batch.num_decode_requests;
         ++batch.input_token_count;
     }
@@ -351,6 +319,11 @@ NativeServingEngine::Batch NativeServingEngine::get_next_batch_to_run() {
         }
         batch.input_token_count += prompt_length;
         batch.requests.push_back(request);
+        if (request->first_scheduled_at == Clock::time_point{}) {
+            request->first_scheduled_at = Clock::now();
+            timing_metrics_.admission_to_schedule.record(
+                request->server_pre_submit_ms + milliseconds(request->first_scheduled_at - request->admitted_at));
+        }
         waiting_queue_.pop_front();
     }
 
@@ -358,122 +331,6 @@ NativeServingEngine::Batch NativeServingEngine::get_next_batch_to_run() {
         throw std::runtime_error("Native scheduler V2 cannot allocate cache for the next request");
     }
     return batch;
-}
-
-engine::InferEngine::Input NativeServingEngine::build_model_input(const Batch &batch) const {
-    auto storage = std::make_shared<BatchStorage>();
-    storage->input_offsets.push_back(0);
-    storage->cu_seqlens.push_back(0);
-
-    std::size_t table_width = 0;
-    for (const auto &request : batch.requests) {
-        table_width = std::max(table_width, request->block_table.size());
-    }
-    if (table_width == 0) {
-        throw std::logic_error("native scheduler produced an empty block table");
-    }
-
-    storage->past_lengths.reserve(batch.requests.size());
-    storage->total_lengths.reserve(batch.requests.size());
-    storage->input_offsets.reserve(batch.requests.size() + 1);
-    storage->cu_seqlens.reserve(batch.requests.size() + 1);
-    storage->block_tables.reserve(batch.requests.size() * table_width);
-
-    for (std::size_t row = 0; row < batch.requests.size(); ++row) {
-        const auto &request = batch.requests[row];
-        const bool decode = row < batch.num_decode_requests;
-        const std::size_t total_length = request->total_length();
-        const std::size_t past_length = decode ? total_length - 1 : 0;
-
-        if (decode) {
-            const auto token = request->generated_token_ids.empty()
-                                 ? request->prompt_token_ids.back()
-                                 : request->generated_token_ids.back();
-            storage->input_ids.push_back(token);
-            storage->position_ids.push_back(static_cast<std::int64_t>(total_length - 1));
-            const std::size_t position = total_length - 1;
-            const std::size_t block_index = position / block_size_;
-            storage->slot_mapping.push_back(
-                static_cast<std::int64_t>(request->block_table.at(block_index))
-                    * static_cast<std::int64_t>(block_size_)
-                + static_cast<std::int64_t>(position % block_size_));
-        } else {
-            storage->input_ids.insert(
-                storage->input_ids.end(),
-                request->prompt_token_ids.begin(),
-                request->prompt_token_ids.end());
-            for (std::size_t position = 0; position < request->prompt_token_ids.size(); ++position) {
-                storage->position_ids.push_back(static_cast<std::int64_t>(position));
-                const std::size_t block_index = position / block_size_;
-                storage->slot_mapping.push_back(
-                    static_cast<std::int64_t>(request->block_table.at(block_index))
-                        * static_cast<std::int64_t>(block_size_)
-                    + static_cast<std::int64_t>(position % block_size_));
-            }
-        }
-
-        storage->past_lengths.push_back(static_cast<std::int32_t>(past_length));
-        storage->total_lengths.push_back(static_cast<std::int32_t>(total_length));
-        storage->input_offsets.push_back(static_cast<std::int32_t>(storage->input_ids.size()));
-        storage->cu_seqlens.push_back(storage->cu_seqlens.back() + static_cast<std::int32_t>(total_length));
-        storage->block_tables.insert(
-            storage->block_tables.end(), request->block_table.begin(), request->block_table.end());
-        storage->block_tables.insert(
-            storage->block_tables.end(), table_width - request->block_table.size(), -1);
-    }
-
-    const auto owner = std::static_pointer_cast<void>(storage);
-    engine::InferEngine::Input input;
-    input.input_ids = tensor_from_vector(
-        owner,
-        storage->input_ids,
-        {1, storage->input_ids.size()},
-        runtime::DataType::kInt64);
-    input.position_ids = tensor_from_vector(
-        owner,
-        storage->position_ids,
-        {storage->position_ids.size()},
-        runtime::DataType::kInt64);
-    input.past_sequence_lengths = tensor_from_vector(
-        owner,
-        storage->past_lengths,
-        {storage->past_lengths.size()},
-        runtime::DataType::kInt32);
-    input.total_sequence_lengths = tensor_from_vector(
-        owner,
-        storage->total_lengths,
-        {storage->total_lengths.size()},
-        runtime::DataType::kInt32);
-    input.input_offsets = tensor_from_vector(
-        owner,
-        storage->input_offsets,
-        {storage->input_offsets.size()},
-        runtime::DataType::kInt32);
-    input.cu_seqlens = tensor_from_vector(
-        owner,
-        storage->cu_seqlens,
-        {storage->cu_seqlens.size()},
-        runtime::DataType::kInt32);
-    input.block_tables = tensor_from_vector(
-        owner,
-        storage->block_tables,
-        {batch.requests.size(), table_width},
-        runtime::DataType::kInt32);
-    input.slot_mapping = tensor_from_vector(
-        owner,
-        storage->slot_mapping,
-        {storage->slot_mapping.size()},
-        runtime::DataType::kInt64);
-    input.temperature = 0.0f;
-    input.top_p = 1.0f;
-    input.top_k = 1;
-    input.sampling_rows.emplace();
-    input.sampling_rows->reserve(batch.requests.size());
-    for (const auto &request : batch.requests) {
-        input.sampling_rows->emplace_back(
-            request->temperature, request->top_p, request->top_k);
-    }
-    return input;
 }
 
 void NativeServingEngine::process_batch_result(
@@ -497,7 +354,7 @@ void NativeServingEngine::process_batch_result(
 
     for (std::size_t row = 0; row < batch.requests.size(); ++row) {
         const auto &request = batch.requests[row];
-        if (request->finished) {
+        if (request->is_terminal()) {
             continue;
         }
         if (request->aborted.load(std::memory_order_relaxed)) {
@@ -508,11 +365,13 @@ void NativeServingEngine::process_batch_result(
                 "abort",
                 request->prompt_token_ids.size(),
                 request->generated_token_ids.size()});
-            retire_request_locked(request);
+            retire_request_locked(request, true);
             continue;
         }
 
         const auto token_id = token_ids[row];
+        request->num_computed_tokens = request->total_length();
+        request->num_committed_tokens = request->num_computed_tokens;
         request->generated_token_ids.push_back(token_id);
         ++generated_tokens_;
         const bool hit_eos = !request->ignore_eos
@@ -523,18 +382,24 @@ void NativeServingEngine::process_batch_result(
                                  != request->eos_token_ids.end();
         const bool hit_length = request->generated_token_ids.size() >= request->max_new_tokens;
         const bool finished = hit_eos || hit_length;
+        const double admission_delay = request->first_schedule_reported
+                                         ? -1.0
+                                         : request->server_pre_submit_ms
+                                               + milliseconds(request->first_scheduled_at - request->admitted_at);
+        request->first_schedule_reported = true;
         publish_event_locked(Event{
             request->request_id,
             token_id,
             finished,
             hit_eos ? "stop" : (hit_length ? "length" : ""),
             request->prompt_token_ids.size(),
-            request->generated_token_ids.size()});
+            request->generated_token_ids.size(),
+            admission_delay});
 
         if (finished) {
             retire_request_locked(request);
         } else if (row >= batch.num_decode_requests) {
-            request->prefilled = true;
+            request->status = Request::Status::kRunning;
             running_batch_.push_back(request);
         }
     }
@@ -543,10 +408,10 @@ void NativeServingEngine::process_batch_result(
         std::remove_if(
             running_batch_.begin(),
             running_batch_.end(),
-            [](const auto &request) { return request->finished; }),
+            [](const auto &request) { return request->is_terminal(); }),
         running_batch_.end());
 
-    const double cache_usage = 1.0 - static_cast<double>(free_blocks_.size()) / static_cast<double>(num_blocks_);
+    const double cache_usage = 1.0 - static_cast<double>(block_allocator_.free_count()) / static_cast<double>(num_blocks_);
     if (batch.has_prefill()) {
         const auto new_tokens = batch.input_token_count - batch.num_decode_requests;
         const double step_seconds = std::chrono::duration<double>(preparation_time + forward_time).count();
@@ -597,25 +462,20 @@ bool NativeServingEngine::ensure_blocks_locked(
         return true;
     }
     const std::size_t additional = required_blocks - request->block_table.size();
-    if (additional > free_blocks_.size()) {
+    auto reservation = block_allocator_.reserve(additional);
+    if (!reservation.has_value()) {
         return false;
     }
-    for (std::size_t index = 0; index < additional; ++index) {
-        request->block_table.push_back(free_blocks_.front());
-        free_blocks_.pop_front();
-    }
+    reservation->commit_into(request->block_table);
     return true;
 }
 
-void NativeServingEngine::retire_request_locked(const std::shared_ptr<Request> &request) {
-    if (request->finished) {
+void NativeServingEngine::retire_request_locked(const std::shared_ptr<Request> &request, bool aborted) {
+    if (request->is_terminal()) {
         return;
     }
-    request->finished = true;
-    for (const auto block : request->block_table) {
-        free_blocks_.push_back(block);
-    }
-    request->block_table.clear();
+    request->status = aborted ? Request::Status::kAborted : Request::Status::kFinished;
+    block_allocator_.release_all(request->block_table);
     requests_.erase(request->request_id);
 }
 
@@ -628,7 +488,7 @@ void NativeServingEngine::finish_aborted_locked() {
             "abort",
             request->prompt_token_ids.size(),
             request->generated_token_ids.size()});
-        retire_request_locked(request);
+        retire_request_locked(request, true);
     };
 
     for (auto iterator = waiting_queue_.begin(); iterator != waiting_queue_.end();) {
@@ -641,7 +501,7 @@ void NativeServingEngine::finish_aborted_locked() {
         }
     }
     for (const auto &request : running_batch_) {
-        if (request->aborted.load(std::memory_order_relaxed) && !request->finished) {
+        if (request->aborted.load(std::memory_order_relaxed) && !request->is_terminal()) {
             finish(request);
         }
     }
@@ -649,7 +509,7 @@ void NativeServingEngine::finish_aborted_locked() {
         std::remove_if(
             running_batch_.begin(),
             running_batch_.end(),
-            [](const auto &request) { return request->finished; }),
+            [](const auto &request) { return request->is_terminal(); }),
         running_batch_.end());
 }
 
@@ -664,4 +524,4 @@ void NativeServingEngine::rethrow_failure_locked() const {
     }
 }
 
-} // namespace infinilm::serving_v2
+} // namespace infinilm::v2
