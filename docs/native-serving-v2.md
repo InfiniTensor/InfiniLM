@@ -1,0 +1,189 @@
+# Native serving V2 architecture
+
+Status: design for review. The existing `csrc/serving_v2` implementation is a
+performance prototype, not the intended ownership model. The legacy serving
+path remains available and unchanged while V2 is developed.
+
+## Goals and boundaries
+
+- Own admission, cache residency, scheduling, execution, and completion in a
+  native event loop. Python is the tokenizer/API boundary, not a per-step
+  scheduling dependency.
+- Preserve continuous batching, mixed prefill/decode, prefix reuse, preemption,
+  and cancellation without blocking the engine on the HTTP client.
+- Represent cache locality and distributed topology explicitly, even before
+  HiCache and CP have implementations.
+- Keep a single process-local cache authority. CPU scheduler structures and
+  accelerator tensors are two views of that authority, not competing allocators.
+- Make execution asynchronous through tickets/events; no device-to-host token
+  copy or stream synchronization may be implicit in `schedule()`.
+
+## Source layout
+
+Use namespace `infinilm::v2` throughout. The requested files have these roles:
+
+| Path under `csrc/v2/` | Owner and responsibility |
+| --- | --- |
+| `scheduler/request_state.hpp` | Stable request ID, status, prompt/output, computed/committed lengths, sampling, cache handles, deadlines. |
+| `scheduler/schedule_batch.hpp` | Immutable per-step plan: request IDs, token ranges, cache reservations, mode, and output mapping. No runtime tensors. |
+| `scheduler/scheduler.hpp/.cpp` | Admission, policy, budget, preemption, cache transactions, result reconciliation. |
+| `scheduler/event_loop.hpp/.cpp` | Serialized scheduling authority, inbound commands, completion events, execution tickets, shutdown. |
+| `scheduler/prefill_batch_builder.hpp` | Chunk selection, prefix-hit continuation, mixed-batch admission. |
+| `scheduler/running_batch.hpp` | Persistent request row/slot mapping and incremental decode updates. |
+| `scheduler/prefix_cache.hpp` | Page-aligned radix prefix index, locks, eviction metadata, cache identity. |
+| `scheduler/block_allocator.hpp` | Per-group physical block ownership, refcounts, reservation/commit/rollback. |
+| `scheduler/completion_queue.hpp` | Bounded, ordered output and cancellation delivery. |
+| `scheduler/scheduler_metrics.hpp` | Queue, token, cache-hit, preemption, graph, and phase timings. |
+| `engine/execution_ticket.hpp` | Step ID, input-buffer lease, device completion event, output lease, cache write fence. |
+| `engine/batch_input_builder.hpp` | Materialize a `ScheduleBatch` into pinned/device-resident executor buffers. |
+| `engine/infer_engine.cpp` | Model execution, graph dispatch, sampling, and ticket completion. Paired header required. |
+| `pybind11/v2/scheduler_engine.hpp` | Narrow Python API: load, submit, abort, poll, stats, close. Paired binding source required. |
+
+Additional modules should be explicit rather than hidden inside `scheduler.cpp`:
+`cache/cache_manager.hpp`, `cache/cache_group.hpp`, `cache/cache_connector.hpp`,
+`scheduler/schedule_policy.hpp`, `engine/graph_runner.hpp`, and
+`distributed/topology.hpp`. `cache_connector` is a local-only stub initially.
+
+## Data and lifetime contracts
+
+`RequestState` owns logical token history, `num_computed_tokens`,
+`num_committed_tokens`, and cache handles. Its status transitions are
+`WAITING -> RUNNING -> {PREEMPTED, FINISHED, ABORTED}`; a partially prefetched
+request remains schedulable. `ScheduleBatch` is a value plan for one step,
+never a long-lived mutable request collection. `RunningBatch` owns stable row
+slots across steps and applies only additions, removals, or changed lengths.
+The `BatchInputBuilder` owns reusable, double-buffered CPU-pinned/device
+arrays. An `ExecutionTicket` keeps its buffer lease alive until device work
+and result handling finish. The next step may be prepared while a prior
+ticket is in flight, but no buffer or cache block is recycled before its
+write fence completes.
+
+Keep the scheduler representation compact: token IDs, logical positions,
+request/row IDs, block IDs, offsets, and sequence lengths are `int32` where
+model limits fit. Accumulated counters and allocation sizes use `size_t` or
+`uint64_t`. Use `int64` only for a kernel ABI that requires it or for a slot
+address that can exceed `INT32_MAX`. Conversion belongs in the input builder,
+not in request state. SGLang currently uses `int64` for many executor-side
+token IDs, sequence lengths, and cache locations, but `int32` for selected
+length/offset buffers; it is not a single-dtype precedent. Existing InfiniLM
+model operators likewise require a mixture of `int32` and `int64`. V2 must
+adapt or revise those ABIs deliberately, not assume one dtype everywhere.
+
+The executor receives a mode-tagged `ExecutorBatch` (prefill, decode, or
+hybrid) with dense token IDs, positions, per-request query and KV lengths,
+request-row IDs, cache-group block tables, output slots, sampling rows, and
+optional multimodal/recurrent descriptors. Shape, stride, dtype, valid count,
+and padded count are explicit. Metadata buffers persist across steps;
+`ScheduleBatch` contains only the changes needed to update them. Output is a
+`StepResult` keyed by request ID/row generation, never by an assumed stable
+vector index.
+
+## KV ownership, prefix reuse, and future tiers
+
+`CacheManager` coordinates one or more `CacheGroup`s. A group declares its
+layers, block size, dtype/layout, sharing domain, and prefix-cache capability.
+`BlockAllocator` owns physical GPU block IDs and refcounts. `PrefixCache` owns
+token-prefix-to-block mappings and eviction order, but never allocates memory
+independently. Request rows map logical pages to physical blocks. This split
+supports nonuniform KV groups and recurrent-state pools without pretending
+all layers share one page layout.
+
+Radix keys include model/adapter identity, tokenizer/chat-template version,
+tenant isolation salt, and multimodal content identity, in addition to token
+IDs. Reuse only computed, committed, page-aligned prefixes. Lock matched
+nodes before admission; reserve fresh blocks for the uncached suffix. Commit
+new prefix nodes after the device write event, not when kernels are merely
+launched. On finish/abort/preemption, transfer or release refs exactly once.
+Eviction selects unlocked leaves; it cannot remove an in-flight block. Always
+leave at least one token to execute when logits are required. The final
+partial page is private until committed and may need copy-on-write.
+
+The cache connector exposes `lookup`, `reserve`, `commit`, `release`, and
+`prefetch` with a residency/future result. V2 initially implements GPU L1
+only. A later L2/L3 HiCache adapter can stage reads asynchronously without
+changing the scheduler's logical-page contract. Cache hits in a remote tier
+must not be counted as ready GPU hits before transfer completion.
+
+## Scheduling policy and budgets
+
+Separate **priority** from **batch composition**. A `SchedulePolicy` ranks
+eligible waiting requests using FCFS initially, then longest-prefix-match
+(LPM), shortest-prefill, or explicit priority with aging. It cannot bypass
+hard memory or token budgets. A `PrefillBatchBuilder` decides chunk sizes
+under `max_num_batched_tokens`, max running requests, per-request limits, and
+graph bucket constraints. The scheduler decides decode-first versus
+prefill-first versus fair mixing as a configurable admission strategy. Do not
+conflate LPM ordering with prefill-first execution.
+
+Each step is transactional: inspect/cache-match, choose chunks, reserve all
+needed pages, build the plan, then accept the reservation on successful launch;
+rollback on launch failure. Make the blocks prefix-cacheable only after the
+execution ticket's device write fence completes. Decode must reserve its next
+write slot before launch. Under memory
+pressure, evict unlocked cached leaves, then preempt and later recompute a
+request using a documented victim policy. Count prefix hits, recomputed
+tokens, retractions, and waiting time separately. Chunk prefill advances
+`num_computed_tokens` and can coexist with decode, including a partially
+prefilled request already occupying a running slot.
+
+## Graph execution and InfiniCore changes
+
+Do not use the current operation-call trace as the only graph abstraction.
+Introduce a native runtime graph API in InfiniCore with NVIDIA first:
+capture begin/end, graph instantiate/update/replay, capture-safe allocator,
+stable device buffers, explicit stream/event dependencies, and capture-mode
+queries for operators. Keep operation tracing as a fallback for non-CUDA
+backends. Every op used in a graph must declare whether host staging,
+descriptor creation, allocation, or synchronization occurs during calculate.
+Move such work to planning/capture preparation or add a device path.
+
+`GraphRunner` owns captures keyed by mode, batch/total-token bucket, attention
+backend, cache layout, dtype, and model/parallel topology. Decode, bounded
+prefill, and supported hybrid shapes have separate eligibility checks.
+Uncaptured shapes run eagerly. Captured outputs and inputs use stable buffers;
+the input builder copies changed metadata into those buffers before replay,
+with stream ordering and an `ExecutionTicket` holding leases. Padding rows
+must point to safe, disjoint dummy cache slots and be masked from sampling.
+Graph capture must not mutate a live request's KV state. The cache pool tensor
+identity is fixed; block IDs may change per replay. For TP/EP, communication
+and graph support are negotiated per collective/backend, not assumed from a
+single-rank graph test.
+
+## Parallel topology and event loop
+
+Define `ParallelTopology` with TP, DP, EP, PP, and future CP axes, rank mapping,
+cache-sharing domain, and collective groups. A DP router admits requests to
+one scheduler/cache authority per DP replica. TP ranks execute one shared
+plan in lockstep; EP ranks share the same token plan but route experts; PP
+stages carry a step/ticket ID and credit-controlled activation buffers. CP
+changes attention/cache-group layout rather than HTTP admission. The Python
+API process does not own per-rank KV allocator state.
+
+The event loop accepts submit/abort/control commands, advances ready tickets,
+emits bounded completion events, then schedules the next batch. It can prepare
+the next plan while GPU work is outstanding, but a dependent decode token is
+not consumed until its prior result is ready. Keep independent request state
+out of the model-owner thread's blocking forward path. Backpressure must
+limit in-flight tickets and completion queue growth.
+
+## Delivery sequence and tests
+
+1. Split the prototype into these contracts without changing eager text
+   behavior. Keep the old server default and V2 entry point separate. Test
+   abort, EOS, exact lengths, mixed admission, and concurrent arrivals.
+2. Add cache manager + radix prefix matching, refcount/eviction/preemption,
+   and policy interface. Test shared prefixes, page boundaries, partial
+   chunks, cancellation, eviction under load, and cross-tenant isolation.
+3. Add chunked prefill and persistent batch/buffer updates. Verify numeric
+   parity with a full-prefill reference and quantify H2D bytes/step.
+4. Add explicit runtime graph primitives and mode-specific graph runners.
+   Compare eager/graph output and cache state over dynamic batches and
+   prefix hits; require no capture-time host interaction.
+5. Extend topology one axis at a time: TP, DP router, EP, then PP/CP as
+   model/backends permit. Test synchronization and cache ownership on each.
+
+Performance gates use a fixed request trace and identical cache capacity,
+batch/token budgets, weight loading, graph mode, and attention backend.
+Record TTFT, TPOT, E2E, throughput, scheduler gap, GPU active time,
+cache-hit rate, and H2D/D2H bytes. Do not claim graph or prefix wins from an
+eager/no-prefix comparison; keep both baselines.
