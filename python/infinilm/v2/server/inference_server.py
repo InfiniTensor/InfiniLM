@@ -106,10 +106,18 @@ class NativeServer:
         )
         self.request_queues: dict[str, asyncio.Queue] = {}
         self.poller_task = None
+        self.execution_failed = False
 
     async def poll_events(self):
         while True:
-            events = await asyncio.to_thread(self.engine.poll, 256, 100)
+            try:
+                events = await asyncio.to_thread(self.engine.poll, 256, 100)
+            except Exception:
+                logger.exception("Native V2 executor stopped")
+                self.execution_failed = True
+                for queue in self.request_queues.values():
+                    queue.put_nowait(None)
+                return
             for event in events:
                 queue = self.request_queues.get(event["request_id"])
                 if queue is not None:
@@ -153,6 +161,8 @@ class NativeServer:
                     self.engine.abort(request_id)
                     return
                 event = await queue.get()
+                if event is None:
+                    raise HTTPException(503, "Native V2 executor stopped")
                 yield event
                 if event["finished"]:
                     return
@@ -181,6 +191,8 @@ class NativeServer:
 
         @app.get("/health")
         async def health():
+            if self.execution_failed:
+                raise HTTPException(503, "Native V2 executor stopped")
             return {"status": "ok", "engine": "native-v2", "stats": self.engine.stats()}
 
         @app.get("/v1/models")
@@ -192,6 +204,8 @@ class NativeServer:
 
         @app.post("/v1/chat/completions")
         async def chat_completions(http_request: Request):
+            if self.execution_failed:
+                raise HTTPException(503, "Native V2 executor stopped")
             admitted_at = time.perf_counter()
             body = await http_request.json()
             prompt_token_ids = self.tokenize(body)

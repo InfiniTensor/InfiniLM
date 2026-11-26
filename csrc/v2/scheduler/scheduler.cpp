@@ -123,6 +123,7 @@ std::unordered_map<std::string, double> Scheduler::stats() const {
                              : 0.0;
     return {
         {"waiting_requests", static_cast<double>(waiting_queue_.size())},
+        {"preemptions", static_cast<double>(preemptions_)},
         {"running_requests", static_cast<double>(running_batch_.size())},
         {"free_blocks", static_cast<double>(cache_.free_count())},
         {"forward_steps", static_cast<double>(forward_steps_)},
@@ -145,12 +146,36 @@ Scheduler::Batch Scheduler::get_next_batch_to_run() {
 
     Batch batch;
     batch.requests.reserve(max_batch_size_);
-    for (const auto &request : running_batch_) {
+    auto retract = [this](const auto &victim) {
+        cache_.release(*victim);
+        victim->num_computed_tokens = victim->num_committed_tokens = 0;
+        victim->status = Request::Status::kWaiting;
+        ++preemptions_;
+    };
+    for (std::size_t i = 0; i < running_batch_.size(); ++i) {
+        auto request = running_batch_[i];
         if (batch.requests.size() == max_batch_size_) {
             break;
         }
         const std::size_t total_length = request->total_length();
         if (batch.input_token_count == max_num_batched_tokens_) {
+            break;
+        }
+        bool ready = false;
+        while (!(ready = cache_.extend(*request, total_length))) {
+            // Release only rows outside the current plan, youngest decode first.
+            if (running_batch_.size() > i + 1) {
+                auto victim = running_batch_.back();
+                running_batch_.pop_back();
+                retract(victim);
+                waiting_queue_.push_back(victim);
+            } else if (!waiting_queue_.empty() && !waiting_queue_.front()->block_table.empty()) {
+                retract(waiting_queue_.front());
+            } else {
+                break;
+            }
+        }
+        if (!ready) {
             break;
         }
         batch.ends.push_back(total_length);
@@ -177,14 +202,22 @@ Scheduler::Batch Scheduler::get_next_batch_to_run() {
             }
         }
         auto request = *it;
-        if (request->block_table.empty()) {
-            if (!cache_.admit(*request)) {
-                break;
-            }
-            batch.cached_tokens += request->num_computed_tokens;
+        const bool fresh = request->block_table.empty();
+        if (fresh) {
+            cache_.attach_prefix(*request);
         }
         auto start = request->num_computed_tokens;
-        auto count = std::min({chunk_size_, max_num_batched_tokens_ - batch.input_token_count, request->prompt_token_ids.size() - start});
+        auto count = std::min({chunk_size_, max_num_batched_tokens_ - batch.input_token_count, request->total_length() - start});
+        if (!cache_.extend(*request, start + count)) {
+            if (fresh) {
+                cache_.release(*request);
+                request->num_computed_tokens = request->num_committed_tokens = 0;
+            }
+            break;
+        }
+        if (fresh) {
+            batch.cached_tokens += start;
+        }
         batch.ends.push_back(start + count);
         batch.input_token_count += count;
         batch.requests.push_back(request);
@@ -194,7 +227,7 @@ Scheduler::Batch Scheduler::get_next_batch_to_run() {
                 request->server_pre_submit_ms + milliseconds(request->first_scheduled_at - request->admitted_at));
         }
         waiting_queue_.erase(it);
-        if (batch.ends.back() < request->prompt_token_ids.size()) {
+        if (batch.ends.back() < request->total_length()) {
             break;
         }
     }
@@ -238,7 +271,7 @@ void Scheduler::process_batch_result(
         request->num_computed_tokens = batch.ends[row];
         request->num_committed_tokens = request->num_computed_tokens;
         if (row >= batch.num_decode_requests) {
-            if (request->num_computed_tokens < request->prompt_token_ids.size()) {
+            if (request->num_computed_tokens < request->total_length()) {
                 waiting_queue_.push_front(request);
                 continue;
             }
