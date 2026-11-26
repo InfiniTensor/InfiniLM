@@ -130,7 +130,6 @@ void EventLoop::run() noexcept {
             const auto forward_end = Clock::now();
             if (tickets_) {
                 std::future<Clock::time_point> done;
-                bool submitted_ahead = false;
                 for (;;) {
                     if (done.valid()) {
                         // Submission may precede host completion. Report only the exposed gap.
@@ -147,10 +146,9 @@ void EventLoop::run() noexcept {
                         std::lock_guard lock(scheduler_.scheduler_mutex_);
                         const bool prefill = batch.has_prefill(), queued = !scheduler_.waiting_queue_.empty();
                         const bool incomplete = batch.num_decode_requests != scheduler_.running_batch_.size();
-                        bool eos = false, terminal = false, length = false, page = false;
+                        bool terminal = false, length = false, page = false;
                         for (size_t i = 0; i < batch.num_decode_requests; ++i) {
                             const auto &r = *batch.requests[i];
-                            eos |= !r.ignore_eos && !r.eos_token_ids.empty();
                             terminal |= r.is_terminal() || r.aborted.load();
                             length |= r.generated_token_ids.size() + 1 >= r.max_new_tokens;
                             page |= batch.ends[i] / scheduler_.block_size_ >= r.block_table.size();
@@ -158,7 +156,7 @@ void EventLoop::run() noexcept {
                         auto &m = scheduler_.timing_metrics_;
                         ++m.ticket_rounds;
                         m.decode_tokens += batch.num_decode_requests;
-                        if (submitted_ahead) {
+                        if (batch.provisional) {
                             m.ahead_tokens += batch.num_decode_requests;
                         }
                         m.table_hits += input.v2_ticket->reused_table;
@@ -166,18 +164,18 @@ void EventLoop::run() noexcept {
                         m.prefill += prefill;
                         m.queued += queued;
                         m.incomplete += incomplete;
-                        m.eos += eos;
                         m.terminal += terminal;
                         m.length += length;
                         m.page += page;
                         m.stopping += scheduler_.stopping_;
-                        ahead = !(prefill || queued || incomplete || eos || terminal || length || page || scheduler_.stopping_);
+                        ahead = !(prefill || queued || incomplete || terminal || length || page || scheduler_.stopping_);
                     }
                     ScheduleBatch next;
                     engine::InferEngine::Input next_input;
                     auto next_planned = next_start;
                     if (ahead) {
                         next = batch;
+                        next.provisional = true;
                         for (auto &end : next.ends) {
                             ++end;
                         }
@@ -185,12 +183,12 @@ void EventLoop::run() noexcept {
                         next_input = BatchInputBuilder::build(next, scheduler_.block_size_, &pages);
                         attach(next_input, next, batch);
                     }
-                    done = completions->submit([this, batch, ticket = input.v2_ticket, ids = output.output_ids, prep = forward_start - preparation_start, forward_start, scheduling_gap] {
+                    done = completions->submit([this, batch, ahead, ticket = input.v2_ticket, ids = output.output_ids, prep = forward_start - preparation_start, forward_start, scheduling_gap] {
                         ticket->wait();
                         if (!ids || ids->numel() != batch.requests.size() || ids->dtype() != runtime::DataType::kInt64) {
                             throw std::logic_error("invalid V2 completion");
                         }
-                        scheduler_.process_batch_result(batch, reinterpret_cast<const int64_t *>(ids->data()), prep, Clock::now() - forward_start, scheduling_gap);
+                        scheduler_.process_batch_result(batch, reinterpret_cast<const int64_t *>(ids->data()), prep, Clock::now() - forward_start, scheduling_gap, ahead);
                         return Clock::now();
                     });
                     previous = batch;
@@ -209,7 +207,6 @@ void EventLoop::run() noexcept {
                         scheduler_.timing_metrics_.input_build.record(milliseconds(forward_start - schedule_end));
                     }
                     output = forward_(input);
-                    submitted_ahead = true;
                 }
                 scheduler_.previous_step_end_ = Clock::now();
                 continue;

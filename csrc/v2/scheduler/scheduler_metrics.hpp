@@ -23,9 +23,9 @@ struct SchedulerMetrics {
     TimingSummary admission_to_schedule;
     TimingSummary schedule_round;
     TimingSummary input_build;
-    std::uint64_t decode_tokens{}, ahead_tokens{}, ticket_rounds{}, table_hits{}, upload_bytes{};
+    std::uint64_t decode_tokens{}, ahead_tokens{}, discarded_ahead_tokens{}, ticket_rounds{}, table_hits{}, upload_bytes{};
     // Rejection reasons are per round and not mutually exclusive.
-    std::uint64_t prefill{}, queued{}, incomplete{}, eos{}, terminal{}, length{}, page{}, stopping{};
+    std::uint64_t prefill{}, queued{}, incomplete{}, terminal{}, length{}, page{}, stopping{};
 };
 
 } // namespace infinilm::v2
