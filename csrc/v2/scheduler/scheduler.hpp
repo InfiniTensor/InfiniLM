@@ -59,9 +59,9 @@ private:
         const std::int64_t *token_ids,
         std::chrono::steady_clock::duration preparation_time,
         std::chrono::steady_clock::duration forward_time,
-        std::chrono::steady_clock::duration scheduling_gap);
+        std::chrono::steady_clock::duration scheduling_gap, bool has_successor = false);
 
-    void retire_request_locked(const std::shared_ptr<Request> &request, bool aborted = false);
+    void retire_request_locked(const std::shared_ptr<Request> &request, bool aborted = false, bool defer_kv_release = false);
     void finish_aborted_locked();
     void publish_event_locked(Event event);
     void rethrow_failure_locked() const;
