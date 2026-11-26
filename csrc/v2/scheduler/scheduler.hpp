@@ -92,6 +92,7 @@ private:
     std::uint64_t generated_tokens_{0};
     std::uint64_t last_log_generated_tokens_{0};
     std::size_t decode_steps_since_log_{0};
+    std::uint64_t preemptions_{0};
     SchedulerMetrics timing_metrics_;
 };
 

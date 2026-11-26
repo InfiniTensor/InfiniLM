@@ -74,9 +74,9 @@ engine::InferEngine::Input BatchInputBuilder::build(const ScheduleBatch &batch, 
                     * static_cast<std::int64_t>(block_size)
                 + static_cast<std::int64_t>(position % block_size));
         } else {
-            storage->input_ids.insert(
-                storage->input_ids.end(), request->prompt_token_ids.begin() + past_length, request->prompt_token_ids.begin() + total_length);
             for (std::size_t position = past_length; position < total_length; ++position) {
+                const auto prompt_size = request->prompt_token_ids.size();
+                storage->input_ids.push_back(position < prompt_size ? request->prompt_token_ids[position] : request->generated_token_ids[position - prompt_size]);
                 storage->position_ids.push_back(static_cast<std::int64_t>(position));
                 const std::size_t block_index = position / block_size;
                 storage->slot_mapping.push_back(
