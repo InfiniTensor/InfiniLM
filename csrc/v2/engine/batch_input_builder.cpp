@@ -1,0 +1,131 @@
+#include "batch_input_builder.hpp"
+
+#include "../../runtime/device.hpp"
+#include "../../runtime/dtype.hpp"
+#include "../../runtime/tensor.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <memory>
+#include <stdexcept>
+#include <vector>
+
+namespace infinilm::v2 {
+namespace {
+
+struct BatchStorage {
+    std::vector<std::int64_t> input_ids;
+    std::vector<std::int64_t> position_ids;
+    std::vector<std::int64_t> slot_mapping;
+    std::vector<std::int32_t> past_lengths;
+    std::vector<std::int32_t> total_lengths;
+    std::vector<std::int32_t> input_offsets;
+    std::vector<std::int32_t> cu_seqlens;
+    std::vector<std::int32_t> block_tables;
+};
+
+template <typename T>
+runtime::Tensor tensor_from_vector(
+    const std::shared_ptr<void> &owner,
+    std::vector<T> &values,
+    runtime::Shape shape,
+    runtime::DataType dtype) {
+    return runtime::Tensor::from_blob(
+        values.data(), shape, dtype, runtime::Device{runtime::Device::Type::kCpu}, owner);
+}
+
+} // namespace
+
+engine::InferEngine::Input BatchInputBuilder::build(const ScheduleBatch &batch, std::size_t block_size) {
+    auto storage = std::make_shared<BatchStorage>();
+    storage->input_offsets.push_back(0);
+    storage->cu_seqlens.push_back(0);
+
+    std::size_t table_width = 0;
+    for (const auto &request : batch.requests) {
+        table_width = std::max(table_width, request->block_table.size());
+    }
+    if (table_width == 0) {
+        throw std::logic_error("native scheduler produced an empty block table");
+    }
+
+    storage->past_lengths.reserve(batch.requests.size());
+    storage->total_lengths.reserve(batch.requests.size());
+    storage->input_offsets.reserve(batch.requests.size() + 1);
+    storage->cu_seqlens.reserve(batch.requests.size() + 1);
+    storage->block_tables.reserve(batch.requests.size() * table_width);
+
+    for (std::size_t row = 0; row < batch.requests.size(); ++row) {
+        const auto &request = batch.requests[row];
+        const bool decode = row < batch.num_decode_requests;
+        const std::size_t total_length = request->total_length();
+        const std::size_t past_length = decode ? total_length - 1 : 0;
+
+        if (decode) {
+            const auto token = request->generated_token_ids.empty()
+                                 ? request->prompt_token_ids.back()
+                                 : request->generated_token_ids.back();
+            storage->input_ids.push_back(token);
+            storage->position_ids.push_back(static_cast<std::int64_t>(total_length - 1));
+            const std::size_t position = total_length - 1;
+            const std::size_t block_index = position / block_size;
+            storage->slot_mapping.push_back(
+                static_cast<std::int64_t>(request->block_table.at(block_index))
+                    * static_cast<std::int64_t>(block_size)
+                + static_cast<std::int64_t>(position % block_size));
+        } else {
+            storage->input_ids.insert(
+                storage->input_ids.end(), request->prompt_token_ids.begin(), request->prompt_token_ids.end());
+            for (std::size_t position = 0; position < request->prompt_token_ids.size(); ++position) {
+                storage->position_ids.push_back(static_cast<std::int64_t>(position));
+                const std::size_t block_index = position / block_size;
+                storage->slot_mapping.push_back(
+                    static_cast<std::int64_t>(request->block_table.at(block_index))
+                        * static_cast<std::int64_t>(block_size)
+                    + static_cast<std::int64_t>(position % block_size));
+            }
+        }
+
+        storage->past_lengths.push_back(static_cast<std::int32_t>(past_length));
+        storage->total_lengths.push_back(static_cast<std::int32_t>(total_length));
+        storage->input_offsets.push_back(static_cast<std::int32_t>(storage->input_ids.size()));
+        storage->cu_seqlens.push_back(storage->cu_seqlens.back() + static_cast<std::int32_t>(total_length));
+        storage->block_tables.insert(
+            storage->block_tables.end(), request->block_table.begin(), request->block_table.end());
+        storage->block_tables.insert(
+            storage->block_tables.end(), table_width - request->block_table.size(), -1);
+    }
+
+    const auto owner = std::static_pointer_cast<void>(storage);
+    engine::InferEngine::Input input;
+    input.input_ids = tensor_from_vector(
+        owner, storage->input_ids, {1, storage->input_ids.size()}, runtime::DataType::kInt64);
+    input.position_ids = tensor_from_vector(
+        owner, storage->position_ids, {storage->position_ids.size()}, runtime::DataType::kInt64);
+    input.past_sequence_lengths = tensor_from_vector(
+        owner, storage->past_lengths, {storage->past_lengths.size()}, runtime::DataType::kInt32);
+    input.total_sequence_lengths = tensor_from_vector(
+        owner, storage->total_lengths, {storage->total_lengths.size()}, runtime::DataType::kInt32);
+    input.input_offsets = tensor_from_vector(
+        owner, storage->input_offsets, {storage->input_offsets.size()}, runtime::DataType::kInt32);
+    input.cu_seqlens = tensor_from_vector(
+        owner, storage->cu_seqlens, {storage->cu_seqlens.size()}, runtime::DataType::kInt32);
+    input.block_tables = tensor_from_vector(
+        owner,
+        storage->block_tables,
+        {batch.requests.size(), table_width},
+        runtime::DataType::kInt32);
+    input.slot_mapping = tensor_from_vector(
+        owner, storage->slot_mapping, {storage->slot_mapping.size()}, runtime::DataType::kInt64);
+    input.temperature = 0.0f;
+    input.top_p = 1.0f;
+    input.top_k = 1;
+    input.sampling_rows.emplace();
+    input.sampling_rows->reserve(batch.requests.size());
+    for (const auto &request : batch.requests) {
+        input.sampling_rows->emplace_back(request->temperature, request->top_p, request->top_k);
+    }
+    return input;
+}
+
+} // namespace infinilm::v2

@@ -1,0 +1,28 @@
+#pragma once
+
+#include <algorithm>
+#include <cstdint>
+
+namespace infinilm::v2 {
+
+struct TimingSummary {
+    std::uint64_t count{0};
+    double sum_ms{0.0};
+    double max_ms{0.0};
+
+    void record(double milliseconds) {
+        ++count;
+        sum_ms += milliseconds;
+        max_ms = std::max(max_ms, milliseconds);
+    }
+
+    double mean_ms() const { return count == 0 ? 0.0 : sum_ms / static_cast<double>(count); }
+};
+
+struct SchedulerMetrics {
+    TimingSummary admission_to_schedule;
+    TimingSummary schedule_round;
+    TimingSummary input_build;
+};
+
+} // namespace infinilm::v2
