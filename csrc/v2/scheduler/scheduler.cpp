@@ -141,7 +141,8 @@ std::unordered_map<std::string, double> Scheduler::stats() const {
         {"lookahead_blocked_prefill", static_cast<double>(timing_metrics_.prefill)},
         {"lookahead_blocked_queue", static_cast<double>(timing_metrics_.queued)},
         {"lookahead_blocked_partial_batch", static_cast<double>(timing_metrics_.incomplete)},
-        {"lookahead_blocked_eos", static_cast<double>(timing_metrics_.eos)},
+        {"lookahead_blocked_eos", 0.0}, // Kept for comparisons with the conservative ticket path.
+        {"lookahead_discarded_tokens", static_cast<double>(timing_metrics_.discarded_ahead_tokens)},
         {"lookahead_blocked_terminal_or_abort", static_cast<double>(timing_metrics_.terminal)},
         {"lookahead_blocked_length", static_cast<double>(timing_metrics_.length)},
         {"lookahead_blocked_page", static_cast<double>(timing_metrics_.page)},
@@ -244,7 +245,7 @@ void Scheduler::process_batch_result(
     const std::int64_t *token_ids,
     Clock::duration preparation_time,
     Clock::duration forward_time,
-    Clock::duration scheduling_gap) {
+    Clock::duration scheduling_gap, bool has_successor) {
     std::lock_guard<std::mutex> lock(scheduler_mutex_);
     ++forward_steps_;
     if (batch.has_prefill()) {
@@ -254,6 +255,13 @@ void Scheduler::process_batch_result(
     for (std::size_t row = 0; row < batch.requests.size(); ++row) {
         const auto &request = batch.requests[row];
         if (request->is_terminal()) {
+            // This event fences the last GPU access for the retired request.
+            // Its external ID may already refer to an entirely new admission.
+            if (!batch.provisional || has_successor || request->block_table.empty()) {
+                throw std::logic_error("unexpected terminal row in V2 completion");
+            }
+            cache_.release(*request);
+            ++timing_metrics_.discarded_ahead_tokens;
             continue;
         }
         if (request->aborted.load(std::memory_order_relaxed)) {
@@ -264,7 +272,8 @@ void Scheduler::process_batch_result(
                 "abort",
                 request->prompt_token_ids.size(),
                 request->generated_token_ids.size()});
-            retire_request_locked(request, true);
+            timing_metrics_.discarded_ahead_tokens += batch.provisional;
+            retire_request_locked(request, true, has_successor);
             continue;
         }
 
@@ -303,7 +312,7 @@ void Scheduler::process_batch_result(
             admission_delay});
 
         if (finished) {
-            retire_request_locked(request);
+            retire_request_locked(request, false, has_successor);
         } else if (row >= batch.num_decode_requests) {
             request->status = Request::Status::kRunning;
             running_batch_.push_back(request);
@@ -361,12 +370,14 @@ void Scheduler::process_batch_result(
     event_cv_.notify_all();
 }
 
-void Scheduler::retire_request_locked(const std::shared_ptr<Request> &request, bool aborted) {
+void Scheduler::retire_request_locked(const std::shared_ptr<Request> &request, bool aborted, bool defer_kv_release) {
     if (request->is_terminal()) {
         return;
     }
     request->status = aborted ? Request::Status::kAborted : Request::Status::kFinished;
-    cache_.release(*request);
+    if (!defer_kv_release) {
+        cache_.release(*request);
+    }
     requests_.erase(request->request_id);
 }
 

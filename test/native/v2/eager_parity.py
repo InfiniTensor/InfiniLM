@@ -30,6 +30,7 @@ def run(model, chunk, prefix, pressure=False):
             assert time.monotonic() < deadline, reasons
             for event in engine.poll(256, 100):
                 rid = event["request_id"]
+                assert rid not in reasons, ("post-terminal event", event)
                 if event["token_id"] >= 0:
                     out[rid].append(event["token_id"])
                 if event["finished"]:
@@ -75,12 +76,31 @@ def run(model, chunk, prefix, pressure=False):
         assert out["live"] == tokens["2"] and reasons["live"] == "length"
         after = engine.stats()
         if "INFINILM_V2_DISABLE_TICKETS" not in os.environ:
-            assert after["lookahead_submitted_tokens"] == before["lookahead_submitted_tokens"]
-            assert after["lookahead_blocked_eos"] > before["lookahead_blocked_eos"]
+            assert after["lookahead_submitted_tokens"] > before["lookahead_submitted_tokens"]
             assert after["ticket_resident_table_hits"] > before["ticket_resident_table_hits"]
         engine.submit("repeat", prompt+[103], 8, [], True)
         out, _ = drain(["repeat"])
         assert out["repeat"] == tokens["0"]
+        # Keep both requests on already-owned pages. Make EOS occur during
+        # decode, not at the known length boundary or on the prefill token.
+        short = prompt[:120]
+        engine.submit("ref", short+[103], 16, [], True)
+        engine.submit("peer-ref", short+[104], 16, [], True)
+        ref, _ = drain(["ref", "peer-ref"])
+        eos = next(t for t in ref["ref"][1:12] if t != ref["ref"][0])
+        before = engine.stats()
+        engine.submit("peer", short+[104], 16, [], True)
+        engine.submit("stop", short+[103], 16, [eos], False)
+        out, reasons = drain(["peer", "stop"])
+        assert out["stop"] == ref["ref"][:ref["ref"].index(eos) + 1]
+        assert out["peer"] == ref["peer-ref"]
+        assert reasons == {"stop": "stop", "peer": "length"}
+        after = engine.stats()
+        if "INFINILM_V2_DISABLE_TICKETS" not in os.environ:
+            assert after["lookahead_discarded_tokens"] - before["lookahead_discarded_tokens"] == 1
+        if not prefix:
+            assert after["free_blocks"] == args.num_blocks
+        tokens.update(ref)
         assert engine.stats()["running_requests"] == 0
         if pressure:
             assert engine.stats()["preemptions"] > 0, engine.stats()
