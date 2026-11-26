@@ -175,6 +175,27 @@ limit in-flight tickets and completion queue growth.
 
 ## Delivery sequence and tests
 
+### Implemented eager completion contract
+
+V2 enables completion tickets for eager, single-rank NVIDIA Qwen3 with paged
+attention. Set `INFINILM_V2_DISABLE_TICKETS=1` before engine construction to
+compare the synchronous path. Other configurations keep the synchronous path.
+The rank worker is the only producer of GPU work. It gathers CPU metadata into
+a pinned slot, uploads it once, relays matching rows from the last device ID
+vector, and queues the result readback followed by an event on its own stream.
+The two slots can be reused only after their host completions have drained.
+
+The persistent completion thread selects the event's device, not a thread-local
+model runtime. It waits on that event, commits sampled IDs, handles stop/abort,
+and publishes streaming events. The scheduling thread can submit one decode
+ahead if the batch has no waiting work, every row can continue regardless of
+its sampled value, and every next position is already covered by a live page.
+It joins the previous host completion before inspecting those requests again.
+No other batch can allocate or reuse pages while that lookahead is outstanding.
+Abort can therefore discard an already-submitted row without exposing a token
+from it or letting another request overwrite its KV. EOS-dependent rows, new
+admissions, page growth and retraction go through ordinary completed scheduling.
+
 1. Split the prototype into these contracts without changing eager text
    behavior. Keep the old server default and V2 entry point separate. Test
    abort, EOS, exact lengths, mixed admission, and concurrent arrivals.

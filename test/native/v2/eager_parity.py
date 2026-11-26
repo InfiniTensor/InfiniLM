@@ -3,6 +3,8 @@
 Run from the repository root: python test/native/v2/eager_parity.py --model MODEL
 """
 import argparse
+import os
+import time
 from types import SimpleNamespace
 
 from infinilm.modeling_utils import load_model_state_dict_by_file
@@ -41,10 +43,30 @@ def run(model, chunk, prefix, pressure=False):
         engine.submit("eos", prompt+[103], 8, [tokens["0"][0]], False)
         out, reasons = drain(["eos"])
         assert out["eos"] == tokens["0"][:1] and reasons["eos"] == "stop"
+        engine.submit("later", prompt+[103], 8, [tokens["0"][1]], False)
+        out, reasons = drain(["later"])
+        stop = tokens["0"].index(tokens["0"][1]) + 1
+        assert reasons["later"] == "stop" and out["later"] == tokens["0"][:stop]
         engine.submit("abort", prompt, 100, [], True)
         assert engine.abort("abort")
         _, reasons = drain(["abort"])
         assert reasons["abort"] == "abort"
+        engine.submit("live", prompt+[104], 128, [], True)
+        deadline = time.monotonic() + 60
+        seen = 0
+        while seen < 3:
+            assert time.monotonic() < deadline
+            for event in engine.poll(16, 100):
+                assert not event["finished"]
+                seen += 1
+        engine.submit("survivor", prompt+[105], 8, [], True)
+        assert engine.abort("live")
+        out, reasons = drain(["live", "survivor"])
+        assert reasons["live"] == "abort"
+        assert out["survivor"] == tokens["2"] and reasons["survivor"] == "length"
+        engine.submit("live", prompt+[103], 8, [], True)
+        out, _ = drain(["live"])
+        assert out["live"] == tokens["0"]
         engine.submit("repeat", prompt+[103], 8, [], True)
         out, _ = drain(["repeat"])
         assert out["repeat"] == tokens["0"]
@@ -60,7 +82,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", required=True)
     args = parser.parse_args()
+    os.environ["INFINILM_V2_DISABLE_TICKETS"] = "1"
     reference=run(args.model, 0, False)
+    del os.environ["INFINILM_V2_DISABLE_TICKETS"]
     assert reference == run(args.model, 256, True)
     assert reference == run(args.model, 256, False, pressure=True)
     print("PASS: mixed requests, chunk parity, shared prefix, EOS, abort, reuse")

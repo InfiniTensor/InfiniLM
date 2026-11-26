@@ -59,7 +59,7 @@ engine::InferEngine::Input BatchInputBuilder::build(const ScheduleBatch &batch, 
         const auto &request = batch.requests[row];
         const bool decode = row < batch.num_decode_requests;
         const std::size_t total_length = batch.ends[row];
-        const std::size_t past_length = request->num_computed_tokens;
+        const std::size_t past_length = decode ? total_length - 1 : request->num_computed_tokens;
 
         if (decode) {
             const auto token = request->generated_token_ids.empty()
