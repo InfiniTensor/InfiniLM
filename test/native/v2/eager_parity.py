@@ -1,0 +1,62 @@
+"""Real-weight, greedy token parity across full and cached/chunked prefill.
+
+Run from the repository root: python test/native/v2/eager_parity.py --model MODEL
+"""
+import argparse
+from types import SimpleNamespace
+
+from infinilm.modeling_utils import load_model_state_dict_by_file
+from infinilm.v2.server.inference_server import NativeModelEngine
+
+
+def run(model, chunk, prefix):
+    args = SimpleNamespace(model=model, device="nvidia", tp=1, num_blocks=16,
+                           block_size=256, max_batch_size=4, enable_graph=False,
+                           attn="flash-attn", max_num_batched_tokens=2048,
+                           disable_prefix_caching=not prefix, schedule_policy="fcfs",
+                           chunked_prefill_size=chunk)
+    engine = NativeModelEngine(args)
+    load_model_state_dict_by_file(engine, model, dtype=engine.dtype)
+    engine.start()
+    prompt = [100, 101, 102] * 210
+    def drain(ids):
+        import time
+        deadline = time.monotonic() + 60
+        out = {i: [] for i in ids}
+        reasons = {}
+        while len(reasons) < len(ids):
+            assert time.monotonic() < deadline, reasons
+            for event in engine.poll(256, 100):
+                rid = event["request_id"]
+                if event["token_id"] >= 0:
+                    out[rid].append(event["token_id"])
+                if event["finished"]:
+                    reasons[rid] = event["finish_reason"]
+        return out, reasons
+    try:
+        for i in range(3):
+            engine.submit(str(i), prompt+[103+i], 8, [], True)
+        tokens, reasons = drain(["0", "1", "2"])
+        assert list(reasons.values()) == ["length"] * 3
+        engine.submit("eos", prompt+[103], 8, [tokens["0"][0]], False)
+        out, reasons = drain(["eos"])
+        assert out["eos"] == tokens["0"][:1] and reasons["eos"] == "stop"
+        engine.submit("abort", prompt, 100, [], True)
+        assert engine.abort("abort")
+        _, reasons = drain(["abort"])
+        assert reasons["abort"] == "abort"
+        engine.submit("repeat", prompt+[103], 8, [], True)
+        out, _ = drain(["repeat"])
+        assert out["repeat"] == tokens["0"]
+        assert engine.stats()["running_requests"] == 0
+        return tokens
+    finally:
+        engine.close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model", required=True)
+    args = parser.parse_args()
+    assert run(args.model, 0, False) == run(args.model, 256, True)
+    print("PASS: mixed requests, chunk parity, shared prefix, EOS, abort, reuse")
