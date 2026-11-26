@@ -9,8 +9,8 @@ from infinilm.modeling_utils import load_model_state_dict_by_file
 from infinilm.v2.server.inference_server import NativeModelEngine
 
 
-def run(model, chunk, prefix):
-    args = SimpleNamespace(model=model, device="nvidia", tp=1, num_blocks=16,
+def run(model, chunk, prefix, pressure=False):
+    args = SimpleNamespace(model=model, device="nvidia", tp=1, num_blocks=4 if pressure else 16,
                            block_size=256, max_batch_size=4, enable_graph=False,
                            attn="flash-attn", max_num_batched_tokens=2048,
                            disable_prefix_caching=not prefix, schedule_policy="fcfs",
@@ -18,7 +18,7 @@ def run(model, chunk, prefix):
     engine = NativeModelEngine(args)
     load_model_state_dict_by_file(engine, model, dtype=engine.dtype)
     engine.start()
-    prompt = [100, 101, 102] * 210
+    prompt = [100, 101, 102] * 170
     def drain(ids):
         import time
         deadline = time.monotonic() + 60
@@ -49,6 +49,8 @@ def run(model, chunk, prefix):
         out, _ = drain(["repeat"])
         assert out["repeat"] == tokens["0"]
         assert engine.stats()["running_requests"] == 0
+        if pressure:
+            assert engine.stats()["preemptions"] > 0, engine.stats()
         return tokens
     finally:
         engine.close()
@@ -58,5 +60,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", required=True)
     args = parser.parse_args()
-    assert run(args.model, 0, False) == run(args.model, 256, True)
+    reference=run(args.model, 0, False)
+    assert reference == run(args.model, 256, True)
+    assert reference == run(args.model, 256, False, pressure=True)
     print("PASS: mixed requests, chunk parity, shared prefix, EOS, abort, reuse")

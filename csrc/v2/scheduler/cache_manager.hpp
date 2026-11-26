@@ -72,22 +72,17 @@ public:
         }
         return pos;
     }
-    bool admit(RequestState &r) {
-        std::vector<int32_t> blocks;
-        auto matched = match(r, &blocks);
-        for (auto b : blocks) {
-            pool_.retain(b);
+    void attach_prefix(RequestState &r) {
+        auto matched = match(r, &r.block_table);
+        for (auto id : r.block_table) {
+            pool_.retain(id);
         }
-        const auto pages = (r.prompt_token_ids.size() + r.max_new_tokens - 2) / page_ + 1;
-        auto need = pages - blocks.size();
-        while (pool_.free_count() < need && evict_one()) {}
-        if (!pool_.allocate(need, blocks)) {
-            pool_.release_all(blocks);
-            return false;
-        }
-        r.block_table.swap(blocks);
         r.num_computed_tokens = r.num_committed_tokens = matched;
-        return true;
+    }
+    bool extend(RequestState &r, std::size_t end) {
+        const auto need = (end - 1) / page_ + 1 - r.block_table.size();
+        while (pool_.free_count() < need && evict_one()) {}
+        return pool_.allocate(need, r.block_table);
     }
     void publish(const RequestState &r) {
         if (!enabled_ || r.num_committed_tokens < page_) {

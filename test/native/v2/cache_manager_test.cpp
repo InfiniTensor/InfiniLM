@@ -6,11 +6,14 @@ int main() {
     RequestState a, b;
     a.prompt_token_ids = b.prompt_token_ids = {1, 2, 3, 4, 5};
     a.max_new_tokens = b.max_new_tokens = 1;
-    assert(cache.admit(a));
-    assert(!cache.admit(b)); // no uncommitted pages can be shared
+    cache.attach_prefix(a);
+    assert(cache.extend(a, 5));
+    cache.attach_prefix(b);
+    assert(!cache.extend(b, 5)); // no uncommitted pages can be shared
     a.num_committed_tokens = 5;
     cache.publish(a);
-    assert(cache.admit(b) && b.num_computed_tokens == 4);
+    cache.attach_prefix(b);
+    assert(cache.extend(b, 5) && b.num_computed_tokens == 4);
     assert(b.block_table[0] == a.block_table[0] && b.block_table[2] != a.block_table[2]);
     cache.release(a);
     cache.release(b);
@@ -19,7 +22,8 @@ int main() {
     b.cache_salt = "tenant-b";
     assert(cache.match(b) == 0);
     b.max_new_tokens = 5;
-    assert(cache.admit(b)); // forces eviction
+    cache.attach_prefix(b);
+    assert(cache.extend(b, 8)); // forces eviction
     assert(cache.match(a) == 0);
     cache.release(b);
     assert(cache.free_count() == 4);
