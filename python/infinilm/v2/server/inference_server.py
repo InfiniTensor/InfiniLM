@@ -57,6 +57,9 @@ class NativeModelEngine(_infinilm.NativeServingEngine):
             "async",
             False,
             args.max_num_batched_tokens,
+            not args.disable_prefix_caching,
+            args.schedule_policy,
+            args.chunked_prefill_size,
         )
 
     @property
@@ -221,6 +224,7 @@ class NativeServer:
                     top_p,
                     top_k,
                     (time.perf_counter() - admitted_at) * 1000.0,
+                    body.get('cache_salt', ''),
                 )
             except Exception:
                 self.request_queues.pop(request_id, None)
@@ -330,6 +334,9 @@ def parse_args():
     parser.add_argument("--max-batch-size", type=int, default=32)
     parser.add_argument("--max-num-batched-tokens", type=int, default=8192)
     parser.add_argument("--max-new-tokens", type=int, default=256)
+    parser.add_argument("--disable-prefix-caching", action="store_true")
+    parser.add_argument("--schedule-policy", choices=["fcfs", "lpm"], default="fcfs")
+    parser.add_argument("--chunked-prefill-size", type=int, default=0)
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--top-p", type=float, default=1.0)
     parser.add_argument("--top-k", type=int, default=1)
