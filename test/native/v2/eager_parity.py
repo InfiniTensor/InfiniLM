@@ -104,6 +104,18 @@ def run(model, chunk, prefix, pressure=False):
         assert engine.stats()["running_requests"] == 0
         if pressure:
             assert engine.stats()["preemptions"] > 0, engine.stats()
+
+        first_turn = [200, 201, 202] * 170 + [203]  # 511 tokens
+        engine.submit("turn-1", first_turn, 8, [], True)
+        reply, _ = drain(["turn-1"])
+        followup = first_turn + reply["turn-1"] + [204, 205]
+        before = engine.stats()["prefill_tokens"]
+        engine.submit("turn-2", followup, 8, [], True)
+        answer, _ = drain(["turn-2"])
+        # The second page ends on a generated token; prompt-only caching hits one page.
+        assert engine.stats()["prefill_tokens"] - before == len(followup) - (512 if prefix else 0)
+        tokens.update(reply)
+        tokens.update(answer)
         return tokens
     finally:
         engine.close()

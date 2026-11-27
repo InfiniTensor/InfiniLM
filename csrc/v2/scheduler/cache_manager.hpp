@@ -19,8 +19,21 @@ class CacheManager {
     std::map<std::string, Node> roots_;
     std::uint64_t tick_{};
     static Page key(const RequestState &r, std::size_t start, std::size_t width) {
-        auto begin = r.prompt_token_ids.begin() + start;
-        return {begin, begin + width};
+        const auto prompt_len = r.prompt_token_ids.size();
+        if (start + width <= prompt_len) {
+            auto begin = r.prompt_token_ids.begin() + start;
+            return {begin, begin + width};
+        }
+        if (start >= prompt_len) {
+            auto begin = r.generated_token_ids.begin() + (start - prompt_len);
+            return {begin, begin + width};
+        }
+        // One page can straddle the last prompt token and the first reply token.
+        Page page;
+        page.reserve(width);
+        page.insert(page.end(), r.prompt_token_ids.begin() + start, r.prompt_token_ids.end());
+        page.insert(page.end(), r.generated_token_ids.begin(), r.generated_token_ids.begin() + (width - (prompt_len - start)));
+        return page;
     }
     bool evict_one() {
         Node *parent = nullptr;
@@ -89,7 +102,7 @@ public:
             return;
         }
         auto *n = &roots_[r.cache_salt];
-        auto limit = std::min(r.prompt_token_ids.size(), r.num_committed_tokens);
+        const auto limit = r.num_committed_tokens;
         for (std::size_t pos = 0; pos + page_ <= limit; pos += page_) {
             auto [it, inserted] = n->children.try_emplace(key(r, pos, page_));
             n = &it->second;
