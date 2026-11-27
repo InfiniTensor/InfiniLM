@@ -105,6 +105,12 @@ Eviction selects unlocked leaves; it cannot remove an in-flight block. Always
 leave at least one token to execute when logits are required. The final
 partial page is private until committed and may need copy-on-write.
 
+For multi-turn reuse, V2 publishes full pages at final prefill and at normal
+EOS or length completion. The latter indexes the committed prefix of prompt
+plus reply, including pages spanning their boundary. It excludes the last
+sampled output (no committed KV) and any discarded lookahead work. An abort
+does not publish additional pages.
+
 The cache connector exposes `lookup`, `reserve`, `commit`, `release`, and
 `prefetch` with a residency/future result. V2 initially implements GPU L1
 only. A later L2/L3 HiCache adapter can stage reads asynchronously without
