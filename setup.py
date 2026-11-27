@@ -240,7 +240,7 @@ def build_cpp_module(extra_staging_directory=None):
     """Build and install the C++ extension modules."""
     reject_legacy_native_artifacts()
     stage_runtime_dependencies(extra_staging_directory)
-    for target in ("infinilm_runtime", "_infinilm"):
+    for target in ("infinilm_runtime", "_infinilm", "_native_v2"):
         subprocess.run(["xmake", "build", target], check=True)
         subprocess.run(["xmake", "install", target], check=True)
     root_extension()
@@ -284,6 +284,7 @@ setup(
     package_dir={"": "python"},
     packages=find_packages(where="python"),
     package_data={
+        "infinilm.v2": ["_native_v2" + sysconfig.get_config_var("EXT_SUFFIX")],
         "infinilm": [
             "licenses/*.txt",
             "licenses/**/*",

@@ -25,7 +25,6 @@
 #include <unordered_map>
 #include <vector>
 
-namespace infinilm::v2 { struct ExecutionTicket; }
 namespace infinilm::engine {
 
 using ForwardContext = infinilm::global_state::ForwardContext;
@@ -102,7 +101,6 @@ public:
         std::optional<nsa::Snapshot> nsa_owner_snapshot;
         bool diffusion_preview{false};
         bool diffusion_expert_budget{false};
-        std::shared_ptr<v2::ExecutionTicket> v2_ticket;
 
         infinilm::InfinilmModel::Input to_model_input(
             infinilm::runtime::Device device,
@@ -110,7 +108,7 @@ public:
             bool snapshot_static_sequence_lengths = false,
             bool preserve_target_hidden_device = false,
             size_t logical_kv_upper_bound = 0,
-            std::shared_ptr<const nsa::Proof> nsa_owner = {}, const runtime::Tensor &previous_ids = {}) const;
+            std::shared_ptr<const nsa::Proof> nsa_owner = {}) const;
     };
 
     struct Output {
