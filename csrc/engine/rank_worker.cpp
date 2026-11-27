@@ -1,4 +1,3 @@
-#include "../v2/engine/execution_ticket.hpp"
 #include "rank_worker.hpp"
 #include "../engine/distributed/communication_group.hpp"
 #include "../layers/moe/ep/ep_config.hpp"
@@ -544,7 +543,6 @@ RankWorker::Output RankWorker::get_output() {
 // thread_loop
 //------------------------------------------------------
 void RankWorker::thread_loop() {
-    runtime::Tensor previous_v2_ids;
     try {
         {
             std::lock_guard<std::mutex> lk(mutex_);
@@ -869,7 +867,7 @@ void RankWorker::thread_loop() {
                                     forward_context_,
                                     attention_backend_ == backends::AttentionBackend::STATIC_ATTN,
                                     false,
-                                    logical_kv_upper_bound, nsa_proof, previous_v2_ids);
+                                    logical_kv_upper_bound, nsa_proof);
                                 if (attention_backend_ == backends::AttentionBackend::STATIC_ATTN
                                     && model_config_->get_kv_quant_scheme() == quantization::KVQuantAlgo::NONE
                                     && model_args.input_ids && model_args.input_ids.value()->ndim() == 2
@@ -1043,15 +1041,9 @@ void RankWorker::thread_loop() {
                                         rank_info_.world_comm);
                                 }
 
-                                if (local_args.v2_ticket) {
-                                    previous_v2_ids = output_ids;
-                                    output_ids = local_args.v2_ticket->publish(*runtime_, output_ids);
-                                    logits.reset();
-                                    hidden_states.reset();
-                                } else {
-                                    output_ids = output_ids->to(*runtime_, infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
-                                    runtime_->syncStream();
-                                }
+                                output_ids = output_ids->to(*runtime_, infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
+
+                                runtime_->syncStream();
                                 if (nsa_pool_epoch_) {
                                     model_->finish_paged_owner(true);
                                     forward_context_.nsa_owner.reset();
@@ -1071,11 +1063,6 @@ void RankWorker::thread_loop() {
                             job_done_ = true;
                         } catch (...) {
                             const auto run_error = std::current_exception(); // active catch, never destructor
-                            if (local_args.v2_ticket) {
-                                try {
-                                    runtime_->syncStream();
-                                } catch (...) { std::terminate(); }
-                            }
                             if (nsa_pool_epoch_) {
                                 nsa::retire_caught_run_failure(run_error, [&](std::exception_ptr error) {
                                         if (barrier_){ barrier_->abort(error);

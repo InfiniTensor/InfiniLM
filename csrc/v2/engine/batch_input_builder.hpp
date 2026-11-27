@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../../engine/infer_engine.hpp"
+#include "model_engine.hpp"
 #include "../scheduler/schedule_batch.hpp"
 
 #include <cstddef>

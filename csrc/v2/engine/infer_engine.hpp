@@ -1,7 +1,7 @@
 #pragma once
 
 #include "../../cache/kv_cache.hpp"
-#include "../../engine/infer_engine.hpp"
+#include "model_engine.hpp"
 #include "../scheduler/event_loop.hpp"
 #include "../scheduler/schedule_batch.hpp"
 #include "../scheduler/scheduler_metrics.hpp"
