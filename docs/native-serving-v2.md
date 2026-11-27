@@ -6,8 +6,9 @@ legacy server is unchanged. Start V2 with
 New tests live in `test/native/v2`.
 `eager_parity.py --model MODEL` checks real-weight greedy parity and cache pressure.
 The eager scheduler protects active references and retracts/replays from token history.
-Execution tickets, persistent device buffers, cache groups beyond paged KV, hierarchical
-cache, and graph/parallel extensions below describe the target design, not shipped features.
+Execution tickets and reusable device buffers are implemented for the supported
+eager path. Cache groups beyond paged KV, hierarchical cache, and graph/parallel
+extensions below describe the target design.
 
 ## Server arguments
 
@@ -29,7 +30,7 @@ expose it to other machines. The legacy server and its defaults are unchanged.
 | `--schedule-policy`, `--disable-radix-cache` | `fcfs`, cache enabled | Choose `fcfs` or `lpm`; disabling the cache turns off prefix reuse. |
 | `--max-prefill-tokens` | 16384 | Prefill admission budget. Pure decode is not limited by this flag. In mixed batches each scheduled decode row uses one token of the budget. |
 | `--chunked-prefill-size` | 8192 | Per-request chunk limit (fixed A100-80GB reference default, not hardware auto-tuned). `-1` disables chunking; `0` is a legacy alias. |
-| `--disable-cuda-graph` | eager | Explicit eager mode; V2 still requires `--enable-graph` to opt in to graph execution. |
+| `--disable-cuda-graph` | eager | Explicit eager mode; V2 rejects graph mode until it supports completion tickets. |
 | `--sampling-defaults model\|openai` | `model` | For supported fields, read the checkpoint's generation defaults, or use temperature 1, top_p 1 and top_k -1 (unrestricted). |
 
 Previous V2 flag spellings remain aliases, including `--model`, `--tp`,
@@ -245,7 +246,9 @@ limit in-flight tickets and completion queue growth.
 
 V2 enables completion tickets for eager, single-rank NVIDIA Qwen3 and Llama with paged
 attention. Set `INFINILM_V2_DISABLE_TICKETS=1` before engine construction to
-compare the synchronous path. Other configurations keep the synchronous path.
+explicitly compare the synchronous reference on these same supported configurations.
+Unsupported model types, non-NVIDIA devices, multi-rank, graph, or static attention
+configurations raise a startup error; V2 does not silently use the reference path.
 The rank worker is the only producer of GPU work. It gathers CPU metadata into
 a pinned slot, uploads it once, relays matching rows from the last device ID
 vector, and queues the result readback followed by an event on its own stream.
