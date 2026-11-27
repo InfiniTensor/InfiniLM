@@ -118,7 +118,8 @@ target("infinilm_runtime")
     end)
 target_end()
 
-target("_infinilm")
+for _, extension in ipairs({"_infinilm", "_native_v2"}) do
+target(extension)
     if PYBIND11_INCLUDE then
         add_includedirs(PYBIND11_INCLUDE)
         if PYTHON_INCLUDE_DIR then
@@ -135,9 +136,9 @@ target("_infinilm")
     add_deps("infinilm_runtime")
 
     if is_plat("linux") then
-        add_rpathdirs("$ORIGIN/infinilm/_lib")
+        add_rpathdirs(extension == "_native_v2" and "$ORIGIN/../_lib" or "$ORIGIN/infinilm/_lib")
     elseif is_plat("macosx") then
-        add_rpathdirs("@loader_path/infinilm/_lib")
+        add_rpathdirs(extension == "_native_v2" and "@loader_path/../_lib" or "@loader_path/infinilm/_lib")
     end
 
     add_includedirs("csrc")
@@ -147,13 +148,22 @@ target("_infinilm")
     add_files("csrc/**.cpp|runtime/**.cpp")
     add_files("csrc/**.cc|runtime/**.cc|execution/graph/graph.cc|execution/trace/op_trace.cc")
 
-    set_installdir("python")
+    if extension == "_native_v2" then
+        remove_files("csrc/pybind11/**.cc", "csrc/pybind11/**.cpp")
+        remove_files("csrc/engine/infer_engine.cpp", "csrc/engine/rank_worker.cpp")
+        set_installdir("python/infinilm/v2")
+    else
+        remove_files("csrc/v2/**.cpp", "csrc/v2/**.cc")
+        set_installdir("python")
+    end
     on_install(function (target)
         os.mkdir(target:installdir())
         os.cp(target:targetfile(), target:installdir())
     end)
 
 target_end()
+
+end
 
 target("test_rank_barrier")
     set_default(false)

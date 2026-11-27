@@ -22,13 +22,13 @@ from infinilm.infer_engine import (
     read_hf_config,
     read_hf_generation_config,
 )
-from infinilm.lib import _infinilm
+from infinilm.v2 import _native_v2
 from infinilm.modeling_utils import load_model_state_dict_by_file, parse_dtype
 
 logger = logging.getLogger("infinilm.server.native_v2")
 
 
-class NativeModelEngine(_infinilm.NativeServingEngine):
+class NativeModelEngine(_native_v2.NativeServingEngine):
     def __init__(self, args):
         self.hf_config = read_hf_config(args.model)
         self.hf_generation_config = read_hf_generation_config(args.model)
