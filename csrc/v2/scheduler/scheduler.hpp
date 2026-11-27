@@ -53,6 +53,7 @@ private:
     using Request = RequestState;
     using Batch = ScheduleBatch;
     friend class EventLoop;
+    friend struct SchedulerTestPeer;
     Batch get_next_batch_to_run();
     void process_batch_result(
         const Batch &batch,
@@ -69,7 +70,7 @@ private:
     const std::size_t num_blocks_;
     const std::size_t block_size_;
     const std::size_t max_batch_size_;
-    const std::size_t max_num_batched_tokens_;
+    const std::size_t max_prefill_tokens_;
 
     mutable std::mutex scheduler_mutex_;
     std::condition_variable scheduler_cv_;

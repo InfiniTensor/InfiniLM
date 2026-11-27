@@ -1,0 +1,116 @@
+import unittest
+from contextlib import redirect_stderr
+from io import StringIO
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+from infinilm.v2.server import inference_server
+from infinilm.v2.server.inference_server import NativeServer, parse_args
+
+
+class ServerArgsTest(unittest.TestCase):
+    def test_reference_defaults(self):
+        args = parse_args(["--model-path", "/model"])
+        self.assertEqual(
+            (args.host, args.port, args.device), ("127.0.0.1", 30000, "cuda")
+        )
+        self.assertEqual(
+            (
+                args.schedule_policy,
+                args.chunked_prefill_size,
+                args.max_num_batched_tokens,
+            ),
+            ("fcfs", 8192, 16384),
+        )
+        self.assertEqual(args.sampling_defaults, "model")
+        self.assertIsNone(args.temperature)
+        self.assertFalse(args.ignore_eos)
+        self.assertFalse(args.skip_load)
+        self.assertFalse(args.enable_graph)
+
+    def test_aliases_feed_same_engine_settings(self):
+        old = parse_args(
+            "--model x --tp 2 --attn paged-attn --block-size 16 --num-blocks 20 --max-batch-size 4 --max-num-batched-tokens 256 --disable-prefix-caching --skip-load".split()
+        )
+        new = parse_args(
+            "--model-path x --tp-size 2 --attention-backend paged-attn --page-size 16 --max-total-tokens 321 --max-running-requests 4 --max-prefill-tokens 256 --disable-radix-cache --load-format dummy".split()
+        )
+        self.assertEqual(new.num_blocks, 20)
+        self.assertEqual(
+            {k: v for k, v in vars(new).items() if k != "max_total_tokens"},
+            {k: v for k, v in vars(old).items() if k != "max_total_tokens"},
+        )
+
+    def test_reject_invalid_capacity(self):
+        for flags in (
+            ["--num-blocks", "1", "--max-total-tokens", "512"],
+            ["--page-size", "256", "--max-total-tokens", "255"],
+        ):
+            with (
+                self.subTest(flags=flags),
+                redirect_stderr(StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                parse_args(["--model-path", "/model", *flags])
+
+    def test_disabled_chunking_reaches_native_as_zero(self):
+        for value in ("-1", "0"):
+            with self.subTest(value=value):
+                args = parse_args(
+                    ["--model-path", "/model", "--chunked-prefill-size", value]
+                )
+                self.assertEqual(args.chunked_prefill_size, 0)
+
+    def test_request_sampling_overrides(self):
+        args = parse_args(
+            ["--model-path", "/model", "--load-format", "dummy", "--ignore-eos"]
+        )
+        with (
+            patch.object(inference_server, "NativeModelEngine") as factory,
+            patch.object(inference_server, "AutoTokenizer"),
+        ):
+            engine = factory.return_value
+            engine.hf_config = {"vocab_size": 100}
+            engine.hf_generation_config = {"temperature": 0.7, "top_k": 20}
+            engine.eos_token_ids = [2]
+            server = NativeServer(args)
+            server.tokenize = lambda _: [1]
+
+            def finish(rid, *_):
+                server.request_queues[rid].put_nowait(
+                    {"token_id": 2, "finished": True, "finish_reason": "stop"}
+                )
+
+            engine.submit.side_effect = finish
+            server.tokenizer.decode.return_value = ""
+            client = TestClient(server.build_app())
+            url = "/v1/chat/completions"
+            self.assertEqual(client.post(url, json={"prompt": "hi"}).status_code, 200)
+            self.assertEqual(
+                engine.submit.call_args.args[2:8], (256, [2], True, 0.7, 1, 20)
+            )
+            response = client.post(
+                url,
+                json={
+                    "prompt": "hi",
+                    "max_tokens": 4,
+                    "max_completion_tokens": 3,
+                    "ignore_eos": False,
+                    "temperature": 0.9,
+                    "top_p": 0.8,
+                    "top_k": -1,
+                },
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(
+                engine.submit.call_args.args[2:8], (3, [2], False, 0.9, 0.8, 100)
+            )
+            engine.supports_stochastic_sampling = False
+            self.assertEqual(
+                client.post(url, json={"prompt": "hi", "top_k": 5}).status_code, 400
+            )
+            self.assertEqual(engine.submit.call_count, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

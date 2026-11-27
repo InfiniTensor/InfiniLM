@@ -1,4 +1,3 @@
-#include "execution_ticket.hpp"
 #include "rank_worker.hpp"
 #include "../../engine/distributed/communication_group.hpp"
 #include "../../layers/moe/ep/ep_config.hpp"
@@ -9,6 +8,7 @@
 #include "engine/compiler/static_batching_compiler.hpp"
 #include "engine/nsa_run_failure.hpp"
 #include "engine/request_sampling.hpp"
+#include "execution_ticket.hpp"
 #include "runtime/runtime.hpp"
 #include <algorithm>
 #include <cstring>
@@ -1078,7 +1078,8 @@ void RankWorker::thread_loop() {
                                 } catch (...) { std::terminate(); }
                             }
                             if (nsa_pool_epoch_) {
-                                nsa::retire_caught_run_failure(run_error, [&](std::exception_ptr error) {
+                                nsa::retire_caught_run_failure(
+                                    run_error, [&](std::exception_ptr error) {
                                         if (barrier_){ barrier_->abort(error);
 } }, [&] {
                                         model_->invalidate_paged_owner();

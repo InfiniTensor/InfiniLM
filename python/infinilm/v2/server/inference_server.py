@@ -22,8 +22,8 @@ from infinilm.infer_engine import (
     read_hf_config,
     read_hf_generation_config,
 )
-from infinilm.v2 import _native_v2
 from infinilm.modeling_utils import load_model_state_dict_by_file, parse_dtype
+from infinilm.v2 import _native_v2
 
 logger = logging.getLogger("infinilm.server.native_v2")
 
@@ -34,11 +34,16 @@ class NativeModelEngine(_native_v2.NativeServingEngine):
         self.hf_generation_config = read_hf_generation_config(args.model)
         position_axes = _infer_position_id_axes(self.hf_config)
         if position_axes != 1:
-            raise ValueError("native V2 currently supports one-dimensional position IDs")
+            raise ValueError(
+                "native V2 currently supports one-dimensional position IDs"
+            )
         self.hf_config["position_id_axes"] = position_axes
 
         device_name = "cuda" if args.device in ("nvidia", "cuda") else args.device
         device = infinicore.device(device_name, 0)
+        self.supports_stochastic_sampling = _native_v2.supports_stochastic_sampling(
+            device._underlying.type
+        )
         distributed = DistConfig(args.tp)
         cache_config = PagedKVCacheConfig(
             args.num_blocks,
@@ -92,6 +97,25 @@ class NativeServer:
         self.model_id = os.path.basename(os.path.normpath(args.model))
         logger.info("Initializing native V2 model engine from %s", args.model)
         self.engine = NativeModelEngine(args)
+        config = self.engine.hf_config
+        self.vocab_size = config.get("text_config", config)["vocab_size"]
+        model_defaults = (
+            self.engine.hf_generation_config
+            if args.sampling_defaults == "model"
+            else {}
+        )
+        self.sampling_defaults = {}
+        for name, fallback in (("temperature", 1.0), ("top_p", 1.0), ("top_k", -1)):
+            value = getattr(args, name)
+            if value is None:
+                value = model_defaults.get(name)
+            self.sampling_defaults[name] = fallback if value is None else value
+        if not self.engine.supports_stochastic_sampling:
+            logger.warning(
+                "No TopKTopPSamplingFromLogits provider on %s: unspecified sampling "
+                "uses greedy decoding; explicit non-greedy requests are rejected.",
+                args.device,
+            )
         if not args.skip_load:
             started = time.perf_counter()
             load_model_state_dict_by_file(
@@ -148,9 +172,9 @@ class NativeServer:
     def option(body, names, default):
         extra = body.get("extra_body") or {}
         for name in names if isinstance(names, tuple) else (names,):
-            if name in body:
+            if body.get(name) is not None:
                 return body[name]
-            if name in extra:
+            if extra.get(name) is not None:
                 return extra[name]
         return default
 
@@ -199,7 +223,9 @@ class NativeServer:
         async def models():
             return {
                 "object": "list",
-                "data": [{"id": self.model_id, "object": "model", "owned_by": "infinilm"}],
+                "data": [
+                    {"id": self.model_id, "object": "model", "owned_by": "infinilm"}
+                ],
             }
 
         @app.post("/v1/chat/completions")
@@ -209,17 +235,47 @@ class NativeServer:
             admitted_at = time.perf_counter()
             body = await http_request.json()
             prompt_token_ids = self.tokenize(body)
-            max_tokens = int(
-                self.option(
-                    body,
-                    ("max_tokens", "max_completion_tokens", "max_new_tokens"),
-                    self.args.max_new_tokens,
-                )
+            max_tokens = self.option(
+                body,
+                ("max_completion_tokens", "max_tokens", "max_new_tokens"),
+                self.args.max_new_tokens,
             )
-            ignore_eos = bool(self.option(body, "ignore_eos", self.args.ignore_eos))
-            temperature = float(self.option(body, "temperature", self.args.temperature))
-            top_p = float(self.option(body, "top_p", self.args.top_p))
-            top_k = int(self.option(body, "top_k", self.args.top_k))
+            if type(max_tokens) is not int or not 0 < max_tokens <= 2**31 - 1:
+                raise HTTPException(
+                    400, "max_completion_tokens must be a positive int32"
+                )
+            ignore_eos = self.option(body, "ignore_eos", self.args.ignore_eos)
+            if not isinstance(ignore_eos, bool):
+                raise HTTPException(400, "ignore_eos must be a boolean")
+            temperature = self.option(
+                body, "temperature", self.sampling_defaults["temperature"]
+            )
+            top_p = self.option(body, "top_p", self.sampling_defaults["top_p"])
+            top_k = self.option(body, "top_k", self.sampling_defaults["top_k"])
+            if not isinstance(
+                temperature, (int, float)
+            ) or not 0 <= temperature < float("inf"):
+                raise HTTPException(400, "temperature must be finite and nonnegative")
+            if not isinstance(top_p, (int, float)) or not 0 <= top_p <= 1:
+                raise HTTPException(400, "top_p must be between 0 and 1")
+            if type(top_k) is not int or (top_k != -1 and top_k < 1):
+                raise HTTPException(400, "top_k must be -1 or positive")
+            if top_k == -1:
+                top_k = self.vocab_size
+            if (
+                not self.engine.supports_stochastic_sampling
+                and temperature
+                and top_p
+                and top_k != 1
+            ):
+                if any(
+                    self.option(body, key, getattr(self.args, key)) is not None
+                    for key in self.sampling_defaults
+                ):
+                    raise HTTPException(
+                        400, "This device build has no stochastic sampling provider"
+                    )
+                temperature = 0.0
             stream = bool(body.get("stream", False))
             include_usage = bool(
                 (body.get("stream_options") or {}).get("include_usage", False)
@@ -238,7 +294,7 @@ class NativeServer:
                     top_p,
                     top_k,
                     (time.perf_counter() - admitted_at) * 1000.0,
-                    body.get('cache_salt', ''),
+                    body.get("cache_salt", ""),
                 )
             except Exception:
                 self.request_queues.pop(request_id, None)
@@ -247,7 +303,9 @@ class NativeServer:
             async def stream_response():
                 generated = []
                 previous_text = ""
-                async for event in self.generate_events(request_id, queue, http_request):
+                async for event in self.generate_events(
+                    request_id, queue, http_request
+                ):
                     token_id = int(event["token_id"])
                     if token_id >= 0:
                         generated.append(token_id)
@@ -287,14 +345,14 @@ class NativeServer:
                         },
                     }
                     yield (
-                        "data: "
-                        + json.dumps(usage_chunk, ensure_ascii=False)
-                        + "\n\n"
+                        "data: " + json.dumps(usage_chunk, ensure_ascii=False) + "\n\n"
                     )
                 yield "data: [DONE]\n\n"
 
             if stream:
-                return StreamingResponse(stream_response(), media_type="text/event-stream")
+                return StreamingResponse(
+                    stream_response(), media_type="text/event-stream"
+                )
 
             generated = []
             final_event = None
@@ -303,7 +361,9 @@ class NativeServer:
                     generated.append(int(event["token_id"]))
                 final_event = event
             if final_event is None:
-                raise HTTPException(500, "native scheduler returned no completion event")
+                raise HTTPException(
+                    500, "native scheduler returned no completion event"
+                )
             content = self.tokenizer.decode(generated, skip_special_tokens=True)
             return JSONResponse(
                 {
@@ -336,29 +396,117 @@ class NativeServer:
         )
 
 
-def parse_args():
-    parser = argparse.ArgumentParser(description="InfiniLM native V2 text server")
-    parser.add_argument("--model", required=True)
-    parser.add_argument("--device", default="nvidia")
-    parser.add_argument("--tp", type=int, default=1)
-    parser.add_argument("--host", default="0.0.0.0")
-    parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--num-blocks", type=int, default=128)
-    parser.add_argument("--block-size", type=int, default=256)
-    parser.add_argument("--max-batch-size", type=int, default=32)
-    parser.add_argument("--max-num-batched-tokens", type=int, default=8192)
-    parser.add_argument("--max-new-tokens", type=int, default=256)
-    parser.add_argument("--disable-prefix-caching", action="store_true")
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description="InfiniLM native V2 text server", allow_abbrev=False
+    )
+    parser.add_argument("--model-path", "--model", dest="model", required=True)
+    parser.add_argument("--device", default="cuda")
+    parser.add_argument(
+        "--tp-size", "--tensor-parallel-size", "--tp", dest="tp", type=int, default=1
+    )
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=30000)
+    capacity = parser.add_mutually_exclusive_group()
+    capacity.add_argument(
+        "--max-total-tokens", type=int, help="KV capacity, rounded down to full pages"
+    )
+    capacity.add_argument(
+        "--num-blocks", type=int, default=128, help="V2 KV capacity in pages"
+    )
+    parser.add_argument(
+        "--page-size", "--block-size", dest="block_size", type=int, default=256
+    )
+    parser.add_argument(
+        "--max-running-requests",
+        "--max-batch-size",
+        dest="max_batch_size",
+        type=int,
+        default=32,
+    )
+    parser.add_argument(
+        "--max-prefill-tokens",
+        "--max-num-batched-tokens",
+        dest="max_num_batched_tokens",
+        type=int,
+        default=16384,
+        help="Prefill admission budget; mixed decode rows count, pure decode is uncapped by this option",
+    )
+    parser.add_argument(
+        "--max-new-tokens",
+        type=int,
+        default=256,
+        help="Fallback per-request output limit",
+    )
+    parser.add_argument(
+        "--disable-radix-cache",
+        "--disable-prefix-caching",
+        dest="disable_prefix_caching",
+        action="store_true",
+    )
     parser.add_argument("--schedule-policy", choices=["fcfs", "lpm"], default="fcfs")
-    parser.add_argument("--chunked-prefill-size", type=int, default=0)
-    parser.add_argument("--temperature", type=float, default=0.0)
-    parser.add_argument("--top-p", type=float, default=1.0)
-    parser.add_argument("--top-k", type=int, default=1)
-    parser.add_argument("--attn", default="flash-attn")
-    parser.add_argument("--ignore-eos", action="store_true")
-    parser.add_argument("--enable-graph", action="store_true")
-    parser.add_argument("--skip-load", action="store_true")
-    return parser.parse_args()
+    parser.add_argument(
+        "--chunked-prefill-size",
+        type=int,
+        default=8192,
+        help="Per-request prefill chunk limit; -1 disables chunking (first prefill may exceed the budget)",
+    )
+    parser.add_argument(
+        "--sampling-defaults", choices=("model", "openai"), default="model"
+    )
+    parser.add_argument(
+        "--temperature", type=float, help="Override default request temperature"
+    )
+    parser.add_argument("--top-p", type=float, help="Override default request top_p")
+    parser.add_argument(
+        "--top-k", type=int, help="Override default request top_k (-1: all tokens)"
+    )
+    parser.add_argument(
+        "--attention-backend",
+        "--attn",
+        dest="attn",
+        choices=("flash-attn", "paged-attn", "default"),
+        default="flash-attn",
+    )
+    parser.add_argument(
+        "--ignore-eos",
+        action="store_true",
+        help="Default ignore_eos for omitted request fields",
+    )
+    graph = parser.add_mutually_exclusive_group()
+    graph.add_argument(
+        "--disable-cuda-graph", dest="enable_graph", action="store_false"
+    )
+    graph.add_argument("--enable-graph", dest="enable_graph", action="store_true")
+    parser.set_defaults(enable_graph=False)  # V2's validated default path is eager.
+    load = parser.add_mutually_exclusive_group()
+    load.add_argument("--load-format", choices=("auto", "dummy"), default="auto")
+    load.add_argument(
+        "--skip-load", dest="load_format", action="store_const", const="dummy"
+    )
+    args = parser.parse_args(argv)
+    if (
+        min(
+            args.tp,
+            args.block_size,
+            args.max_batch_size,
+            args.max_num_batched_tokens,
+            args.max_new_tokens,
+        )
+        <= 0
+    ):
+        parser.error(
+            "parallel size, page size, request limit and token budgets must be positive"
+        )
+    if args.max_total_tokens is not None:
+        args.num_blocks = args.max_total_tokens // args.block_size
+    if args.num_blocks < 1:
+        parser.error("KV capacity must contain at least one full page")
+    if args.chunked_prefill_size < -1:
+        parser.error("--chunked-prefill-size must be positive, -1, or 0 (legacy alias)")
+    args.chunked_prefill_size = max(0, args.chunked_prefill_size)
+    args.skip_load = args.load_format == "dummy"
+    return args
 
 
 def main():
