@@ -2,6 +2,12 @@
 #include <cstdlib>
 
 namespace infinilm::v2 {
+namespace {
+bool supports_decode_tickets(const std::string &model_type) {
+    return model_type == "qwen3" || model_type == "llama";
+}
+} // namespace
+
 NativeServingEngine::NativeServingEngine(
     const std::string &config_str,
     const engine::distributed::DistConfig &distributed_config,
@@ -31,7 +37,7 @@ NativeServingEngine::NativeServingEngine(
           !std::getenv("INFINILM_V2_DISABLE_TICKETS") && !enable_graph_compiling
               && attention_backend != backends::AttentionBackend::STATIC_ATTN
               && distributed_config.tp_device_ids.size() == 1 && device_type == runtime::Device::Type::kNvidia
-              && model_config_->get<std::string>("model_type") == "qwen3") {
+              && supports_decode_tickets(model_config_->get<std::string>("model_type"))) {
     if (distributed_config.pp_size != 1) {
         throw std::invalid_argument("NativeServingEngine V2 does not support pipeline parallelism yet");
     }
