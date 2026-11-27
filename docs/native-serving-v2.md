@@ -243,7 +243,7 @@ limit in-flight tickets and completion queue growth.
 
 ### Implemented eager completion contract
 
-V2 enables completion tickets for eager, single-rank NVIDIA Qwen3 with paged
+V2 enables completion tickets for eager, single-rank NVIDIA Qwen3 and Llama with paged
 attention. Set `INFINILM_V2_DISABLE_TICKETS=1` before engine construction to
 compare the synchronous path. Other configurations keep the synchronous path.
 The rank worker is the only producer of GPU work. It gathers CPU metadata into
