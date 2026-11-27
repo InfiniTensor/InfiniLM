@@ -21,7 +21,7 @@ double milliseconds(Clock::duration duration) {
 } // namespace
 
 Scheduler::Scheduler(std::size_t blocks, std::size_t page_size, std::size_t max_batch, std::size_t budget, bool prefix_cache, const std::string &policy, std::size_t chunk_size)
-    : num_blocks_(blocks), block_size_(page_size), max_batch_size_(max_batch), max_num_batched_tokens_(budget), cache_(blocks, page_size, prefix_cache), policy_(policy), chunk_size_(chunk_size ? chunk_size : budget) {
+    : num_blocks_(blocks), block_size_(page_size), max_batch_size_(max_batch), max_prefill_tokens_(budget), cache_(blocks, page_size, prefix_cache), policy_(policy), chunk_size_(chunk_size) {
     if (!blocks || !page_size || !max_batch || !budget) {
         throw std::invalid_argument("V2 scheduler requires positive cache and batch limits");
     }
@@ -170,9 +170,6 @@ Scheduler::Batch Scheduler::get_next_batch_to_run() {
             break;
         }
         const std::size_t total_length = request->total_length();
-        if (batch.input_token_count == max_num_batched_tokens_) {
-            break;
-        }
         bool ready = false;
         while (!(ready = cache_.extend(*request, total_length))) {
             // Release only rows outside the current plan, youngest decode first.
@@ -201,16 +198,23 @@ Scheduler::Batch Scheduler::get_next_batch_to_run() {
         ++batch.input_token_count;
     }
 
-    while (!waiting_queue_.empty() && batch.requests.size() < max_batch_size_ && batch.input_token_count < max_num_batched_tokens_) {
+    while (!waiting_queue_.empty() && batch.requests.size() < max_batch_size_ && batch.input_token_count < max_prefill_tokens_) {
         auto it = policy_.next(waiting_queue_, cache_);
         auto request = *it;
         const bool fresh = request->block_table.empty();
         if (fresh) {
             cache_.attach_prefix(*request);
         }
-        auto start = request->num_computed_tokens;
-        auto count = std::min({chunk_size_, max_num_batched_tokens_ - batch.input_token_count, request->total_length() - start});
-        if (!cache_.extend(*request, start + count)) {
+        const auto start = request->num_computed_tokens;
+        const auto remaining = max_prefill_tokens_ - batch.input_token_count;
+        auto count = request->total_length() - start;
+        if (chunk_size_ != 0) {
+            count = std::min({count, chunk_size_, remaining});
+        }
+        // With chunking off, admit the first prefill whole. Subsequent prompts
+        // that meet or exceed the remaining budget wait intact for another step.
+        const bool defer = chunk_size_ == 0 && batch.has_prefill() && count >= remaining;
+        if (defer || !cache_.extend(*request, start + count)) {
             if (fresh) {
                 cache_.release(*request);
                 request->num_computed_tokens = request->num_committed_tokens = 0;
