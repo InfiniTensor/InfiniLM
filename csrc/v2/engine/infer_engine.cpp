@@ -1,10 +1,31 @@
 #include "infer_engine.hpp"
+#include "../../config/config_factory.hpp"
 #include <cstdlib>
+#include <string_view>
 
 namespace infinilm::v2 {
 namespace {
-bool supports_decode_tickets(const std::string &model_type) {
-    return model_type == "qwen3" || model_type == "llama";
+bool use_tickets() {
+    const char *disable = std::getenv("INFINILM_V2_DISABLE_TICKETS");
+    return !disable || std::string_view(disable) != "1";
+}
+std::shared_ptr<config::ModelConfig> checked_config(
+    const std::string &json, const engine::distributed::DistConfig &dist, runtime::Device::Type device,
+    bool graph, backends::AttentionBackend attention) {
+    auto cfg = config::ConfigFactory::createConfig(json);
+    const auto type = cfg->get<std::string>("model_type");
+    if (type != "qwen3" && type != "llama") {
+        throw std::invalid_argument("V2 has no optimized execution path for model_type=" + type
+                                    + "; supported model types: llama, qwen3");
+    }
+    if (dist.pp_size != 1 || dist.tp_device_ids.size() != 1 || device != runtime::Device::Type::kNvidia
+        || graph || attention == backends::AttentionBackend::STATIC_ATTN) {
+        throw std::invalid_argument("V2 optimized execution requires NVIDIA, TP=1, PP=1, eager mode and paged attention");
+    }
+    if (cfg->get<std::size_t>("position_id_axes") != 1) {
+        throw std::invalid_argument("V2 optimized execution requires one-dimensional position IDs");
+    }
+    return cfg;
 }
 } // namespace
 
@@ -21,7 +42,7 @@ NativeServingEngine::NativeServingEngine(
     bool pre_transpose,
     std::size_t max_num_batched_tokens, bool prefix_cache, const std::string &policy, std::size_t chunk_size)
     : InferEngine(
-        config_str,
+        checked_config(config_str, distributed_config, device_type, enable_graph_compiling, attention_backend),
         distributed_config,
         device_type,
         cache_config,
@@ -34,17 +55,7 @@ NativeServingEngine::NativeServingEngine(
       scheduler_(cache_config ? cache_config->num_blocks() : 0, cache_config ? cache_config->block_size() : 0, cache_config ? cache_config->max_batch_size() : 0, max_num_batched_tokens, prefix_cache, policy, chunk_size),
       loop_(
           scheduler_, [this](const Input &input) { return forward(input); },
-          !std::getenv("INFINILM_V2_DISABLE_TICKETS") && !enable_graph_compiling
-              && attention_backend != backends::AttentionBackend::STATIC_ATTN
-              && distributed_config.tp_device_ids.size() == 1 && device_type == runtime::Device::Type::kNvidia
-              && supports_decode_tickets(model_config_->get<std::string>("model_type"))) {
-    if (distributed_config.pp_size != 1) {
-        throw std::invalid_argument("NativeServingEngine V2 does not support pipeline parallelism yet");
-    }
-    if (model_config_->get<std::size_t>("position_id_axes") != 1) {
-        throw std::invalid_argument("NativeServingEngine V2 currently supports one-dimensional position IDs");
-    }
-}
+          use_tickets()) {}
 
 NativeServingEngine::~NativeServingEngine() {
     close();

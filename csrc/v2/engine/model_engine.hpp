@@ -28,7 +28,7 @@ public:
 
     // Updated constructor: accept CacheConfig instead of CacheType
     InferEngine(
-        const std::string &config_str,
+        std::shared_ptr<config::ModelConfig> model_config,
         const distributed::DistConfig &distributed_config,
         infinilm::runtime::Device::Type device_type,
         const cache::CacheConfig *cache_config = nullptr,
