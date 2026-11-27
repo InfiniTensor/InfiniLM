@@ -8,6 +8,7 @@ import os
 import time
 import uuid
 from contextlib import asynccontextmanager
+from functools import cached_property
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
@@ -24,6 +25,7 @@ from infinilm.infer_engine import (
 )
 from infinilm.modeling_utils import load_model_state_dict_by_file, parse_dtype
 from infinilm.v2 import _native_v2
+from infinilm.v2.server.detokenizer import DecoderFactory
 
 logger = logging.getLogger("infinilm.server.native_v2")
 
@@ -132,6 +134,10 @@ class NativeServer:
         self.poller_task = None
         self.execution_failed = False
 
+    @cached_property
+    def decoder_factory(self):
+        return DecoderFactory(self.tokenizer)
+
     async def poll_events(self):
         while True:
             try:
@@ -179,19 +185,22 @@ class NativeServer:
         return default
 
     async def generate_events(self, request_id, queue, http_request):
+        finished = False
         try:
             while True:
                 if await http_request.is_disconnected():
-                    self.engine.abort(request_id)
                     return
                 event = await queue.get()
                 if event is None:
                     raise HTTPException(503, "Native V2 executor stopped")
+                finished = event["finished"]
                 yield event
-                if event["finished"]:
+                if finished:
                     return
         finally:
             self.request_queues.pop(request_id, None)
+            if not finished and not self.execution_failed:
+                self.engine.abort(request_id)
 
     def build_app(self):
         @asynccontextmanager
@@ -277,6 +286,11 @@ class NativeServer:
                     )
                 temperature = 0.0
             stream = bool(body.get("stream", False))
+            if stream:
+                try:
+                    decoder = self.decoder_factory.start()
+                except ValueError as exc:
+                    raise HTTPException(400, str(exc)) from exc
             include_usage = bool(
                 (body.get("stream_options") or {}).get("include_usage", False)
             )
@@ -301,24 +315,15 @@ class NativeServer:
                 raise
 
             async def stream_response():
-                generated = []
-                previous_text = ""
                 async for event in self.generate_events(
                     request_id, queue, http_request
                 ):
                     token_id = int(event["token_id"])
-                    if token_id >= 0:
-                        generated.append(token_id)
-                    current_text = self.tokenizer.decode(
-                        generated,
-                        skip_special_tokens=True,
-                    )
-                    delta = (
-                        current_text[len(previous_text) :]
-                        if current_text.startswith(previous_text)
-                        else current_text
-                    )
-                    previous_text = current_text
+                    delta = decoder.step(token_id) if token_id >= 0 else ""
+                    if event["finished"]:
+                        delta += decoder.finish()
+                    elif not delta:
+                        continue
                     chunk = {
                         "id": request_id,
                         "object": "chat.completion.chunk",
@@ -340,8 +345,8 @@ class NativeServer:
                         "choices": [],
                         "usage": {
                             "prompt_tokens": len(prompt_token_ids),
-                            "completion_tokens": len(generated),
-                            "total_tokens": len(prompt_token_ids) + len(generated),
+                            "completion_tokens": len(decoder.ids),
+                            "total_tokens": len(prompt_token_ids) + len(decoder.ids),
                         },
                     }
                     yield (
