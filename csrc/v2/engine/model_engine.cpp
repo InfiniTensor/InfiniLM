@@ -1,6 +1,5 @@
 #include "model_engine.hpp"
 #include "../../cache/kv_cache.hpp"
-#include "../../config/config_factory.hpp"
 #include "../../weights/weights.hpp"
 #include "execution_ticket.hpp"
 #include "runtime/runtime.hpp"
@@ -111,7 +110,7 @@ std::optional<size_t> first_sequence_length(
 // Constructor
 //------------------------------------------------------
 InferEngine::InferEngine(
-    const std::string &config_str,
+    std::shared_ptr<config::ModelConfig> model_config,
     const distributed::DistConfig &distributed_config,
     infinilm::runtime::Device::Type device_type,
     const cache::CacheConfig *cache_config,
@@ -122,6 +121,7 @@ InferEngine::InferEngine(
     const std::string &weight_load_mode,
     bool pre_transpose)
     : communication_group_(distributed_config, device_type),
+      model_config_(std::move(model_config)),
       attention_backend_(attention_backend),
       weight_load_mode_(weight_load_mode),
       use_mla_(use_mla) {
@@ -146,8 +146,6 @@ InferEngine::InferEngine(
         cache_config_ = cache_config->unique_copy();
     }
 
-    // Load model config if model_path is provided, model_path must be valid, and config.json exists
-    this->model_config_ = infinilm::config::ConfigFactory::createConfig(config_str);
     auto infinilm_config = std::make_shared<infinilm::global_state::InfinilmConfig>(
         attention_backend,
         this->model_config_,
