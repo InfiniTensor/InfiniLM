@@ -280,12 +280,10 @@ void Scheduler::process_batch_result(
         const auto token_id = token_ids[row];
         request->num_computed_tokens = batch.ends[row];
         request->num_committed_tokens = request->num_computed_tokens;
-        if (row >= batch.num_decode_requests) {
-            if (request->num_computed_tokens < request->total_length()) {
-                waiting_queue_.push_front(request);
-                continue;
-            }
-            cache_.publish(*request);
+        const bool is_prefill = row >= batch.num_decode_requests;
+        if (is_prefill && request->num_computed_tokens < request->total_length()) {
+            waiting_queue_.push_front(request);
+            continue;
         }
         request->generated_token_ids.push_back(token_id);
         ++generated_tokens_;
@@ -297,6 +295,11 @@ void Scheduler::process_batch_result(
                                  != request->eos_token_ids.end();
         const bool hit_length = request->generated_token_ids.size() >= request->max_new_tokens;
         const bool finished = hit_eos || hit_length;
+        if (is_prefill || finished) {
+            // Only completed inputs have KV; the sampled token and any in-flight
+            // lookahead row are beyond num_committed_tokens.
+            cache_.publish(*request);
+        }
         const double admission_delay = request->first_schedule_reported
                                          ? -1.0
                                          : request->server_pre_submit_ms
