@@ -14,7 +14,22 @@ from infinilm.v2 import _native_v2
 class ExecutionPolicyTest(unittest.TestCase):
     def construct(self, model, tp=1, graph=False):
         return _native_v2.NativeServingEngine(
-            json.dumps({"model_type": model, "position_id_axes": 1}),
+            json.dumps(
+                {
+                    "model_type": model,
+                    "position_id_axes": 1,
+                    "hidden_size": 16,
+                    "num_attention_heads": 2,
+                    "num_key_value_heads": 1,
+                    "vocab_size": 32,
+                    "num_hidden_layers": 1,
+                    "intermediate_size": 32,
+                    "max_position_embeddings": 128,
+                    "dtype": "bfloat16",
+                    "rms_norm_eps": 1e-6,
+                    "rope_theta": 10000,
+                }
+            ),
             DistConfig(tp)._underlying,
             _core.device("cuda", 0)._underlying.type,
             PagedKVCacheConfig(1),
