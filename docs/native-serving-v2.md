@@ -2,14 +2,67 @@
 
 Status: eager single-stage text path implemented under `csrc/v2`; the
 legacy server is unchanged. Start V2 with
-`python -m infinilm.v2.server.inference_server --model MODEL`.
-Use `--chunked-prefill-size N` for the per-request chunk limit,
-`--max-num-batched-tokens N` for the whole step, `--schedule-policy fcfs|lpm`
-and optionally `--disable-prefix-caching`. New tests live in `test/native/v2`.
+`python -m infinilm.v2.server.inference_server --model-path MODEL`.
+New tests live in `test/native/v2`.
 `eager_parity.py --model MODEL` checks real-weight greedy parity and cache pressure.
 The eager scheduler protects active references and retracts/replays from token history.
 Execution tickets, persistent device buffers, cache groups beyond paged KV, hierarchical
 cache, and graph/parallel extensions below describe the target design, not shipped features.
+
+## Server arguments
+
+```bash
+python -m infinilm.v2.server.inference_server --model-path /models/Qwen3-8B \
+  --tp-size 1 --max-running-requests 32 --page-size 256 --max-total-tokens 32768
+```
+
+The server listens on **127.0.0.1:30000** by default. Pass `--host 0.0.0.0` to
+expose it to other machines. The legacy server and its defaults are unchanged.
+
+| V2 launch flag | Default | Meaning |
+| --- | --- | --- |
+| `--model-path`, `--device`, `--tp-size` | required, `cuda`, 1 | Local checkpoint, accelerator, intra-node tensor parallel size. |
+| `--load-format auto\|dummy` | `auto` | Load the checkpoint or skip weights for compute-only tests. Dummy outputs are not meaningful. |
+| `--attention-backend` | `flash-attn` | V2 paged backend names: `flash-attn`, `paged-attn`, `default`. |
+| `--page-size`, `--max-total-tokens` | 256 tokens/page, 128 pages | KV capacity rounds down to full pages. Alternatively set `--num-blocks`; cannot set both capacities. |
+| `--max-running-requests` | 32 | Cap on concurrent scheduled requests. V2 does not auto-size it or the KV pool from free memory. |
+| `--schedule-policy`, `--disable-radix-cache` | `fcfs`, cache enabled | Choose `fcfs` or `lpm`; disabling the cache turns off prefix reuse. |
+| `--max-prefill-tokens` | 16384 | Prefill admission budget. Pure decode is not limited by this flag. In mixed batches each scheduled decode row uses one token of the budget. |
+| `--chunked-prefill-size` | 8192 | Per-request chunk limit (fixed A100-80GB reference default, not hardware auto-tuned). `-1` disables chunking; `0` is a legacy alias. |
+| `--disable-cuda-graph` | eager | Explicit eager mode; V2 still requires `--enable-graph` to opt in to graph execution. |
+| `--sampling-defaults model\|openai` | `model` | For supported fields, read the checkpoint's generation defaults, or use temperature 1, top_p 1 and top_k -1 (unrestricted). |
+
+Previous V2 flag spellings remain aliases, including `--model`, `--tp`,
+`--block-size`, `--max-batch-size`, `--max-num-batched-tokens`,
+`--disable-prefix-caching`, `--attn`, and `--skip-load`.
+
+For example, with an 8192-token budget and 16 decode rows, 8176 tokens
+remain for prefill. With chunking enabled, prefill fits that remainder.
+With chunking disabled and some budget left, the **first prefill** can run
+its entire uncached suffix, even a 12K-token suffix in this example. A
+subsequent unchunked prompt that meets or exceeds the remaining budget
+waits intact. If decode alone spends the budget, no prefill is added.
+KV capacity and `--max-running-requests` still apply.
+
+**Sampling and EOS are per request.** The checkpoint defines EOS token IDs.
+By default a request stops on EOS or its length limit. On
+`POST /v1/chat/completions`, for example, send
+`{"messages":[{"role":"user","content":"Hello"}],"temperature":0,"max_completion_tokens":64,"ignore_eos":true}`
+for greedy generation of exactly 64 tokens. Other requests in the same batch
+can sample and stop on EOS normally. Send `ignore_eos` and `top_k` via
+`extra_body` when using the OpenAI Python client.
+
+For temperature, top_p and top_k, precedence is **request > explicit V2
+launcher override > selected defaults**. An explicit request `ignore_eos:false`
+also overrides launcher `--ignore-eos`. The V2 output fallback is
+`--max-new-tokens` (256); request `max_completion_tokens` takes precedence
+over `max_tokens`. This is not a claim of support for arbitrary SGLang stop
+strings, stop token lists, penalties, or sampling extensions.
+
+If the installed InfiniOps build has no `TopKTopPSamplingFromLogits`
+provider for the device, V2 logs a startup warning and uses greedy decoding
+when no sampling values are specified. Explicit non-greedy sampling
+settings return HTTP 400 before admission; they do not stop the scheduler.
 
 ## Goals and boundaries
 
@@ -129,8 +182,8 @@ must not be counted as ready GPU hits before transfer completion.
 Separate **priority** from **batch composition**. A `SchedulePolicy` ranks
 eligible waiting requests using FCFS initially, then longest-prefix-match
 (LPM), shortest-prefill, or explicit priority with aging. It cannot bypass
-hard memory or token budgets. A `PrefillBatchBuilder` decides chunk sizes
-under `max_num_batched_tokens`, max running requests, per-request limits, and
+hard memory or request limits. A `PrefillBatchBuilder` decides chunk sizes
+under the prefill admission budget described above, per-request limits, and
 graph bucket constraints. The scheduler decides decode-first versus
 prefill-first versus fair mixing as a configurable admission strategy. Do not
 conflate LPM ordering with prefill-first execution.

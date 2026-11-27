@@ -124,8 +124,7 @@ engine::InferEngine::Input BatchInputBuilder::build(const ScheduleBatch &batch, 
         owner, storage->input_offsets, {storage->input_offsets.size()}, runtime::DataType::kInt32);
     input.cu_seqlens = tensor_from_vector(
         owner, storage->cu_seqlens, {storage->cu_seqlens.size()}, runtime::DataType::kInt32);
-    input.block_tables = reuse ? snapshot->table : tensor_from_vector(
-        pages, *pages, {batch.requests.size(), table_width}, runtime::DataType::kInt32);
+    input.block_tables = reuse ? snapshot->table : tensor_from_vector(pages, *pages, {batch.requests.size(), table_width}, runtime::DataType::kInt32);
     if (snapshot && !reuse) {
         snapshot->table = *input.block_tables;
     }

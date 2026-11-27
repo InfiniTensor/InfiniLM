@@ -177,6 +177,18 @@ target("test_rank_barrier")
     end
 target_end()
 
+target("test_v2_prefill_budget")
+    set_default(false)
+    set_kind("binary")
+    set_languages("cxx17")
+    add_includedirs("csrc")
+    add_files("test/native/v2/prefill_budget_test.cpp",
+              "csrc/v2/scheduler/scheduler.cpp", "csrc/v2/scheduler/block_allocator.cpp")
+    if is_plat("linux") then
+        add_syslinks("pthread")
+    end
+target_end()
+
 for _, name in ipairs({"operator_tuning", "tensor_empty_view"}) do
     target("test_" .. name)
         set_default(false)

@@ -2,6 +2,7 @@
 
 #include "../engine/infer_engine.hpp"
 
+#include <infini/ops.h>
 #include <pybind11/stl.h>
 
 namespace py = pybind11;
@@ -9,6 +10,9 @@ namespace py = pybind11;
 namespace infinilm::v2 {
 
 void bind_native_serving_engine(py::module_ &module) {
+    module.def("supports_stochastic_sampling", [](runtime::Device::Type device) {
+        return !infini::ops::TopKTopPSamplingFromLogits::active_implementation_indices(device).empty();
+    });
     py::class_<NativeServingEngine, std::shared_ptr<NativeServingEngine>>(
         module,
         "NativeServingEngine",
@@ -73,23 +77,10 @@ void bind_native_serving_engine(py::module_ &module) {
         .def("process_weights_after_loading", &NativeServingEngine::process_weights_after_loading, py::call_guard<py::gil_scoped_release>())
         .def("start", &NativeServingEngine::start, py::call_guard<py::gil_scoped_release>())
         .def("close", &NativeServingEngine::close, py::call_guard<py::gil_scoped_release>())
-        .def(
-            "submit",
-            &NativeServingEngine::submit,
-            py::arg("request_id"),
-            py::arg("prompt_token_ids"),
-            py::arg("max_new_tokens"),
-            py::arg("eos_token_ids"),
-            py::arg("ignore_eos") = false,
-            py::arg("temperature") = 0.0f,
-            py::arg("top_p") = 1.0f,
-            py::arg("top_k") = 1,
-            py::arg("server_pre_submit_ms") = 0.0, py::arg("cache_salt") = "",
-            py::call_guard<py::gil_scoped_release>())
+        .def("submit", &NativeServingEngine::submit, py::arg("request_id"), py::arg("prompt_token_ids"), py::arg("max_new_tokens"), py::arg("eos_token_ids"), py::arg("ignore_eos") = false, py::arg("temperature") = 0.0f, py::arg("top_p") = 1.0f, py::arg("top_k") = 1, py::arg("server_pre_submit_ms") = 0.0, py::arg("cache_salt") = "", py::call_guard<py::gil_scoped_release>())
         .def("abort", &NativeServingEngine::abort, py::call_guard<py::gil_scoped_release>())
         .def(
-            "poll",
-            [](NativeServingEngine &engine, std::size_t max_events, std::size_t timeout_ms) {
+            "poll", [](NativeServingEngine &engine, std::size_t max_events, std::size_t timeout_ms) {
                 std::vector<NativeServingEngine::Event> events;
                 {
                     py::gil_scoped_release release;
@@ -109,8 +100,7 @@ void bind_native_serving_engine(py::module_ &module) {
                 }
                 return result;
             },
-            py::arg("max_events") = 256,
-            py::arg("timeout_ms") = 100)
+            py::arg("max_events") = 256, py::arg("timeout_ms") = 100)
         .def("stats", &NativeServingEngine::stats);
 }
 

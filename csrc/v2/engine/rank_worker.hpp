@@ -25,7 +25,9 @@
 #include <unordered_map>
 #include <vector>
 
-namespace infinilm::v2 { struct ExecutionTicket; }
+namespace infinilm::v2 {
+struct ExecutionTicket;
+}
 namespace infinilm::v2::engine {
 namespace distributed = ::infinilm::engine::distributed;
 namespace nsa = ::infinilm::engine::nsa;
