@@ -1,7 +1,7 @@
 #pragma once
 
-#include "model_engine.hpp"
 #include "../scheduler/schedule_batch.hpp"
+#include "model_engine.hpp"
 
 #include <cstddef>
 #include <tuple>

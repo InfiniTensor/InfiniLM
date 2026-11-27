@@ -1,10 +1,10 @@
 #pragma once
 
 #include "../../cache/kv_cache.hpp"
-#include "model_engine.hpp"
 #include "../scheduler/event_loop.hpp"
 #include "../scheduler/schedule_batch.hpp"
 #include "../scheduler/scheduler_metrics.hpp"
+#include "model_engine.hpp"
 
 #include <atomic>
 #include <chrono>

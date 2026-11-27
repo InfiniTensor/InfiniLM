@@ -37,10 +37,10 @@ void EventLoop::start() {
     scheduler_.last_log_time_ = scheduler_.scheduler_start_time_;
     scheduler_thread_ = std::thread(&EventLoop::run, this);
     spdlog::info(
-        "Native scheduler V2 started: max_batch_size={}, max_batched_tokens={}, "
+        "Native scheduler V2 started: max_batch_size={}, max_prefill_tokens={}, "
         "paged_blocks={}, block_size={}",
         scheduler_.max_batch_size_,
-        scheduler_.max_num_batched_tokens_,
+        scheduler_.max_prefill_tokens_,
         scheduler_.num_blocks_,
         scheduler_.block_size_);
 }
