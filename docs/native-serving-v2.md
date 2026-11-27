@@ -20,6 +20,15 @@ python -m infinilm.v2.server.inference_server --model-path /models/Qwen3-8B \
 The server listens on **127.0.0.1:30000** by default. Pass `--host 0.0.0.0` to
 expose it to other machines. The legacy server and its defaults are unchanged.
 
+Streaming chat responses decode generated IDs incrementally, with one decoder
+per request and one full-text check at completion. Empty text updates are not
+sent; usage still counts every generated token. ByteLevel and the Llama
+Replace/ByteFallback/Fuse/Strip decoder are supported with tokenizer whitespace
+cleanup disabled. Llama raw byte runs are emitted at the next text boundary
+or at finish because a later invalid byte can revise the entire run. Unsupported
+decoder configurations are rejected for streaming before admission; non-streaming
+responses still use the tokenizer's usual one-shot decode.
+
 | V2 launch flag | Default | Meaning |
 | --- | --- | --- |
 | `--model-path`, `--device`, `--tp-size` | required, `cuda`, 1 | Local checkpoint, accelerator, intra-node tensor parallel size. |
