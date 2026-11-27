@@ -1,6 +1,6 @@
 #include "scheduler_engine.hpp"
 
-#include "../../v2/engine/infer_engine.hpp"
+#include "../engine/infer_engine.hpp"
 
 #include <pybind11/stl.h>
 
@@ -9,7 +9,7 @@ namespace py = pybind11;
 namespace infinilm::v2 {
 
 void bind_native_serving_engine(py::module_ &module) {
-    py::class_<NativeServingEngine, engine::InferEngine, std::shared_ptr<NativeServingEngine>>(
+    py::class_<NativeServingEngine, std::shared_ptr<NativeServingEngine>>(
         module,
         "NativeServingEngine",
         py::release_gil_before_calling_cpp_dtor())
@@ -56,6 +56,21 @@ void bind_native_serving_engine(py::module_ &module) {
             py::arg("weight_load_mode") = "async",
             py::arg("pre_transpose") = false,
             py::arg("max_num_batched_tokens") = 8192, py::arg("prefix_cache") = true, py::arg("policy") = "fcfs", py::arg("chunk_size") = 0)
+        .def("load_params", &NativeServingEngine::load_params, py::arg("params"), py::arg("strict") = true, py::call_guard<py::gil_scoped_release>())
+        .def("state_dict_keyname", &NativeServingEngine::state_dict_keys)
+        .def("state_dict", [](NativeServingEngine &self) {
+            auto states = [&] { py::gil_scoped_release release; return self.state_dict(); }();
+            py::list ranks;
+            for (const auto &state : states) {
+                py::dict params;
+                for (const auto &[name, param] : state) {
+                    params[py::cast(name)] = runtime::Tensor(param);
+                }
+                ranks.append(params);
+            }
+            return ranks;
+        })
+        .def("process_weights_after_loading", &NativeServingEngine::process_weights_after_loading, py::call_guard<py::gil_scoped_release>())
         .def("start", &NativeServingEngine::start, py::call_guard<py::gil_scoped_release>())
         .def("close", &NativeServingEngine::close, py::call_guard<py::gil_scoped_release>())
         .def(

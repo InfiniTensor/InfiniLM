@@ -44,7 +44,14 @@ Use namespace `infinilm::v2` throughout. The requested files have these roles:
 | `engine/execution_ticket.hpp` | Step ID, input-buffer lease, device completion event, output lease, cache write fence. |
 | `engine/batch_input_builder.hpp` | Materialize a `ScheduleBatch` into pinned/device-resident executor buffers. |
 | `engine/infer_engine.cpp` | Model execution, graph dispatch, sampling, and ticket completion. Paired header required. |
-| `pybind11/v2/scheduler_engine.hpp` | Narrow Python API: load, submit, abort, poll, stats, close. Paired binding source required. |
+| `pybind11/scheduler_engine.hpp` | V2-only Python API: load, submit, abort, poll, stats, close. |
+
+The native module `infinilm.v2._native_v2` has its own entry point in
+`csrc/v2/pybind11/bindings.cc`. V2 owns the model engine and worker under
+`csrc/v2/engine/{model_engine,rank_worker}.{hpp,cpp}`; ticket changes belong
+there, never in the legacy engine or its bindings. Both engines still use the
+same runtime tensor and configuration types. Importing the legacy extension
+does not register or load the V2 engine.
 
 Additional modules should be explicit rather than hidden inside `scheduler.cpp`:
 `cache/cache_manager.hpp`, `cache/cache_group.hpp`, `cache/cache_connector.hpp`,

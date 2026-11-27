@@ -1,4 +1,3 @@
-#include "../v2/engine/execution_ticket.hpp"
 #include "infer_engine.hpp"
 #include "../cache/kv_cache.hpp"
 #include "../config/config_factory.hpp"
@@ -372,27 +371,15 @@ InferEngine::Input::to_model_input(
     bool snapshot_static_sequence_lengths,
     bool preserve_target_hidden_device,
     size_t logical_kv_upper_bound,
-    std::shared_ptr<const nsa::Proof> nsa_owner, const runtime::Tensor &previous_ids) const {
+    std::shared_ptr<const nsa::Proof> nsa_owner) const {
 
     forward_context.nsa_owner = std::move(nsa_owner);
     auto &runtime = forward_context.require_runtime();
     if (device.type() != infinilm::runtime::Device::Type::kCpu && runtime.device() != device) {
         throw std::invalid_argument("input transfer Runtime and target device differ");
     }
-    v2::ExecutionTicket::Fields fields{&input_ids, &position_ids, &past_sequence_lengths, &total_sequence_lengths, &input_offsets, &cu_seqlens, &block_tables, &slot_mapping};
-    std::array<runtime::Tensor, 8> staged;
-    if (v2_ticket) {
-        staged = v2_ticket->stage(runtime, fields, previous_ids);
-    }
     auto to_device = [&](const std::optional<infinilm::runtime::Tensor> &t)
         -> std::optional<infinilm::runtime::Tensor> {
-        if (v2_ticket) {
-            for (size_t i = 0; i < fields.size(); ++i) {
-                if (&t == fields[i]) {
-                    return staged[i];
-                }
-            }
-        }
         if (!t.has_value() || t.value()->device() == device) {
             return t;
         }
