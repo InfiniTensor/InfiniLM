@@ -80,6 +80,14 @@ public:
         return py::reinterpret_steal<py::object>(callback);
     }
 
+    void reset_completion() { check_owner(); live().reset_consumer_completion(); }
+    void record_completion() {
+        check_owner();
+        live().record_consumer_completion();
+    }
+    bool consumer_ready() { check_owner(); return live().consumer_ready(); }
+    uint64_t completion_timestamp_ns() { check_owner(); return live().completion_timestamp_ns(); }
+
     void complete() {
         check_owner();
         auto &transaction = live();
@@ -180,6 +188,11 @@ close; an already closed object can be garbage-collected on another thread.
         .def("submit", &StreamNotification::submit)
         .def("bind_submit", &StreamNotification::bind_submit,
              "Return an owning no-argument native callback for repeated submit calls.")
+        .def("reset_completion", &StreamNotification::reset_completion)
+        .def("record_completion", &StreamNotification::record_completion,
+             "Enqueue native CPU readiness after the consumer work; Eager only. Complete before reuse.")
+        .def_property_readonly("consumer_ready", &StreamNotification::consumer_ready)
+        .def_property_readonly("completion_timestamp_ns", &StreamNotification::completion_timestamp_ns)
         .def("complete", &StreamNotification::complete)
         .def("close", &StreamNotification::close)
         .def("__enter__", &StreamNotification::enter,

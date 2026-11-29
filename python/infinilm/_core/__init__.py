@@ -29,7 +29,9 @@ from .dtype import (
     uint32,
     uint64,
 )
-from .notification import StreamNotification, stream_notification
+from .notification import StreamNotification, stream_notification, chunked_stream_transfer
+from .chunked_transfer import ChunkRange, ChunkedTransfer, plan_chunks
+from .graph_chunked_transfer import GraphChunkedTransfer
 from .ops import add, cat
 from .tensor import (
     Tensor,
@@ -49,6 +51,11 @@ __all__ = [
     "dtype",
     "StreamNotification",
     "stream_notification",
+    "chunked_stream_transfer",
+    "ChunkRange",
+    "ChunkedTransfer",
+    "GraphChunkedTransfer",
+    "plan_chunks",
     "empty",
     "ones",
     "from_blob",

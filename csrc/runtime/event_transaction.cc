@@ -2,6 +2,7 @@
 #include "runtime/owner_drain_fail_stop.hpp"
 #include <infini/rt/device_guard.h>
 #include <exception>
+#include <chrono>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -68,6 +69,9 @@ bool EventTransaction::submit_on_current_device() {
 }
 
 bool EventTransaction::submit_impl() {
+    consumer_ready_.store(false, std::memory_order_relaxed);
+    completed_at_ns_.store(0, std::memory_order_relaxed);
+    completion_recorded_ = false;
     state_ = State::InFlight;
     try {
         if (reuse_ == Reuse::PerTransaction) create_event();
@@ -90,6 +94,32 @@ void EventTransaction::synchronize(rt::Stream stream) {
         detail::require_proven_owner_drain(true, false);
         throw;
     }
+}
+
+void EventTransaction::publish_consumer_completion(void *opaque) noexcept {
+    auto *self = static_cast<EventTransaction *>(opaque);
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    self->completed_at_ns_.store(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count(), std::memory_order_release);
+    // An observer that sees ready must also see this generation's timestamp.
+    self->consumer_ready_.store(true, std::memory_order_release);
+}
+
+void EventTransaction::reset_consumer_completion() {
+    check_context();
+    if (state_ != State::Ready) throw std::logic_error("completion reset requires a drained transaction");
+    consumer_ready_.store(false, std::memory_order_relaxed);
+    completed_at_ns_.store(0, std::memory_order_relaxed);
+}
+
+void EventTransaction::record_consumer_completion() {
+    check_context();
+    if (state_ != State::InFlight || completion_recorded_)
+        throw std::logic_error("consumer completion requires one in-flight unmarked transaction");
+    infini::rt::DeviceGuard guard{runtime_->device().type(), runtime_->device().index(), true};
+    completion_recorded_ = true;
+    try {
+        check(rt::LaunchHostFunc(consumer_, &publish_consumer_completion, this), "LaunchHostFunc");
+    } catch (...) { state_ = State::Failed; throw; }
 }
 
 void EventTransaction::complete() {
