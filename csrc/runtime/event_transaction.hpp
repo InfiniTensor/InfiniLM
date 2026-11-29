@@ -2,6 +2,8 @@
 
 #include "runtime/runtime.hpp"
 #include <memory>
+#include <atomic>
+#include <cstdint>
 
 namespace infinilm::runtime {
 
@@ -33,6 +35,10 @@ public:
     bool submit_on_current_device();
     // Outside the API timing window: proves consumer completion before reuse.
     void complete();
+    void record_consumer_completion();
+    void reset_consumer_completion();
+    bool consumer_ready() const noexcept { return consumer_ready_.load(std::memory_order_acquire); }
+    uint64_t completion_timestamp_ns() const noexcept { return completed_at_ns_.load(std::memory_order_acquire); }
     void close();
     State state() const noexcept { return state_; }
 
@@ -49,6 +55,10 @@ private:
     Reuse reuse_;
     infini::rt::runtime::Event event_ = nullptr;
     State state_ = State::Ready;
+    std::atomic<bool> consumer_ready_{false};
+    std::atomic<uint64_t> completed_at_ns_{0};
+    bool completion_recorded_ = false;
+    static void publish_consumer_completion(void *opaque) noexcept;
 };
 
 } // namespace infinilm::runtime

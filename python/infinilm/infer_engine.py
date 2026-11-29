@@ -745,13 +745,20 @@ class InferEngine(_infinilm.InferEngine):
         position_id_delta=0,
         _measure_and_log_time=False,
     ):
-        eos_token_id = self.eos_token_id
+        eos_token_id = (
+            self.eos_token_id
+            if generation_config.eos_token_id is None
+            else generation_config.eos_token_id
+        )
+        eos_token_id = set(eos_token_id)
 
         past_seq_len = 0
         output_ids = []
         initial_batch_size, initial_seqlen = input_ids.shape[:2]
         seq_len = initial_seqlen
         batch_size = initial_batch_size
+        finished_tokens = [None] * initial_batch_size
+        check_eos = generation_config.stop_on_eos and bool(eos_token_id)
 
         if batch_size != 1 and generation_config.max_new_tokens is None:
             raise ValueError(
@@ -808,6 +815,13 @@ class InferEngine(_infinilm.InferEngine):
             block_tables = infinicore.from_list(
                 block_tables_list,
                 dtype=infinicore.int32,
+            )
+
+        # Static caches may reserve more rows than this request batch uses.
+        # Pass explicit physical rows for both prefill and subsequent decode.
+        if not self.enable_paged_attn and not self.has_mamba_cache:
+            block_tables = infinicore.from_list(
+                [[row] for row in range(batch_size)], dtype=infinicore.int32
             )
 
         decode_metadata = None
@@ -958,15 +972,25 @@ class InferEngine(_infinilm.InferEngine):
                 top_p=generation_config.top_p,
             )
 
+            should_stop = False
+            if check_eos:
+                # Keep physical cache rows fixed. Completed requests retain their
+                # terminal token while other rows finish; never emit post-EOS
+                # continuations as part of a completed request.
+                tokens = output_id.to_numpy().reshape(-1).tolist()
+                changed = False
+                for row, token in enumerate(tokens):
+                    if finished_tokens[row] is not None:
+                        tokens[row] = finished_tokens[row]
+                        changed = changed or token != tokens[row]
+                    elif token in eos_token_id:
+                        finished_tokens[row] = token
+                if changed:
+                    output_id = infinicore.from_list(
+                        tokens, dtype=output_id.dtype
+                    ).to(output_id.device).view(output_id.shape)
+                should_stop = all(token is not None for token in finished_tokens)
             output_ids.append(output_id)
-
-            if (
-                initial_batch_size == 1
-                and generation_config.stop_on_eos
-                and generation_config.max_new_tokens is not None
-                and output_id.to_numpy()[0] in eos_token_id
-            ):
-                break
 
             # start_prepare_time = time.perf_counter()
             input_ids = output_id.view([batch_size, 1])
@@ -977,6 +1001,9 @@ class InferEngine(_infinilm.InferEngine):
                 end_time = time.perf_counter()
 
                 time_measurements.append((end_time - start_time))
+
+            if should_stop:
+                break
 
         if _measure_and_log_time:
             print(
