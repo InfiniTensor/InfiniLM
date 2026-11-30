@@ -19,7 +19,10 @@ export PYBIND11_INCLUDE=${PYBIND11_INCLUDE:-$("$py" -c 'import pybind11; print(p
 export PYTHON_INCLUDE_DIR
 PYTHON_INCLUDE_DIR=$("$py" -c 'import sysconfig; print(sysconfig.get_path("include"))')
 part="$repo/third_party/InfiniCore/submodules"
-mkdir -p "$build"
+mkdir -p "$INFINI_ROOT/lib"
+sampling=$("$py" -c 'from importlib.metadata import distribution; print(distribution("flashinfer-jit-cache").locate_file("flashinfer_jit_cache/jit_cache/sampling/sampling.so"))')
+tvm_ffi=$("$py" -c 'from importlib.metadata import distribution; print(distribution("apache-tvm-ffi").locate_file("tvm_ffi/lib/libtvm_ffi.so"))')
+install -m 644 "$sampling" "$tvm_ffi" "$INFINI_ROOT/lib/"
 "$py" examples/bounded_hash/cuda_profile.py "$part/InfiniOps" "$build/operators.json"
 component() {
     local name=$1
@@ -34,7 +37,7 @@ component() {
 component InfiniRT -DWITH_CPU=ON
 component InfiniCCL -DAUTO_DETECT_BACKENDS=OFF -DWITH_NCCL=ON -DCUDAToolkit_ROOT="$CUDA_HOME" \
     -DNCCL_INC="$nccl/include" -DNCCL_LIB="$nccl/lib/libnccl.so.2"
-component InfiniOps -DAUTO_DETECT_BACKENDS=OFF -DWITH_CPU=ON -DWITH_TORCH=ON \
+component InfiniOps -DAUTO_DETECT_BACKENDS=OFF -DWITH_CPU=ON -DWITH_TORCH=ON -DWITH_LINKED=ON \
     -DINFINI_RT_ROOT="$INFINI_ROOT" -DPython_EXECUTABLE="$py" -DINFINI_OPS_OPS="$build/operators.json" \
     -DBUILD_NVIDIA_FLASH_INFERENCE=ON -DBUILD_NVIDIA_W4_MARLIN=ON \
     -DFETCHCONTENT_SOURCE_DIR_NLOHMANN_JSON="$repo/third_party/json" "$@"
@@ -42,4 +45,4 @@ xmake f -y -m release --cxx11-abi="$INFINILM_CXX11_ABI"
 xmake build -j "${JOBS:-12}" _infinilm
 xmake install infinilm_runtime
 xmake install _infinilm
-cp "$INFINI_ROOT"/lib/{libinfinirt,libinfiniops,libinfiniccl}.so python/infinilm/_lib/
+cp "$INFINI_ROOT"/lib/{libinfinirt,libinfiniops,libinfiniccl,sampling,libtvm_ffi}.so python/infinilm/_lib/

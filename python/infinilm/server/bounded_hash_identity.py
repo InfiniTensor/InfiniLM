@@ -319,7 +319,11 @@ def deployment_identity(hardware, model, layout):
             )
         native[p.name] = file_sha256(p)
     for p in mapped:
-        if p.name.startswith(("libnccl.so", "libmccl.so")):
+        if p.name in {"sampling.so", "libtvm_ffi.so"} or p.name.startswith(
+            ("libnccl.so", "libmccl.so")
+        ):
+            if p.name in native:
+                raise ValueError(f"Multiple loaded libraries are named `{p.name}`.")
             native[p.name] = file_sha256(p)
     sources = {
         str(p.relative_to(package)): file_sha256(p)
