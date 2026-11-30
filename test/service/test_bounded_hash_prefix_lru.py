@@ -1,11 +1,12 @@
 """CPU regressions for the prefix-LRU scheduler and gateway retirement."""
 
+import asyncio
 import sys
 import unittest
 from importlib import import_module
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 
@@ -148,6 +149,43 @@ class AllocatorAndScheduler(unittest.TestCase):
 
 
 class GatewayRetirement(unittest.IsolatedAsyncioTestCase):
+    async def test_nonstream_finishes_when_disconnect_poll_absorbs_cancellation(self):
+        polling = asyncio.Event()
+
+        async def is_disconnected():
+            polling.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                return False
+
+        async def generate(*args):
+            await polling.wait()
+            yield {"id": "request", "model": "fixture", "created": 1, "choices": []}
+
+        request = SimpleNamespace(
+            headers={},
+            json=AsyncMock(
+                return_value={
+                    "messages": [{"role": "user", "content": "Hello"}],
+                    "max_tokens": 1,
+                }
+            ),
+            is_disconnected=is_disconnected,
+        )
+        with (
+            patch.object(
+                gateway.Gateway, "prepare", new=AsyncMock(return_value=({}, []))
+            ),
+            patch.object(gateway.Gateway, "generate", new=generate),
+        ):
+            app = gateway.create_app(self.gateway.config)
+            chat = next(
+                r.endpoint for r in app.routes if r.path == "/v1/chat/completions"
+            )
+            response = await asyncio.wait_for(chat(request), timeout=2)
+        self.assertEqual(response.status_code, 200)
+
     def setUp(self):
         self.gateway = gateway.Gateway(
             SimpleNamespace(

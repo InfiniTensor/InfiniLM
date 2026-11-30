@@ -151,7 +151,9 @@ class Gateway:
     async def prepare(self, body):
         """Obtain the token contract from every replica in the pool."""
         if self.config.routing_policy != "bounded_hash_v3":
-            raise RuntimeError("Eight-replica prepare is V3-only.")
+            raise RuntimeError(
+                "Only V3 prepares contracts for the entire replica pool."
+            )
 
         contracts = await asyncio.gather(
             *(self.contract(i, body) for i in range(len(self.config.urls)))
@@ -507,16 +509,12 @@ def create_app(config):
                 "x_admission": admission,
             }
 
+        stop_monitor = asyncio.Event()
+
         async def disconnected():
-            while True:
-                # Starlette's immediately-cancelled receive scope can consume a
-                # concurrent Task.cancel(). Honour the pending cancellation so
-                # the handler can finish after its generation task completes.
-                if asyncio.current_task().cancelling():
-                    return
+            # Starlette's receive scope can consume a concurrent cancellation.
+            while not stop_monitor.is_set():
                 if await request.is_disconnected():
-                    return
-                if asyncio.current_task().cancelling():
                     return
                 await asyncio.sleep(0.05)
 
@@ -535,6 +533,7 @@ def create_app(config):
                 {"error": "Backend generation failed."}, status_code=502
             )
         finally:
+            stop_monitor.set()
             for task in (work, monitor):
                 task.cancel()
             await asyncio.gather(work, monitor, return_exceptions=True)

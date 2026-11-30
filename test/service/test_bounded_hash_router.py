@@ -1,8 +1,4 @@
-"""Unexecuted CPU contract tests for bounded-hash admission and feedback.
-
-The costs below are synthetic arithmetic fixtures, not a calibration profile.
-These tests were added during adaptation and have status NOT_RUN.
-"""
+"""CPU contract tests for bounded-hash admission and feedback with synthetic costs."""
 
 import asyncio
 import importlib
