@@ -47,9 +47,7 @@ This is one round and one seed on synthetic traffic with high prefix reuse. It d
 
 [PACKAGING_VALIDATION.json](PACKAGING_VALIDATION.json) preserves the historical archive check unchanged: 262 CPU tests passed, 98 original experiment files were unchanged, and that packaging step ran zero new GPU experiments. These are historical checks and do not cover the new adaptation. The original candidate README and `experiment/VALIDATION.json` contained GPU `NOT_RUN` before the later successful experiment documented in RESULTS.md; the original records have not been rewritten.
 
-No local tests, benchmarks, model runs, builds, or calibration runs were executed during this adaptation, at the author's request. The reported MUSA results belong to the historical V3 experiment and do not validate the current upstream adaptation. Any automatically triggered upstream CI results are reported separately.
-
-The [initial static PR validation](INITIAL_STATIC_VALIDATION.json) records the November 12 packaging state. The [deployment guide](../README.md) links the subsequent platform and integration evidence.
+The [initial static validation](INITIAL_STATIC_VALIDATION.json) records what the author checked on the November 12 PR head. The [rebased checkout validation](../VALIDATION.md) records subsequent builds, services and calibration on NVIDIA A100.
 
 ## Source and license
 

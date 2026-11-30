@@ -54,5 +54,9 @@
     "new_gpu_experiments": 0,
     "note": "These results belong to historical archive packaging, not this adaptation."
   },
-  "current_adaptation_execution": "NOT_RUN: no local tests, benchmarks, model runs, builds, or calibration runs."
+  "initial_pr_validation": {
+    "commit": "581eeaab4db5e60954bf61382f3576a937753f4d",
+    "record": "INITIAL_STATIC_VALIDATION.json",
+    "scope": "Static checks performed on the original upstream PR head."
+  }
 }

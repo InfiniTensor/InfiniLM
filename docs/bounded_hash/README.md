@@ -15,6 +15,9 @@ source ../routing-venv/bin/activate
 python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cu126
 python -m pip install pybind11==3.0.4 transformers==4.56.1 tokenizers==0.22.0 safetensors \
     numpy scipy janus fastapi uvicorn httpx jsonschema jinja2 xxhash Pillow tqdm pyyaml libclang
+python -m pip install --no-deps \
+  'https://github.com/flashinfer-ai/flashinfer/releases/download/v0.6.7/flashinfer_jit_cache-0.6.7%2Bcu128-cp39-abi3-manylinux_2_28_x86_64.whl#sha256=40139f1aab5435d9cb5ac0261883bf26740ba26680a9e2c9d7703168a6b4648d' \
+  'https://files.pythonhosted.org/packages/50/6f/23740f06829030704e6f8f1f7093a06b7a68f904baa40053a5f594705bae/apache_tvm_ffi-0.1.10-cp312-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl#sha256=73d478395a8625dd92fde7b7fd92b4719f18f480b78336e422cb66cc7985213d'
 export CUDA_HOME="$(dirname "$(dirname "$(command -v nvcc)")")"
 export BUILD_DIR="$(realpath -m ../routing-sdk)"
 bash examples/bounded_hash/build_cuda.sh
@@ -23,7 +26,7 @@ export INFINI_ROOT="$BUILD_DIR/prefix"
 export LD_LIBRARY_PATH="$PWD/python/infinilm/_lib:$CUDA_HOME/lib64:$(python -c 'import torch,pathlib; print(pathlib.Path(torch.__file__).parent/"lib")'):$(python -c 'from importlib.util import find_spec;print(next(iter(find_spec("nvidia.nccl").submodule_search_locations))+"/lib")')"
 ```
 
-The recipe builds the pinned InfiniRT, InfiniCCL, InfiniOps and InfiniLM sources. It retains the active CPU, CUDA, native FlashAttention, Marlin and Torch providers and uses the pinned SDK's public-API declarations for platforms referenced by the shared LM binary. Standard CMake `-DFETCHCONTENT_SOURCE_DIR_*` arguments can point to local copies of the pinned source archives. Normal InfiniLM builds can use the repository's [native build instructions](../../README.md). This integration uses the upstream sampler. The historical A100 qualification used a separate greedy-only build.
+The recipe builds the pinned InfiniRT, InfiniCCL, InfiniOps and InfiniLM sources. It includes the CPU, CUDA, native FlashAttention, Marlin and Torch providers. FlashInfer supplies the NVIDIA top-k/top-p sampling operator through the pinned SDK's TVM-FFI adapter. The two wheels above provide the native sampling libraries. Their loaded contents are included in the backend's calibration identity. Standard CMake `-DFETCHCONTENT_SOURCE_DIR_*` arguments can point to local copies of the pinned source archives. Normal InfiniLM builds can use the repository's [native build instructions](../../README.md). The historical A100 qualification used a separate greedy-only build.
 
 ## Calibrate one independent replica
 
@@ -120,4 +123,4 @@ Completion, cancellation and failed streams release their lease. An uncertain ge
 
 ## Evidence
 
-The [A100 source correspondence](https://github.com/nhcf/InfiniLM/blob/b3269ad4b88a1a148d05fbe552cefad585bfeb1a/docs/bounded_hash/a100/PROVENANCE.md), [A100 benchmark](https://github.com/nhcf/InfiniLM/blob/b3269ad4b88a1a148d05fbe552cefad585bfeb1a/docs/bounded_hash/a100/REPORT.md) and [release validation](https://github.com/nhcf/InfiniLM/blob/b3269ad4b88a1a148d05fbe552cefad585bfeb1a/docs/bounded_hash/a100/VALIDATION.md) identify that historical checkout. [W64 32B per-round receipts](history/W64_32B.md) cover two independent C550 experiments. [Historical MUSA results and V3 attribution](history/README.md) retain the original experiment scope. Use the current PR validation record for the rebased integration.
+The [A100 source correspondence](https://github.com/nhcf/InfiniLM/blob/b3269ad4b88a1a148d05fbe552cefad585bfeb1a/docs/bounded_hash/a100/PROVENANCE.md), [A100 benchmark](https://github.com/nhcf/InfiniLM/blob/b3269ad4b88a1a148d05fbe552cefad585bfeb1a/docs/bounded_hash/a100/REPORT.md) and [release validation](https://github.com/nhcf/InfiniLM/blob/b3269ad4b88a1a148d05fbe552cefad585bfeb1a/docs/bounded_hash/a100/VALIDATION.md) identify that historical checkout. [W64 32B per-round receipts](history/W64_32B.md) cover two independent C550 experiments. [Historical MUSA results and V3 attribution](history/README.md) retain the original experiment scope. The [rebased checkout validation](VALIDATION.md) covers the current integration.
