@@ -86,7 +86,13 @@ class Router(BaseRouter):
         self._waiters.append(ticket)
         try:
             self._dispatch()
-            return await asyncio.wait_for(asyncio.shield(future), self.queue_timeout_s)
+            # Cancellation must win if dispatch has just granted the lease.
+            # asyncio.wait leaves ownership of the future with this ticket.
+            if not future.done():
+                done, _ = await asyncio.wait((future,), timeout=self.queue_timeout_s)
+                if not done:
+                    raise asyncio.TimeoutError()
+            return future.result()
         except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
             if isinstance(exc, asyncio.TimeoutError):
                 self.queue_timeouts += 1

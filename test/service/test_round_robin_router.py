@@ -40,6 +40,19 @@ class RoundRobinRouterTest(unittest.IsolatedAsyncioTestCase):
         for lease in leases:
             router.release(lease, True)
 
+    async def test_cancel_on_capacity_wakeup_does_not_reserve_a_slot(self):
+        router = self.router(count=1, max_inflight=1)
+        held = await router.acquire({"id": "held"})
+        waiting = asyncio.create_task(router.acquire({"id": "waiting"}))
+        await asyncio.sleep(0)
+        router.release(held, True)
+        waiting.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await waiting
+        self.assertEqual(router.snapshot()["active"], [0])
+        self.assertEqual(router.snapshot()["kv_reserved_tokens"], [0])
+        self.assertEqual(router.snapshot()["queue_waiters"], 0)
+
     async def test_full_cursor_replica_is_skipped(self):
         router = self.router(count=3)
         held = await router.acquire({"id": "held-on-zero"})

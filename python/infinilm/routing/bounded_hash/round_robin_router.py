@@ -190,7 +190,17 @@ class Router:
                 if remaining <= 0:
                     raise asyncio.TimeoutError()
                 self._changed.clear()
-                await asyncio.wait_for(self._changed.wait(), remaining)
+                # Await the capacity event directly so a concurrent cancellation
+                # cannot be consumed by a just-completed wait on Python 3.10.
+                timer = asyncio.get_running_loop().call_later(
+                    remaining, self._changed.set
+                )
+                try:
+                    await self._changed.wait()
+                finally:
+                    timer.cancel()
+                if time.monotonic() - started >= self.queue_timeout_s:
+                    raise asyncio.TimeoutError()
         except asyncio.TimeoutError as exc:
             self.queue_timeouts += 1
             raise TimeoutError(
