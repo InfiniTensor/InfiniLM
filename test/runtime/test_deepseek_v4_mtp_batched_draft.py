@@ -20,6 +20,7 @@ from batched_draft_test_llm.model_runner.deepseek_v4_mtp_runner import (
 )
 from batched_draft_test_llm.model_runner.deepseek_v4_mtp_transport import (
     _batched_draft_enabled,
+    _eager_c3_serial_prefill_available,
     _k1_graph_seed_enabled,
     _V4Transport,
 )
@@ -42,8 +43,12 @@ class Tensor:
         return self.rows
 
     def narrow(self, dim, start, count):
+        if dim == 1:
+            return Tensor(
+                [row[start : start + count] for row in self.rows], self.device
+            )
         assert dim == 0
-        return Tensor(self.rows[start:start + count], self.device)
+        return Tensor(self.rows[start : start + count], self.device)
 
 
 class Core:
@@ -109,12 +114,18 @@ class Engine:
                     assert isinstance(segments, tuple)
                     assert [len(tensor.rows) for tensor in segments] == lengths
                     assert all(tensor.device == rank for tensor in segments)
-                    rank_hidden.append(Tensor([row for tensor in segments for row in tensor.rows], rank))
+                    rank_hidden.append(
+                        Tensor(
+                            [row for tensor in segments for row in tensor.rows], rank
+                        )
+                    )
             else:
                 rank_hidden = options["target_hidden_states_by_rank"]
             assert len(rank_hidden) == RANKS
-            assert all(tensor.device == rank and len(tensor.rows) == len(tokens)
-                       for rank, tensor in enumerate(rank_hidden))
+            assert all(
+                tensor.device == rank and len(tensor.rows) == len(tokens)
+                for rank, tensor in enumerate(rank_hidden)
+            )
         predictions, hidden = [], [[] for _ in range(RANKS)]
         spans = []
         for index, (begin, end) in enumerate(zip(offsets, offsets[1:])):
@@ -125,13 +136,18 @@ class Engine:
             spans.append((owner, tuple(query), tuple(slots[begin:end])))
             for row in range(begin, end):
                 token, pos = tokens[row], positions[row]
-                assert slots[row] == tables[index][pos // PAGE_SIZE] * PAGE_SIZE + pos % PAGE_SIZE
+                assert (
+                    slots[row]
+                    == tables[index][pos // PAGE_SIZE] * PAGE_SIZE + pos % PAGE_SIZE
+                )
                 if self.draft:
                     self.input_hidden.setdefault((owner, pos, token), []).append(
                         tuple(tensor.rows[row] for tensor in rank_hidden)
                     )
                 # Only owner 4 at this position rejects its K1 proposal.
-                prediction = token + (2 if not self.draft and (owner, pos) == (4, 255) else 1)
+                prediction = token + (
+                    2 if not self.draft and (owner, pos) == (4, 255) else 1
+                )
                 if all_positions or row == end - 1:
                     predictions.append(prediction)
                 if not options.get("rollback_v4_cache"):
@@ -149,10 +165,14 @@ class Engine:
         if options.get("mtp_graph_direct_commit"):
             assert not self.draft and not options["rollback_v4_cache"]
             result["execution_report"] = {
-                "mode": "device_graph", "device_graph_segments": 1, "host_segments": 0,
+                "mode": "device_graph",
+                "device_graph_segments": 1,
+                "host_segments": 0,
             }
         if options["return_draft_hidden_states"]:
-            result["hidden_states_by_rank"] = tuple(Tensor(rows, rank) for rank, rows in enumerate(hidden))
+            result["hidden_states_by_rank"] = tuple(
+                Tensor(rows, rank) for rank, rows in enumerate(hidden)
+            )
         return result
 
 
@@ -166,7 +186,9 @@ class Request:
         self.block_table = [first_page]
         self.next_pages = deque((first_page + 1, first_page + 2))
         self.generated_token_ids = []
-        self.sampling_params = SamplingParams(max_tokens=budget, stop_token_ids=tuple(stop))
+        self.sampling_params = SamplingParams(
+            max_tokens=budget, stop_token_ids=tuple(stop)
+        )
 
     def get_prompt_length(self):
         return 255
@@ -193,20 +215,35 @@ class CacheOps:
 
         def commit(lengths):
             for row, length in zip(candidates, lengths, strict=True):
-                row["req"].block_table = row["block_table"][:(length + PAGE_SIZE - 1) // PAGE_SIZE]
+                row["req"].block_table = row["block_table"][
+                    : (length + PAGE_SIZE - 1) // PAGE_SIZE
+                ]
 
-        yield SimpleNamespace(mark_submitted=lambda: None, mark_completed=lambda: None, commit=commit,
-                              permits_packed_direct_target=lambda tables: self.permit_direct)
+        yield SimpleNamespace(
+            mark_submitted=lambda: None,
+            mark_completed=lambda: None,
+            commit=commit,
+            permits_packed_direct_target=lambda tables: self.permit_direct,
+        )
 
 
 def make_case(enabled, depth, specs, *, transport_options=None, modes=None):
     target, draft, core = Engine(), Engine(draft=True), Core()
-    transport = _V4Transport(target, draft, core, PAGE_SIZE, batched_draft=enabled, **(transport_options or {}))
+    transport = _V4Transport(
+        target,
+        draft,
+        core,
+        PAGE_SIZE,
+        batched_draft=enabled,
+        **(transport_options or {}),
+    )
     if modes is not None:
         proposal, repair = modes
         transport.set_c3_draft_modes(proposal=proposal, repair=repair)
     runner = DeepSeekV4MTPRunner(target, transport, 2048, num_draft_tokens=depth)
-    requests = [Request(name, page, budget, stop=stop) for name, page, budget, stop in specs]
+    requests = [
+        Request(name, page, budget, stop=stop) for name, page, budget, stop in specs
+    ]
     pages = [request.block_table[0] for request in requests]
     width = len(pages)
     length = requests[0].get_prompt_length()
@@ -218,9 +255,13 @@ def make_case(enabled, depth, specs, *, transport_options=None, modes=None):
         "input_offsets": Tensor([index * length for index in range(width + 1)]),
         "cu_seqlens": Tensor([index * length for index in range(width + 1)]),
         "block_tables": Tensor([[page] for page in pages]),
-        "slot_mapping": Tensor([page * PAGE_SIZE + pos for page in pages for pos in range(length)]),
+        "slot_mapping": Tensor(
+            [page * PAGE_SIZE + pos for page in pages for pos in range(length)]
+        ),
     }
-    anchors = runner.forward(SimpleNamespace(is_prefill=True, scheduled_requests=requests), inputs)
+    anchors = runner.forward(
+        SimpleNamespace(is_prefill=True, scheduled_requests=requests), inputs
+    )
     for request, anchor in zip(requests, anchors, strict=True):
         request.generated_token_ids.append(anchor)
     draft.calls.clear()
@@ -230,16 +271,65 @@ def make_case(enabled, depth, specs, *, transport_options=None, modes=None):
 
 
 def decode(runner, requests, *, cache_ops=None):
-    output = runner.forward(SimpleNamespace(
-        is_prefill=False, scheduled_requests=requests,
-        speculative_cache_ops=CacheOps() if cache_ops is None else cache_ops,
-    ), {})
+    output = runner.forward(
+        SimpleNamespace(
+            is_prefill=False,
+            scheduled_requests=requests,
+            speculative_cache_ops=CacheOps() if cache_ops is None else cache_ops,
+        ),
+        {},
+    )
     for request, tokens in zip(requests, output, strict=True):
         request.generated_token_ids.extend(tokens)
     return output
 
 
 class BatchedDraftTest(unittest.TestCase):
+    def test_serial_prefill_is_available_only_to_c3_k3_eager_single_chains(self):
+        settings = dict(
+            enable_graph=False,
+            max_batch_size=3,
+            num_draft_tokens=3,
+            nextn_branch_draft_lengths=None,
+        )
+        self.assertTrue(_eager_c3_serial_prefill_available(SimpleNamespace(**settings)))
+        for override in (
+            {"enable_graph": True},
+            {"max_batch_size": 4},
+            {"num_draft_tokens": 2},
+            {"nextn_branch_draft_lengths": (1, 3)},
+        ):
+            with self.subTest(override=override):
+                config = SimpleNamespace(**(settings | override))
+                self.assertFalse(_eager_c3_serial_prefill_available(config))
+
+    def test_serial_prefill_preserves_owner_rows_anchors_and_cache(self):
+        specs = (("a", 1, 8, ()), ("b", 4, 8, ()), ("c", 7, 8, ()))
+        flag = "INFINILM_MTP_C3_EAGER_SERIAL_PREFILL"
+        for available, expected in ((False, [3]), (True, [1, 1, 1])):
+            with self.subTest(available=available):
+                options = {"eager_c3_serial_prefill_available": available}
+                with patch.dict(os.environ, {flag: "0"}):
+                    reference, original, original_draft, _ = make_case(
+                        True, 3, specs, transport_options=options
+                    )
+                with patch.dict(os.environ, {flag: "1"}):
+                    runner, requests, draft, _ = make_case(
+                        True, 3, specs, transport_options=options
+                    )
+                target, baseline = runner.transport.target, reference.transport.target
+                self.assertEqual([len(spans) for spans, _ in target.calls], expected)
+                self.assertEqual(
+                    [span for spans, _ in target.calls for span in spans],
+                    list(baseline.calls[0][0]),
+                )
+                self.assertEqual(
+                    [request.generated_token_ids for request in requests],
+                    [request.generated_token_ids for request in original],
+                )
+                self.assertEqual(target.cache, baseline.cache)
+                self.assertEqual(draft.cache, original_draft.cache)
+
     def test_opt_in_applies_only_to_eager_single_chains(self):
         config = SimpleNamespace(enable_graph=False, nextn_branch_draft_lengths=None)
         with patch.dict(os.environ, {"INFINILM_MTP_BATCHED_DRAFT": "0"}):
@@ -253,8 +343,12 @@ class BatchedDraftTest(unittest.TestCase):
             self.assertFalse(_batched_draft_enabled(config))
 
     def test_k1_graph_seed_requires_an_eligible_config_and_native_abi(self):
-        settings = dict(enable_graph=True, max_batch_size=3, num_draft_tokens=1,
-                        nextn_branch_draft_lengths=None)
+        settings = dict(
+            enable_graph=True,
+            max_batch_size=3,
+            num_draft_tokens=1,
+            nextn_branch_draft_lengths=None,
+        )
         config = SimpleNamespace(**settings)
         native = SimpleNamespace(mtp_k1_graph_seed_version=1)
         with patch.dict(os.environ, {"INFINILM_MTP_K1_GRAPH_SEED": "0"}):
@@ -263,8 +357,12 @@ class BatchedDraftTest(unittest.TestCase):
             self.assertTrue(_k1_graph_seed_enabled(config, native))
             with self.assertRaisesRegex(RuntimeError, "native Draft q2 graph"):
                 _k1_graph_seed_enabled(config, object())
-            for key, value in (("enable_graph", False), ("max_batch_size", 4),
-                               ("num_draft_tokens", 2), ("nextn_branch_draft_lengths", (1,))):
+            for key, value in (
+                ("enable_graph", False),
+                ("max_batch_size", 4),
+                ("num_draft_tokens", 2),
+                ("nextn_branch_draft_lengths", (1,)),
+            ):
                 config = SimpleNamespace(**{**settings, key: value})
                 self.assertFalse(_k1_graph_seed_enabled(config, object()))
 
@@ -281,15 +379,22 @@ class BatchedDraftTest(unittest.TestCase):
                 batched, requests, draft, _ = make_case(True, 1, cohort)
                 actual = decode(batched, requests)
                 self.assertEqual(actual, decode(serial, old_requests))
-                self.assertEqual(actual, [row[0] for row in oracles[:len(cohort)]])
-                self.assertEqual(tuple(len(spans) for spans, _ in draft.calls), expected[0])
+                self.assertEqual(actual, [row[0] for row in oracles[: len(cohort)]])
+                self.assertEqual(
+                    tuple(len(spans) for spans, _ in draft.calls), expected[0]
+                )
                 self.assertEqual(len(old_draft.calls), 2 if len(cohort) == 1 else 5)
                 if len(cohort) == 3:
                     repair, all_positions = draft.calls[-1]
-                    self.assertEqual(tuple(span[1] for span in repair), ((255, 256), (255,), (255, 256)))
+                    self.assertEqual(
+                        tuple(span[1] for span in repair),
+                        ((255, 256), (255,), (255, 256)),
+                    )
                     self.assertFalse(all_positions)
                     self.assertEqual(requests[1].block_table, [4])
-                    self.assertEqual(batched.transport.states["reject"].seed.pages, (4,))
+                    self.assertEqual(
+                        batched.transport.states["reject"].seed.pages, (4,)
+                    )
                     self.assertEqual(requests[0].block_table, [1, 2])
                     self.assertEqual(batched.transport.states["a"].seed.pages, (1, 2))
                 for state in batched.transport.states.values():
@@ -298,8 +403,10 @@ class BatchedDraftTest(unittest.TestCase):
                 draft.calls.clear()
                 actual = decode(batched, requests)
                 self.assertEqual(actual, decode(serial, old_requests))
-                self.assertEqual(actual, [row[1] for row in oracles[:len(cohort)]])
-                self.assertEqual(tuple(len(spans) for spans, _ in draft.calls), expected[1])
+                self.assertEqual(actual, [row[1] for row in oracles[: len(cohort)]])
+                self.assertEqual(
+                    tuple(len(spans) for spans, _ in draft.calls), expected[1]
+                )
                 self.assertEqual(len(old_draft.calls), len(cohort) * 2)
                 if len(cohort) == 3:
                     self.assertEqual(requests[1].block_table, [4, 6])
@@ -323,18 +430,33 @@ class BatchedDraftTest(unittest.TestCase):
                 baseline, old_requests, old_draft, _ = make_case(False, 1, cohort)
                 runner, requests, draft, _ = make_case(False, 1, cohort)
                 runner.transport.k1_graph_seed = True
-                self.assertEqual(decode(runner, requests), decode(baseline, old_requests))
+                self.assertEqual(
+                    decode(runner, requests), decode(baseline, old_requests)
+                )
                 self.assertEqual(len(draft.calls), len(old_draft.calls))
                 fused = [
                     (spans[0], sample_all, return_hidden)
-                    for (spans, sample_all), return_hidden in zip(draft.calls, draft.return_hidden, strict=True)
+                    for (spans, sample_all), return_hidden in zip(
+                        draft.calls, draft.return_hidden, strict=True
+                    )
                     if len(spans[0][1]) == 2
                 ]
                 owners = [1] if len(cohort) == 1 else [1, 7]
-                self.assertEqual(fused, [
-                    ((page, (255, 256), (page * PAGE_SIZE + 255, (page + 1) * PAGE_SIZE)), False, False)
-                    for page in owners
-                ])
+                self.assertEqual(
+                    fused,
+                    [
+                        (
+                            (
+                                page,
+                                (255, 256),
+                                (page * PAGE_SIZE + 255, (page + 1) * PAGE_SIZE),
+                            ),
+                            False,
+                            False,
+                        )
+                        for page in owners
+                    ],
+                )
                 state = runner.transport.states["a"]
                 self.assertEqual((state.seed.hidden, state.seed.pages), ((), (1, 2)))
                 if len(cohort) == 3:
@@ -343,9 +465,13 @@ class BatchedDraftTest(unittest.TestCase):
                 draft.calls.clear()
                 draft.return_hidden.clear()
                 old_draft.calls.clear()
-                self.assertEqual(decode(runner, requests), decode(baseline, old_requests))
-                self.assertEqual([len(spans[0][1]) for spans, _ in draft.calls],
-                                 [2] if len(cohort) == 1 else [1, 2, 2, 2])
+                self.assertEqual(
+                    decode(runner, requests), decode(baseline, old_requests)
+                )
+                self.assertEqual(
+                    [len(spans[0][1]) for spans, _ in draft.calls],
+                    [2] if len(cohort) == 1 else [1, 2, 2, 2],
+                )
                 self.assertTrue(all(len(spans) == 1 for spans, _ in draft.calls))
                 self.assertEqual(len(old_draft.calls), 2 * len(cohort))
                 if len(cohort) == 3:
@@ -357,7 +483,9 @@ class BatchedDraftTest(unittest.TestCase):
         runner, requests, draft, _ = make_case(False, 1, specs)
         runner.transport.k1_graph_seed = True
         decode(runner, requests)
-        self.assertTrue(all(state.seed is None for state in runner.transport.states.values()))
+        self.assertTrue(
+            all(state.seed is None for state in runner.transport.states.values())
+        )
         self.assertTrue(all(len(spans[0][1]) == 1 for spans, _ in draft.calls))
 
     def test_depth_batch_shrinks_on_stop_and_budget(self):
@@ -366,9 +494,17 @@ class BatchedDraftTest(unittest.TestCase):
             with self.subTest(depth=depth):
                 serial, old_requests, old_draft, _ = make_case(False, depth, specs)
                 batched, requests, draft, _ = make_case(True, depth, specs)
-                self.assertEqual(decode(batched, requests), decode(serial, old_requests))
-                proposals = [spans for spans, all_positions in draft.calls if not all_positions]
-                old_proposals = [spans for spans, all_positions in old_draft.calls if not all_positions]
+                self.assertEqual(
+                    decode(batched, requests), decode(serial, old_requests)
+                )
+                proposals = [
+                    spans for spans, all_positions in draft.calls if not all_positions
+                ]
+                old_proposals = [
+                    spans
+                    for spans, all_positions in old_draft.calls
+                    if not all_positions
+                ]
                 self.assertEqual(tuple(len(spans) for spans in proposals), expected)
                 self.assertEqual(len(old_proposals), sum(expected))
                 self.assertEqual(tuple(span[0] for span in proposals[0]), (1, 4, 7))
@@ -377,8 +513,13 @@ class BatchedDraftTest(unittest.TestCase):
                     self.assertEqual(tuple(span[0] for span in proposals[2]), (7,))
                 self.assertEqual(draft.input_hidden, old_draft.input_hidden)
                 for owner, state in batched.transport.states.items():
-                    self.assertEqual([tensor.rows for tensor in state.hidden],
-                                     [tensor.rows for tensor in serial.transport.states[owner].hidden])
+                    self.assertEqual(
+                        [tensor.rows for tensor in state.hidden],
+                        [
+                            tensor.rows
+                            for tensor in serial.transport.states[owner].hidden
+                        ],
+                    )
 
 
 if __name__ == "__main__":
