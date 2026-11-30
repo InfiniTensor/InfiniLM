@@ -20,6 +20,7 @@ from batched_draft_test_llm.model_runner.deepseek_v4_mtp_runner import (
 )
 from batched_draft_test_llm.model_runner.deepseek_v4_mtp_transport import (
     _batched_draft_enabled,
+    _eager_c3_serial_prefill_available,
     _k1_graph_seed_enabled,
     _V4Transport,
 )
@@ -42,6 +43,8 @@ class Tensor:
         return self.rows
 
     def narrow(self, dim, start, count):
+        if dim == 1:
+            return Tensor([row[start : start + count] for row in self.rows], self.device)
         assert dim == 0
         return Tensor(self.rows[start:start + count], self.device)
 
@@ -240,6 +243,51 @@ def decode(runner, requests, *, cache_ops=None):
 
 
 class BatchedDraftTest(unittest.TestCase):
+    def test_serial_prefill_is_available_only_to_c3_k3_eager_single_chains(self):
+        settings = dict(
+            enable_graph=False,
+            max_batch_size=3,
+            num_draft_tokens=3,
+            nextn_branch_draft_lengths=None,
+        )
+        self.assertTrue(_eager_c3_serial_prefill_available(SimpleNamespace(**settings)))
+        for override in (
+            {"enable_graph": True},
+            {"max_batch_size": 4},
+            {"num_draft_tokens": 2},
+            {"nextn_branch_draft_lengths": (1, 3)},
+        ):
+            with self.subTest(override=override):
+                config = SimpleNamespace(**(settings | override))
+                self.assertFalse(_eager_c3_serial_prefill_available(config))
+
+    def test_serial_prefill_preserves_owner_rows_anchors_and_cache(self):
+        specs = (("a", 1, 8, ()), ("b", 4, 8, ()), ("c", 7, 8, ()))
+        flag = "INFINILM_MTP_C3_EAGER_SERIAL_PREFILL"
+        for available, expected in ((False, [3]), (True, [1, 1, 1])):
+            with self.subTest(available=available):
+                options = {"eager_c3_serial_prefill_available": available}
+                with patch.dict(os.environ, {flag: "0"}):
+                    reference, original, original_draft, _ = make_case(
+                        True, 3, specs, transport_options=options
+                    )
+                with patch.dict(os.environ, {flag: "1"}):
+                    runner, requests, draft, _ = make_case(
+                        True, 3, specs, transport_options=options
+                    )
+                target, baseline = runner.transport.target, reference.transport.target
+                self.assertEqual([len(spans) for spans, _ in target.calls], expected)
+                self.assertEqual(
+                    [span for spans, _ in target.calls for span in spans],
+                    list(baseline.calls[0][0]),
+                )
+                self.assertEqual(
+                    [request.generated_token_ids for request in requests],
+                    [request.generated_token_ids for request in original],
+                )
+                self.assertEqual(target.cache, baseline.cache)
+                self.assertEqual(draft.cache, original_draft.cache)
+
     def test_opt_in_applies_only_to_eager_single_chains(self):
         config = SimpleNamespace(enable_graph=False, nextn_branch_draft_lengths=None)
         with patch.dict(os.environ, {"INFINILM_MTP_BATCHED_DRAFT": "0"}):

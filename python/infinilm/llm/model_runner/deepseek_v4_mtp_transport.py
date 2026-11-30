@@ -348,7 +348,7 @@ class _V4Transport:
                  graph_packed_direct_available=False, graph_single_direct_available=False,
                  eager_packed_direct_available=False,
                  graph_prefill_last_logits=False, graph_prefill_draft_cache_only=False,
-                 graph_k3_draft_seed=False):
+                 graph_k3_draft_seed=False, eager_c3_serial_prefill_available=False):
         self.target = target
         self.draft = draft
         self.core = core
@@ -375,6 +375,7 @@ class _V4Transport:
         self.graph_packed_direct_available = graph_packed_direct_available
         self.graph_single_direct_available = graph_single_direct_available
         self.eager_packed_direct_available = eager_packed_direct_available
+        self.eager_c3_serial_prefill_available = eager_c3_serial_prefill_available
         self._eager_packed_direct_commit = False
         self.states = {}
         self.transaction = None
@@ -664,6 +665,13 @@ class _V4Transport:
             or len(tables) != count or any(start >= end for start, end in zip(offsets, offsets[1:]))
         ):
             raise ValueError("MTP requires a fresh prefill without prefix reuse")
+        if (
+            self.eager_c3_serial_prefill_available
+            and count == 3
+            and os.getenv("INFINILM_MTP_C3_EAGER_SERIAL_PREFILL") == "1"
+        ):
+            # Isolate each owner's fresh Target prefill while retaining the existing decode route.
+            return self._prefill_serial(owners, model_input, offsets, sampling)
         model_input = {**model_input, "sample_all_positions": False, "top_k": 1,
                        "return_draft_hidden_states": True}
         greedy = sampling is None or all(state is None for state in sampling)
@@ -690,6 +698,31 @@ class _V4Transport:
                                         _slice_hidden(hidden, start, end - start - 1),
                                         **({"graph_fresh_prefill": True} if graph_cache_only else {}))
             self.states[owner] = _DraftState(_slice_hidden(hidden, end - 1, 1), anchors[index], end - start)
+        return tuple(anchors)
+
+    def _prefill_serial(self, owners, packed, offsets, sampling):
+        anchors = []
+        for index, (owner, first, end) in enumerate(
+            zip(owners, offsets[:-1], offsets[1:], strict=True)
+        ):
+            count = end - first
+            boundaries = self.core.from_list([0, count], dtype=self.core.int32)
+            local = {
+                **packed,
+                "input_ids": packed["input_ids"].narrow(1, first, count),
+                "position_ids": packed["position_ids"].narrow(0, first, count),
+                "slot_mapping": packed["slot_mapping"].narrow(0, first, count),
+                "past_kv_lengths": packed["past_kv_lengths"].narrow(0, index, 1),
+                "total_kv_lengths": packed["total_kv_lengths"].narrow(0, index, 1),
+                "block_tables": packed["block_tables"].narrow(0, index, 1),
+                "input_offsets": boundaries,
+                "cu_seqlens": boundaries,
+            }
+            anchors.append(
+                self.prefill(
+                    owner, local, sampling=None if sampling is None else sampling[index]
+                )
+            )
         return tuple(anchors)
 
     def propose(self, owner, anchor, position, block_table):
@@ -1141,6 +1174,15 @@ def _direct_k23_commit_enabled(config, target_engine):
     return True
 
 
+def _eager_c3_serial_prefill_available(config):
+    return (
+        not config.enable_graph
+        and config.max_batch_size == 3
+        and config.num_draft_tokens == 3
+        and config.nextn_branch_draft_lengths is None
+    )
+
+
 def _eager_packed_direct_available(config, target_engine):
     if (os.getenv("INFINILM_MTP_EAGER_C3_DIRECT_COMMIT") != "1"
             or config.enable_graph or config.num_draft_tokens != 3 or config.max_batch_size != 3
@@ -1305,4 +1347,5 @@ def create_deepseek_v4_mtp_transport(config, target_engine, device):
         graph_prefill_last_logits=graph_prefill_last_logits,
         graph_prefill_draft_cache_only=graph_prefill_draft_cache_only,
         graph_k3_draft_seed=graph_k3_draft_seed,
+        eager_c3_serial_prefill_available=_eager_c3_serial_prefill_available(config),
     )
