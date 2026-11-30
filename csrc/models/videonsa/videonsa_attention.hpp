@@ -46,6 +46,7 @@ protected:
     std::array<int, 3> mrope_section_ = {0, 0, 0};
     size_t mrope_rotary_dim_ = 0;
     bool mrope_interleaved_ = false;
+    bool upstream_paged_attention_ = false;
     size_t tp_rank_ = 0;
     size_t total_num_attention_heads_ = 0;
     size_t max_position_embeddings_ = 0;

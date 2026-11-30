@@ -2,7 +2,6 @@
 #include "videonsa_precision.hpp"
 #include "../../execution/tensor_expressions.hpp"
 #include "../../layers/linear/dense.hpp"
-#include "../../layers/mlp/fused_activation.hpp"
 #include "../../weights/weights.hpp"
 #include "execution/submit.hpp"
 
@@ -12,9 +11,64 @@
 #include <cmath>
 #include <exception>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 
 namespace infinilm::models::videonsa {
+
+namespace {
+using infinilm::runtime::DataType;
+using infinilm::runtime::Runtime;
+using infinilm::runtime::Tensor;
+
+VisionRotaryEmbeddings build_vision_rotary(Runtime &runtime, size_t head_dim,
+                                           const std::vector<int64_t> &rows,
+                                           const std::vector<int64_t> &cols) {
+    const auto count = rows.size();
+    const auto grid_bound = static_cast<size_t>(std::max(
+        *std::max_element(rows.begin(), rows.end()), *std::max_element(cols.begin(), cols.end()))) + 1;
+    const auto half = head_dim / 2;
+    const auto axis_dims = half / 2;
+    std::vector<float> cosines(grid_bound * half), sines(grid_bound * half);
+    for (size_t position = 0; position < grid_bound; ++position) {
+        for (size_t i = 0; i < axis_dims; ++i) {
+            const float inverse_frequency = 1.0f / std::pow(10000.0f, float(i) / float(axis_dims));
+            const auto angle = float(position) * inverse_frequency;
+            const auto offset = position * half + i;
+            cosines[offset] = cosines[offset + axis_dims] = std::cos(angle);
+            sines[offset] = sines[offset + axis_dims] = std::sin(angle);
+        }
+    }
+
+    // Rows and columns are already in the same window order as the vision Q/K.
+    std::vector<int64_t> positions(3 * count, 0);
+    std::copy(rows.begin(), rows.end(), positions.begin() + count);
+    std::copy(cols.begin(), cols.end(), positions.begin() + 2 * count);
+    auto cos = Tensor::empty(runtime, {grid_bound, half}, DataType::kFloat32);
+    auto sin = Tensor::empty(runtime, {grid_bound, half}, DataType::kFloat32);
+    auto axes = Tensor::empty(runtime, {3, count}, DataType::kInt64);
+    runtime.memcpyH2D(cos->data(), cosines.data(), cosines.size() * sizeof(float), false);
+    runtime.memcpyH2D(sin->data(), sines.data(), sines.size() * sizeof(float), false);
+    runtime.memcpyH2D(axes->data(), positions.data(), positions.size() * sizeof(int64_t), false);
+    return {cos, sin, axes};
+}
+
+Tensor cast_vision_tensor(Runtime &runtime, const Tensor &x, DataType dtype) {
+    auto output = Tensor::empty(runtime, x->shape(), dtype);
+    infinilm::execution::submit<infini::ops::Cast>(runtime,
+        infinilm::execution::RecordingPolicy::DeviceOnly,
+        infini::ops::Cast::DefaultConfig(runtime.device().type()), x, output);
+    return output;
+}
+
+void scale_vision_scores(Runtime &runtime, Tensor &scores, size_t head_dim) {
+    // The reference rounds the QK product to model dtype before division.
+    infinilm::execution::submit<infini::ops::Div>(runtime,
+        infinilm::execution::RecordingPolicy::DeviceOnly, infini::ops::Config::Automatic(),
+        scores, std::sqrt(static_cast<double>(head_dim)), scores);
+}
+} // namespace
+
 
 VideoNSAPatchEmbed::VideoNSAPatchEmbed(infinilm::runtime::Runtime &runtime, const nlohmann::json &config,
                                        const infinilm::runtime::DataType &dtype)
@@ -50,8 +104,7 @@ VideoNSAVisionAttention::VideoNSAVisionAttention(infinilm::runtime::Runtime &run
                                                  const infinilm::runtime::DataType &dtype)
     : hidden_size_(config.value("hidden_size", 1280)),
       num_heads_(config.value("num_heads", 16)),
-      head_dim_(num_heads_ ? hidden_size_ / num_heads_ : 0),
-      scale_(1.0f / std::sqrt(static_cast<float>(head_dim_))) {
+      head_dim_(num_heads_ ? hidden_size_ / num_heads_ : 0) {
     runtime.assertOwnerThread();
     if (runtime.isGraphRecording()) {
         throw std::logic_error("VideoNSAVisionAttention construction requires eager Runtime");
@@ -73,10 +126,31 @@ VideoNSAVisionAttention::VideoNSAVisionAttention(infinilm::runtime::Runtime &run
 
 infinilm::runtime::Tensor VideoNSAVisionAttention::forward(infinilm::runtime::Runtime &runtime,
                                                            const infinilm::runtime::Tensor &hidden_states,
+                                                           const VisionRotaryEmbeddings *rotary,
                                                            const std::vector<int64_t> *cu_window_seqlens) const {
     const size_t seq_len = hidden_states->size(0);
     auto hidden = const_cast<infinilm::runtime::Tensor &>(hidden_states);
     auto qkv = precise_biased_linear(runtime, *qkv_, hidden)->view({seq_len, 3, num_heads_, head_dim_});
+
+    if (rotary) {
+        const auto heads_shape = infinilm::runtime::Shape{seq_len, num_heads_, head_dim_};
+        const auto projection = [&](size_t index) {
+            return qkv->narrow({{1, index, 1}})->squeeze(1)->contiguous(runtime)
+                ->view({seq_len, hidden_size_});
+        };
+        auto q = cast_vision_tensor(runtime, projection(0), DataType::kFloat32);
+        auto k = cast_vision_tensor(runtime, projection(1), DataType::kFloat32);
+        const auto head = static_cast<int>(head_dim_);
+        infinilm::execution::submit<infini::ops::Mrope>(runtime,
+            infinilm::execution::RecordingPolicy::HostOnly,
+            infini::ops::Mrope::DefaultConfig(runtime.device().type()),
+            q, k, rotary->cos, rotary->sin, rotary->positions, head, head, 0, head / 4, head / 4,
+            false, q, k);
+        q = cast_vision_tensor(runtime, q, qkv->dtype())->view(heads_shape)->unsqueeze(1);
+        k = cast_vision_tensor(runtime, k, qkv->dtype())->view(heads_shape)->unsqueeze(1);
+        qkv = infinilm::execution::cat_alloc(runtime, {q, k, qkv->narrow({{1, 2, 1}})}, 1);
+    }
+
 
     auto run_dense = [&](size_t start, size_t len) -> infinilm::runtime::Tensor {
         auto q = qkv->narrow({{0, start, len}, {1, 0, 1}})->squeeze(1)->permute({1, 0, 2})->contiguous(runtime);
@@ -93,8 +167,9 @@ infinilm::runtime::Tensor VideoNSAVisionAttention::forward(infinilm::runtime::Ru
         infinilm::execution::submit<infini::ops::Gemm>(
             runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
             infini::ops::Gemm::DefaultConfig(runtime.device().type()), q_flat, key_transposed,
-            std::optional<infinilm::runtime::Tensor>{}, std::optional<float>{scale_},
+            std::optional<infinilm::runtime::Tensor>{}, std::optional<float>{1.0f},
             std::optional<float>{0.0f}, std::optional<int>{}, std::optional<int>{}, attn);
+        scale_vision_scores(runtime, attn, head_dim_);
         INFINILM_TRACE_OP(Gemm, attn);
         infinilm::execution::submit<infini::ops::Softmax>(
             runtime, infini::ops::Softmax::DefaultConfig(runtime.device().type()), attn, std::int64_t{-1}, std::optional<infini::ops::DataType>{}, attn);
@@ -141,8 +216,9 @@ infinilm::runtime::Tensor VideoNSAVisionAttention::forward(infinilm::runtime::Ru
             infinilm::execution::submit<infini::ops::Gemm>(
                 runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
                 infini::ops::Gemm::DefaultConfig(runtime.device().type()), q_flat, key_transposed,
-                std::optional<infinilm::runtime::Tensor>{}, std::optional<float>{scale_},
+                std::optional<infinilm::runtime::Tensor>{}, std::optional<float>{1.0f},
                 std::optional<float>{0.0f}, std::optional<int>{}, std::optional<int>{}, attn);
+            scale_vision_scores(runtime, attn, head_dim_);
             INFINILM_TRACE_OP(Gemm, attn);
             infinilm::execution::submit<infini::ops::Softmax>(
                 runtime, infini::ops::Softmax::DefaultConfig(runtime.device().type()), attn, std::int64_t{-1}, std::optional<infini::ops::DataType>{}, attn);
@@ -207,7 +283,14 @@ infinilm::runtime::Tensor VideoNSAVisionMLP::forward(infinilm::runtime::Runtime 
     auto gate = precise_biased_linear(runtime, *gate_proj_, hidden);
     auto up = precise_biased_linear(runtime, *up_proj_, hidden);
     auto x = infinilm::runtime::Tensor::empty(runtime, up->shape(), up->dtype());
-    infinilm::layers::mlp::branch_activation_into(runtime, x, up, gate);
+    // The checkpoint's eager SwiGLU materializes SiLU in model dtype.
+    const auto device = runtime.device().type();
+    infinilm::execution::submit<infini::ops::Silu>(runtime,
+        infinilm::execution::RecordingPolicy::DeviceOnly, infini::ops::Silu::DefaultConfig(device),
+        gate, x);
+    infinilm::execution::submit<infini::ops::Mul>(runtime,
+        infinilm::execution::RecordingPolicy::DeviceOnly, infini::ops::Mul::DefaultConfig(device),
+        x, up, x);
     return precise_biased_linear(runtime, *down_proj_, x);
 }
 
@@ -234,10 +317,11 @@ VideoNSAVisionBlock::VideoNSAVisionBlock(infinilm::runtime::Runtime &runtime, co
 
 infinilm::runtime::Tensor VideoNSAVisionBlock::forward(infinilm::runtime::Runtime &runtime,
                                                        const infinilm::runtime::Tensor &hidden_states,
+                                                       const VisionRotaryEmbeddings *rotary,
                                                        const std::vector<int64_t> *cu_window_seqlens) const {
     auto residual = hidden_states;
     auto x = norm1_->forward(runtime, hidden_states);
-    x = attn_->forward(runtime, x, cu_window_seqlens);
+    x = attn_->forward(runtime, x, rotary, cu_window_seqlens);
     {
         auto ops_output = infinilm::runtime::Tensor::empty(runtime, x->shape(), x->dtype());
         infinilm::execution::submit<infini::ops::Add>(
@@ -296,6 +380,7 @@ VideoNSAVisionModel::VideoNSAVisionModel(infinilm::runtime::Runtime &runtime, co
                                          const infinilm::runtime::DataType &dtype)
     : depth_(config.value("depth", 32)),
       hidden_size_(config.value("hidden_size", 1280)),
+      num_heads_(config.value("num_heads", 16)),
       patch_size_(config.value("patch_size", 14)),
       spatial_merge_size_(config.value("spatial_merge_size", 2)),
       spatial_merge_unit_(spatial_merge_size_ * spatial_merge_size_),
@@ -369,6 +454,9 @@ VideoNSAVisionModel::WindowMetadata VideoNSAVisionModel::build_window_metadata_(
                             const int64_t merged_idx = merged_offset + t * llm_h * llm_w + h * llm_w + w;
                             for (size_t u = 0; u < spatial_merge_unit_; ++u) {
                                 meta.patch_order.push_back(merged_idx * static_cast<int64_t>(spatial_merge_unit_) + static_cast<int64_t>(u));
+                                const auto merge = static_cast<int64_t>(spatial_merge_size_);
+                                meta.position_rows.push_back(h * merge + static_cast<int64_t>(u) / merge);
+                                meta.position_cols.push_back(w * merge + static_cast<int64_t>(u) % merge);
                             }
                             ++merged_in_window;
                         }
@@ -423,9 +511,17 @@ infinilm::runtime::Tensor VideoNSAVisionModel::forward(infinilm::runtime::Runtim
         throw std::runtime_error("VideoNSAVisionModel: window metadata does not match patch sequence length");
     }
     hidden_states = gather_rows_(runtime, hidden_states, window_meta.patch_order);
+    std::optional<VisionRotaryEmbeddings> rotary;
+    if (!infini::ops::Mrope::active_implementation_indices(runtime.device().type()).empty()) {
+        const auto vision_head_dim = hidden_size_ / num_heads_;
+        if (vision_head_dim % 4 != 0 || window_meta.patch_order.empty()) {
+            throw std::invalid_argument("VideoNSA vision requires nonempty 2D rotary geometry");
+        }
+        rotary = build_vision_rotary(runtime, vision_head_dim, window_meta.position_rows, window_meta.position_cols);
+    }
     for (size_t i = 0; i < blocks_.size(); ++i) {
         const auto *cu_segments = fullatt_block_indexes_.count(i) > 0 ? &window_meta.cu_full_seqlens : &window_meta.cu_window_seqlens;
-        hidden_states = blocks_[i]->forward(runtime, hidden_states, cu_segments);
+        hidden_states = blocks_[i]->forward(runtime, hidden_states, rotary ? &*rotary : nullptr, cu_segments);
     }
     auto merged = merger_->forward(runtime, hidden_states);
     return gather_rows_(runtime, merged, window_meta.reverse_order);

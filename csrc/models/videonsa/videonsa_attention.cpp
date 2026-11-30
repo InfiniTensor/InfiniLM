@@ -1,4 +1,5 @@
 #include "videonsa_attention.hpp"
+#include "videonsa_precision.hpp"
 #include "../../execution/paged_cache_checks.hpp"
 #include "../../execution/submit.hpp"
 #include "../../execution/tensor_expressions.hpp"
@@ -26,6 +27,69 @@ namespace {
 
 constexpr size_t kNsaBlockSize = 64;
 constexpr int kNsaSelectBlocks = 4;
+
+using infinilm::execution::RecordingPolicy;
+using infinilm::runtime::DataType;
+using infinilm::runtime::Runtime;
+using infinilm::runtime::Shape;
+using infinilm::runtime::Tensor;
+
+template <class Op, class... Args>
+void submit_prefill_op(Runtime &runtime, Args &&...args) {
+    infinilm::execution::submit<Op>(runtime, RecordingPolicy::DeviceOnly,
+                                    infini::ops::Config::Automatic(),
+                                    std::forward<Args>(args)...);
+}
+
+Tensor fill(Runtime &runtime, const Shape &shape, DataType dtype, double value) {
+    auto tensor = Tensor::empty(runtime, shape, dtype);
+    submit_prefill_op<infini::ops::Fill>(runtime, tensor, value, tensor);
+    return tensor;
+}
+
+Tensor visual_position_mask(Runtime &runtime, const Tensor &positions) {
+    const auto count = positions->size(1);
+    const auto axis = [&](size_t i) { return positions->narrow({{0, i, 1}})->view({count}); };
+    auto different_height = Tensor::empty(runtime, {count}, DataType::kBool);
+    auto different_width = Tensor::empty(runtime, {count}, DataType::kBool);
+    auto output = Tensor::empty(runtime, {count}, DataType::kBool);
+    submit_prefill_op<infini::ops::NotEqual>(runtime, axis(0), axis(1), different_height);
+    submit_prefill_op<infini::ops::NotEqual>(runtime, axis(0), axis(2), different_width);
+    submit_prefill_op<infini::ops::LogicalOr>(runtime, different_height, different_width, output);
+    return output;
+}
+
+Tensor select_masked(Runtime &runtime, const Tensor &x, const Tensor &mask, const Tensor &zero, bool keep_vision) {
+    auto result = Tensor::empty(runtime, x->shape(), x->dtype());
+    if (keep_vision) {
+        submit_prefill_op<infini::ops::Where>(runtime, mask, x, zero, result);
+    } else {
+        submit_prefill_op<infini::ops::Where>(runtime, mask, zero, x, result);
+    }
+    return result;
+}
+
+Tensor pad_upstream_heads(Runtime &runtime, const Tensor &x) {
+    // The checkpoint was evaluated with two copies of its 28 Q heads
+    // and eight zero heads. This changes the assignment to four KV heads.
+    auto shape = x->shape();
+    shape[2] = 8;
+    auto tail = fill(runtime, shape, x->dtype(), 0.);
+    return infinilm::execution::cat_alloc(runtime, {x, x, tail}, 2);
+}
+
+Tensor upstream_gate_probabilities(Runtime &runtime, const Tensor &scores) {
+    auto scaled32 = Tensor::empty(runtime, scores->shape(), DataType::kFloat32);
+    submit_prefill_op<infini::ops::Cast>(runtime, scores, scaled32);
+    auto gain = fill(runtime, {1}, DataType::kFloat32, 1.0 / 0.3);
+    submit_prefill_op<infini::ops::Mul>(runtime, scaled32, gain, scaled32);
+    auto scaled = Tensor::empty(runtime, scores->shape(), scores->dtype());
+    submit_prefill_op<infini::ops::Cast>(runtime, scaled32, scaled);
+    auto output = Tensor::empty(runtime, scores->shape(), scores->dtype());
+    submit_prefill_op<infini::ops::Sigmoid>(runtime, scaled, output);
+    return output;
+}
+
 
 // Source vectors remain alive through completion or fail-stop in this local upload.
 void upload_custom_rope_cache(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor table, const infinilm::runtime::Tensor &host) {
@@ -272,6 +336,12 @@ VideoNSAAttention::VideoNSAAttention(infinilm::runtime::Runtime &runtime,
         const size_t total_num_heads = model_config->get<size_t>("num_attention_heads");
         total_num_attention_heads_ = total_num_heads;
         tp_rank_ = static_cast<size_t>(rank.tp_rank);
+        upstream_paged_attention_ = runtime.device().type() == infinilm::runtime::Device::Type::kHygon
+            && rank.tp_size == 1 && total_num_heads == 28 && num_key_value_heads_ == 4
+            && head_dim_ == 128
+            && (dtype == DataType::kBFloat16 || dtype == DataType::kFloat16)
+            && (attention_backend == backends::AttentionBackend::PAGED_ATTN
+                || attention_backend == backends::AttentionBackend::FLASH_ATTN);
         max_position_embeddings_ = model_config->get<size_t>("max_position_embeddings");
 
         mrope_section_ = read_mrope_section(model_config);
@@ -320,6 +390,15 @@ infinilm::runtime::Tensor VideoNSAAttention::forward(const infinilm::runtime::Te
                         && hidden_states->size(1) == attn_metadata.total_sequence_lengths.value()->shape()[0];
     if (is_paged && (!forward_context.runtime || !forward_context.nsa_owner || forward_context.nsa_owner->runtime != forward_context.runtime || forward_context.nsa_owner->invocation != nsa_prepared_invocation_)) {
         throw std::invalid_argument("NSA raw write requires complete worker/model preflight");
+    }
+    // The opt-in request Graph has its own compressed KV plan. Its capture
+    // providers do not support the upstream mixed prefill operations yet.
+    const bool use_upstream_paged_attention = upstream_paged_attention_
+        && forward_context.nsa_owner && !forward_context.nsa_owner->request_graph;
+    if (use_upstream_paged_attention && is_decode) {
+        // Generated queries have equal temporal, height and width coordinates.
+        // The author uses dense causal attention over the complete raw KV here.
+        return infinilm::layers::attention::Attention::forward(positions, hidden_states, forward_context);
     }
     const bool can_use_paged_decode_nsa = is_paged && has_paged_metadata && is_decode;
     if (can_use_paged_decode_nsa) {
@@ -504,6 +583,45 @@ infinilm::runtime::Tensor VideoNSAAttention::forward(const infinilm::runtime::Te
     q_reshaped = qk_rope.first;
     k_reshaped = qk_rope.second;
 
+    if (can_use_paged_prefill_nsa && use_upstream_paged_attention) {
+        const auto visual = visual_position_mask(runtime, pos_ids_for_rope);
+        const auto mask = visual->view({seq_len, 1, 1});
+        const auto zero = fill(runtime, {1}, q_reshaped->dtype(), 0.);
+        auto q_text = select_masked(runtime, q_reshaped, mask, zero, false);
+        // Cache the full, unmasked K/V for the dense next-token queries.
+        auto text_heads = attn_->forward(q_text, k_reshaped, v_reshaped, forward_context)
+                              ->view({1, seq_len, num_attention_heads_, head_dim_});
+        const auto kv_shape = Shape{1, seq_len, num_key_value_heads_, head_dim_};
+        const auto q_visual = select_masked(runtime, q_reshaped, mask, zero, true)
+                                  ->view({1, seq_len, num_attention_heads_, head_dim_});
+        const auto k_visual = select_masked(runtime, k_reshaped, mask, zero, true)->view(kv_shape);
+        const auto v_visual = select_masked(runtime, v_reshaped, mask, zero, true)->view(kv_shape);
+        auto gate_hidden = precise_biased_linear(runtime, *g_proj_1_, hidden_states_mutable);
+        auto activation = Tensor::empty(runtime, gate_hidden->shape(), gate_hidden->dtype());
+        submit_prefill_op<infini::ops::Gelu>(runtime, gate_hidden, std::string{"none"}, activation);
+        auto gate_scores = precise_biased_linear(runtime, *g_proj_2_, activation)
+                               ->view({seq_len, num_attention_heads_, 3});
+        auto gates = upstream_gate_probabilities(
+            runtime, select_masked(runtime, gate_scores, mask, zero, true))->unsqueeze(0);
+        auto compression = pad_upstream_heads(runtime, gates->narrow({{3, 0, 1}})->squeeze(3)->contiguous(runtime));
+        auto selection = pad_upstream_heads(runtime, gates->narrow({{3, 1, 1}})->squeeze(3)->contiguous(runtime));
+        auto window = pad_upstream_heads(runtime, gates->narrow({{3, 2, 1}})->squeeze(3)->contiguous(runtime));
+        const auto q_padded = pad_upstream_heads(runtime, q_visual);
+        auto sparse = Tensor::empty(runtime, q_padded->shape(), q_padded->dtype());
+        submit_prefill_op<infini::ops::NsaVideonsaPrefill>(runtime, q_padded, k_visual, v_visual,
+            compression, selection, window, 32, static_cast<int>(kNsaBlockSize), 256, sparse);
+        const auto first = sparse->narrow({{2, 0, num_attention_heads_}});
+        const auto second = sparse->narrow({{2, num_attention_heads_, num_attention_heads_}});
+        auto heads = Tensor::empty(runtime, first->shape(), first->dtype());
+        const auto half = fill(runtime, {1}, heads->dtype(), 0.5);
+        submit_prefill_op<infini::ops::Add>(runtime, first, second, heads);
+        submit_prefill_op<infini::ops::Mul>(runtime, heads, half, heads);
+        submit_prefill_op<infini::ops::Add>(runtime, heads, text_heads, heads);
+        auto output = heads->view({1, seq_len, num_attention_heads_ * head_dim_});
+        return o_proj_->forward(runtime, output);
+    }
+
+
     auto &kv_cache = forward_context.kv_cache_vec[layer_idx_];
     auto k_cache_layer = kv_cache->narrow({{0, 0, 1}})->squeeze(0);
     auto v_cache_layer = kv_cache->narrow({{0, 1, 1}})->squeeze(0);
@@ -679,7 +797,7 @@ void VideoNSAAttention::prepare_paged_owner(global_state::ForwardContext &contex
     nsa_raw_lease_ = raw;
     nsa_prepared_invocation_ = proof.invocation;
     nsa_prepared_tail_ = false;
-    if (!proof.one_tail) {
+    if (!proof.one_tail || (upstream_paged_attention_ && !proof.request_graph)) {
         nsa_lane_.revoke();
         return;
     } // prefill writes invalidate, never seed

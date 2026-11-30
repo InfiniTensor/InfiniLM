@@ -235,7 +235,7 @@ class VideoNSAProcessor(InfinilmProcessor):
         return start_pos + length
 
     def _append_visual_positions(
-        self, axes, grid, span_len, start_pos, second_per_grid=1.0
+        self, axes, grid, span_len, start_pos, second_per_grid=0.0
     ):
         spatial_merge_size = int(
             getattr(
@@ -251,13 +251,18 @@ class VideoNSAProcessor(InfinilmProcessor):
         llm_grid_t = max(1, grid_t)
         llm_grid_h = max(1, grid_h // spatial_merge_size)
         llm_grid_w = max(1, grid_w // spatial_merge_size)
-        t_step = max(1, int(round(tokens_per_second * second_per_grid)))
+        # VideoNSA upstream casts the interval to the frame index's int64
+        # dtype before scaling. Preserve that order for fractional intervals.
+        time_positions = [
+            int(frame * int(second_per_grid) * tokens_per_second)
+            for frame in range(llm_grid_t)
+        ]
 
         t_ids, h_ids, w_ids = [], [], []
-        for t in range(llm_grid_t):
+        for t in time_positions:
             for h in range(llm_grid_h):
                 for w in range(llm_grid_w):
-                    t_ids.append(t * t_step + start_pos)
+                    t_ids.append(t + start_pos)
                     h_ids.append(h + start_pos)
                     w_ids.append(w + start_pos)
 

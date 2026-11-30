@@ -166,3 +166,21 @@ def test_sentencepiece_shared_conversion_keeps_tokenizer_hooks():
     chatglm.ChatGLMProcessor._fix_tokenizer_decode(tokenizer)
     assert tokenizer.decode([1], skip_special_tokens=True) == " hi中"
     assert tokenizer.convert_tokens_to_string(tokens) == " hi中"
+
+
+@pytest.mark.parametrize(
+    ("second_per_grid", "expected_times"),
+    [(1 / 12, [5, 5, 5]), (0.75, [5, 5, 5]), (1.5, [5, 7, 9])],
+)
+def test_videonsa_mrope_casts_interval_before_scaling(second_per_grid, expected_times):
+    cls = processor_class("videonsa_processor.py", {"_append_visual_positions"})
+    processor = cls()
+    processor.config = types.SimpleNamespace(
+        vision_config=types.SimpleNamespace(spatial_merge_size=2, tokens_per_second=2)
+    )
+    axes = [[], [], []]
+    next_position = processor._append_visual_positions(
+        axes, (3, 2, 2), 3, 5, second_per_grid
+    )
+    assert axes == [expected_times, [5, 5, 5], [5, 5, 5]]
+    assert next_position == expected_times[-1] + 1

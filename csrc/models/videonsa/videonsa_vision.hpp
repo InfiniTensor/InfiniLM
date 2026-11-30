@@ -11,6 +11,10 @@
 
 namespace infinilm::models::videonsa {
 
+struct VisionRotaryEmbeddings {
+    infinilm::runtime::Tensor cos, sin, positions;
+};
+
 class VideoNSAPatchEmbed : public infinilm::weights::ModelWeights {
 public:
     VideoNSAPatchEmbed(infinilm::runtime::Runtime &runtime, const nlohmann::json &config,
@@ -32,13 +36,13 @@ public:
 
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
                                       const infinilm::runtime::Tensor &hidden_states,
-                                      const std::vector<int64_t> *cu_window_seqlens = nullptr) const;
+                                      const VisionRotaryEmbeddings *rotary,
+                                      const std::vector<int64_t> *cu_window_seqlens) const;
 
 private:
     size_t hidden_size_;
     size_t num_heads_;
     size_t head_dim_;
-    float scale_;
 
     std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> qkv_;
     std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> proj_;
@@ -65,7 +69,8 @@ public:
 
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
                                       const infinilm::runtime::Tensor &hidden_states,
-                                      const std::vector<int64_t> *cu_window_seqlens = nullptr) const;
+                                      const VisionRotaryEmbeddings *rotary,
+                                      const std::vector<int64_t> *cu_window_seqlens) const;
 
 private:
     std::shared_ptr<infinilm::layers::RMSNorm> norm1_;
@@ -104,6 +109,7 @@ public:
 private:
     struct WindowMetadata {
         std::vector<int64_t> patch_order;
+        std::vector<int64_t> position_rows, position_cols;
         std::vector<int64_t> reverse_order;
         std::vector<int64_t> cu_window_seqlens;
         std::vector<int64_t> cu_full_seqlens;
@@ -117,6 +123,7 @@ private:
 
     size_t depth_;
     size_t hidden_size_;
+    size_t num_heads_;
     size_t patch_size_;
     size_t spatial_merge_size_;
     size_t spatial_merge_unit_;
