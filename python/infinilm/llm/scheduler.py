@@ -237,6 +237,7 @@ class Scheduler:
         chunked_prefill_size: int = 0,
         serial_requests: bool = False,
         on_aborted_request=None,
+        equal_length_prefill: bool = False,
     ):
         if nsa_owner_pool_epoch is not None and (
             connector is not None or has_mamba_cache
@@ -248,6 +249,7 @@ class Scheduler:
         self.running_queue = janus.Queue()
         self.max_batch_size = max_batch_size
         self.serial_requests = serial_requests
+        self.equal_length_prefill = equal_length_prefill
         self._on_aborted_request = on_aborted_request
 
         self.finished_receiving_kv_req_ids: set[str] = set()
@@ -453,19 +455,19 @@ class Scheduler:
         self._nsa_pending_handoff = None
         return batch
 
-    def _exceeds_token_budget(
+    def _prefill_batch_full(
         self,
         current_num_batched_tokens: int,
         num_tokens_this_step: int,
         num_scheduled_requests: int,
     ) -> bool:
-        """Return True when adding this request should be deferred for token budget.
-
-        A single request is always allowed to make progress, even if it is larger
-        than max_num_batched_tokens.
-        """
+        """Limit prefill by the token budget and, for Mamba v1, rectangular shape."""
         if num_scheduled_requests == 0:
             return False
+        if self.equal_length_prefill and (
+            num_tokens_this_step * num_scheduled_requests != current_num_batched_tokens
+        ):
+            return True
         return (
             current_num_batched_tokens + num_tokens_this_step
             > self.max_num_batched_tokens
@@ -586,7 +588,7 @@ class Scheduler:
                         if num_scheduled_tokens is not None
                         else req.get_prompt_length() - num_computed_tokens
                     )
-                    if self._exceeds_token_budget(
+                    if self._prefill_batch_full(
                         current_num_batched_tokens,
                         num_tokens_this_step,
                         len(scheduled_requests),
@@ -688,7 +690,7 @@ class Scheduler:
                     if self.chunked_prefill_size is not None
                     else remaining
                 )
-                if self._exceeds_token_budget(
+                if self._prefill_batch_full(
                     current_num_batched_tokens,
                     num_scheduled,
                     len(scheduled_requests),
@@ -724,7 +726,7 @@ class Scheduler:
                 num_tokens_this_step = (
                     req.get_prompt_length() - req.num_local_cached_tokens
                 )
-                if self._exceeds_token_budget(
+                if self._prefill_batch_full(
                     current_num_batched_tokens,
                     num_tokens_this_step,
                     len(scheduled_requests),

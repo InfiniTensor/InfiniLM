@@ -40,6 +40,7 @@ class EngineConfig:
         use_mla: Whether to use DeepSeek V2 MLA attention when supported.
         weight_load_mode: Weight loading mode across tensor-parallel workers.
         skip_load: Whether to skip loading model weights (for testing).
+        mamba_bf16_reference: Use the Eager PyTorch BF16 backend for single-rank Mamba v1.
     """
 
     model_path: str
@@ -76,6 +77,7 @@ class EngineConfig:
     enable_deepseek_v4_mtp: bool = False
     nextn_branch_draft_lengths: Optional[tuple[int, ...]] = None
     nextn_branch_execution: str = "serial"
+    mamba_bf16_reference: bool = False
 
     def __post_init__(self) -> None:
         if self.enable_deepseek_v4_mtp and (

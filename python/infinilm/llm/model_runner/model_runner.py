@@ -83,8 +83,11 @@ class ModelRunner:
 
         # Initialize KV cache based on cache type
         if config.cache_type == "static":
+            state_rows = config.static_cache_capacity
+            if read_hf_config(config.model_path).get("model_type") == "mamba":
+                state_rows += 1  # Reserve the zero recurrent row for fresh prefills.
             cache_config = StaticKVCacheConfig(
-                max_batch_size=config.static_cache_capacity,
+                max_batch_size=state_rows,
                 max_cache_len=config.max_cache_len,
             )
             logger.info(
@@ -103,26 +106,32 @@ class ModelRunner:
         # InferEngine creates the per-node TP communicator first. For PP it then
         # uses the short-lived C++ TCP rendezvous to bootstrap one global
         # InfiniCCL communicator spanning every (PP stage, TP rank) pair.
-        self.model_engine = InferEngine(
-            model_path=config.model_path,
-            device=self.device,
-            distributed_config=DistConfig(
-                config.tensor_parallel_size,
-                moe_ep_backend=config.moe_ep_backend,
-                moe_ep_size=config.moe_ep_size,
-                pp_size=config.pipeline_parallel_size,
-                pp_stage=config.pipeline_parallel_stage,
-                master_addr=config.master_addr,
-                master_port=config.master_port,
-            ),
-            cache_config=cache_config,
-            enable_graph_compiling=config.enable_graph,
-            attention_backend=config.attn_backend,
-            use_mla=config.use_mla,
-            weight_load_mode=config.weight_load_mode,
-            pre_transpose=config.pre_transpose,
-            classic_mtp_target=config.enable_deepseek_v4_mtp,
-        )
+        self._mamba_bf16_reference = getattr(config, "mamba_bf16_reference", False)
+        if self._mamba_bf16_reference:
+            from .mamba_bf16_reference import MambaBF16ReferenceEngine
+
+            self.model_engine = MambaBF16ReferenceEngine(config)
+        else:
+            self.model_engine = InferEngine(
+                model_path=config.model_path,
+                device=self.device,
+                distributed_config=DistConfig(
+                    config.tensor_parallel_size,
+                    moe_ep_backend=config.moe_ep_backend,
+                    moe_ep_size=config.moe_ep_size,
+                    pp_size=config.pipeline_parallel_size,
+                    pp_stage=config.pipeline_parallel_stage,
+                    master_addr=config.master_addr,
+                    master_port=config.master_port,
+                ),
+                cache_config=cache_config,
+                enable_graph_compiling=config.enable_graph,
+                attention_backend=config.attn_backend,
+                use_mla=config.use_mla,
+                weight_load_mode=config.weight_load_mode,
+                pre_transpose=config.pre_transpose,
+                classic_mtp_target=config.enable_deepseek_v4_mtp,
+            )
 
         if self.model_engine.model_type == "minicpm_eagle":
             raise RuntimeError(
@@ -132,7 +141,7 @@ class ModelRunner:
             )
 
         # Load model weights
-        if not self.config.skip_load:
+        if not self.config.skip_load and not self._mamba_bf16_reference:
             load_model_state_dict_by_file(
                 self.model_engine, config.model_path, dtype=self.model_engine.dtype
             )
@@ -330,6 +339,9 @@ class ModelRunner:
         model_input["random_values"] = [
             request.next_sampling_random_value() for request in requests
         ]
+
+        if getattr(self, "_mamba_bf16_reference", False):
+            model_input["is_prefill"] = scheduler_output.is_prefill
 
         # Wake every stage before stage 0 enters forward. Each worker receives
         # the same metadata and then blocks in its model on the activation from

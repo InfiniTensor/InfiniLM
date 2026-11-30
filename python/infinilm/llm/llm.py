@@ -200,6 +200,7 @@ class LLMEngine:
                     else None
                 ),
                 chunked_prefill_size=config.chunked_prefill_size,
+                equal_length_prefill=model_engine.model_type == "mamba",
                 serial_requests=(
                     config.enable_deepseek_v4_mtp and config.max_batch_size == 1
                 ),
@@ -701,6 +702,7 @@ class LLM:
         enable_deepseek_v4_mtp: bool = False,
         nextn_branch_draft_lengths: Optional[tuple[int, ...]] = None,
         nextn_branch_execution: str = "serial",
+        mamba_bf16_reference: bool = False,
     ):
         """Initialize LLM.
 
@@ -720,6 +722,7 @@ class LLM:
             top_p: Default top-p sampling parameter.
             top_k: Default top-k sampling parameter.
             enable_graph: Whether to enable graph compiling.
+            mamba_bf16_reference: Use the single-rank PyTorch BF16 rounding path for Mamba v1.
             attn_backend: Attention backend to use ('default', 'flash-attn').
             use_mla: Whether to use DeepSeek V2 MLA attention when supported.
             weight_load_mode: Weight loading mode across tensor-parallel workers.
@@ -744,6 +747,7 @@ class LLM:
             enable_deepseek_v4_mtp=enable_deepseek_v4_mtp,
             nextn_branch_draft_lengths=nextn_branch_draft_lengths,
             nextn_branch_execution=nextn_branch_execution,
+            mamba_bf16_reference=mamba_bf16_reference,
             max_tokens=max_tokens,
             num_blocks=num_blocks,
             block_size=block_size,
@@ -937,6 +941,7 @@ class AsyncLLMEngine:
         enable_deepseek_v4_mtp: bool = False,
         nextn_branch_draft_lengths: Optional[tuple[int, ...]] = None,
         nextn_branch_execution: str = "serial",
+        mamba_bf16_reference: bool = False,
     ):
         """Initialize AsyncLLMEngine.
 
@@ -956,6 +961,7 @@ class AsyncLLMEngine:
             top_p: Default top-p sampling parameter.
             top_k: Default top-k sampling parameter.
             enable_graph: Whether to enable graph compiling.
+            mamba_bf16_reference: Use the single-rank PyTorch BF16 rounding path for Mamba v1.
             attn_backend: Attention backend to use ('default', 'flash-attn').
             kv_connector: KV connector type ('MooncakeConnector').
             kv_role: Role in KV connector ('kv_producer' or 'kv_consumer').
@@ -984,6 +990,7 @@ class AsyncLLMEngine:
             enable_deepseek_v4_mtp=enable_deepseek_v4_mtp,
             nextn_branch_draft_lengths=nextn_branch_draft_lengths,
             nextn_branch_execution=nextn_branch_execution,
+            mamba_bf16_reference=mamba_bf16_reference,
             max_tokens=max_tokens,
             num_blocks=num_blocks,
             block_size=block_size,

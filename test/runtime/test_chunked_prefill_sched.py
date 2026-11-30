@@ -91,6 +91,34 @@ def blocks_held(s):
 
 
 class ChunkedPrefillSchedTest(unittest.TestCase):
+    def test_mamba_groups_equal_prefill_lengths(self):
+        scheduler = make_scheduler(has_mamba_cache=True, equal_length_prefill=True)
+        requests = [make_request(name, length) for name, length in (
+            ("first", 4), ("second", 4), ("long", 7)
+        )]
+        for request in requests:
+            scheduler.add_request(request)
+        phases = []
+        self.assertTrue(run_scheduler(scheduler, requests, phases))
+        self.assertEqual(
+            [phase for phase in phases if phase.startswith("P:")],
+            ["P:first,second", "P:long"],
+        )
+
+    def test_mamba_splits_different_chunked_prefill_tails(self):
+        scheduler = make_scheduler(
+            has_mamba_cache=True, equal_length_prefill=True, chunked_prefill_size=16
+        )
+        requests = [make_request("short", 20), make_request("long", 23)]
+        for request in requests:
+            scheduler.add_request(request)
+        phases = []
+        self.assertTrue(run_scheduler(scheduler, requests, phases))
+        self.assertEqual(
+            [phase for phase in phases if phase.startswith("P:")],
+            ["P:short,long", "P:short", "P:long"],
+        )
+
     def test_disabled_by_default_full_prefill(self):
         s = make_scheduler()
         req = make_request("r1", 300)
