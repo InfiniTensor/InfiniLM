@@ -1343,3 +1343,17 @@ def test_turn_constraints_reach_model_without_changing_caller_history(parser):
         assert (
             "requires at least one real tool call" in required["messages"][0]["content"]
         )
+
+
+@pytest.mark.parametrize(
+    "option", [{"enable_mixed_batching": True}, {"chunked_prefill_size": 256}]
+)
+def test_routing_requires_whole_prefills_but_the_native_server_accepts_both_modes(
+    option,
+):
+    _, ordinary = make_client(parser="none")
+    server_type = type(ordinary)
+    native = server_type("model", **option)
+    assert native._bounded_hash is None and getattr(native, next(iter(option)))
+    with pytest.raises(ValueError, match="whole-prefill"):
+        server_type("model", bounded_hash_backend_key_env="TEST_KEY", **option)
