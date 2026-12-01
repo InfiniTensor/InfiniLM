@@ -67,6 +67,7 @@ _BUILTIN_PROCESSORS = {
     "deepseek_v4": ("deepseek_v4_processor", "DeepSeekV4Processor"),
     "zero21_model": ("basic_llm_processor", "BasicLLMProcessor"),
     "ernie4_5_moe_vl": ("ernie4_5_vl_processor", "Ernie45VLProcessor"),
+    "gemma4": ("gemma4_processor", "Gemma4Processor"),
     "fm9g": ("sentencepiece_processor", "FM9GProcessor"),
     "gpt2": ("gpt2_processor", "GPT2Processor"),
     "internlm3": ("sentencepiece_processor", "InternLMProcessor"),

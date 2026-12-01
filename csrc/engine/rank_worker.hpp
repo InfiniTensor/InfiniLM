@@ -92,6 +92,9 @@ public:
         // Optional request-owned draws, one per sampled request. Direct engine
         // callers may omit this while the legacy API is being retired.
         std::optional<std::vector<float>> random_values;
+        std::optional<std::vector<infinilm::runtime::Tensor>> audio_features;
+        std::optional<std::vector<infinilm::runtime::Tensor>> audio_bound;
+        std::optional<std::vector<size_t>> audio_req_ids;
 
         // Sampling parameters in request order. The scalar fields above remain
         // the direct-engine default when this optional batch input is absent.

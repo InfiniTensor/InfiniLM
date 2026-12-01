@@ -25,6 +25,59 @@ def _load_image(image_url):
     return Image.open(image_url).convert("RGB"), image_url
 
 
+def _load_wav_bytes(audio_data: bytes):
+    """纯标准库 WAV 字节流解码，避免无 soundfile/sox 后端时 BytesIO 加载失败。"""
+    import wave
+
+    import numpy as np
+    import torch
+
+    with wave.open(BytesIO(audio_data), "rb") as wf:
+        sr = wf.getframerate()
+        ch = wf.getnchannels()
+        sw = wf.getsampwidth()
+        frames = wf.readframes(wf.getnframes())
+    dtype = {1: np.uint8, 2: np.int16, 4: np.int32}.get(sw)
+    if dtype is None:
+        raise ValueError(f"Unsupported WAV sample width: {sw}")
+    arr = np.frombuffer(frames, dtype=dtype).astype(np.float32)
+    if sw == 1:
+        arr = (arr - 128.0) / 128.0
+    else:
+        arr = arr / float(1 << (8 * sw - 1))
+    arr = arr.reshape(-1, ch).T
+    return torch.from_numpy(arr.copy()), sr
+
+
+def _load_audio(audio_url):
+    """加载本地路径、预解码元组或 data:audio base64 音频输入。"""
+    import torchaudio
+
+    if isinstance(audio_url, str) and audio_url.startswith("data:audio/"):
+        try:
+            header, encoded = audio_url.split(",", 1)
+        except ValueError as exc:
+            raise ValueError("Invalid data audio URL.") from exc
+
+        try:
+            audio_data = base64.b64decode(encoded, validate=True)
+        except binascii.Error as exc:
+            raise ValueError("Invalid base64 audio data.") from exc
+
+        audio_id = f"data:audio:{hashlib.sha256(audio_data).hexdigest()}"
+        if audio_data[:4] == b"RIFF":
+            return _load_wav_bytes(audio_data), audio_id
+        fmt = header.split(";", 1)[0].split("/", 1)[-1] or None
+        waveform, sample_rate = torchaudio.load(BytesIO(audio_data), format=fmt)
+        return (waveform, sample_rate), audio_id
+
+    if isinstance(audio_url, tuple) and len(audio_url) == 2:
+        return audio_url, f"preloaded_audio:{id(audio_url)}"
+
+    waveform, sample_rate = torchaudio.load(audio_url)
+    return (waveform, sample_rate), audio_url
+
+
 def has_multimodal_inputs(messages: Union[List[dict], dict]) -> bool:
     """Check if the input messages contain any multimodal inputs."""
     if isinstance(messages, dict):
@@ -75,8 +128,14 @@ def resolve_multimodal_inputs(messages: Union[List[dict], dict]):
                     video_urls.append(
                         f"predecoded_video:{len(video_urls)}:{len(video)}"
                     )
-            else:  # TODO support audio
-                raise NotImplementedError("Only image/video input is supported for now")
+            elif item.get("type") == "audio_url":
+                audio, audio_id = _load_audio(item["audio_url"]["url"])
+                audios.append(audio)
+                audio_urls.append(audio_id)
+            else:
+                raise NotImplementedError(
+                    f"Unsupported multimodal input type: {item.get('type')}"
+                )
 
     return {
         "images": images,

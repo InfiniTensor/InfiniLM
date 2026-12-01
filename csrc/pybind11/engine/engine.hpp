@@ -233,6 +233,9 @@ inline void bind_infer_engine(py::module &m) {
                     "random_values",
                     "sampling_rows",
                     "nsa_owner_snapshot",
+                    "audio_features",
+                    "audio_bound",
+                    "audio_req_ids",
                 };
 
                 for (auto &item : kwargs) {
@@ -261,6 +264,18 @@ inline void bind_infer_engine(py::module &m) {
                     } else if (key == "sampling_rows") {
                         if (!item.second.is_none()) {
                             input.sampling_rows = py::cast<std::vector<std::tuple<float, float, int>>>(item.second);
+                        }
+                    } else if (key == "audio_features") {
+                        if (!item.second.is_none()) {
+                            input.audio_features = py::cast<std::vector<infinilm::runtime::Tensor>>(item.second);
+                        }
+                    } else if (key == "audio_bound") {
+                        if (!item.second.is_none()) {
+                            input.audio_bound = py::cast<std::vector<infinilm::runtime::Tensor>>(item.second);
+                        }
+                    } else if (key == "audio_req_ids") {
+                        if (!item.second.is_none()) {
+                            input.audio_req_ids = py::cast<std::vector<size_t>>(item.second);
                         }
                     }
                 }
@@ -301,6 +316,9 @@ inline void bind_infer_engine(py::module &m) {
         .def_readwrite("image_grid_thw", &InferEngine::Input::image_grid_thw)
         .def_readwrite("image_req_ids", &InferEngine::Input::image_req_ids)
         .def_readwrite("visual_token_ranges", &InferEngine::Input::visual_token_ranges)
+        .def_readwrite("audio_features", &InferEngine::Input::audio_features)
+        .def_readwrite("audio_bound", &InferEngine::Input::audio_bound)
+        .def_readwrite("audio_req_ids", &InferEngine::Input::audio_req_ids)
         .def_readwrite("target_hidden_states", &InferEngine::Input::target_hidden_states)
         .def_readwrite("sample_all_positions", &InferEngine::Input::sample_all_positions)
         .def_readwrite("temperature", &InferEngine::Input::temperature)
