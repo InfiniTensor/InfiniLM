@@ -23,6 +23,7 @@ from infinilm.moe_config import configure_moe_ep_backend
 from infinilm.server.agent_protocol import (
     AgentProtocolError,
     collect_message,
+    discover_template_variables,
     prepare_agent_request,
 )
 from infinilm.server.tool_parsers import TOOL_CALL_FORMATS, ToolCallParser
@@ -219,6 +220,9 @@ class InferenceServer:
         self.enable_mixed_batching = enable_mixed_batching
 
         self.engine: AsyncLLMEngine = None
+        # Set during lifespan after the engine (and its tokenizer) is up;
+        # None until then, which makes prepare_agent_request use its fallback.
+        self.template_variables: Optional[frozenset] = None
 
     def start(self):
         """Start the HTTP server."""
@@ -264,8 +268,24 @@ class InferenceServer:
                 enable_mixed_batching=self.enable_mixed_batching,
             )
             self.engine.start()
+            # Discover which thinking switch (if any) the model's chat template
+            # references, so protocol translation injects only what the
+            # template understands. Unavailable template source -> None, and
+            # prepare_agent_request keeps its conservative fallback.
+            template_src = getattr(self.engine.tokenizer, "chat_template", None)
+            # transformers may store the template as a dict of named variants;
+            # only a plain string is analyzable, anything else falls back.
+            if not isinstance(template_src, str):
+                template_src = None
+            self.template_variables = discover_template_variables(template_src)
+            switches = (
+                sorted(self.template_variables & {"enable_thinking", "thinking"})
+                if self.template_variables is not None
+                else None
+            )
             logger.info(f"Engine initialized with model at {self.model_path}")
             logger.info(f"  enable_graph: {self.enable_graph}")
+            logger.info(f"  template thinking switches: {switches}")
             yield
             self.engine.stop()
 
@@ -306,7 +326,7 @@ class InferenceServer:
 
             try:
                 data, schemas, choice = prepare_agent_request(
-                    data, self.tool_call_parser
+                    data, self.tool_call_parser, self.template_variables
                 )
                 data["_agent_schemas"] = schemas
                 data["_agent_choice"] = choice
