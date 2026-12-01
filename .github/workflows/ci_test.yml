@@ -9,6 +9,19 @@ on:
   workflow_dispatch:
 
 jobs:
+  cmake-host:
+    name: CMake host build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure, build and run SDK-free native tests
+        run: |
+          cmake --preset host-tests
+          cmake --build --preset host-tests --parallel 2
+          ctest --preset host-tests
+      - name: Check SDK consumption, source manifests and packaging configuration
+        run: python3 -m unittest discover -s test/scripts -p 'test_cmake_contracts.py' -v
+
   host-checks:
     name: Host behavior
     runs-on: ubuntu-latest
@@ -25,6 +38,25 @@ jobs:
         run: |
           python -m unittest discover -s test/scripts -p "test_base_config_device_detection.py" -v
           python -m pytest test/service/test_agent_protocol.py test/service/test_processor_contracts.py -q
+
+  sdk-api-compile:
+    name: Full C++ and Python binding API compile
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install host build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libopenmpi-dev openmpi-bin
+          python -m pip install 'cmake>=3.24' 'pybind11>=3.0.4,<4' pyyaml
+      - name: Compile all production sources against the pinned SDK API
+        run: python test/scripts/compile_sdk_api.py --build-dir build/ci-api --parallel 2
 
   check-format:
     name: Check Format

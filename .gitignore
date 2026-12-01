@@ -1,6 +1,7 @@
 # Xmake cache
 .xmake/
 build/
+CMakeUserPresets.json
 python/infinilm/lib/*.so
 
 # MacOS Cache
@@ -24,12 +25,15 @@ __pycache__/
 
 # JSON
 *.json
+!CMakePresets.json
 
 #GGUF
 *.gguf
 
 # txt
 *.txt
+!CMakeLists.txt
+!**/CMakeLists.txt
 
 *.http
 

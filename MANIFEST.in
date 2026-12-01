@@ -1,0 +1,10 @@
+include CMakeLists.txt CMakePresets.json xmake.lua
+include third_party/json/LICENSE.MIT third_party/spdlog/LICENSE
+recursive-include cmake *.cmake
+recursive-include docs *.md
+recursive-include csrc *.hpp *.hh *.h *.cc *.cpp *.cxx CMakeLists.txt
+recursive-include test/native *.cpp CMakeLists.txt
+recursive-include test/scripts *.py
+recursive-include third_party/json/single_include *.hpp
+recursive-include third_party/spdlog/include *.h *.hpp
+global-exclude *.so *.so.* *.dylib *.dll *.pyd *.py[cod]

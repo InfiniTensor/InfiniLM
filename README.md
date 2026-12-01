@@ -40,7 +40,8 @@ LM 不隐式构建依赖栈，也不安装 Core 的独立 Python runtime。
   - 安装 InfiniLM Python 包
     ```bash
       export INFINI_ROOT=/absolute/path/to/coherent-prefix
-      xmake f -y -m release --cxx11-abi=0 --capability-profile=release
+      export INFINILM_CXX11_ABI=0  # 与已安装 SDK 一致；ABI 1 时改为 1
+      python -m pip install 'cmake>=3.24' 'pybind11>=3.0.4,<4' 'setuptools>=64'
       pip install -e . --no-build-isolation
     ```
 
@@ -49,13 +50,32 @@ LM 不隐式构建依赖栈，也不安装 Core 的独立 Python runtime。
 
     ```bash
     export INFINILM_CXX11_ABI=0
-    xmake f -y -m release --cxx11-abi=0 --capability-profile=release
     pip install -e . --no-build-isolation
     ```
 
-    release profile 要求实际生成的公共 Ops API；bootstrap profile 会拒绝被排除的能力。
+    Python 安装入口通过 CMake 构建，默认使用 Release；可用
+    `CMAKE_BUILD_PARALLEL_LEVEL=6` 限制构建并发，`CMAKE_ARGS` 传递额外配置。
+    原生构建、测试和组件说明见 [CMake 构建说明](docs/build-cmake.md)。
+    暂无设备的平台、SDK 选择及环境参数见 [平台构建矩阵](docs/build-platforms.md)。
+    LM 不探测设备或选择厂商编译器。
+    SDK 要求实际生成所需的公共 Ops API；不支持的能力由 SDK 拒绝。
     打包从同一前缀读取依赖；ELF 依赖检查需要 `readelf`。
     可选 Torch checkpoint 兼容路径需要安装 `torch-compat`。
+
+  - xmake 兼容构建（deprecated）
+
+    xmake 编译路径已弃用（deprecated），迁移期间可显式选择。构建时会输出
+    弃用提示。请为两条路径使用独立工作目录，并先配置与 SDK 匹配的 ABI：
+
+    ```bash
+    export INFINI_ROOT=/absolute/path/to/coherent-prefix
+    export INFINILM_CXX11_ABI=0
+    xmake f -y -m release --cxx11-abi=0
+    INFINILM_BUILD_SYSTEM=xmake python -m pip install -v -e . --no-build-isolation
+    ```
+
+    直接运行 `xmake build` 也会输出 deprecated 提示。推荐使用默认 CMake
+    路径，或显式设置 `INFINILM_BUILD_SYSTEM=cmake`。xmake 工具需自行安装。
 
     可选启用 InfiniOps 算子自动调优。Runtime 创建时会读取以下环境变量；
     未启用时保持 InfiniOps 默认实现选择：
@@ -72,7 +92,7 @@ LM 不隐式构建依赖栈，也不安装 Core 的独立 Python runtime。
   - 单次推理测试
     - llama示例
     ```bash
-    python examples/test_infer.py --device [cpu | nvidia | qy | metax | moore | iluvatar | ali | cambricon | hygon] --model=<path/to/model_dir>
+    python examples/test_infer.py --device [cpu | nvidia | metax | moore | iluvatar | cambricon | ascend | hygon] --model=<path/to/model_dir>
     ```
     - 例如：
     ```bash
@@ -107,7 +127,7 @@ LM 不隐式构建依赖栈，也不安装 Core 的独立 Python runtime。
   - 推理服务测试
     - 启动推理服务
       ```bash
-      python python/infinilm/server/inference_server.py --device [cpu | nvidia | qy | metax | moore | iluvatar | ali | cambricon | hygon] --model=<path/to/model-dir> --max-new-tokens=MAX_TOKENS --max-batch-size=MAX_BATCH --tp=NDEV --temperature=TEMP --top-p=TOP_P --top-k=TOP_K --host=HOST --port=PORT
+      python python/infinilm/server/inference_server.py --device [cpu | nvidia | metax | moore | iluvatar | cambricon | ascend | hygon] --model=<path/to/model-dir> --max-new-tokens=MAX_TOKENS --max-batch-size=MAX_BATCH --tp=NDEV --temperature=TEMP --top-p=TOP_P --top-k=TOP_K --host=HOST --port=PORT
       ```
     
     - 单卡示例：
@@ -150,7 +170,7 @@ LM 不隐式构建依赖栈，也不安装 Core 的独立 Python runtime。
   - 运行推理基准测试（C-Eval/MMLU）
 
     ```bash
-    python test/bench/test_benchmark.py --device [cpu | nvidia | qy | metax | moore | iluvatar | ali | cambricon | hygon] --model <path/to/model_dir> --bench {ceval|mmlu} [--backend cpp] [--tp N] [--subject SUBJECT] [--num-samples N] [--max-new-tokens N] [--output-csv PATH] [--cache-dir PATH]
+    python test/bench/test_benchmark.py --device [cpu | nvidia | metax | moore | iluvatar | cambricon | ascend | hygon] --model <path/to/model_dir> --bench {ceval|mmlu} [--backend cpp] [--tp N] [--subject SUBJECT] [--num-samples N] [--max-new-tokens N] [--output-csv PATH] [--cache-dir PATH]
     ```
 
     - 参数说明：
