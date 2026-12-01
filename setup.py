@@ -1,8 +1,10 @@
 import hashlib
 import os
 import re
+import shlex
 import shutil
 import subprocess
+import sys
 import sysconfig
 from pathlib import Path
 
@@ -114,7 +116,7 @@ def source_stack_prefix():
     raise RuntimeError(
         "INFINI_ROOT is required for native source builds. First build the pinned stack "
         "using third_party/InfiniCore/README.md, then set INFINI_ROOT to its "
-        "installed prefix and configure xmake with the matching ABI/profile."
+        "installed prefix and use the matching INFINILM_CXX11_ABI."
     )
 
 
@@ -238,11 +240,82 @@ def root_extension():
 
 def build_cpp_module(extra_staging_directory=None):
     """Build and install the C++ extension modules."""
+    build_system = os.environ.get("INFINILM_BUILD_SYSTEM", "cmake")
+    if build_system not in ("cmake", "xmake"):
+        raise ValueError("INFINILM_BUILD_SYSTEM must be cmake or xmake")
+    cmake_arguments = []
+    if build_system == "cmake":
+        cmake_arguments = shlex.split(os.environ.get("CMAKE_ARGS", ""))
+        for argument in cmake_arguments:
+            if argument.startswith(
+                ("-S", "-B", "--preset", "--build", "--install", "-P")
+            ):
+                raise ValueError(
+                    "CMAKE_ARGS cannot override the source/build directory or CMake action. "
+                    "Use INFINILM_CMAKE_BUILD_DIR for a separate build tree."
+                )
     reject_legacy_native_artifacts()
     stage_runtime_dependencies(extra_staging_directory)
-    for target in ("infinilm_runtime", "_infinilm"):
-        subprocess.run(["xmake", "build", target], check=True)
-        subprocess.run(["xmake", "install", target], check=True)
+    if build_system == "xmake":
+        print(
+            "WARNING: The InfiniLM xmake build is deprecated. "
+            "Use INFINILM_BUILD_SYSTEM=cmake instead.",
+            file=sys.stderr,
+            flush=True,
+        )
+        for target in ("infinilm_runtime", "_infinilm"):
+            subprocess.run(["xmake", "build", target], check=True)
+            subprocess.run(["xmake", "install", target], check=True)
+        root_extension()
+        return
+    build_directory = Path(
+        os.environ.get("INFINILM_CMAKE_BUILD_DIR")
+        or PROJECT_ROOT / "build" / ("cmake-" + sys.implementation.cache_tag)
+    )
+    if not build_directory.is_absolute():
+        build_directory = PROJECT_ROOT / build_directory
+    build_directory = build_directory.resolve()
+    configuration = os.environ.get("CMAKE_BUILD_TYPE", "Release")
+    configure = [
+        "cmake",
+        "-S",
+        str(PROJECT_ROOT),
+        "-B",
+        str(build_directory),
+        *cmake_arguments,
+        "-DCMAKE_BUILD_TYPE=" + configuration,
+        "-DPython_EXECUTABLE=" + sys.executable,
+        "-DINFINI_ROOT=" + str(source_stack_prefix()),
+        "-DINFINILM_CXX11_ABI=" + os.environ.get("INFINILM_CXX11_ABI", ""),
+        "-DINFINILM_BUILD_RUNTIME=ON",
+        "-DINFINILM_BUILD_PYTHON=ON",
+        "-DBUILD_TESTING=OFF",
+    ]
+    subprocess.run(configure, check=True)
+    subprocess.run(
+        [
+            "cmake",
+            "--build",
+            str(build_directory),
+            "--config",
+            configuration,
+            "--target",
+            "_infinilm",
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            "cmake",
+            "--install",
+            str(build_directory),
+            "--config",
+            configuration,
+            "--prefix",
+            str(PROJECT_ROOT / "python"),
+        ],
+        check=True,
+    )
     root_extension()
 
 

@@ -1,0 +1,36 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": {"major": 3, "minor": 24, "patch": 0},
+  "configurePresets": [
+    {
+      "name": "release",
+      "displayName": "Native Release with Python and tests",
+      "binaryDir": "${sourceDir}/build/cmake-release",
+      "cacheVariables": {"CMAKE_BUILD_TYPE": "Release"}
+    },
+    {
+      "name": "debug",
+      "inherits": "release",
+      "binaryDir": "${sourceDir}/build/cmake-debug",
+      "cacheVariables": {"CMAKE_BUILD_TYPE": "Debug"}
+    },
+    {
+      "name": "host-tests",
+      "inherits": "release",
+      "binaryDir": "${sourceDir}/build/cmake-host",
+      "cacheVariables": {
+        "INFINILM_BUILD_RUNTIME": "OFF",
+        "INFINILM_BUILD_PYTHON": "OFF"
+      }
+    }
+  ],
+  "buildPresets": [
+    {"name": "release", "configurePreset": "release"},
+    {"name": "debug", "configurePreset": "debug"},
+    {"name": "host-tests", "configurePreset": "host-tests"}
+  ],
+  "testPresets": [
+    {"name": "host-tests", "configurePreset": "host-tests", "output": {"outputOnFailure": true}},
+    {"name": "release", "configurePreset": "release", "filter": {"include": {"label": "host"}}, "output": {"outputOnFailure": true}}
+  ]
+}

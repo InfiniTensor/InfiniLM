@@ -1,3 +1,7 @@
+before_build(function (target)
+    cprint("${yellow}Warning: The InfiniLM xmake build is deprecated. Use CMake or INFINILM_BUILD_SYSTEM=cmake pip install . instead.")
+end)
+
 -- Explicit include inputs let a provisioned environment supply system or pip
 -- installed pybind11 headers without re-downloading the pinned xrepo package.
 -- Leaving PYBIND11_INCLUDE unset preserves the default managed-package path.
@@ -45,6 +49,12 @@ option("cxx11-abi")
     set_values("0", "1")
 option_end()
 
+option("prefer-bundled-sdk")
+    set_default(true)
+    set_showmenu(true)
+    set_description("Prefer SDK libraries staged beside installed LM libraries")
+option_end()
+
 local cxx11_abi = os.getenv("INFINILM_CXX11_ABI")
 if not cxx11_abi or cxx11_abi == "" then
     cxx11_abi = get_config("cxx11-abi")
@@ -85,7 +95,14 @@ target("infinilm_runtime")
     set_default(false)
     set_kind("shared")
     set_languages("cxx17")
-    add_defines("USE_INFINIRT_GRAPH")
+    on_config(function (target)
+        local probe = io.readfile(path.join(os.projectdir(), "cmake", "check_device_graph.cpp"))
+        if target:check_cxxsnippets(probe) then
+            target:add("defines", "USE_INFINIRT_GRAPH")
+        else
+            cprint("${yellow}InfiniLM: SDK device graph check failed, using recorded operators.")
+        end
+    end)
     if not is_plat("windows") then
         add_cxflags("-fPIC")
     end
@@ -96,7 +113,7 @@ target("infinilm_runtime")
 
     add_linkdirs(INFINI_ROOT .. "/lib", INFINI_ROOT .. "/lib64", { public = true })
     if is_plat("linux") then
-        add_rpathdirs("$ORIGIN")
+        add_rpathdirs("$ORIGIN", {runpath = get_config("prefer-bundled-sdk") == false})
         -- A shared-library link otherwise tolerates missing provider symbols
         -- and only fails later at native executable link or Python import.
         -- Shared targets consume shflags; ldflags only affect binary links.
@@ -135,7 +152,7 @@ target("_infinilm")
     add_deps("infinilm_runtime")
 
     if is_plat("linux") then
-        add_rpathdirs("$ORIGIN/infinilm/_lib")
+        add_rpathdirs("$ORIGIN/infinilm/_lib", {runpath = get_config("prefer-bundled-sdk") == false})
     elseif is_plat("macosx") then
         add_rpathdirs("@loader_path/infinilm/_lib")
     end
@@ -199,6 +216,7 @@ target("test_post_load_traversal")
     add_files("csrc/layers/rotary_embedding/*.cpp", "csrc/layers/quantization/kv_quant.cpp")
     add_files("csrc/config/model_config.cpp", "csrc/config/quant_config.cpp")
     add_files("csrc/layers/quantization/base_quantization.cpp", "csrc/layers/quantization/none_quantization.cpp")
+    add_files("csrc/layers/quantization/compressed_tensors.cpp")
     add_files("csrc/layers/quantization/awq.cpp", "csrc/layers/quantization/gptq.cpp")
     add_files("csrc/layers/quantization/w4_execution.cpp", "csrc/layers/quantization/w4_marlin_adapter.cpp")
     add_files("csrc/engine/distributed/communication_group.cpp",

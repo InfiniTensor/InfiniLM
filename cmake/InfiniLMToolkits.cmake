@@ -1,0 +1,15 @@
+# Escape hatch for SDKs with incomplete public usage metadata. LM does not
+# enumerate vendors, search installation paths, probe devices or set compilers.
+set(INFINILM_TOOLKIT_INCLUDE_DIRS "" CACHE STRING "Extra SDK public include directories (semicolon-separated)")
+set(INFINILM_SDK_EXTRA_LIBRARIES "" CACHE STRING "Extra SDK public link requirements (paths or CMake targets)")
+foreach(directory IN LISTS INFINILM_TOOLKIT_INCLUDE_DIRS)
+    if(NOT IS_ABSOLUTE "${directory}" OR NOT IS_DIRECTORY "${directory}")
+        message(FATAL_ERROR "INFINILM_TOOLKIT_INCLUDE_DIRS requires existing absolute directories: ${directory}")
+    endif()
+endforeach()
+if(INFINILM_TOOLKIT_INCLUDE_DIRS)
+    target_include_directories(InfiniSDK::infinirt SYSTEM INTERFACE ${INFINILM_TOOLKIT_INCLUDE_DIRS})
+endif()
+if(INFINILM_SDK_EXTRA_LIBRARIES)
+    target_link_libraries(InfiniSDK::infinirt INTERFACE ${INFINILM_SDK_EXTRA_LIBRARIES})
+endif()

@@ -1,0 +1,42 @@
+add_library(infinilm_layers OBJECT
+    attention/attention.cpp
+    attention/backends/attention_layer.cpp
+    attention/backends/flash_attn.cpp
+    attention/backends/paged_attn.cpp
+    attention/backends/static_attn.cpp
+    attention/kv_cache_quant_params.cpp
+    embedding/embedding.cpp
+    linear/base_linear.cpp
+    linear/fused_linear.cpp
+    linear/linear.cpp
+    mlp/mlp.cpp
+    moe/dispatcher/dispatcher_factory.cpp
+    moe/dispatcher/standard_dispatcher.cpp
+    moe/ep/allgather_reduce_scatter_dispatcher.cpp
+    moe/ep/base_ep_dispatcher.cpp
+    moe/ep/deepep_dispatcher.cpp
+    moe/ep/ep_config.cpp
+    moe/ep/local_allreduce_dispatcher.cpp
+    moe/experts/fused_moe_experts.cpp
+    moe/fused_moe.cpp
+    moe/legacy/moe_mlp.cpp
+    moe/router/topk_router.cpp
+    moe/runner/cuda_fused_moe_runner.cpp
+    normalization/layer_norm.cpp
+    normalization/rmsnorm.cpp
+    quantization/awq.cpp
+    quantization/base_quantization.cpp
+    quantization/compressed_tensors.cpp
+    quantization/gptq.cpp
+    quantization/kv_quant.cpp
+    quantization/none_quantization.cpp
+    quantization/w4_execution.cpp
+    quantization/w4_marlin_adapter.cpp
+    rotary_embedding/rope_scaling_configs.cpp
+    rotary_embedding/rope_scaling_creators.cpp
+    rotary_embedding/rope.cpp
+    rotary_embedding/rotary_embedding_factory.cpp
+    rotary_embedding/rotary_embedding.cpp
+)
+target_link_libraries(infinilm_layers PUBLIC infinilm_headers)
+set_target_properties(infinilm_layers PROPERTIES POSITION_INDEPENDENT_CODE ON)
