@@ -1,0 +1,24 @@
+{
+  "evaluation_date": "2026-11-30",
+  "upstream_base": "3a630d18024f781d58450ada534c9318ac3c04f9",
+  "origins": [
+    {
+      "source_name": "m9_fm_decode_layout.py",
+      "evaluation_source_sha256": "566efbcb9896a0b2422f2de2755b85c61213c20cb636f48e4087aaf0b1f99233"
+    },
+    {
+      "source_name": "m10_v15_fm_runtime.py",
+      "evaluation_source_sha256": "ea7958eb8e822ea89ca10ca22081c946167febf0794c6bfe0e1a5609162c04bb"
+    },
+    {
+      "source_name": "m10_qwen_projection.py",
+      "evaluation_source_sha256": "a161ac49d90867f6cc002a79ab576bb81efd43beb8574ed6369a89effbf60fbf"
+    },
+    {
+      "source_name": "m10_qdq_kernels_v5.mlu",
+      "evaluation_source_sha256": "fa6133f65ba61f266b14e06f0dcfdfaffd3be7bd7c3f99c791ba408437d74959"
+    }
+  ],
+  "changes": "Extract operator helpers; replace evaluation directory and bridge assumptions with an injected provider; format kernel and remove obsolete performance comments.",
+  "native_runtime_integration": false
+}
