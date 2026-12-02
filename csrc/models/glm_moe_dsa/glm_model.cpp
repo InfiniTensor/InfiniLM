@@ -180,8 +180,38 @@ void GlmModel::prepare_dsa_forward_(infinilm::runtime::Runtime &runtime,
         runtime, {num_tokens}, infinilm::runtime::DataType::kInt32);
     runtime.memcpyH2D(request_ids_tensor->data(), request_ids.data(),
                       request_ids.size() * sizeof(std::int32_t), false);
-    runtime.syncStream();
     forward_context.dsa_request_ids = request_ids_tensor;
+
+    if (num_tokens != num_requests) {
+        if (!input.position_ids.has_value()) {
+            throw std::runtime_error("GlmModel: DSA prefill requires position ids");
+        }
+        const auto &positions = input.position_ids.value();
+        const auto positions_device = infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu};
+        auto positions_cpu = positions->to(runtime, positions_device);
+        runtime.syncStream();
+        if (positions_cpu->dtype() != infinilm::runtime::DataType::kInt64
+            || positions_cpu->numel() < static_cast<std::int64_t>(num_tokens)) {
+            throw std::runtime_error("GlmModel: DSA prefill requires int64 position ids");
+        }
+        const auto *position_values = reinterpret_cast<const std::int64_t *>(positions_cpu->data());
+        std::vector<std::int32_t> cu_ks(num_tokens, 0);
+        std::vector<std::int32_t> cu_ke(num_tokens);
+        for (size_t token = 0; token < num_tokens; ++token) {
+            cu_ke[token] = static_cast<std::int32_t>(position_values[token] + 1);
+        }
+        auto cu_ks_tensor = infinilm::runtime::Tensor::empty(
+            runtime, {num_tokens}, infinilm::runtime::DataType::kInt32);
+        auto cu_ke_tensor = infinilm::runtime::Tensor::empty(
+            runtime, {num_tokens}, infinilm::runtime::DataType::kInt32);
+        runtime.memcpyH2D(cu_ks_tensor->data(), cu_ks.data(),
+                          cu_ks.size() * sizeof(std::int32_t), false);
+        runtime.memcpyH2D(cu_ke_tensor->data(), cu_ke.data(),
+                          cu_ke.size() * sizeof(std::int32_t), false);
+        runtime.syncStream();
+        forward_context.dsa_cu_seqlen_ks = cu_ks_tensor;
+        forward_context.dsa_cu_seqlen_ke = cu_ke_tensor;
+    }
 }
 
 // ------------------------------------------------------------------ causal lm

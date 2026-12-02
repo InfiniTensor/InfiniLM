@@ -129,6 +129,9 @@ struct ForwardContext {
     std::vector<infinilm::runtime::Tensor> mla_vendor_cache_vec;
     std::optional<infinilm::runtime::Tensor> dsa_topk_indices;
     std::optional<infinilm::runtime::Tensor> dsa_request_ids;
+    // Prefill-only cumulative bounds for DSA top-k block selection.
+    std::optional<infinilm::runtime::Tensor> dsa_cu_seqlen_ks;
+    std::optional<infinilm::runtime::Tensor> dsa_cu_seqlen_ke;
     std::vector<infinilm::runtime::Tensor> conv_state_vec;
     std::vector<infinilm::runtime::Tensor> ssm_state_vec;
 };

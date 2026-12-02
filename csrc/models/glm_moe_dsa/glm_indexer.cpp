@@ -7,8 +7,6 @@
 #include "../../layers/rotary_embedding/rotary_embedding.hpp"
 #include "runtime/runtime.hpp"
 
-#include <base/add.h>
-#include <base/cast.h>
 #include <base/fp8_indexer_logits.h>
 #include <base/fused_fp8_indexer.h>
 #include <base/select_decode_topk_block_indices.h>
@@ -157,33 +155,15 @@ void GlmIndexer::forward(infinilm::runtime::Runtime &runtime,
 
     const bool is_prefill = num_tokens != num_requests;
     if (is_prefill) {
-        auto cu_seqlen_ks = infinilm::runtime::Tensor::empty(
-            runtime, {num_tokens}, infinilm::runtime::DataType::kInt32);
-        runtime.setDeviceMemoryAsync(cu_seqlen_ks->data(), 0, cu_seqlen_ks->nbytes(), runtime.stream());
-        auto positions_i32 = infinilm::runtime::Tensor::empty(
-            runtime, {num_tokens}, infinilm::runtime::DataType::kInt32);
-        try {
-            infinilm::execution::submit<infini::ops::Cast>(
-                runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
-                infini::ops::Cast::DefaultConfig(runtime.device().type()), positions, positions_i32);
-        } catch (const std::exception &e) {
-            throw std::runtime_error(std::string("Cast(positions): ") + e.what());
-        }
-        auto ones = infinilm::runtime::Tensor::ones(
-            {num_tokens}, infinilm::runtime::DataType::kInt32, runtime.device());
-        auto cu_seqlen_ke = infinilm::runtime::Tensor::empty(
-            runtime, {num_tokens}, infinilm::runtime::DataType::kInt32);
-        try {
-            infinilm::execution::submit<infini::ops::Add>(
-                runtime, infini::ops::Add::DefaultConfig(runtime.device().type()),
-                positions_i32, ones, cu_seqlen_ke);
-        } catch (const std::exception &e) {
-            throw std::runtime_error(std::string("Add(cu_seqlen_ke): ") + e.what());
+        if (!forward_context.dsa_cu_seqlen_ks.has_value()
+            || !forward_context.dsa_cu_seqlen_ke.has_value()) {
+            throw std::runtime_error("GlmIndexer: prefill cumulative bounds are not allocated");
         }
         infinilm::execution::submit<infini::ops::SelectPrefillTopkBlockIndices>(
             runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
             infini::ops::SelectPrefillTopkBlockIndices::DefaultConfig(runtime.device().type()),
-            logits, cu_seqlen_ks, cu_seqlen_ke, topk_indices);
+            logits, forward_context.dsa_cu_seqlen_ks.value(),
+            forward_context.dsa_cu_seqlen_ke.value(), topk_indices);
         INFINILM_TRACE_OP(SelectPrefillTopkBlockIndices, topk_indices);
     } else {
         infinilm::execution::submit<infini::ops::SelectDecodeTopkBlockIndices>(

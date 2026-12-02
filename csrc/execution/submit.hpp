@@ -52,7 +52,10 @@ template <class T>
 void check_owner(infinilm::runtime::Runtime &, const T &);
 
 inline void check_owner(infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &tensor) {
-    if (!tensor || tensor->device() != runtime.device()) {
+    // Host tensors are legitimate op metadata (linked vendor kernels read
+    // some prefill inputs on the host); reject only other-device tensors.
+    if (!tensor || (tensor->device() != runtime.device()
+                    && tensor->device().type() != infinilm::runtime::Device::Type::kCpu)) {
         throw std::invalid_argument("Ops submission requires tensors on the owning Runtime device");
     }
 }
