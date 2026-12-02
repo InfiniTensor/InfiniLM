@@ -28,9 +28,22 @@ public:
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
                                        const infinilm::runtime::Tensor &patches) const;
 
+    // HF-exact overload: passes image_position_ids (B, P, 2) of (x, y) patch
+    // coordinates; padding patches are (-1, -1).  Returns the embedder output
+    // (last_hidden_state, shape (B, P, mm_embed_dim)), matching HF's
+    // Gemma4UnifiedVisionEmbedder.last_hidden_state before the projector.
+    infinilm::runtime::Tensor forward(
+        infinilm::runtime::Runtime &runtime,
+        const infinilm::runtime::Tensor &patches,
+        const infinilm::runtime::Tensor &image_position_ids) const;
+
 protected:
     // Standard LayerNorm (with bias) -- NOT RMSNorm. Kept as raw weights to
     // preserve the exact checkpoint keys and the +0 bias convention.
+    // P1 vision forward (2026-12-02): implements the HF op sequence
+    //   LN1(eps=1e-5) -> Dense -> LN2(eps=1e-5) -> +factorized_posemb
+    //   -> LN3(eps=1e-5); eps=1e-5 is torch.nn.LayerNorm's default (HF),
+    //   NOT the config rms_norm_eps=1e-6 which only applies to RMSNorm.
     infinilm::weights::Weight patch_ln1_weight_, patch_ln1_bias_;
     infinilm::weights::Weight patch_dense_weight_, patch_dense_bias_;
     infinilm::weights::Weight patch_ln2_weight_, patch_ln2_bias_;
