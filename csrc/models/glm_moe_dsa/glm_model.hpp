@@ -5,6 +5,7 @@
 #include "../../weights/weights.hpp"
 #include "../infinilm_model.hpp"
 #include "glm_attention.hpp"
+#include "glm_dsa_allocate_cache_tensors.hpp"
 #include "glm_moe.hpp"
 #include "runtime/tensor.hpp"
 #include <memory>
@@ -43,9 +44,15 @@ public:
     size_t num_hidden_layers() const { return layers_.size(); }
 
 private:
+    void prepare_dsa_forward_(infinilm::runtime::Runtime &runtime,
+                              const infinilm::InfinilmModel::Input &input,
+                              infinilm::global_state::ForwardContext &forward_context) const;
+
     std::shared_ptr<infinilm::layers::Embedding> embed_tokens_;
     std::vector<std::shared_ptr<GlmDecoder>> layers_;
     std::shared_ptr<infinilm::layers::RMSNorm> norm_;
+    bool use_dsa_{false};
+    size_t index_topk_{0};
 };
 
 class GlmForCausalLM : public infinilm::InfinilmModel {

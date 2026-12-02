@@ -19,8 +19,17 @@
 #include "../deepseek_v2/deepseek_v2_utils.hpp"
 #include <base/flash_attn_varlen_func.h>
 #include <base/flash_attn_with_kvcache.h>
+#include <base/concat_mla_q.h>
+#include <base/fp8_mla_rmsnorm_cache.h>
+#include <base/fp8_sparse_mla.h>
+#include <base/map_decode_request_block_indices.h>
+#include <base/sparse_flash_mla.h>
+#include <base/topk_indices_context_lens.h>
+
+#include <nlohmann/json.hpp>
 
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 
 namespace infinilm::models::glm_moe_dsa {
@@ -91,6 +100,21 @@ GlmMLAAttention::GlmMLAAttention(infinilm::runtime::Runtime &runtime,
             num_attention_heads_, mla_head_dim_, softmax_scale_, 1, layer_idx_,
             kv_cache_k_scale_, kv_cache_v_scale_, attention_backend_,
             model_config->get_kv_quant_scheme());
+        const auto &config_json = model_config->get_config_json();
+        use_sparse_ = config_json.contains("index_topk");
+        if (use_sparse_) {
+            if (attention_backend_ == backends::AttentionBackend::STATIC_ATTN) {
+                throw std::invalid_argument("GlmMLAAttention: DSA requires paged attention");
+            }
+            const auto indexer_types = config_json.value("indexer_types", nlohmann::json::array());
+            if (layer_idx < indexer_types.size()) {
+                skip_topk_ = indexer_types.at(layer_idx).get<std::string>() == "shared";
+            }
+            if (!skip_topk_) {
+                indexer_ = this->bind_child("indexer", std::make_shared<GlmIndexer>(
+                                                           runtime, model_config, layer_idx, rank_info));
+            }
+        }
     } catch (...) {
         try {
             runtime.syncStream();
@@ -294,12 +318,126 @@ infinilm::runtime::Tensor GlmMLAAttention::forward_paged_(const infinilm::runtim
     auto compressed_kv = compressed->narrow({{1, 0, kv_lora_rank_}})->contiguous(runtime);
     auto k_pe = compressed->narrow({{1, kv_lora_rank_, qk_rope_head_dim_}})->contiguous(runtime);
 
-    auto kv_norm = kv_a_layernorm_->forward(runtime, compressed_kv);
     auto pos_ids = position_ids_for_rope_(runtime, position_ids);
     q_pe = rotary_emb_->forward(runtime, q_pe, pos_ids, true);
     auto k_pe_rope = rotary_emb_->forward(runtime, k_pe->view({seq_len, 1, qk_rope_head_dim_}), pos_ids, true);
 
     auto q_latent = project_q_nope_to_latent_(runtime, q_nope);
+    if (use_sparse_) {
+        auto query_states = infinilm::runtime::Tensor::empty(
+            runtime, {seq_len, num_attention_heads_, mla_head_dim_}, q_pe->dtype());
+        try {
+            infinilm::execution::submit<infini::ops::ConcatMlaQ>(
+                runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                infini::ops::ConcatMlaQ::DefaultConfig(runtime.device().type()),
+                q_latent, q_pe, query_states);
+        } catch (const std::exception &e) {
+            throw std::runtime_error(std::string("ConcatMlaQ: ") + e.what());
+        }
+        INFINILM_TRACE_OP(ConcatMlaQ, query_states);
+
+        auto &attn_metadata = forward_context.attn_metadata;
+        if (layer_idx_ >= forward_context.mla_fp8_cache_vec.size()
+            || !forward_context.mla_fp8_cache_vec[layer_idx_]) {
+            throw std::runtime_error("GlmMLAAttention: FP8 MLA cache is not allocated");
+        }
+        auto block_tables = attn_metadata.block_tables;
+        auto slot_mapping = attn_metadata.slot_mapping;
+        auto total_sequence_lengths = attn_metadata.total_sequence_lengths;
+        ASSERT(block_tables.has_value());
+        ASSERT(slot_mapping.has_value());
+        ASSERT(total_sequence_lengths.has_value());
+        auto &mla_cache = forward_context.mla_fp8_cache_vec[layer_idx_];
+        const bool use_vendor = forward_context.mla_vendor_cache_vec.size()
+                                     == forward_context.mla_fp8_cache_vec.size()
+                                 && forward_context.mla_vendor_cache_vec[layer_idx_];
+        std::optional<infinilm::runtime::Tensor> vendor_cache;
+        if (use_vendor) {
+            vendor_cache = forward_context.mla_vendor_cache_vec[layer_idx_];
+        }
+        auto rope_cache = k_pe_rope->view({seq_len, qk_rope_head_dim_});
+        try {
+            infinilm::execution::submit<infini::ops::Fp8MlaRmsnormCache>(
+                runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                infini::ops::Fp8MlaRmsnormCache::DefaultConfig(runtime.device().type()),
+                compressed_kv, kv_a_layernorm_->weight(), rope_cache, slot_mapping.value(),
+                kv_a_layernorm_->eps(), mla_cache, vendor_cache);
+        } catch (const std::exception &e) {
+            throw std::runtime_error(std::string("Fp8MlaRmsnormCache: ") + e.what());
+        }
+        INFINILM_TRACE_OP(Fp8MlaRmsnormCache, mla_cache);
+
+        auto &topk_indices_opt = forward_context.dsa_topk_indices;
+        if (!topk_indices_opt.has_value()) {
+            throw std::runtime_error("GlmMLAAttention: sparse topk buffer is not allocated");
+        }
+        auto topk_indices = topk_indices_opt.value();
+        if (!skip_topk_) {
+            indexer_->forward(runtime, hidden_states, q_lora, pos_ids, topk_indices, forward_context);
+        }
+        if (!forward_context.dsa_request_ids.has_value()) {
+            throw std::runtime_error("GlmMLAAttention: sparse request ids are not allocated");
+        }
+        auto request_ids = forward_context.dsa_request_ids.value();
+        if (request_ids->numel() < seq_len) {
+            throw std::runtime_error("GlmMLAAttention: sparse request ids are shorter than the token batch");
+        }
+        if (request_ids->numel() != seq_len) {
+            request_ids = request_ids->narrow({{0, 0, seq_len}});
+        }
+        auto global_indices = infinilm::runtime::Tensor::empty(
+            runtime, {seq_len, topk_indices->size(1)}, infinilm::runtime::DataType::kInt32);
+        try {
+            infinilm::execution::submit<infini::ops::MapDecodeRequestBlockIndices>(
+                runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                infini::ops::MapDecodeRequestBlockIndices::DefaultConfig(runtime.device().type()),
+                request_ids, block_tables.value(), topk_indices,
+                static_cast<int64_t>(mla_cache->size(1)), global_indices);
+        } catch (const std::exception &e) {
+            throw std::runtime_error(std::string("MapDecodeRequestBlockIndices: ") + e.what());
+        }
+        INFINILM_TRACE_OP(MapDecodeRequestBlockIndices, global_indices);
+        auto sparse_indices = global_indices->view({seq_len, 1, global_indices->size(1)});
+        auto topk_lens = infinilm::runtime::Tensor::empty(
+            runtime, {seq_len}, infinilm::runtime::DataType::kInt32);
+        try {
+            infinilm::execution::submit<infini::ops::TopkIndicesContextLens>(
+                runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                infini::ops::TopkIndicesContextLens::DefaultConfig(runtime.device().type()),
+                sparse_indices, topk_lens);
+        } catch (const std::exception &e) {
+            throw std::runtime_error(std::string("TopkIndicesContextLens: ") + e.what());
+        }
+        INFINILM_TRACE_OP(TopkIndicesContextLens, topk_lens);
+
+        auto attention_cache = use_vendor ? vendor_cache.value() : mla_cache;
+        auto sparse_kv_cache = attention_cache->view(
+            {attention_cache->size(0) * attention_cache->size(1), 1, attention_cache->size(2)});
+        auto attn_output = infinilm::runtime::Tensor::empty(
+            runtime, {seq_len, num_attention_heads_, kv_lora_rank_}, query_states->dtype());
+        if (use_vendor) {
+            infinilm::execution::submit<infini::ops::SparseFlashMla>(
+                runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                infini::ops::SparseFlashMla::DefaultConfig(runtime.device().type()),
+                query_states, sparse_kv_cache, sparse_indices, topk_lens,
+                static_cast<double>(softmax_scale_),
+                std::optional<infinilm::runtime::Tensor>{}, attn_output);
+            INFINILM_TRACE_OP(SparseFlashMla, attn_output);
+        } else {
+            try {
+                infinilm::execution::submit<infini::ops::Fp8SparseMla>(
+                    runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                    infini::ops::Fp8SparseMla::DefaultConfig(runtime.device().type()),
+                    query_states, sparse_kv_cache, sparse_indices, topk_lens,
+                    static_cast<double>(softmax_scale_), attn_output);
+            } catch (const std::exception &e) {
+                throw std::runtime_error(std::string("Fp8SparseMla: ") + e.what());
+            }
+            INFINILM_TRACE_OP(Fp8SparseMla, attn_output);
+        }
+        return project_latent_to_value_(runtime, attn_output, batch_size, seq_len);
+    }
+    auto kv_norm = kv_a_layernorm_->forward(runtime, compressed_kv);
     const std::vector<infinilm::runtime::Tensor> query_parts{q_latent, q_pe};
     auto query_shape = query_parts[0]->shape();
     query_shape[2] = query_parts[0]->size(2) + query_parts[1]->size(2);

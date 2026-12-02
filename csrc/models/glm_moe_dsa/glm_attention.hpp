@@ -7,6 +7,7 @@
 #include "../../layers/normalization/rmsnorm.hpp"
 #include "../../layers/rotary_embedding/rope.hpp"
 #include "../../weights/weights.hpp"
+#include "glm_indexer.hpp"
 #include "runtime/tensor.hpp"
 
 #include <memory>
@@ -72,6 +73,12 @@ private:
     std::shared_ptr<infinilm::layers::attention::AttentionLayer> latent_attn_;
     infinilm::weights::Weight kv_cache_k_scale_;
     infinilm::weights::Weight kv_cache_v_scale_;
+
+    // GLM DSA sparse path. `skip_topk_` reuses the indices produced by the
+    // previous full indexer layer (`indexer_types[layer] == "shared"`).
+    bool use_sparse_{false};
+    bool skip_topk_{false};
+    std::shared_ptr<GlmIndexer> indexer_;
 };
 
 } // namespace infinilm::models::glm_moe_dsa

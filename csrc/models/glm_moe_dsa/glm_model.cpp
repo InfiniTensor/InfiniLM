@@ -9,6 +9,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace infinilm::models::glm_moe_dsa {
 
@@ -101,6 +102,8 @@ GlmModel::GlmModel(infinilm::runtime::Runtime &runtime, std::shared_ptr<infinilm
             this->bind_child("layers." + std::to_string(i), layers_.back());
         }
         norm_ = this->bind_child("norm", std::make_shared<std::remove_reference_t<decltype(*norm_)>>(runtime, hidden_size, rms_norm_eps, dtype));
+        use_dsa_ = glm_config_uses_dsa(model_config);
+        index_topk_ = use_dsa_ ? model_config->get<size_t>("index_topk") : 0;
     } catch (...) {
         try { runtime.syncStream(); } catch (...) { std::terminate(); }
         throw;
@@ -114,12 +117,71 @@ infinilm::runtime::Tensor GlmModel::forward(const infinilm::InfinilmModel::Input
     auto input_ids = input.input_ids.value();
     auto positions = input.position_ids.value();
     auto hidden_states = embed_tokens_->forward(runtime, input_ids);
+    if (use_dsa_) {
+        prepare_dsa_forward_(runtime, input, forward_context);
+    }
     infinilm::runtime::Tensor residual;
     for (const auto &layer : layers_) {
         layer->forward(positions, hidden_states, residual, forward_context);
     }
     norm_->forward_inplace(runtime, hidden_states, residual);
     return hidden_states;
+}
+
+void GlmModel::prepare_dsa_forward_(infinilm::runtime::Runtime &runtime,
+                                    const infinilm::InfinilmModel::Input &input,
+                                    infinilm::global_state::ForwardContext &forward_context) const {
+    runtime.assertOwnerThread();
+    if (!input.input_ids.has_value()) {
+        throw std::runtime_error("GlmModel: DSA requires input ids");
+    }
+    const size_t num_tokens = input.input_ids.value()->numel();
+    const size_t index_topk = index_topk_;
+    auto topk_indices = infinilm::runtime::Tensor::empty(
+        runtime, {num_tokens, index_topk}, infinilm::runtime::DataType::kInt32);
+    std::vector<std::int32_t> topk_init(num_tokens * index_topk, -1);
+    if (!topk_init.empty()) {
+        runtime.memcpyH2D(topk_indices->data(), topk_init.data(),
+                          topk_init.size() * sizeof(std::int32_t), false);
+        runtime.syncStream();
+    }
+    forward_context.dsa_topk_indices = topk_indices;
+
+    if (!input.input_offsets.has_value() || !input.total_sequence_lengths.has_value()) {
+        throw std::runtime_error("GlmModel: DSA requires paged attention metadata");
+    }
+    const auto &total = input.total_sequence_lengths.value();
+    const auto &offsets = input.input_offsets.value();
+    const size_t num_requests = total->numel();
+    std::vector<std::int32_t> request_ids(num_tokens);
+    if (num_tokens == num_requests) {
+        for (size_t i = 0; i < num_tokens; ++i) {
+            request_ids[i] = static_cast<std::int32_t>(i);
+        }
+    } else {
+        const auto cpu = infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu};
+        auto offsets_cpu = offsets->to(runtime, cpu);
+        runtime.syncStream();
+        if (offsets_cpu->dtype() != infinilm::runtime::DataType::kInt32
+            || offsets_cpu->numel() < static_cast<std::int64_t>(num_requests + 1)) {
+            throw std::runtime_error("GlmModel: DSA requires int32 input_offsets");
+        }
+        const auto *offset_values = reinterpret_cast<const std::int32_t *>(offsets_cpu->data());
+        size_t request = 0;
+        for (size_t token = 0; token < num_tokens; ++token) {
+            while (request + 1 < num_requests
+                   && token >= static_cast<size_t>(offset_values[request + 1])) {
+                ++request;
+            }
+            request_ids[token] = static_cast<std::int32_t>(request);
+        }
+    }
+    auto request_ids_tensor = infinilm::runtime::Tensor::empty(
+        runtime, {num_tokens}, infinilm::runtime::DataType::kInt32);
+    runtime.memcpyH2D(request_ids_tensor->data(), request_ids.data(),
+                      request_ids.size() * sizeof(std::int32_t), false);
+    runtime.syncStream();
+    forward_context.dsa_request_ids = request_ids_tensor;
 }
 
 // ------------------------------------------------------------------ causal lm
@@ -158,13 +220,28 @@ void GlmForCausalLM::reset_cache(const cache::CacheConfig *cache_config,
         InfinilmModel::reset_cache(cache_config, forward_context, attention_backend, rank);
         return;
     }
+    forward_context.dsa_topk_indices.reset();
+    forward_context.dsa_request_ids.reset();
+    forward_context.mla_fp8_cache_vec.clear();
+    forward_context.indexer_cache_vec.clear();
+    forward_context.mla_vendor_cache_vec.clear();
     auto &runtime = forward_context.require_runtime();
     cache::validate_cache_runtime(runtime, rank);
     cache_config_ = cache_config->unique_copy();
-    // GLM MLA shares the DeepSeek V2 latent-cache geometry:
-    // k = kv_lora_rank + qk_rope_head_dim, v = kv_lora_rank.
     auto &kv_cache_vec = forward_context.kv_cache_vec;
     kv_cache_vec.clear();
+    if (glm_config_uses_dsa(model_config_)) {
+        if (attention_backend == backends::AttentionBackend::STATIC_ATTN) {
+            throw std::runtime_error("GLM DSA requires paged attention");
+        }
+        auto caches = glm_dsa_allocate_cache_tensors(runtime, rank, cache_config, model_config_);
+        forward_context.mla_fp8_cache_vec = std::move(caches.mla_fp8);
+        forward_context.mla_vendor_cache_vec = std::move(caches.mla_vendor);
+        forward_context.indexer_cache_vec = std::move(caches.indexer);
+        return;
+    }
+    // Without DSA, GLM MLA shares the DeepSeek V2 latent-cache geometry:
+    // k = kv_lora_rank + qk_rope_head_dim, v = kv_lora_rank.
     kv_cache_vec = models::deepseek_v2::deepseek_v2_allocate_kv_cache_tensors(runtime, rank, cache_config, model_config_, attention_backend);
 }
 
@@ -212,6 +289,14 @@ std::shared_ptr<infinilm::config::ModelConfig> create_glm_config(std::shared_ptr
     // global scheme is the dense W8A8 one.
     json["quantization_config"] = {{"quant_method", "glm_w8a8"}};
     model_config->set_rope_algo(infinilm::layers::RoPE::Algo::GPT_J);
+    if (json.contains("index_topk")) {
+        const size_t index_n_heads = json.at("index_n_heads").get<size_t>();
+        const size_t index_head_dim = json.at("index_head_dim").get<size_t>();
+        const size_t index_topk = json.at("index_topk").get<size_t>();
+        if (!index_n_heads || !index_head_dim || !index_topk) {
+            throw std::invalid_argument("GLM DSA indexer dimensions are invalid");
+        }
+    }
     const size_t routed = model_config->get_or<size_t>("n_routed_experts", 0);
     if (routed) {
         const size_t topk = model_config->get<size_t>("num_experts_per_tok");

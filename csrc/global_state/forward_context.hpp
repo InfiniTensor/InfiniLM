@@ -123,6 +123,12 @@ struct ForwardContext {
     MambaMetadata mamba_metadata;
     MultiModalMetadata mm_metadata;
     std::vector<infinilm::runtime::Tensor> kv_cache_vec;
+    // GLM DSA paged caches and per-forward bookkeeping.
+    std::vector<infinilm::runtime::Tensor> mla_fp8_cache_vec;
+    std::vector<infinilm::runtime::Tensor> indexer_cache_vec;
+    std::vector<infinilm::runtime::Tensor> mla_vendor_cache_vec;
+    std::optional<infinilm::runtime::Tensor> dsa_topk_indices;
+    std::optional<infinilm::runtime::Tensor> dsa_request_ids;
     std::vector<infinilm::runtime::Tensor> conv_state_vec;
     std::vector<infinilm::runtime::Tensor> ssm_state_vec;
 };
