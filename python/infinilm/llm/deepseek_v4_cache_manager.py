@@ -1,7 +1,7 @@
 from collections.abc import Sequence
 from typing import List
 
-from .cache_manager import BlockManage
+from .cache_manager import BlockManager
 
 
 class SlidingWindowBlockManager:
@@ -13,6 +13,14 @@ class SlidingWindowBlockManager:
         self.manager = BlockManager(num_blocks=num_blocks, block_size=block_size)
         self.block_size = block_size
         self.sliding_window = sliding_window
+
+    @property
+    def num_blocks(self) -> int:
+        return self.manager.num_blocks
+
+    @property
+    def used_block_ids(self):
+        return self.manager.used_block_ids
 
     def _allocate_block(self) -> int:
         if not self.manager.can_allocate(1) and not self.manager.try_free_blocks(1):

@@ -252,8 +252,44 @@ void PagedCompiler::compile() {
         decltype(compiled_short_decode_b1_) candidate_short_decode;
         infinilm::runtime::Tensor candidate_short_holder;
         auto candidate_holder = infinilm::runtime::Tensor::empty(
-                capture_decode(b, graph_blocks_per_request, candidate_holder, 0));
-
+            runtime_, {graph_blocks_per_request * max_batch_size},
+            infinilm::runtime::DataType::kInt32);
+        const auto state_block_size = [](const char *name, size_t fallback) {
+            const char *raw = std::getenv(name);
+            if (raw == nullptr) return fallback;
+            const size_t value = static_cast<size_t>(std::stoull(raw));
+            if (value == 0) throw std::invalid_argument(std::string(name) + " must be positive");
+            return value;
+        };
+        const size_t state4_block_size = state_block_size(
+            "INFINILM_DSV4_STATE4_BLOCK_SIZE", 4);
+        const size_t state128_block_size = state_block_size(
+            "INFINILM_DSV4_STATE128_BLOCK_SIZE", 8);
+        if (paged_config->block_size() % state4_block_size != 0
+            || paged_config->block_size() % state128_block_size != 0) {
+            throw std::invalid_argument(
+                "DeepSeek V4 state block sizes must divide block_size");
+        }
+        const size_t state4_pool_blocks =
+            nblocks * (paged_config->block_size() / state4_block_size);
+        const size_t state128_pool_blocks =
+            nblocks * (paged_config->block_size() / state128_block_size);
+        auto candidate_ratio4_holder = infinilm::runtime::Tensor::empty(
+            runtime_, {nblocks * max_batch_size}, infinilm::runtime::DataType::kInt32);
+        auto candidate_ratio128_holder = infinilm::runtime::Tensor::empty(
+            runtime_, {nblocks * max_batch_size}, infinilm::runtime::DataType::kInt32);
+        auto candidate_state4_holder = infinilm::runtime::Tensor::empty(
+            runtime_, {state4_pool_blocks * max_batch_size}, infinilm::runtime::DataType::kInt32);
+        auto candidate_state128_holder = infinilm::runtime::Tensor::empty(
+            runtime_, {state128_pool_blocks * max_batch_size}, infinilm::runtime::DataType::kInt32);
+        for (auto *holder : {
+                 &candidate_ratio4_holder,
+                 &candidate_ratio128_holder,
+                 &candidate_state4_holder,
+                 &candidate_state128_holder}) {
+            runtime_.setDeviceMemoryAsync(
+                (*holder)->data(), 0, (*holder)->nbytes(), runtime_.stream());
+        }
         auto make_decode_input = [&](size_t b,
                                      size_t block_per_req,
                                      const infinilm::runtime::Tensor &block_tables_holder,
@@ -383,45 +419,7 @@ void PagedCompiler::compile() {
         for (size_t b : decode_batch_sizes_) {
             candidate_decode.emplace(
                 std::make_pair(b, size_t{0}),
-        auto candidate_holder = infinilm::runtime::Tensor::empty(
-            runtime_, {graph_blocks_per_request * max_batch_size},
-            infinilm::runtime::DataType::kInt32);
-        const auto state_block_size = [](const char *name, size_t fallback) {
-            const char *raw = std::getenv(name);
-            if (raw == nullptr) return fallback;
-            const size_t value = static_cast<size_t>(std::stoull(raw));
-            if (value == 0) throw std::invalid_argument(std::string(name) + " must be positive");
-            return value;
-        };
-        const size_t state4_block_size = state_block_size(
-            "INFINILM_DSV4_STATE4_BLOCK_SIZE", 4);
-        const size_t state128_block_size = state_block_size(
-            "INFINILM_DSV4_STATE128_BLOCK_SIZE", 8);
-        if (paged_config->block_size() % state4_block_size != 0
-            || paged_config->block_size() % state128_block_size != 0) {
-            throw std::invalid_argument(
-                "DeepSeek V4 state block sizes must divide block_size");
-        }
-        const size_t state4_pool_blocks =
-            nblocks * (paged_config->block_size() / state4_block_size);
-        const size_t state128_pool_blocks =
-            nblocks * (paged_config->block_size() / state128_block_size);
-        auto candidate_ratio4_holder = infinilm::runtime::Tensor::empty(
-            runtime_, {nblocks * max_batch_size}, infinilm::runtime::DataType::kInt32);
-        auto candidate_ratio128_holder = infinilm::runtime::Tensor::empty(
-            runtime_, {nblocks * max_batch_size}, infinilm::runtime::DataType::kInt32);
-        auto candidate_state4_holder = infinilm::runtime::Tensor::empty(
-            runtime_, {state4_pool_blocks * max_batch_size}, infinilm::runtime::DataType::kInt32);
-        auto candidate_state128_holder = infinilm::runtime::Tensor::empty(
-            runtime_, {state128_pool_blocks * max_batch_size}, infinilm::runtime::DataType::kInt32);
-        for (auto *holder : {
-                 &candidate_ratio4_holder,
-                 &candidate_ratio128_holder,
-                 &candidate_state4_holder,
-                 &candidate_state128_holder}) {
-            runtime_.setDeviceMemoryAsync(
-                (*holder)->data(), 0, (*holder)->nbytes(), runtime_.stream());
-        }
+                capture_decode(b, graph_blocks_per_request, candidate_holder, 0));
         }
 
         const auto finite_profile = make_finite_paged_decode_profile(

@@ -2,7 +2,7 @@
 import argparse, concurrent.futures, hashlib, json, os, statistics, threading, time, urllib.request
 from pathlib import Path
 
-from transformers import AutoTokenize
+from transformers import AutoTokenizer
 
 MODEL = os.environ.get("DSV4_MODEL_PATH", "/home/wuwei/models/Eco-Tech_DeepSeek-V4-Flash-w8a8-mtp")
 
