@@ -142,9 +142,14 @@ void GlmMLAAttention::dequantize_kv_b_(infinilm::runtime::Runtime &runtime) cons
     // The per-head MLA projections need the kv_b matrix as plain dtype; the
     // GLM checkpoint stores it as int8 + per-out-channel fp32 scale. Dequantize
     // once on the host (the Iluvatar native Cast covers float types only).
-    const auto out_features = kv_b_proj_->out_features();
-    const auto kv_lora = kv_lora_rank_;
     auto weight = kv_b_proj_->get_parameter_ref("weight").tensor();
+    if (!weight || weight->ndim() != 2) {
+        throw std::runtime_error("GlmMLAAttention: kv_b weight is not a 2D tensor");
+    }
+    // ColumnParallelLinear reports the model-level output width; use the actual
+    // sharded weight extent so TP>1 dequantization stays in bounds.
+    const auto out_features = weight->size(0);
+    const auto kv_lora = weight->size(1);
     const auto &quant = kv_b_proj_->get_quantization();
     if (!quant || quant->get_quant_scheme() == infinilm::quantization::QuantScheme::NONE) {
         kv_b_dequant_ = weight->view({num_attention_heads_, qk_nope_head_dim_ + v_head_dim_, kv_lora})->contiguous(runtime);
