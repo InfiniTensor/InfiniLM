@@ -332,10 +332,83 @@ Gemma4MultimodalProjector::Gemma4MultimodalProjector(
             runtime, in, out, false, dtype));
 }
 
+// HF Gemma4UnifiedMultimodalEmbedder.forward (t_model.py:899-910):
+//   embs_normed = RMSNorm(scale-free, eps=1e-6)  # Gemma4UnifiedRMSNorm(with_scale=False)
+//   return embedding_projection(embs_normed)
+// The RMSNorm computes in float32, has NO weight/bias (scale-free), then casts
+// back to the input dtype.  The framework RMSNorm layer always multiplies by a
+// weight, so on CPU we compute the identical math on the host (mirrors the
+// vision_ln fallback above); on GPU we feed an all-ones weight to the native
+// RmsNorm op with the same eps.  Omitting this step was a real correctness bug:
+// it changed the projected audio/image soft tokens by ~98% / ~1283% relative.
+static Tensor multimodal_rmsnorm_sf(Runtime &runtime, const Tensor &x,
+                                    double eps = 1e-6) {
+    const auto dtype = x->dtype();
+    const size_t n = x->size(x->ndim() - 1);
+    const size_t rows = x->numel() / n;
+    auto y = Tensor::empty(runtime, x->shape(), dtype);
+    if (runtime.device().type() != Device::Type::kCpu) {
+        // scale-free == multiply by all-ones weight.  Tensor::ones has no
+        // Runtime parameter, so build the weight explicitly on this runtime.
+        auto ones = Tensor::empty(runtime, {n}, dtype);
+        std::vector<float> ones_host(n, 1.0f);
+        std::vector<infini::rt::BFloat16> ones_bf16;
+        if (dtype == DataType::kBFloat16) {
+            ones_bf16.resize(n);
+            for (size_t i = 0; i < n; ++i) ones_bf16[i] = infini::rt::BFloat16::FromFloat(1.0f);
+            runtime.memcpyH2D(ones->data(), ones_bf16.data(), ones_bf16.size() * sizeof(infini::rt::BFloat16), false);
+        } else if (dtype == DataType::kFloat16) {
+            std::vector<infini::rt::Float16> ones_f16(n, infini::rt::Float16::FromFloat(1.0f));
+            runtime.memcpyH2D(ones->data(), ones_f16.data(), ones_f16.size() * sizeof(infini::rt::Float16), false);
+        } else {
+            runtime.memcpyH2D(ones->data(), ones_host.data(), ones_host.size() * sizeof(float), false);
+        }
+        infinilm::execution::submit<infini::ops::RmsNorm>(
+            runtime, infini::ops::RmsNorm::DefaultConfig(runtime.device().type()),
+            x, ones, static_cast<float>(eps), y);
+        return y;
+    }
+    // CPU host fallback: HF float32 math, x / sqrt(mean(x^2) + eps), no scale.
+    constexpr size_t kBf16 = 2, kF32 = 4;
+    const size_t off = (dtype == DataType::kBFloat16 || dtype == DataType::kFloat16) ? kBf16 : kF32;
+    auto read = [&](const std::byte *ptr, size_t i) -> float {
+        if (dtype == DataType::kBFloat16)
+            return infini::rt::BFloat16{*reinterpret_cast<const uint16_t *>(ptr + i * kBf16)}.ToFloat();
+        if (dtype == DataType::kFloat16)
+            return infini::rt::Float16{*reinterpret_cast<const uint16_t *>(ptr + i * kBf16)}.ToFloat();
+        return *reinterpret_cast<const float *>(ptr + i * kF32);
+    };
+    auto write = [&](std::byte *ptr, size_t i, float v) {
+        if (dtype == DataType::kBFloat16)
+            *reinterpret_cast<uint16_t *>(ptr + i * kBf16) = infini::rt::BFloat16::FromFloat(v).bits;
+        else if (dtype == DataType::kFloat16)
+            *reinterpret_cast<uint16_t *>(ptr + i * kBf16) = infini::rt::Float16::FromFloat(v).bits;
+        else
+            *reinterpret_cast<float *>(ptr + i * kF32) = v;
+    };
+    const std::byte *xp = x->data();
+    std::byte *yp = y->data();
+    for (size_t r = 0; r < rows; ++r) {
+        const std::byte *row = xp + r * n * off;
+        double ms = 0.0;
+        for (size_t c = 0; c < n; ++c) {
+            const float v = read(row, c);
+            ms += static_cast<double>(v) * static_cast<double>(v);
+        }
+        ms /= static_cast<double>(n);
+        const float inv = static_cast<float>(1.0 / std::sqrt(ms + eps));
+        for (size_t c = 0; c < n; ++c)
+            write(yp + r * n * off, c, read(row, c) * inv);
+    }
+    return y;
+}
+
 infinilm::runtime::Tensor Gemma4MultimodalProjector::forward(
     infinilm::runtime::Runtime &runtime,
     const infinilm::runtime::Tensor &embeddings) const {
-    auto e = embeddings;
+    // HF: RMSNorm(scale-free, eps=1e-6) -> Linear.  Vision and audio both use
+    // this projector, so the fix covers both modalities in one place.
+    auto e = multimodal_rmsnorm_sf(runtime, embeddings, 1e-6);
     return projection_->forward(runtime, e);
 }
 
