@@ -12,10 +12,10 @@
 //   model.embed_vision.embedding_projection.weight  [3840,3840]
 //   model.embed_audio.embedding_projection.weight   [3840,640]
 
-#include "../../weights/weights.hpp"
 #include "../../config/model_config.hpp"
 #include "../../layers/linear/linear.hpp"
 #include "../../layers/normalization/rmsnorm.hpp"
+#include "../../weights/weights.hpp"
 
 namespace infinilm::models::gemma4_unified {
 
@@ -26,7 +26,7 @@ public:
                          const engine::distributed::RankInfo &rank_info);
 
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
-                                       const infinilm::runtime::Tensor &patches) const;
+                                      const infinilm::runtime::Tensor &patches) const;
 
     // HF-exact overload: passes image_position_ids (B, P, 2) of (x, y) patch
     // coordinates; padding patches are (-1, -1).  Returns the embedder output
@@ -59,7 +59,7 @@ public:
                               bool vision); // true = embed_vision, false = embed_audio
 
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
-                                       const infinilm::runtime::Tensor &embeddings) const;
+                                      const infinilm::runtime::Tensor &embeddings) const;
 
 protected:
     std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> projection_;

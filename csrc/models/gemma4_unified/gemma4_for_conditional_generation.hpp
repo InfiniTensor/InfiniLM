@@ -4,9 +4,9 @@
 // verified minimal loop; multimodal embedder slots are bound so that strict
 // checkpoint loading sees all 677 keys.
 
-#include "gemma4_text_model.hpp"
-#include "gemma4_multimodal_embedder.hpp"
 #include "../../models/infinilm_model.hpp"
+#include "gemma4_multimodal_embedder.hpp"
+#include "gemma4_text_model.hpp"
 
 namespace infinilm::models::gemma4_unified {
 

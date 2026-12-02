@@ -11,6 +11,7 @@ the local t_model.py is imported to guarantee architecture fidelity).
 20 prompts cover: ASCII, Chinese, code, math, long context, role-play,
 multi-turn style, instruction following, factual QA, creative writing.
 """
+
 import json
 import sys
 
@@ -47,24 +48,30 @@ def build_model():
         print("WARNING: local t_model import failed:", exc, file=sys.stderr)
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
+
     tok = AutoTokenizer.from_pretrained(model_path)
     model = AutoModelForCausalLM.from_pretrained(
-        model_path, torch_dtype=torch.bfloat16, device_map="cpu")
+        model_path, torch_dtype=torch.bfloat16, device_map="cpu"
+    )
     model.eval()
     return tok, model
 
 
 def main():
     import torch
+
     tok, model = build_model()
     out = []
     for i, prompt in enumerate(PROMPTS):
         ids = tok(prompt, return_tensors="pt").input_ids
         with torch.no_grad():
             gen = model.generate(
-                ids, do_sample=False, max_new_tokens=32,
-                pad_token_id=tok.pad_token_id or 0)
-        text = tok.decode(gen[0][ids.shape[1]:], skip_special_tokens=True)
+                ids,
+                do_sample=False,
+                max_new_tokens=32,
+                pad_token_id=tok.pad_token_id or 0,
+            )
+        text = tok.decode(gen[0][ids.shape[1] :], skip_special_tokens=True)
         record = {"id": i, "prompt": prompt, "completion": text}
         out.append(record)
         print(json.dumps(record, ensure_ascii=False))

@@ -3,10 +3,10 @@
 // Text backbone (no lm_head): embed_tokens -> 48 Gemma4DecoderLayer -> norm.
 // Mirrors HF Gemma4UnifiedTextModel.forward with num_kv_shared_layers==0.
 
-#include "gemma4_decoder_layer.hpp"
 #include "../../layers/embedding/embedding.hpp"
 #include "../../layers/normalization/rmsnorm.hpp"
 #include "../../weights/weights.hpp"
+#include "gemma4_decoder_layer.hpp"
 
 namespace infinilm::models::gemma4_unified {
 

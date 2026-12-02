@@ -5,12 +5,12 @@
 // HF reference: /data/ref/t_model.py Gemma4UnifiedTextMLP (line 436).
 // The framework MLP uses SiLU, so a dedicated module is required.
 
-#include "../../weights/weights.hpp"
-#include "../../config/model_config.hpp"
 #include "../../backends/attention_backends.hpp"
-#include "../../layers/moe/ep/ep_config.hpp"
-#include "../../layers/linear/linear.hpp"
+#include "../../config/model_config.hpp"
 #include "../../layers/linear/fused_linear.hpp"
+#include "../../layers/linear/linear.hpp"
+#include "../../layers/moe/ep/ep_config.hpp"
+#include "../../weights/weights.hpp"
 
 namespace infinilm::models::gemma4_unified {
 
@@ -24,7 +24,7 @@ public:
               const layers::moe::EPConfig &ep_config);
 
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
-                                       const infinilm::runtime::Tensor &hidden_states) const;
+                                      const infinilm::runtime::Tensor &hidden_states) const;
 
 protected:
     std::shared_ptr<infinilm::layers::linear::GateUpParallelLinear> gate_up_proj_;

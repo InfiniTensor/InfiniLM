@@ -1,11 +1,11 @@
 #include "gemma4_for_conditional_generation.hpp"
 
-#include "gemma4_config.hpp"
 #include "../../cache/kv_cache.hpp"
-#include "../../parallel/topology.hpp"
 #include "../../execution/submit.hpp"
 #include "../../global_state/global_state.hpp"
 #include "../../models/models_registry.hpp"
+#include "../../parallel/topology.hpp"
+#include "gemma4_config.hpp"
 #include <base/div.h>
 #include <base/mul.h>
 #include <base/tanh.h>
@@ -50,8 +50,7 @@ Gemma4UnifiedForConditionalGeneration::Gemma4UnifiedForConditionalGeneration(
         vision_embedder_ = this->bind_child(
             "model.vision_embedder",
             std::make_shared<Gemma4VisionEmbedder>(
-                runtime, std::make_shared<config::ModelConfig>(
-                    model_config->get_config_json()["vision_config"]), rank_info));
+                runtime, std::make_shared<config::ModelConfig>(model_config->get_config_json()["vision_config"]), rank_info));
         embed_vision_ = this->bind_child(
             "model.embed_vision",
             std::make_shared<Gemma4MultimodalProjector>(
@@ -66,7 +65,9 @@ Gemma4UnifiedForConditionalGeneration::Gemma4UnifiedForConditionalGeneration(
         }
     } catch (...) {
         if (runtime.device().type() != infinilm::runtime::Device::Type::kCpu) {
-            try { runtime.syncStream(); } catch (...) { std::terminate(); }
+            try {
+                runtime.syncStream();
+            } catch (...) { std::terminate(); }
         }
         throw;
     }

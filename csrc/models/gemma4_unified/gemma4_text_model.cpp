@@ -1,7 +1,7 @@
 #include "gemma4_text_model.hpp"
 
-#include "gemma4_config.hpp"
 #include "../../models/models_registry.hpp"
+#include "gemma4_config.hpp"
 #include <stdexcept>
 
 namespace infinilm::models::gemma4_unified {
@@ -39,7 +39,9 @@ Gemma4TextModel::Gemma4TextModel(infinilm::runtime::Runtime &runtime,
         }
     } catch (...) {
         if (runtime.device().type() != infinilm::runtime::Device::Type::kCpu) {
-            try { runtime.syncStream(); } catch (...) { std::terminate(); }
+            try {
+                runtime.syncStream();
+            } catch (...) { std::terminate(); }
         }
         throw;
     }

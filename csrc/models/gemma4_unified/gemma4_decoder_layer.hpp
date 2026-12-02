@@ -11,9 +11,9 @@
 // Four RMSNorm modules + layer_scalar; TextDecoderLayer only has two norms.
 // Source: /data/ref/t_model.py lines 455-505.
 
+#include "../../weights/weights.hpp"
 #include "gemma4_attention.hpp"
 #include "gemma4_mlp.hpp"
-#include "../../weights/weights.hpp"
 
 namespace infinilm::models::gemma4_unified {
 
@@ -40,7 +40,7 @@ protected:
     std::shared_ptr<infinilm::layers::RMSNorm> post_feedforward_layernorm_;
     std::shared_ptr<Gemma4Attention> self_attn_;
     std::shared_ptr<Gemma4MLP> mlp_;
-    infinilm::weights::Weight layer_scalar_;  // checkpoint key: layer_scalar [1]
+    infinilm::weights::Weight layer_scalar_; // checkpoint key: layer_scalar [1]
     size_t layer_idx_;
 };
 

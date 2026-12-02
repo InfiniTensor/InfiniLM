@@ -1,17 +1,17 @@
 #include "gemma4_multimodal_embedder.hpp"
 
 #include "../../execution/submit.hpp"
-#include "../../models/models_registry.hpp"
-#include <stdexcept>
-#include <cmath>
-#include <algorithm>
-#include <optional>
-#include <vector>
-#include <cstdint>
-#include <fstream>
-#include <cstdlib>
-#include <infini/ops.h>
 #include "../../layers/linear/dense.hpp"
+#include "../../models/models_registry.hpp"
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <fstream>
+#include <infini/ops.h>
+#include <optional>
+#include <stdexcept>
+#include <vector>
 
 namespace infinilm::models::gemma4_unified {
 
@@ -22,28 +22,28 @@ Gemma4VisionEmbedder::Gemma4VisionEmbedder(
     models::validate_runtime_construction(model_config, runtime, rank_info);
     const auto dtype = model_config->get_dtype();
     const auto &json = model_config->get_config_json();
-    const size_t patch_hidden = 6912;   // measured from checkpoint
+    const size_t patch_hidden = 6912; // measured from checkpoint
     const size_t hidden = json.value("mm_embed_dim", 3840);
     const size_t pos_size = json.value("mm_posemb_size", 1120);
 
     patch_ln1_weight_ = this->bind_weight("patch_ln1.weight",
-        infinilm::weights::Weight(runtime, {patch_hidden}, dtype));
+                                          infinilm::weights::Weight(runtime, {patch_hidden}, dtype));
     patch_ln1_bias_ = this->bind_weight("patch_ln1.bias",
-        infinilm::weights::Weight(runtime, {patch_hidden}, dtype));
+                                        infinilm::weights::Weight(runtime, {patch_hidden}, dtype));
     patch_dense_weight_ = this->bind_weight("patch_dense.weight",
-        infinilm::weights::Weight(runtime, {hidden, patch_hidden}, dtype));
+                                            infinilm::weights::Weight(runtime, {hidden, patch_hidden}, dtype));
     patch_dense_bias_ = this->bind_weight("patch_dense.bias",
-        infinilm::weights::Weight(runtime, {hidden}, dtype));
+                                          infinilm::weights::Weight(runtime, {hidden}, dtype));
     patch_ln2_weight_ = this->bind_weight("patch_ln2.weight",
-        infinilm::weights::Weight(runtime, {hidden}, dtype));
+                                          infinilm::weights::Weight(runtime, {hidden}, dtype));
     patch_ln2_bias_ = this->bind_weight("patch_ln2.bias",
-        infinilm::weights::Weight(runtime, {hidden}, dtype));
+                                        infinilm::weights::Weight(runtime, {hidden}, dtype));
     pos_embedding_ = this->bind_weight("pos_embedding",
-        infinilm::weights::Weight(runtime, {pos_size, 2, hidden}, dtype));
+                                       infinilm::weights::Weight(runtime, {pos_size, 2, hidden}, dtype));
     pos_norm_weight_ = this->bind_weight("pos_norm.weight",
-        infinilm::weights::Weight(runtime, {hidden}, dtype));
+                                         infinilm::weights::Weight(runtime, {hidden}, dtype));
     pos_norm_bias_ = this->bind_weight("pos_norm.bias",
-        infinilm::weights::Weight(runtime, {hidden}, dtype));
+                                       infinilm::weights::Weight(runtime, {hidden}, dtype));
 }
 
 // ---- P1 vision embedder forward (HF-exact) -------------------------------
@@ -91,25 +91,30 @@ static Tensor vision_ln(Runtime &runtime, const Tensor &x,
     const size_t rows = x->numel() / n;
     const auto dtype = x->dtype();
     auto read = [&](const std::byte *ptr, size_t i) -> float {
-        if (dtype == DataType::kBFloat16)
+        if (dtype == DataType::kBFloat16) {
             return infini::rt::BFloat16{*reinterpret_cast<const uint16_t *>(ptr + i * 2)}.ToFloat();
-        if (dtype == DataType::kFloat16)
+        }
+        if (dtype == DataType::kFloat16) {
             return infini::rt::Float16{*reinterpret_cast<const uint16_t *>(ptr + i * 2)}.ToFloat();
+        }
         return *reinterpret_cast<const float *>(ptr + i * 4);
     };
     auto write = [&](std::byte *ptr, size_t i, float v) {
-        if (dtype == DataType::kBFloat16)
+        if (dtype == DataType::kBFloat16) {
             *reinterpret_cast<uint16_t *>(ptr + i * 2) = infini::rt::BFloat16::FromFloat(v).bits;
-        else if (dtype == DataType::kFloat16)
+        } else if (dtype == DataType::kFloat16) {
             *reinterpret_cast<uint16_t *>(ptr + i * 2) = infini::rt::Float16::FromFloat(v).bits;
-        else
+        } else {
             *reinterpret_cast<float *>(ptr + i * 4) = v;
+        }
     };
     const std::byte *xp = x->data(), *wp = w->data(), *bp = b->data();
     std::byte *yp = y->data();
     for (size_t r = 0; r < rows; ++r) {
         double mean = 0.0;
-        for (size_t c = 0; c < n; ++c) mean += read(xp + r * n * (dtype == DataType::kBFloat16 ? 2 : 4), c);
+        for (size_t c = 0; c < n; ++c) {
+            mean += read(xp + r * n * (dtype == DataType::kBFloat16 ? 2 : 4), c);
+        }
         mean /= static_cast<double>(n);
         double var = 0.0;
         for (size_t c = 0; c < n; ++c) {
@@ -163,7 +168,9 @@ static Tensor bf16_from_host(Runtime &runtime, const Shape &shape,
         runtime.memcpyH2D(t->data(), values.data(), values.size() * sizeof(float), false);
     } else {
         std::vector<infini::rt::BFloat16> bf16(values.size());
-        for (size_t i = 0; i < values.size(); ++i) bf16[i] = infini::rt::BFloat16::FromFloat(values[i]);
+        for (size_t i = 0; i < values.size(); ++i) {
+            bf16[i] = infini::rt::BFloat16::FromFloat(values[i]);
+        }
         runtime.memcpyH2D(t->data(), bf16.data(), bf16.size() * sizeof(infini::rt::BFloat16), false);
     }
     return t;
@@ -178,7 +185,9 @@ static Tensor i64_from_host(Runtime &runtime, const Shape &shape,
 
 // Debug-only: dump intermediates when VISION_XCHECK_DUMP is set.
 static void dump_tensor(const Tensor &t, const char *name) {
-    if (!std::getenv("VISION_XCHECK_DUMP")) return;
+    if (!std::getenv("VISION_XCHECK_DUMP")) {
+        return;
+    }
     std::string path = std::string("/data/ref/vision_xcheck/cpp_") + name + ".f32";
     // CPU path: tensors are CPU-resident; read data directly.
     const size_t n = t->numel();
@@ -187,7 +196,9 @@ static void dump_tensor(const Tensor &t, const char *name) {
         std::memcpy(dst.data(), t->data(), n * sizeof(float));
     } else {
         const auto *src = reinterpret_cast<const uint16_t *>(t->data());
-        for (size_t i = 0; i < n; ++i) dst[i] = infini::rt::BFloat16{src[i]}.ToFloat();
+        for (size_t i = 0; i < n; ++i) {
+            dst[i] = infini::rt::BFloat16{src[i]}.ToFloat();
+        }
     }
     std::ofstream of(path, std::ios::binary);
     of.write(reinterpret_cast<const char *>(dst.data()), n * sizeof(float));
@@ -204,7 +215,9 @@ infinilm::runtime::Tensor Gemma4VisionEmbedder::forward(
     Shape ids_shape = patches->shape();
     ids_shape.back() = 2; // (..., P, 2)
     size_t total = 1;
-    for (size_t d = 0; d < ids_shape.size(); ++d) total *= ids_shape[d];
+    for (size_t d = 0; d < ids_shape.size(); ++d) {
+        total *= ids_shape[d];
+    }
     const size_t P = ids_shape[ids_shape.size() - 2];
     const size_t W = static_cast<size_t>(std::ceil(std::sqrt(static_cast<double>(P))));
     std::vector<int64_t> ids(total);
@@ -241,15 +254,22 @@ infinilm::runtime::Tensor Gemma4VisionEmbedder::forward(
                 std::memcpy(dp, src->data(), n * sizeof(float));
             } else {
                 const auto *sp = reinterpret_cast<const uint16_t *>(src->data());
-                for (size_t i = 0; i < n; ++i) dp[i] = infini::rt::BFloat16{sp[i]}.ToFloat();
+                for (size_t i = 0; i < n; ++i) {
+                    dp[i] = infini::rt::BFloat16{sp[i]}.ToFloat();
+                }
             }
             return dst;
         };
         work = to_f32(patches);
-        w1=to_f32(patch_ln1_weight_); b1=to_f32(patch_ln1_bias_);
-        dw=to_f32(patch_dense_weight_); db=to_f32(patch_dense_bias_);
-        w2=to_f32(patch_ln2_weight_); b2=to_f32(patch_ln2_bias_);
-        pew=to_f32(pos_embedding_); pnw=to_f32(pos_norm_weight_); pnb=to_f32(pos_norm_bias_);
+        w1 = to_f32(patch_ln1_weight_);
+        b1 = to_f32(patch_ln1_bias_);
+        dw = to_f32(patch_dense_weight_);
+        db = to_f32(patch_dense_bias_);
+        w2 = to_f32(patch_ln2_weight_);
+        b2 = to_f32(patch_ln2_bias_);
+        pew = to_f32(pos_embedding_);
+        pnw = to_f32(pos_norm_weight_);
+        pnb = to_f32(pos_norm_bias_);
     }
     auto h = vision_ln(runtime, work, w1, b1);
     dump_tensor(h, "h_ln1");
@@ -285,8 +305,7 @@ infinilm::runtime::Tensor Gemma4VisionEmbedder::forward(
         const bool vx = (x != -1), vy = (y != -1);
         const int64_t cx = vx ? x : 0;
         const int64_t cy = vy ? y : 0;
-        if (cx < 0 || cy < 0 || static_cast<size_t>(cx) >= pos_size ||
-            static_cast<size_t>(cy) >= pos_size) {
+        if (cx < 0 || cy < 0 || static_cast<size_t>(cx) >= pos_size || static_cast<size_t>(cy) >= pos_size) {
             throw std::out_of_range("Gemma4VisionEmbedder: image_position_ids out of range");
         }
         idx0[i] = cx * 2 + 0;
@@ -306,7 +325,7 @@ infinilm::runtime::Tensor Gemma4VisionEmbedder::forward(
     auto v0 = bf16_from_host(runtime, valid_shape, valid0);
     auto v1 = bf16_from_host(runtime, valid_shape, valid1);
     auto posemb = vision_add(runtime, vision_mul(runtime, e0, v0),
-                                     vision_mul(runtime, e1, v1));
+                             vision_mul(runtime, e1, v1));
     dump_tensor(posemb, "pe");
 
     auto with_pos = vision_add(runtime, h, posemb);
@@ -355,7 +374,9 @@ static Tensor multimodal_rmsnorm_sf(Runtime &runtime, const Tensor &x,
         std::vector<infini::rt::BFloat16> ones_bf16;
         if (dtype == DataType::kBFloat16) {
             ones_bf16.resize(n);
-            for (size_t i = 0; i < n; ++i) ones_bf16[i] = infini::rt::BFloat16::FromFloat(1.0f);
+            for (size_t i = 0; i < n; ++i) {
+                ones_bf16[i] = infini::rt::BFloat16::FromFloat(1.0f);
+            }
             runtime.memcpyH2D(ones->data(), ones_bf16.data(), ones_bf16.size() * sizeof(infini::rt::BFloat16), false);
         } else if (dtype == DataType::kFloat16) {
             std::vector<infini::rt::Float16> ones_f16(n, infini::rt::Float16::FromFloat(1.0f));
@@ -372,19 +393,22 @@ static Tensor multimodal_rmsnorm_sf(Runtime &runtime, const Tensor &x,
     constexpr size_t kBf16 = 2, kF32 = 4;
     const size_t off = (dtype == DataType::kBFloat16 || dtype == DataType::kFloat16) ? kBf16 : kF32;
     auto read = [&](const std::byte *ptr, size_t i) -> float {
-        if (dtype == DataType::kBFloat16)
+        if (dtype == DataType::kBFloat16) {
             return infini::rt::BFloat16{*reinterpret_cast<const uint16_t *>(ptr + i * kBf16)}.ToFloat();
-        if (dtype == DataType::kFloat16)
+        }
+        if (dtype == DataType::kFloat16) {
             return infini::rt::Float16{*reinterpret_cast<const uint16_t *>(ptr + i * kBf16)}.ToFloat();
+        }
         return *reinterpret_cast<const float *>(ptr + i * kF32);
     };
     auto write = [&](std::byte *ptr, size_t i, float v) {
-        if (dtype == DataType::kBFloat16)
+        if (dtype == DataType::kBFloat16) {
             *reinterpret_cast<uint16_t *>(ptr + i * kBf16) = infini::rt::BFloat16::FromFloat(v).bits;
-        else if (dtype == DataType::kFloat16)
+        } else if (dtype == DataType::kFloat16) {
             *reinterpret_cast<uint16_t *>(ptr + i * kBf16) = infini::rt::Float16::FromFloat(v).bits;
-        else
+        } else {
             *reinterpret_cast<float *>(ptr + i * kF32) = v;
+        }
     };
     const std::byte *xp = x->data();
     std::byte *yp = y->data();
@@ -397,8 +421,9 @@ static Tensor multimodal_rmsnorm_sf(Runtime &runtime, const Tensor &x,
         }
         ms /= static_cast<double>(n);
         const float inv = static_cast<float>(1.0 / std::sqrt(ms + eps));
-        for (size_t c = 0; c < n; ++c)
+        for (size_t c = 0; c < n; ++c) {
             write(yp + r * n * off, c, read(row, c) * inv);
+        }
     }
     return y;
 }

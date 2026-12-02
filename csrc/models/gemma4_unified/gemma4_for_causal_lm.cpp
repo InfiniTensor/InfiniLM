@@ -2,9 +2,9 @@
 // Pattern copied from qwen3_vl: config-only registration for the nested type
 // plus an explicit causal-LM registration for the top-level type.
 
+#include "../../models/models_registry.hpp"
 #include "gemma4_config.hpp"
 #include "gemma4_for_conditional_generation.hpp"
-#include "../../models/models_registry.hpp"
 
 namespace infinilm::models::gemma4_unified {
 

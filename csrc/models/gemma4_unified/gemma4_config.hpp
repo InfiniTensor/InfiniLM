@@ -29,7 +29,7 @@ struct Gemma4LayerGeometry {
     size_t head_dim;
     size_t num_kv_heads;
     bool sliding;
-    bool k_eq_v;   // true => no v_proj in checkpoint; v = k
+    bool k_eq_v; // true => no v_proj in checkpoint; v = k
 };
 
 class Gemma4TextConfig {

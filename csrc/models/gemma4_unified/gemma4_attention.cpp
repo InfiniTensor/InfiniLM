@@ -28,8 +28,8 @@ Gemma4Attention::Gemma4Attention(infinilm::runtime::Runtime &runtime,
         k_eq_v_ = geom.k_eq_v;
         num_attention_heads_ = cfg.num_heads() / static_cast<size_t>(rank_info.tp_size);
         num_key_value_heads_ = geom.num_kv_heads < static_cast<size_t>(rank_info.tp_size)
-                                   ? 1
-                                   : geom.num_kv_heads / static_cast<size_t>(rank_info.tp_size);
+                                 ? 1
+                                 : geom.num_kv_heads / static_cast<size_t>(rank_info.tp_size);
         const size_t q_dim = num_attention_heads_ * head_dim_;
         const size_t kv_dim = num_key_value_heads_ * head_dim_;
         const auto dtype = model_config->get_dtype();
@@ -81,9 +81,9 @@ Gemma4Attention::Gemma4Attention(infinilm::runtime::Runtime &runtime,
         const float scaling = 1.0f;
         // sliding layers get a window_size of 1024; full layers use -1.
         std::vector<int64_t> window = sliding_
-            ? std::vector<int64_t>{static_cast<int64_t>(cfg.sliding_window()),
-                                   static_cast<int64_t>(cfg.sliding_window())}
-            : std::vector<int64_t>{-1, -1};
+                                        ? std::vector<int64_t>{static_cast<int64_t>(cfg.sliding_window()),
+                                                               static_cast<int64_t>(cfg.sliding_window())}
+                                        : std::vector<int64_t>{-1, -1};
         attn_ = std::make_shared<infinilm::layers::attention::AttentionLayer>(
             num_attention_heads_, head_dim_, scaling, num_key_value_heads_,
             layer_idx_, infinilm::runtime::Tensor(), infinilm::runtime::Tensor(),
@@ -94,7 +94,9 @@ Gemma4Attention::Gemma4Attention(infinilm::runtime::Runtime &runtime,
         }
     } catch (...) {
         if (runtime.device().type() != infinilm::runtime::Device::Type::kCpu) {
-            try { runtime.syncStream(); } catch (...) { std::terminate(); }
+            try {
+                runtime.syncStream();
+            } catch (...) { std::terminate(); }
         }
         throw;
     }
@@ -115,7 +117,9 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
     auto hidden_mutable = hidden_states;
     auto [q, k, v] = qkv_proj_->forward_split(runtime, hidden_mutable);
     // k_eq_v: v from QKV is empty; reuse k as v (matches HF).
-    if (k_eq_v_) { v = k; }
+    if (k_eq_v_) {
+        v = k;
+    }
 
     q = q_norm_->forward(runtime, q->view({tokens, num_attention_heads_, head_dim_}));
     k = k_norm_->forward(runtime, k->view({tokens, num_key_value_heads_, head_dim_}));
@@ -129,7 +133,9 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
     if (pos_shape.size() == 2) {
         pos_ids = positions->contiguous(runtime);
     } else if (pos_shape.size() == 1) {
-        if (batch != 1) throw std::runtime_error("Gemma4Attention: 1-D positions need batch=1");
+        if (batch != 1) {
+            throw std::runtime_error("Gemma4Attention: 1-D positions need batch=1");
+        }
         pos_ids = positions->contiguous(runtime)->view({1, seq});
     } else {
         throw std::runtime_error("Gemma4Attention: unexpected position_ids shape");

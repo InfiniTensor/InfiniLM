@@ -92,21 +92,25 @@ def remap(state_dict, config=None, *, add_one=None, scale=None):
             result[key] = add_one(tensor)
         elif kind == "scale_emb":
             if factor is None:
-                raise ValueError(f"Cannot scale `{key}` without a hidden_size in config")
+                raise ValueError(
+                    f"Cannot scale `{key}` without a hidden_size in config"
+                )
             result[key] = scale(tensor, factor)
         else:
             result[key] = tensor
     return result
 
 
-def validate_key_set(model_keys, checkpoint_keys, *, kv_shared_layers=(),
-                     k_eq_v_layers=()):
+def validate_key_set(
+    model_keys, checkpoint_keys, *, kv_shared_layers=(), k_eq_v_layers=()
+):
     """Check strict-load key agreement, allowing documented absences.
 
     Returns ``(missing, unexpected)``.  ``missing`` are model keys absent from
     the checkpoint; entries belonging to KV-shared or k_eq_v layers are
     expected absences and are filtered out.
     """
+
     def _layer_index(key):
         import re
 
@@ -115,14 +119,21 @@ def validate_key_set(model_keys, checkpoint_keys, *, kv_shared_layers=(),
 
     expected_absent = set()
     for idx in kv_shared_layers:
-        expected_absent.add(f"model.language_model.layers.{idx}.self_attn.k_proj.weight")
-        expected_absent.add(f"model.language_model.layers.{idx}.self_attn.v_proj.weight")
+        expected_absent.add(
+            f"model.language_model.layers.{idx}.self_attn.k_proj.weight"
+        )
+        expected_absent.add(
+            f"model.language_model.layers.{idx}.self_attn.v_proj.weight"
+        )
     for idx in k_eq_v_layers:
-        expected_absent.add(f"model.language_model.layers.{idx}.self_attn.v_proj.weight")
+        expected_absent.add(
+            f"model.language_model.layers.{idx}.self_attn.v_proj.weight"
+        )
 
     checkpoint = set(checkpoint_keys)
     missing = sorted(
-        key for key in model_keys
+        key
+        for key in model_keys
         if key not in checkpoint and key not in expected_absent
     )
     unexpected = sorted(key for key in checkpoint if key not in set(model_keys))
