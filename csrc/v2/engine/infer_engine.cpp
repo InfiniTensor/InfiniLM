@@ -20,8 +20,11 @@ std::shared_ptr<config::ModelConfig> checked_config(
     }
     const auto tp = dist.tp_device_ids.size();
     if (dist.pp_size != 1 || !(tp == 1 || (tp == 8 && type == "qwen2")) || device != runtime::Device::Type::kNvidia
-        || graph || attention == backends::AttentionBackend::STATIC_ATTN) {
-        throw std::invalid_argument("V2 optimized execution requires NVIDIA, TP=1 (or TP=8 for Qwen2), PP=1, eager mode and paged attention");
+        || attention == backends::AttentionBackend::STATIC_ATTN) {
+        throw std::invalid_argument("V2 optimized execution requires NVIDIA, TP=1 (or TP=8 for Qwen2), PP=1 and paged attention");
+    }
+    if (graph && (tp != 1 || !use_tickets())) {
+        throw std::invalid_argument("V2 CUDA graphs require TP=1 and execution tickets");
     }
     if (cfg->get<std::size_t>("position_id_axes") != 1) {
         throw std::invalid_argument("V2 optimized execution requires one-dimensional position IDs");

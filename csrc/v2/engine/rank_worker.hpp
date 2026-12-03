@@ -27,7 +27,8 @@
 
 namespace infinilm::v2 {
 struct ExecutionTicket;
-}
+class RankGraphRunner;
+} // namespace infinilm::v2
 namespace infinilm::v2::engine {
 namespace distributed = ::infinilm::engine::distributed;
 namespace nsa = ::infinilm::engine::nsa;
@@ -210,7 +211,7 @@ private:
 
     // Graph Compiling
     bool enable_graph_compiling_;
-    std::unique_ptr<GraphCompiler> compiler_;
+    std::unique_ptr<RankGraphRunner> graph_runner_;
     StaticDecodeMetadata static_decode_metadata_;
     // Worker-owned cache configuration; refreshed only after model/cache creation.
     std::optional<FinitePagedDecodeProfile> finite_paged_decode_profile_;

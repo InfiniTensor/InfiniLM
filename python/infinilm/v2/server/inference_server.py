@@ -511,6 +511,8 @@ def parse_args(argv=None):
         parser.error("--chunked-prefill-size must be positive, -1, or 0 (legacy alias)")
     args.chunked_prefill_size = max(0, args.chunked_prefill_size)
     args.skip_load = args.load_format == "dummy"
+    if args.skip_load and args.enable_graph:
+        parser.error("V2 CUDA graph capture requires finalized model weights")
     return args
 
 
