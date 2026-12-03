@@ -1168,7 +1168,7 @@ void RankWorker::thread_loop() {
                     }
                     if (enable_graph_compiling_ && rank_info_.pp_size == 1) {
                         graph_runner_.reset();
-                        graph_runner_ = std::make_unique<RankGraphRunner>(*model_, *runtime_, forward_context_);
+                        graph_runner_ = std::make_unique<RankGraphRunner>(*model_, *runtime_, forward_context_, *barrier_);
                     }
                     {
                         std::lock_guard<std::mutex> lk(mutex_);

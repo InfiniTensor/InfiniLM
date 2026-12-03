@@ -59,8 +59,10 @@ class ExecutionPolicyTest(unittest.TestCase):
 
     def test_graph_requires_tickets(self):
         with patch.dict(os.environ, INFINILM_V2_DISABLE_TICKETS="1"):
-            with self.assertRaisesRegex(ValueError, "execution tickets"):
-                self.construct("llama", graph=True)
+            for model, tp in (("llama", 1), ("qwen2", 2), ("qwen2", 8)):
+                with self.subTest(model=model, tp=tp):
+                    with self.assertRaisesRegex(ValueError, "execution tickets"):
+                        self.construct(model, tp=tp, graph=True)
 
 
 if __name__ == "__main__":
