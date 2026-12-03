@@ -22,6 +22,7 @@ inline OpType opTypeFromName(const char *name) {
         // Activation
         {"SiluAndMul", OpType::SILU_AND_MUL},
         {"SwiGLU", OpType::SWIGLU},
+        {"Sigmoid", OpType::SIGMOID},
         // Norm
         {"RMSNorm", OpType::RMS_NORM},
         {"AddRMSNorm", OpType::ADD_RMS_NORM},

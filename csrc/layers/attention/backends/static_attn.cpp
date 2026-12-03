@@ -127,9 +127,6 @@ infinilm::runtime::Tensor StaticAttentionImpl::forward(const AttentionLayer &lay
         if (attn_metadata.static_decode_recordable) {
             *attn_metadata.static_decode_recordable = false;
         }
-        if (finite_window) {
-            throw std::invalid_argument("Static finite window decode has no supported cache provider; global fallback is forbidden");
-        }
         const auto &host = attn_metadata.static_decode_host;
         if (batch_size != kv_cache->size(1)
             || (host && (!host->identity_rows || !host->uniform_lengths))) {
@@ -174,7 +171,7 @@ infinilm::runtime::Tensor StaticAttentionImpl::forward(const AttentionLayer &lay
     k_total = k_total->narrow({{2, 0, total_seq_len}}); // [bs, n_kv_head, total_seq_len, head_dim]
     v_total = v_total->narrow({{2, 0, total_seq_len}}); // [bs, n_kv_head, total_seq_len, head_dim]
 
-    if (varlen_candidate) {
+    if (varlen_candidate && seq_len > 1) {
         // Flat, nonpaged Varlen: complete prefixes remain stored; only visibility changes.
         // GPU temporaries use the Runtime's existing same-stream allocator contract.
         // Only missing CPU offsets require synchronous H2D before host owner release.
@@ -214,11 +211,11 @@ infinilm::runtime::Tensor StaticAttentionImpl::forward(const AttentionLayer &lay
             static_cast<int64_t>(seq_len), static_cast<int64_t>(total_seq_len),
             0.0, std::optional<double>{scale_}, true, window_size, 0.0, false, false,
             out, std::optional<infinilm::runtime::Tensor>{}, std::optional<infinilm::runtime::Tensor>{});
-        const bool supported = finite_window || std::apply([&](const auto &...args) {
-                                   return infini::ops::FlashAttnVarlenFunc::CanMake(
-                                       config, infinilm::execution::detail::view(args)...);
-                               },
-                                                           arguments);
+        const bool supported = std::apply([&](const auto &...args) {
+            return infini::ops::FlashAttnVarlenFunc::CanMake(
+                config, infinilm::execution::detail::view(args)...);
+        },
+                                          arguments);
         if (supported) {
             std::apply([&](const auto &...args) {
                 infinilm::execution::submit<infini::ops::FlashAttnVarlenFunc>(
@@ -269,7 +266,7 @@ infinilm::runtime::Tensor StaticAttentionImpl::forward(const AttentionLayer &lay
             throw std::invalid_argument("causal_softmax has unsupported shape or dtype");
         }
         std::optional<infinilm::runtime::Tensor> causal_mask;
-        if (seq_len != 1) {
+        if (seq_len != 1 || finite_window) {
             causal_mask = infinilm::runtime::Tensor::empty(
                 runtime, {seq_len, total_seq_len}, attn_weight_softmax->dtype());
         }
@@ -291,6 +288,21 @@ infinilm::runtime::Tensor StaticAttentionImpl::forward(const AttentionLayer &lay
             infinilm::execution::submit<infini::ops::Add>(
                 runtime, causal_policy, infini::ops::Add::DefaultConfig(causal_device),
                 attn_weight_softmax, mask, attn_weight_softmax);
+            if (finite_window) {
+                // Sliding-window band: mask keys older than `window_left` behind
+                // each query's absolute position (columns - rows == past).
+                auto band = infinilm::runtime::Tensor::empty(
+                    runtime, {seq_len, total_seq_len}, attn_weight_softmax->dtype());
+                infinilm::execution::submit<infini::ops::Fill>(
+                    runtime, causal_policy, infini::ops::Fill::DefaultConfig(causal_device),
+                    band, -std::numeric_limits<double>::infinity(), band);
+                infinilm::execution::submit<infini::ops::Tril>(
+                    runtime, causal_policy, infini::ops::Tril::DefaultConfig(causal_device),
+                    band, columns - rows - static_cast<int64_t>(window_size[0]) - 1, band);
+                infinilm::execution::submit<infini::ops::Add>(
+                    runtime, causal_policy, infini::ops::Add::DefaultConfig(causal_device),
+                    attn_weight_softmax, band, attn_weight_softmax);
+            }
         }
         infinilm::execution::submit<infini::ops::Softmax>(
             runtime, causal_policy, infini::ops::Softmax::DefaultConfig(causal_device),

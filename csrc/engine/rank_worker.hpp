@@ -71,6 +71,12 @@ public:
         std::optional<std::vector<infinilm::runtime::Tensor>> pixel_values;
         /// Image placeholder bounds for MiniCPM-V style replacement.
         std::optional<std::vector<infinilm::runtime::Tensor>> image_bound;
+        /// Flattened factorized position indices for Gemma4 Unified image patches.
+        std::optional<std::vector<infinilm::runtime::Tensor>> pixel_position_ids;
+        /// Raw audio frame features for encoder-free audio models.
+        std::optional<std::vector<infinilm::runtime::Tensor>> audio_features;
+        /// Audio placeholder bounds `[start, end)` in the packed token sequence.
+        std::optional<std::vector<infinilm::runtime::Tensor>> audio_bound;
         /// Target patch sizes for each image (MiniCPM-V).
         std::optional<std::vector<infinilm::runtime::Tensor>> tgt_sizes;
         /// Qwen-style image grids. Vector of tensors shape: [3] with temporal, height, width.

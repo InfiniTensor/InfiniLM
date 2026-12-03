@@ -329,6 +329,7 @@ def load_model_state_dict_by_file(
                 _remap_qwen3_5,
                 _remap_qwen3_5_moe,
                 _remap_kimi_k3,
+                _remap_gemma4_unified,
             )
             or (
                 remapper is _remap_baichuan
@@ -1328,6 +1329,57 @@ def _remap_kimi_k3(state_dict, config):
     return state_dict
 
 
+def _remap_gemma4_unified(state_dict, config, *, defer_tie=False):
+    """Map HF `gemma4_unified` checkpoint names to the InfiniLM module tree.
+
+    The C++ model binds `language_model.*`, `vision_embedder.*`, `embed_audio.*`
+    and `lm_head.*`.  The factorized vision position table is flattened from
+    `(mm_posemb_size, 2, dim)` to `(2 * mm_posemb_size, dim)` so the C++ path
+    can perform the lookup with a single Embedding op on the accelerator.
+    """
+    remapped = {}
+    for key, tensor in state_dict.items():
+        new_key = None
+        if key.startswith("model.language_model.model."):
+            new_key = "language_model." + key[len("model.language_model.model.") :]
+        elif key.startswith("model.language_model."):
+            new_key = key[len("model.") :]
+        elif key.startswith("model.embed_vision."):
+            rest = key[len("model.embed_vision.") :]
+            # The released checkpoint splits the encoder-free vision pipeline:
+            # `model.vision_embedder.*` holds the patch projection, while
+            # `model.embed_vision.*` holds the final multimodal embedder.
+            # Newer HF trees instead nest that embedder as
+            # `model.embed_vision.multimodal_embedder.*`; accept both.
+            if rest.startswith(
+                ("patch_ln1", "patch_dense", "patch_ln2", "pos_norm", "pos_embedding")
+            ) or rest.startswith("multimodal_embedder."):
+                new_key = "vision_embedder." + rest
+            else:
+                new_key = "vision_embedder.multimodal_embedder." + rest
+        elif key.startswith("model.vision_embedder."):
+            new_key = "vision_embedder." + key[len("model.vision_embedder.") :]
+        elif key.startswith("model.embed_audio."):
+            new_key = "embed_audio." + key[len("model.embed_audio.") :]
+        elif key.startswith("lm_head.") or key == "lm_head.weight":
+            new_key = key
+        if new_key is None:
+            continue
+        if new_key.endswith("pos_embedding") and getattr(tensor, "ndim", 0) == 3:
+            rows, axes, dim = tensor.shape
+            tensor = tensor.view([rows * axes, dim])
+        remapped[new_key] = tensor
+
+    if (
+        "lm_head.weight" not in remapped
+        and "language_model.embed_tokens.weight" in remapped
+    ):
+        # The generic tying logic looks for `model.embed_tokens.weight`, which
+        # does not exist in this nested checkpoint layout.
+        remapped["lm_head.weight"] = remapped["language_model.embed_tokens.weight"]
+    return remapped
+
+
 _WEIGHT_REMAPPER = {
     "glm4": _remap_glm4,
     "chatglm": _remap_chatglm,
@@ -1339,4 +1391,5 @@ _WEIGHT_REMAPPER = {
     "qwen3_5_moe": _remap_qwen3_5_moe,
     "qwen3_next": _remap_qwen3_next,
     "kimi_k3": _remap_kimi_k3,
+    "gemma4_unified": _remap_gemma4_unified,
 }
