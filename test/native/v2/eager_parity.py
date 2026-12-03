@@ -12,11 +12,11 @@ from infinilm.modeling_utils import load_model_state_dict_by_file
 from infinilm.v2.server.inference_server import NativeModelEngine
 
 
-def run(model, chunk, prefix, pressure=False):
+def run(model, chunk, prefix, tp, pressure=False):
     args = SimpleNamespace(
         model=model,
         device="nvidia",
-        tp=1,
+        tp=tp,
         num_blocks=4 if pressure else 16,
         block_size=256,
         max_batch_size=4,
@@ -149,10 +149,11 @@ def run(model, chunk, prefix, pressure=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", required=True)
+    parser.add_argument("--tp", type=int, default=1)
     args = parser.parse_args()
     os.environ["INFINILM_V2_DISABLE_TICKETS"] = "1"
-    reference = run(args.model, 0, False)
+    reference = run(args.model, 0, False, args.tp)
     del os.environ["INFINILM_V2_DISABLE_TICKETS"]
-    assert reference == run(args.model, 256, True)
-    assert reference == run(args.model, 256, False, pressure=True)
+    assert reference == run(args.model, 256, True, args.tp)
+    assert reference == run(args.model, 256, False, args.tp, pressure=True)
     print("PASS: mixed requests, chunk parity, shared prefix, EOS, abort, reuse")

@@ -14,13 +14,14 @@ std::shared_ptr<config::ModelConfig> checked_config(
     bool graph, backends::AttentionBackend attention) {
     auto cfg = config::ConfigFactory::createConfig(json);
     const auto type = cfg->get<std::string>("model_type");
-    if (type != "qwen3" && type != "llama") {
+    if (type != "qwen3" && type != "llama" && type != "qwen2") {
         throw std::invalid_argument("V2 has no optimized execution path for model_type=" + type
-                                    + "; supported model types: llama, qwen3");
+                                    + "; supported model types: llama, qwen2, qwen3");
     }
-    if (dist.pp_size != 1 || dist.tp_device_ids.size() != 1 || device != runtime::Device::Type::kNvidia
+    const auto tp = dist.tp_device_ids.size();
+    if (dist.pp_size != 1 || !(tp == 1 || (tp == 8 && type == "qwen2")) || device != runtime::Device::Type::kNvidia
         || graph || attention == backends::AttentionBackend::STATIC_ATTN) {
-        throw std::invalid_argument("V2 optimized execution requires NVIDIA, TP=1, PP=1, eager mode and paged attention");
+        throw std::invalid_argument("V2 optimized execution requires NVIDIA, TP=1 (or TP=8 for Qwen2), PP=1, eager mode and paged attention");
     }
     if (cfg->get<std::size_t>("position_id_axes") != 1) {
         throw std::invalid_argument("V2 optimized execution requires one-dimensional position IDs");
@@ -55,7 +56,7 @@ NativeServingEngine::NativeServingEngine(
       scheduler_(cache_config ? cache_config->num_blocks() : 0, cache_config ? cache_config->block_size() : 0, cache_config ? cache_config->max_batch_size() : 0, max_num_batched_tokens, prefix_cache, policy, chunk_size),
       loop_(
           scheduler_, [this](const Input &input) { return forward(input); },
-          use_tickets()) {}
+          use_tickets(), distributed_config.tp_device_ids.size()) {}
 
 NativeServingEngine::~NativeServingEngine() {
     close();

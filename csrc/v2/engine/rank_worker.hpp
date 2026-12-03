@@ -115,7 +115,7 @@ public:
             bool snapshot_static_sequence_lengths = false,
             bool preserve_target_hidden_device = false,
             size_t logical_kv_upper_bound = 0,
-            std::shared_ptr<const nsa::Proof> nsa_owner = {}, const runtime::Tensor &previous_ids = {}) const;
+            std::shared_ptr<const nsa::Proof> nsa_owner = {}, const runtime::Tensor &previous_ids = {}, size_t tp_rank = 0) const;
     };
 
     struct Output {

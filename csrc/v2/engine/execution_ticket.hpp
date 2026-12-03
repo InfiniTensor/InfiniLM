@@ -13,12 +13,11 @@
 namespace infinilm::v2 {
 // Single producer (rank worker), single consumer (scheduler). The worker handoff
 // publishes the event; the scheduler drains it before recycling this slot.
-struct ExecutionTicket {
+struct RankTicket {
     using Tensor = runtime::Tensor;
     using Fields = std::array<const std::optional<Tensor> *, 8>;
-    std::vector<size_t> source_rows;
     std::shared_ptr<runtime::Memory> host, result, gpu;
-    Tensor source_table, resident_table;
+    Tensor resident_table;
     runtime::Shape resident_shape;
     size_t table_offset{}, upload_bytes{};
     bool reused_table{};
@@ -26,7 +25,7 @@ struct ExecutionTicket {
     runtime::Device device{runtime::Device::Type::kCpu};
     bool pending{};
 
-    ~ExecutionTicket() noexcept {
+    ~RankTicket() noexcept {
         if (!event) {
             return;
         }
@@ -46,7 +45,8 @@ struct ExecutionTicket {
         pending = false;
     }
 
-    std::array<Tensor, 8> stage(runtime::Runtime &rt, const Fields &fields, const Tensor &previous) {
+    std::array<Tensor, 8> stage(runtime::Runtime &rt, const Fields &fields, const Tensor &previous,
+                                const std::vector<size_t> &source_rows, const Tensor &source_table) {
         if (pending) {
             throw std::logic_error("reused a pending V2 ticket");
         }
@@ -124,9 +124,28 @@ struct ExecutionTicket {
         }
         auto view = Tensor::from_blob(result->data(), ids->shape(), ids->dtype(), result->device(), result);
         INFINILM_CHECK_ERROR(infini::rt::runtime::MemcpyAsync(result->data(), ids->data(), ids->nbytes(), infini::rt::runtime::kMemcpyDeviceToHost, rt.stream()));
+        record(rt);
+        return view;
+    }
+
+    void record(runtime::Runtime &rt) {
         INFINILM_CHECK_ERROR(infini::rt::runtime::EventRecord(event, rt.stream()));
         pending = true;
-        return view;
+    }
+};
+
+// Only the batch plan is shared. Never share pinned scratch, a resident page
+// table or an event between device workers, even when their row layouts match.
+struct ExecutionTicket {
+    explicit ExecutionTicket(size_t tp_size) : ranks(tp_size) {}
+    std::vector<RankTicket> ranks;
+    runtime::Tensor source_table;
+    std::vector<size_t> source_rows;
+
+    void wait() {
+        for (auto &rank : ranks) {
+            rank.wait();
+        }
     }
 };
 } // namespace infinilm::v2
