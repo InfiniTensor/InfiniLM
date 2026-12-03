@@ -25,11 +25,13 @@ std::string make_cache_key(size_t head_dim,
                            const std::shared_ptr<infinilm::layers::RopeScalingConfig> &scaling,
                            const std::optional<std::vector<int>> &mrope_section,
                            bool mrope_interleaved,
+                           size_t rope_angles,
                            const infinilm::config::ModelConfig &model_config) {
     std::ostringstream oss;
     oss << "scaling_" << (scaling ? typeid(*scaling).name() : "none")
         << "_head_" << head_dim
         << "_rotary_" << rotary_dim
+        << "_angles_" << (rope_angles == 0 ? rotary_dim / 2 : rope_angles)
         << "_max_" << max_position_embeddings
         << "_theta_" << std::setprecision(17) << rope_theta
         << "_algo_" << static_cast<int>(algo)
@@ -66,7 +68,8 @@ get_rope(infinilm::runtime::Runtime &runtime, const std::shared_ptr<infinilm::co
          const infinilm::runtime::Device &device,
          std::shared_ptr<infinilm::layers::RopeScalingConfig> scaling,
          std::optional<std::vector<int>> mrope_section,
-         bool mrope_interleaved) {
+         bool mrope_interleaved,
+         size_t rope_angles) {
     runtime.assertOwnerThread();
     if (runtime.device() != device) {
         throw std::invalid_argument("get_rope Runtime and device must agree");
@@ -84,6 +87,7 @@ get_rope(infinilm::runtime::Runtime &runtime, const std::shared_ptr<infinilm::co
                                           scaling,
                                           mrope_section,
                                           mrope_interleaved,
+                                          rope_angles,
                                           *model_config)
                          + "_runtime_owner_" + std::to_string(reinterpret_cast<std::uintptr_t>(&runtime));
     return model_config->get_or_create_rope(cache_key, [&] {
@@ -96,7 +100,8 @@ get_rope(infinilm::runtime::Runtime &runtime, const std::shared_ptr<infinilm::co
                                                         device,
                                                         scaling,
                                                         mrope_section,
-                                                        mrope_interleaved);
+                                                        mrope_interleaved,
+                                                        rope_angles);
     });
 }
 

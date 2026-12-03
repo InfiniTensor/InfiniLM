@@ -64,8 +64,10 @@ RoPE::RoPE(Runtime &runtime, size_t head_dim,
            const Device &device,
            std::shared_ptr<RopeScalingConfig> scaling,
            std::optional<std::vector<int>> mrope_section,
-           bool mrope_interleaved)
+           bool mrope_interleaved,
+           size_t rope_angles)
     : rotary_dim_(rotary_dim),
+      rope_angles_(rope_angles == 0 ? rotary_dim / 2 : rope_angles),
       head_dim_(head_dim),
       max_seq_len_(max_seq_len),
       theta_(theta),
@@ -83,6 +85,9 @@ RoPE::RoPE(Runtime &runtime, size_t head_dim,
     }
     if (rotary_dim == 0 || rotary_dim > head_dim_) {
         throw std::invalid_argument("RoPE rotary_dim must be positive and no larger than head_dim");
+    }
+    if (rope_angles_ == 0 || rope_angles_ > rotary_dim / 2) {
+        throw std::invalid_argument("RoPE rope_angles must be positive and no larger than rotary_dim / 2");
     }
     if (algo != Algo::GPT_J && algo != Algo::GPT_NEOX) {
         throw std::invalid_argument("RoPE algorithm must be GPT_J or GPT_NEOX");
@@ -130,8 +135,10 @@ void RoPE::initialize_cache(Runtime &runtime) {
     }
 
     // Pre-compute sin and cos values
-    // Frequency generation always uses GPT-J style (theta^(-2j/rotary_dim)).
-    // The rotation algorithm (algo_) controls how dimensions are paired in the kernel.
+    // Frequency generation uses GPT-J style (theta^(-2j/rotary_dim)). The
+    // rotation algorithm (algo_) controls how dimensions are paired in the kernel.
+    // Gemma4 proportional RoPE keeps rotary_dim == head_dim for neox pairing
+    // and zeroes the frequencies of all but the first `rope_angles_` pairs.
 
     // Compute on CPU first, then copy to device
     auto cpu_device = Device(Device::Type::kCpu, 0);
@@ -144,7 +151,11 @@ void RoPE::initialize_cache(Runtime &runtime) {
     // the exact existing FP32 expression; scaling can still depend on position.
     std::vector<float> base_inv_frequencies(cache_dim);
     for (size_t dim_idx = 0; dim_idx < cache_dim; ++dim_idx) {
-        base_inv_frequencies[dim_idx] = 1.0f / std::pow(static_cast<float>(theta_), 2.0f * static_cast<float>(dim_idx) / static_cast<float>(rotary_dim_));
+        // Zero frequency => cos=1, sin=0 => identity rotation for non-rotated
+        // dimension pairs (HF/vLLM proportional RoPE zero-padding).
+        base_inv_frequencies[dim_idx] = dim_idx < rope_angles_
+                                          ? 1.0f / std::pow(static_cast<float>(theta_), 2.0f * static_cast<float>(dim_idx) / static_cast<float>(rotary_dim_))
+                                          : 0.0f;
     }
 
     for (size_t pos = 0; pos < max_seq_len_; pos++) {

@@ -25,6 +25,35 @@ def _load_image(image_url):
     return Image.open(image_url).convert("RGB"), image_url
 
 
+def _load_audio(audio_url):
+    """Load a waveform as a `(samples, sampling_rate)` pair.
+
+    HuggingFace audio processors accept this tuple and handle resampling, so
+    no model-specific resampling happens here.
+    """
+    import numpy as np
+    import soundfile as sf
+
+    if isinstance(audio_url, dict):
+        audio_url = audio_url.get("url")
+    if isinstance(audio_url, str) and audio_url.startswith("data:audio/"):
+        try:
+            _, encoded = audio_url.split(",", 1)
+        except ValueError as exc:
+            raise ValueError("Invalid data audio URL.") from exc
+        try:
+            audio_data = base64.b64decode(encoded, validate=True)
+        except binascii.Error as exc:
+            raise ValueError("Invalid base64 audio data.") from exc
+        audio_id = f"data:audio:{hashlib.sha256(audio_data).hexdigest()}"
+        samples, sampling_rate = sf.read(BytesIO(audio_data), always_2d=False)
+        return (samples, sampling_rate), audio_id
+    samples, sampling_rate = sf.read(audio_url, always_2d=False)
+    if isinstance(samples, np.ndarray) and samples.ndim > 1:
+        samples = samples.mean(axis=-1)
+    return (samples, sampling_rate), audio_url
+
+
 def has_multimodal_inputs(messages: Union[List[dict], dict]) -> bool:
     """Check if the input messages contain any multimodal inputs."""
     if isinstance(messages, dict):
@@ -75,8 +104,12 @@ def resolve_multimodal_inputs(messages: Union[List[dict], dict]):
                     video_urls.append(
                         f"predecoded_video:{len(video_urls)}:{len(video)}"
                     )
-            else:  # TODO support audio
-                raise NotImplementedError("Only image/video input is supported for now")
+            elif item.get("type") == "audio_url":
+                audio, audio_id = _load_audio(item["audio_url"])
+                audios.append(audio)
+                audio_urls.append(audio_id)
+            else:
+                raise NotImplementedError("Unsupported multimodal input type")
 
     return {
         "images": images,
