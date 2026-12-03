@@ -868,20 +868,21 @@ def test_http_rejects_requests_before_sse(parser, fields):
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("parser_name", WIRES)
 def test_http_truncated_model_output(stream, parser_name):
-    client, _ = make_client(WIRES[parser_name][:-4], parser=parser_name)
+    client, server = make_client(WIRES[parser_name][:-4], parser=parser_name)
+    server.engine.finish_reason = FinishReason.LENGTH
     response = post_chat(
         client,
         tools=TOOLS,
         stream=stream,
         chat_template_kwargs={"enable_thinking": False},
     )
-    if stream:
-        assert "invalid_model_output" in response.text
-        assert '"tool_calls"' not in response.text
-        assert response.text.count("data: [DONE]") == 1
-    else:
-        assert response.status_code == 502
-        assert response.json()["error"]["type"] == "invalid_model_output"
+    message, finish, _ = read_completion(response)
+    # A cutoff inside a tool call is client-recoverable: the partial text
+    # becomes content, no tool_call is emitted, and the real finish reason
+    # (length) is preserved so the client knows the turn was cut short.
+    assert finish == "length"
+    assert not message.get("tool_calls")
+    assert "invalid_model_output" not in (message.get("content") or "")
 
 
 @pytest.mark.parametrize("stream", [False, True])

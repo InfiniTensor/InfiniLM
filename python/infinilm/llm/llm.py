@@ -86,6 +86,16 @@ def _finalize_aborted_request(
             )
             try:
                 req.output_queue.sync_q.put_nowait(final)
+            except getattr(janus, "SyncQueueShutDown", RuntimeError):
+                # SyncQueueShutDown is the janus 2.x public name for the
+                # closed-queue error on every Python version; janus 1.x
+                # raises RuntimeError instead.
+                # request.close() on the consumer side (client cancel /
+                # generator exit) already closed the queue, so there is no
+                # receiver left for the final notification. Dropping it is
+                # the expected outcome, not a lost abort reason: the reason
+                # is committed on the request before this put.
+                return True
             except Exception as error:
                 if notification_errors is not None:
                     if len(notification_errors) < 4:
@@ -881,6 +891,12 @@ class AsyncLLMEngine:
 
     def is_healthy(self) -> bool:
         return bool(self._healthy)
+
+    @property
+    def tokenizer(self):
+        """The inner engine's tokenizer, for callers that only hold the
+        async wrapper (e.g. template introspection in the API server)."""
+        return self.engine.tokenizer
 
     def start(self):
         """Start the background inference loop."""
