@@ -149,6 +149,8 @@ std::unordered_map<std::string, double> Scheduler::stats() const {
         {"lookahead_blocked_shutdown", static_cast<double>(timing_metrics_.stopping)},
         {"ticket_resident_table_hits", static_cast<double>(timing_metrics_.table_hits)},
         {"ticket_h2d_bytes", static_cast<double>(timing_metrics_.upload_bytes)},
+        {"graph_decode_steps", static_cast<double>(timing_metrics_.graph_decode_steps)},
+        {"graph_extend_steps", static_cast<double>(timing_metrics_.graph_extend_steps)},
     };
 }
 

@@ -155,6 +155,9 @@ void EventLoop::run() noexcept {
                         }
                         auto &m = scheduler_.timing_metrics_;
                         ++m.ticket_rounds;
+                        if (input.v2_ticket->ranks.front().full_graph) {
+                            ++(prefill ? m.graph_extend_steps : m.graph_decode_steps);
+                        }
                         m.decode_tokens += batch.num_decode_requests;
                         if (batch.provisional) {
                             m.ahead_tokens += batch.num_decode_requests;

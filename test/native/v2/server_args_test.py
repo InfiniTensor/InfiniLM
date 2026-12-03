@@ -53,6 +53,10 @@ class ServerArgsTest(unittest.TestCase):
             ):
                 parse_args(["--model-path", "/model", *flags])
 
+    def test_no_dummy_graph(self):
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            parse_args(["--model-path", "/model", "--skip-load", "--enable-graph"])
+
     def test_disabled_chunking_reaches_native_as_zero(self):
         for value in ("-1", "0"):
             with self.subTest(value=value):
