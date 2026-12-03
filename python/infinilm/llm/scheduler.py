@@ -9,6 +9,7 @@ from contextlib import ExitStack, contextmanager
 from typing import List, Optional
 
 import janus
+from infinilm.llm.priority_request_queue import PriorityRequestQueue
 
 from infinilm.llm.cache_manager import BlockManager, MambaCacheManager
 from infinilm.llm.nsa_paged_owner import OwnerClock, capture_owner_batch, claim_first
@@ -245,8 +246,8 @@ class Scheduler:
             raise ValueError("NSA owner slice excludes connectors and recurrent cache")
         if serial_requests and max_batch_size != 1:
             raise ValueError("serial paged scheduling requires max_batch_size=1")
-        self.waiting_queue = janus.Queue()
-        self.running_queue = janus.Queue()
+        self.waiting_queue = PriorityRequestQueue()
+        self.running_queue = PriorityRequestQueue()
         self.max_batch_size = max_batch_size
         self.serial_requests = serial_requests
         self.equal_length_prefill = equal_length_prefill
@@ -498,6 +499,13 @@ class Scheduler:
         skip_waiting = (self.serial_requests and has_running) or (
             self._last_batch_was_prefill and (has_running or bool(ready_remote))
         )
+
+        if not self.serial_requests:
+            waiting_priority = self.waiting_queue.peek_priority()
+            running_priority = self.running_queue.peek_priority()
+            if (waiting_priority is not None and running_priority is not None
+                    and waiting_priority != running_priority):
+                skip_waiting = running_priority < waiting_priority
 
         # Process Waiting queue (prefill phase)
         waiting_to_inspect = 0 if skip_waiting else self.waiting_queue.sync_q.qsize()
@@ -1059,9 +1067,7 @@ class Scheduler:
         total_required_blocks = 0
 
         # Calculate blocks needed for running requests
-        running_queue_size = self.running_queue.sync_q.qsize()
-        for _ in range(running_queue_size):
-            req = self.running_queue.sync_q.get()
+        for req in self.running_queue.snapshot():
             remaining_tokens = (
                 req.sampling_params.max_tokens - req.get_num_generated_tokens()
             )
@@ -1069,7 +1075,6 @@ class Scheduler:
                 remaining_tokens + self.block_size - 1
             ) // self.block_size
             total_required_blocks += num_blocks_needed
-            self.running_queue.sync_q.put(req)
 
         return total_required_blocks
 
@@ -1099,10 +1104,7 @@ class Scheduler:
         # and will need more to finish their prompt and decode. Without
         # this, several chunked requests can each pass admission and
         # together hold every free block, deadlocking the scheduler.
-        waiting_queue_size = self.waiting_queue.sync_q.qsize()
-        for _ in range(waiting_queue_size):
-            other = self.waiting_queue.sync_q.get()
-            self.waiting_queue.sync_q.put(other)
+        for other in self.waiting_queue.snapshot():
             if other is request or not other.chunked_prefill_pending:
                 continue
             total_for_completion = (

@@ -3,6 +3,7 @@
 #include "../../backends/attention_backends.hpp"
 #include "graph_compiler.hpp"
 #include "paged_decode_bucket.hpp"
+#include "paged_metadata_upload.hpp"
 
 #include <map>
 #include <optional>
@@ -55,6 +56,7 @@ public:
 
 private:
     const PagedGraphConfig graph_config_;
+    PagedMetadataUpload metadata_upload_;
     std::vector<size_t> decode_batch_sizes_;
 
     infinilm::runtime::Tensor block_tables_holder_;

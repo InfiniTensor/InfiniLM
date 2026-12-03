@@ -459,31 +459,43 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
         return {nullptr, nullptr};
     }
 
-    graph_input.input_ids.value()->copy_from(runtime_, input.input_ids.value());
-    graph_input.position_ids.value()->copy_from(runtime_, input.position_ids.value());
-    graph_input.total_sequence_lengths.value()->copy_from(runtime_, input.total_sequence_lengths.value());
-    graph_input.input_offsets.value()->copy_from(runtime_, input.input_offsets.value());
-    graph_input.cu_seqlens.value()->copy_from(runtime_, input.cu_seqlens.value());
+    const bool uploaded = metadata_upload_.try_upload(
+        runtime_,
+        {graph_input.input_ids.value(), graph_input.position_ids.value(),
+         graph_input.total_sequence_lengths.value(), graph_input.input_offsets.value(),
+         graph_input.cu_seqlens.value(), graph_input.slot_mapping.value(),
+         graph_input.block_tables.value()},
+        {input.input_ids.value(), input.position_ids.value(),
+         input.total_sequence_lengths.value(), input.input_offsets.value(),
+         input.cu_seqlens.value(), input.slot_mapping.value(), runtime_block_tables},
+        use_short_decode_graph ? required_pages : block_per_req);
+    if (!uploaded) {
+        graph_input.input_ids.value()->copy_from(runtime_, input.input_ids.value());
+        graph_input.position_ids.value()->copy_from(runtime_, input.position_ids.value());
+        graph_input.total_sequence_lengths.value()->copy_from(runtime_, input.total_sequence_lengths.value());
+        graph_input.input_offsets.value()->copy_from(runtime_, input.input_offsets.value());
+        graph_input.cu_seqlens.value()->copy_from(runtime_, input.cu_seqlens.value());
 
-    auto &graph_block_tables = graph_input.block_tables.value();
-    if (use_short_decode_graph) {
-        runtime_.setDeviceMemoryAsync(graph_block_tables->data(), 0xFF,
-                                      graph_block_tables->nbytes(), runtime_.stream());
-        runtime_.memcpyH2D(
-            graph_block_tables->data(),
-            runtime_block_tables->data(),
-            required_pages * sizeof(int32_t),
-            false);
-    } else {
-        // Initialize only the active graph rows to -1, then overwrite the
-        // runtime logical region. Avoid clearing the full preallocated holder
-        // on every decode token.
-        runtime_.setDeviceMemoryAsync(graph_block_tables->data(), 0xFF,
-                                      graph_block_tables->nbytes(), runtime_.stream());
-        graph_block_tables->narrow({{1, 0, block_per_req}})
-            ->copy_from(runtime_, runtime_block_tables);
+        auto &graph_block_tables = graph_input.block_tables.value();
+        if (use_short_decode_graph) {
+            runtime_.setDeviceMemoryAsync(graph_block_tables->data(), 0xFF,
+                                          graph_block_tables->nbytes(), runtime_.stream());
+            runtime_.memcpyH2D(
+                graph_block_tables->data(),
+                runtime_block_tables->data(),
+                required_pages * sizeof(int32_t),
+                false);
+        } else {
+            // Initialize only the active graph rows to -1, then overwrite the
+            // runtime logical region. Avoid clearing the full preallocated holder
+            // on every decode token.
+            runtime_.setDeviceMemoryAsync(graph_block_tables->data(), 0xFF,
+                                          graph_block_tables->nbytes(), runtime_.stream());
+            graph_block_tables->narrow({{1, 0, block_per_req}})
+                ->copy_from(runtime_, runtime_block_tables);
+        }
+        graph_input.slot_mapping.value()->copy_from(runtime_, input.slot_mapping.value());
     }
-    graph_input.slot_mapping.value()->copy_from(runtime_, input.slot_mapping.value());
 
     auto graph = std::get<0>(selected_result->compiled);
     const auto &compiled_output = std::get<1>(selected_result->compiled);

@@ -67,6 +67,7 @@ protected:
     infinilm::runtime::Device device_;
     bool use_fused_qk_norm_{false};
     bool use_fused_qk_rms_norm_{false};
+    bool use_fused_qk_rms_norm_rope_{false};
 
     // For off-line kv cache quantization
     infinilm::weights::Weight kv_cache_k_scale_;

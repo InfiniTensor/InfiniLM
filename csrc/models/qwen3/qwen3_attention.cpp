@@ -1,11 +1,18 @@
 #include "qwen3_attention.hpp"
 #include "../../execution/submit.hpp"
+#include "../../execution/optional_submit.hpp"
+#if __has_include("base/fused_qk_rms_norm.h")
+#include "base/fused_qk_rms_norm.h"
+#endif
 #include "../../global_state/global_state.hpp"
 #include "../../layers/attention/attention.hpp"
 #include "../../utils.hpp"
 #include "../../weights/weights.hpp"
 #include "../models_registry.hpp"
 #include <exception>
+#if __has_include("base/fused_qk_rms_norm_rope.h")
+#include "base/fused_qk_rms_norm_rope.h"
+#endif
 
 namespace infinilm::models::qwen3 {
 
@@ -54,8 +61,19 @@ Qwen3Attention::Qwen3Attention(infinilm::runtime::Runtime &runtime, std::shared_
 #if defined(INFINI_OPS_HAS_FUSED_QK_NORM)
         use_fused_qk_norm_ = device_.type() == infinilm::runtime::Device::Type::kNvidia && head_dim_ == 128 && dtype == infinilm::runtime::DataType::kBFloat16 && !infini::ops::FusedQkNorm::active_implementation_indices(device_.type()).empty();
 #endif
-#if defined(INFINI_OPS_HAS_FUSED_QK_RMS_NORM)
-        use_fused_qk_rms_norm_ = device_.type() == infinilm::runtime::Device::Type::kNvidia && head_dim_ == 128 && dtype == infinilm::runtime::DataType::kBFloat16 && num_attention_heads_ == 16 && num_key_value_heads_ == 8 && !infini::ops::FusedQkRmsNorm::active_implementation_indices(device_.type()).empty();
+#if __has_include("base/fused_qk_rms_norm.h")
+        use_fused_qk_rms_norm_ = (device_.type() == infinilm::runtime::Device::Type::kNvidia || device_.type() == infinilm::runtime::Device::Type::kHygon) && head_dim_ == 128 && dtype == infinilm::runtime::DataType::kBFloat16 && num_attention_heads_ == 16 && num_key_value_heads_ == 8 && infinilm::execution::has_sdk_implementation<infini::ops::FusedQkRmsNorm>(device_.type());
+#endif
+
+#if __has_include("base/fused_qk_rms_norm_rope.h")
+        use_fused_qk_rms_norm_rope_ =
+            device_.type() == infinilm::runtime::Device::Type::kHygon &&
+            head_dim_ == 128 && rotary_emb_->rotary_dim() == 128 &&
+            rotary_emb_->algo() == infinilm::layers::RoPE::Algo::GPT_NEOX &&
+            !rotary_emb_->mrope_section().has_value() &&
+            (dtype == infinilm::runtime::DataType::kBFloat16 || dtype == infinilm::runtime::DataType::kFloat16) &&
+            rotary_emb_->dtype() == dtype &&
+            infinilm::execution::has_sdk_implementation<infini::ops::FusedQkRmsNormRope>(device_.type());
 #endif
 
         // NONE KV scales remain the original null Parameters; no Device allocation.
@@ -97,8 +115,8 @@ infinilm::runtime::Tensor Qwen3Attention::forward_static_(const infinilm::runtim
 
     // 1. Project Q, K, V
     auto qkv_split =
-#if defined(INFINI_OPS_HAS_FUSED_QK_RMS_NORM)
-        use_fused_qk_rms_norm_
+#if __has_include("base/fused_qk_rms_norm.h")
+        (use_fused_qk_rms_norm_ || use_fused_qk_rms_norm_rope_)
             ? forward_split_fused_qk_rms_norm_(*forward_context.runtime,
                                                qkv_proj_->forward(*forward_context.runtime, hidden_states_mutable),
                                                batch_size * seq_len)
@@ -114,7 +132,7 @@ infinilm::runtime::Tensor Qwen3Attention::forward_static_(const infinilm::runtim
             qkv_proj_->forward_split(*forward_context.runtime, hidden_states_mutable);
     auto [q, k, v] = qkv_split;
 
-    if (!use_fused_qk_rms_norm_ && !use_fused_qk_norm_) {
+    if (!use_fused_qk_rms_norm_ && !use_fused_qk_norm_ && !use_fused_qk_rms_norm_rope_) {
         q = q_norm_->forward(*forward_context.runtime, q->view({batch_size * seq_len, num_attention_heads_, head_dim_}));
         k = k_norm_->forward(*forward_context.runtime, k->view({batch_size * seq_len, num_key_value_heads_, head_dim_}));
     }
@@ -140,8 +158,22 @@ infinilm::runtime::Tensor Qwen3Attention::forward_static_(const infinilm::runtim
     }
 
     // 4. Apply RoPE to QK
-    rotary_emb_->forward(*forward_context.runtime, q_reshaped, pos_ids_for_rope, true);
-    rotary_emb_->forward(*forward_context.runtime, k_reshaped, pos_ids_for_rope, true);
+#if __has_include("base/fused_qk_rms_norm_rope.h")
+    if (use_fused_qk_rms_norm_rope_) {
+        const size_t token_count = batch_size * seq_len;
+        infinilm::execution::submit_optional<infini::ops::FusedQkRmsNormRope>(
+            "FusedQkRmsNormRope", *forward_context.runtime,
+            infinilm::execution::RecordingPolicy::DeviceOnly,
+            infinilm::execution::optional_default_config<infini::ops::FusedQkRmsNormRope>(
+                "FusedQkRmsNormRope", device_.type()),
+            q_reshaped->view({token_count, num_attention_heads_, head_dim_}),
+            k_reshaped->view({token_count, num_key_value_heads_, head_dim_}),
+            q_norm_->weight(), k_norm_->weight(), static_cast<float>(q_norm_->eps()),
+            pos_ids_for_rope->view({token_count}), rotary_emb_->cos_cache(), rotary_emb_->sin_cache());
+    } else
+#endif
+    rotary_emb_->forward(*forward_context.runtime, q_reshaped, k_reshaped,
+                         q_reshaped, k_reshaped, pos_ids_for_rope);
 
     // 6. Attn Backend calculate
     auto attn_output = attn_->forward(q_reshaped, k_reshaped, v_reshaped, forward_context);
@@ -166,8 +198,8 @@ infinilm::runtime::Tensor Qwen3Attention::forward_paged_(const infinilm::runtime
 
     // 1. Project Q, K, V
     auto qkv_split =
-#if defined(INFINI_OPS_HAS_FUSED_QK_RMS_NORM)
-        use_fused_qk_rms_norm_
+#if __has_include("base/fused_qk_rms_norm.h")
+        (use_fused_qk_rms_norm_ || use_fused_qk_rms_norm_rope_)
             ? forward_split_fused_qk_rms_norm_(*forward_context.runtime,
                                                qkv_proj_->forward(*forward_context.runtime, hidden_states_mutable),
                                                seq_len)
@@ -187,7 +219,7 @@ infinilm::runtime::Tensor Qwen3Attention::forward_paged_(const infinilm::runtime
     auto q_reshaped = q->view({seq_len, num_attention_heads_, head_dim_});
     auto k_reshaped = k->view({seq_len, num_key_value_heads_, head_dim_});
     auto v_reshaped = v->view({seq_len, num_key_value_heads_, head_dim_});
-    if (!use_fused_qk_rms_norm_ && !use_fused_qk_norm_) {
+    if (!use_fused_qk_rms_norm_ && !use_fused_qk_norm_ && !use_fused_qk_rms_norm_rope_) {
         q_reshaped = q_norm_->forward(*forward_context.runtime, q_reshaped);
         k_reshaped = k_norm_->forward(*forward_context.runtime, k_reshaped);
     }
@@ -205,8 +237,22 @@ infinilm::runtime::Tensor Qwen3Attention::forward_paged_(const infinilm::runtime
     }
 
     // 4. Apply RoPE to QK
-    rotary_emb_->forward(*forward_context.runtime, q_reshaped, pos_ids_for_rope, true);
-    rotary_emb_->forward(*forward_context.runtime, k_reshaped, pos_ids_for_rope, true);
+#if __has_include("base/fused_qk_rms_norm_rope.h")
+    if (use_fused_qk_rms_norm_rope_) {
+        const size_t token_count = batch_size * seq_len;
+        infinilm::execution::submit_optional<infini::ops::FusedQkRmsNormRope>(
+            "FusedQkRmsNormRope", *forward_context.runtime,
+            infinilm::execution::RecordingPolicy::DeviceOnly,
+            infinilm::execution::optional_default_config<infini::ops::FusedQkRmsNormRope>(
+                "FusedQkRmsNormRope", device_.type()),
+            q_reshaped->view({token_count, num_attention_heads_, head_dim_}),
+            k_reshaped->view({token_count, num_key_value_heads_, head_dim_}),
+            q_norm_->weight(), k_norm_->weight(), static_cast<float>(q_norm_->eps()),
+            pos_ids_for_rope->view({token_count}), rotary_emb_->cos_cache(), rotary_emb_->sin_cache());
+    } else
+#endif
+    rotary_emb_->forward(*forward_context.runtime, q_reshaped, k_reshaped,
+                         q_reshaped, k_reshaped, pos_ids_for_rope);
 
     // 5. Attn Backend calculate
     auto attn_output = attn_->forward(q_reshaped, k_reshaped, v_reshaped, forward_context);
@@ -244,7 +290,7 @@ Qwen3Attention::forward_split_fused_qk_(infinilm::runtime::Runtime &runtime,
 }
 #endif
 
-#if defined(INFINI_OPS_HAS_FUSED_QK_RMS_NORM)
+#if __has_include("base/fused_qk_rms_norm.h")
 std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor, infinilm::runtime::Tensor>
 Qwen3Attention::forward_split_fused_qk_rms_norm_(infinilm::runtime::Runtime &runtime,
                                                  const infinilm::runtime::Tensor &qkv,
@@ -256,10 +302,15 @@ Qwen3Attention::forward_split_fused_qk_rms_norm_(infinilm::runtime::Runtime &run
                        ->view({token_count, num_attention_heads_, head_dim_});
     auto k_input = qkv->narrow({{2, q_width, k_width}})
                        ->view({token_count, num_key_value_heads_, head_dim_});
+    if (use_fused_qk_rms_norm_rope_) {
+        auto v = qkv->narrow({{2, q_width + k_width, qkv->shape()[2] - q_width - k_width}});
+        return {q_input, k_input, v};
+    }
     auto q_output = infinilm::runtime::Tensor::empty(runtime, {token_count, num_attention_heads_, head_dim_}, qkv->dtype());
     auto k_output = infinilm::runtime::Tensor::empty(runtime, {token_count, num_key_value_heads_, head_dim_}, qkv->dtype());
-    infinilm::execution::submit<infini::ops::FusedQkRmsNorm>(
-        runtime, infini::ops::FusedQkRmsNorm::DefaultConfig(runtime.device().type()),
+    infinilm::execution::submit_optional<infini::ops::FusedQkRmsNorm>(
+        "FusedQkRmsNorm", runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+        infinilm::execution::optional_default_config<infini::ops::FusedQkRmsNorm>("FusedQkRmsNorm", runtime.device().type()),
         q_input, k_input, q_norm_->weight(), k_norm_->weight(),
         static_cast<float>(q_norm_->eps()), q_output, k_output);
 
