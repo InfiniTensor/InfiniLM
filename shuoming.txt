@@ -1,0 +1,488 @@
+MetaX（沐曦 MACA 3.2.1.10）环境构建说明与改动清单
+====================================================
+
+日期：2026-12-02
+机器：2a093dc4da8a（Linux x86_64，MACA 3.2.1.10，torch 2.6.0+metax3.2.1.3）
+
+
+一、当前状态（已验证）
+----------------------
+1. /data/infini_stack 是统一的安装前缀，lib 下已有：
+   - libinfinirt.so
+   - libinfiniops.so（当前为 WITH_LINKED=ON 版本，含 MetaX
+     flash_attn 的 FlashAttnVarlenFunc / FlashAttnWithKvcache provider）
+   - libinfiniccl.so
+   以及 lib/cmake/InfiniRT、InfiniOps、InfiniCCL 配置和
+   share/licenses/InfiniOps（InfiniLM 打包需要）。
+
+2. InfiniLM 已用 editable 方式安装（pip install -e .），
+   python/_infinilm*.so 和 python/infinilm/_lib/* 已生成。
+
+3. Qwen3-0.6B 在 MetaX 上推理通过：
+   python examples/test_infer.py --device metax \
+       --model /mnt/moark-models/Qwen3-0.6B \
+       --prompt "Hello, my name is" --max-new-tokens 16
+   输出连贯，约 652 ms（装载权重后 prefill+16 tokens）。
+   安装 linked InfiniOps 后已回归该命令，仍正常（约 646 ms）。
+
+4. 已修复“libpython3.10.so.1.0: cannot open shared object file”：
+   用 patchelf 给 python/_infinilm*.so 增加了 RUNPATH：
+       $ORIGIN/infinilm/_lib:/opt/conda/lib
+   现在不需要再手动 export LD_LIBRARY_PATH=/opt/conda/lib。
+
+5. gemma4_unified 文本阶段（tp=1 + static KV cache）已实现并通过
+   本地测试：注册、按 checkpoint 权重树加载（含 tied lm_head）、
+   sliding + full attention 的 MetaX prefill/decode 均正常。
+   测试命令与结果见第四节第 5 条。
+
+6. 已下载 google/gemma-4-12B-it 到 /data/models/gemma-4-12B-it
+   （9 个文件，model.safetensors 约 23GB，来自 HF mirror）。
+   真实 12B 已在 MetaX 上加载并跑完 20 条 prompt：
+     - 13/20 与 HuggingFace golden 逐 token 完全一致；
+     - 其余 7 条均在参考 top-1 margin 0.0~0.1875 的近 tie 处分叉，
+       InfiniLM 选中的 token 都是 HF 的 top-1 或 top-2；
+     - HF 自身换 attention backend（SDPA vs FA2）产生的 hidden
+       state 差异（RMS 0.211）与本实现和 HF SDPA 的差异
+       （RMS 0.207）同量级，说明分叉来自 bf16 kernel 数值差异，
+       不是模型结构/权重错误。
+   test_text_infer.py 使用带 top-5 margin 记录的 golden，对这类
+   近 tie 分叉做显式校验；完整测试全部通过（见第四节第 5 条）。
+
+7. gemma4_unified 图像+文字阶段已实现并通过（tp=1 + static KV cache）：
+   - processor 在 MetaX GPU 上完成与 HF 对齐的预处理：uint8 上做
+     bicubic/antialias resize → /255 → 16x16 patch → 3x3 merge 成
+     48x48x3=6912 维模型 patch；输出 bf16 patches、patch XY 坐标、
+     visual_token_ranges。
+   - C++ 新增 encoder-free vision embedder（LN → Dense 6912→3840 →
+     LN → factorized 2D pos embedding → LN → unit RMSNorm）和最终
+     projection（unit RMSNorm → Linear 3840→3840）。没有独立
+     vision/audio encoder，没有 operator 级 CPU fallback。
+   - 视觉块双向 mask 无法用 FlashAttention 表达（FA 只支持
+     causal/sliding window），因此 image prefill 在模型内走
+     GEMM + 加性 mask + Softmax 的 manual attention；decode 仍走
+     flash static KV cache。
+   固定 fixture（160x96 PNG + "Describe this image."）验证结果：
+     - prompt token ids、patch 坐标、bf16 pixel values 与 HF 完全一致；
+     - 16 步 greedy 输出与 HF（transformers 5.10.4、SDPA、bf16）
+       逐 token 完全一致：
+       [236776, 12344, 236764, 30777, 2471, 3831, 496, 2604,
+        6281, 580, 506, 2378, 532, 496, 3730, 10059]；
+     - 多图 prefill 已跑通（不 crash），但当前只支持 batch=1、
+       无 paged/prefix cache 的图像预填充；
+     - 额外验证 1：用 /mnt/moark-models/L1_exam/ocr_demo.png 和
+       "What is shown in this image? Answer briefly." 做交叉验证，
+       16 步 greedy 同样与 HF 逐 token 完全一致；
+     - 额外验证 2：把图像 prompt 加长到 ~1500 token（跨过 1024 的
+       sliding window）后，prefill 的 top-1（818）和 top-10 仍与
+       HF 一致，logits 最大差 1.25（bf16 kernel 量级）。
+
+
+二、对原仓库的修改清单（尽量保持最小）
+--------------------------------------
+结论：
+  - InfiniLM 增加了 gemma4_unified 文本 + 图像阶段的实现与测试，
+    并对 processor 注册表 / modeling_utils 做了最小接入改动；共享的
+    runtime、graph、attention、RoPE、cache 框架均未修改
+    （forward_context.hpp、static_attn.cpp 未改）。
+  - InfiniOps / InfiniRT 上游仓库源码未修改；当前安装的 InfiniOps
+    使用仓库外本地副本构建（见第 3 条），副本上只有为适配本机
+    flash_attn 2.6.3+metax 的最小 patch。
+  - InfiniCCL 只有一个 shell 脚本的“checkout 修复”，内容已与 git 提交一致。
+  - 其余都是构建产物或仓库外的文件。
+
+1) InfiniLM（/data/InfiniLM）
+   - 新增 csrc/models/gemma4_unified/（文本骨干 + 图像投影）：
+       gemma4_unified_config.hpp/.cpp
+           从 HF config 构造逐层 Gemma4 规格：layer_types、
+           sliding/global head_dim、KV heads、p-RoPE 旋转维度、
+           attention_k_eq_v、window、softcap；并注入
+           gemma4_unified_layer_specs 供 C++ 读取。同时解析
+           vision_config（patch/model patch/pooling、mm_embed_dim、
+           mm_posemb_size、output_proj_dims、rms_norm_eps、
+           image/boi/eoi token id），校验投影维度等于文本 hidden。
+       gemma4_unified_attention.hpp/.cpp
+           per-layer 几何的 Gemma4 attention：q/k/v/o 投影、
+           q_norm/k_norm、无参数 v_norm、比例式 p-RoPE、
+           full 层 K=V（不建 v_proj）；复用现有 RoPE /
+           AttentionLayer / InfiniOps，未改共享代码。
+           图像 prefill 额外实现 image_prefill_attention：
+           Gemm(QK^T) + bf16 加性 causal/sliding/vision-block mask +
+           Softmax + Gemm(V)，并把 K/V 写入 static cache；纯文本
+           prefill 和 decode 仍走 linked flash_attn。
+           注意：Transformers 的 proportional RoPE 按
+           rotate_half 在整个 head 上配对（只让前 rotary_dim/2 个
+           频率非零），而共享 RoPE 旋转前 rotary_dim 个连续维度。
+           这里在 RoPE 前对 Q/K 的 head 维做一次块置换，使共享
+           GPT-NeoX 配对与 HF 完全一致；Q/K 同置换，点积不变，
+           V 保持原布局。修正后首个 prompt 的 logits 最大误差从
+           10.17 降到 0.77，top-10 与 HF 一致。
+       gemma4_unified_text.hpp/.cpp
+           Embedding（embedding scale）、4 个 RMSNorm/层的
+           decoder layer、GELU-tanh gated MLP、layer_scalar、
+           final norm。拆出 forward_embeddings，使图像路径可以先把
+           vision 特征写进 embedding 再复用同一个 48 层 backbone。
+       gemma4_unified_image_projection.hpp/.cpp
+           encoder-free 图像投影：patch_ln1 → patch_dense → patch_ln2
+           → factorized 2D pos embedding（[1120,2,3840]，按
+           (x,y) 取 2*x / 2*y+1 两个平面）→ pos_norm → unit
+           RMSNorm；以及最终 embedding_projection（unit RMSNorm +
+           Linear）。权重树对齐 checkpoint 的
+           model.vision_embedder.* 与
+           model.embed_vision.embedding_projection.weight。
+       gemma4_unified_for_conditional_generation.hpp/.cpp
+           顶层壳：绑定 model.language_model.* 权重树、tied lm_head、
+           final logit softcapping（复用 Sigmoid 实现
+           60*sigmoid(x/15)-30）、static KV cache（逐层不同
+           head_dim）、模型注册。仅支持 tp=1/pp=1 + static。
+           有 pixel_values 时先算每个图像特征，再按
+           visual_token_ranges 写入 text embedding 对应位置，然后
+           复用同一个文本 backbone。
+   - 新增 python/infinilm/processors/gemma4_unified_processor.py
+       读取独立 chat_template.jinja，enable_thinking=False。
+       该 checkpoint 的 tokenizer_config.json 使用 transformers 5 的
+       extra_special_tokens 列表格式；当前主环境是 transformers
+       4.57.1，processor 在加载时把列表转成 name->token 映射，避免
+       修改共享 BasicLLMProcessor 或 checkpoint。
+       图像路径：PIL → numpy uint8 → MetaX CUDA tensor → uint8 上
+       bicubic/antialias resize → /255.0 → patchify → 3x3 merge，
+       返回 bf16 patches、int64 patch 坐标、image_bound、
+       visual_token_ranges；多图用 split 一次替换所有
+       <|image|>，避免替换串自身包含占位符导致二次匹配。
+   - 修改 python/infinilm/processors/processor.py
+       注册 "gemma4_unified" -> Gemma4UnifiedProcessor。
+   - 修改 python/infinilm/modeling_utils.py
+       新增 _remap_gemma4_unified：保留 model.language_model.*
+       （可选 lm_head）；当 config 含 vision_config 时还保留
+       model.vision_embedder.* / model.embed_vision.*；audio 权重
+       继续丢弃。tied embedding 键使用
+       model.language_model.embed_tokens.weight；接入
+       _WEIGHT_REMAPPER 与 raw_checkpoint 路径。
+   - 新增 test/models/gemma4_unified/：
+       test_config.py          配置结构、tiny 引擎权重树、vision
+                               权重树与非法 vision 配置等 7 项
+       test_checkpoint.py      严格加载/媒体键丢弃/tied head/
+                               vision remap 等 5 项
+       test_text_infer.py      tiny MetaX prefill+decode；真实 12B
+                               20 prompt 对齐；近 tie 分叉校验
+       test_image_infer.py     tiny 单图/多图 prefill；真实 12B
+                               processor 对齐；16 步 greedy 对齐
+       generate_hf_golden.py   用 HF transformers 5 生成 golden，
+                               同时记录每步 top-5 token/logits
+       generate_hf_image_golden.py
+                               用 HF 生成图像 prompt ids / ranges /
+                               greedy token，以及 bf16 patch fixture
+       text_prompts.json       20 条固定 golden prompts
+       fixtures/config_12b.json 官方 12B config 副本
+       fixtures/text_golden.json 20 条 prompt 的 HF golden 及
+                               top-5 近 tie 记录
+       fixtures/gemma_test_image.png 固定测试图（160x96）
+       fixtures/image_golden.json 图像 prompt ids / ranges / 16 步
+                               HF greedy token
+       fixtures/image_pixel_values_bf16.npz HF bf16 patches 与
+                               patch 坐标（用来校验预处理）
+   - 未修改 shiyanyaoqiu.txt。
+   - 说明：文档第 12 节预期文件树中的 gemma4_unified_checkpoint.cpp
+     未新增。InfiniLM 现有架构的 checkpoint remap 全部位于
+     python/infinilm/modeling_utils.py（_WEIGHT_REMAPPER），C++ 侧
+     只负责按名字绑定权重树；本实现遵循该架构，避免新增没有被调用
+     的 C++ 文件。图像阶段的 vision/embed_vision 映射已按同样方式
+     在 modeling_utils.py 中扩展；后续 audio 阶段继续在此扩展。
+   - 新增：/data/InfiniLM/shuoming.txt（本文件）。
+   - 构建产物（非源码，可删除后重建）：
+       build/                               xmake 构建目录
+       .xmake/                              xmake 本地配置
+       python/_infinilm.cpython-310-x86_64-linux-gnu.so
+                                            （构建产物；已 patchelf 加 RUNPATH）
+       python/infinilm/_lib/libinfiniops.so
+       python/infinilm/_lib/libinfiniccl.so
+       python/infinilm/_lib/libinfinirt.so
+       python/infinilm/_lib/libinfinilm_runtime.so
+                                            （setup.py 从 INFINI_ROOT/lib 复制）
+       python/infinilm/licenses/InfiniOps/  （从 INFINI_ROOT/share/licenses 复制）
+       python/infinilm/__pycache__/          （Python 字节码）
+       test/models/gemma4_unified/__pycache__/
+   - 所有新增/改动文件已通过 python scripts/format.py --path 检查。
+
+2) InfiniCCL（third_party/InfiniCore/submodules/InfiniCCL）
+   - scripts/devices/mxcc_wrapper.sh
+     问题：checkout 的工作区里该文件是 CRLF 行尾且没有执行位，导致
+           shebang 变成 #!/bin/bash\r，编译时报
+           “Permission denied / not found”。
+     处理：转换为 LF 并 chmod +x。
+     现状：转换后文件内容与 git 索引 blob 完全一致
+           （git hash-object 与 git rev-parse :file 相同，git diff 为空），
+           即没有改变上游内容，只是把 checkout 恢复成提交状态。
+   - include/infiniccl.h
+     这是 InfiniCCL 的 CMake 配置阶段用 file(WRITE) 自动生成的 umbrella
+     header，不是手工修改，也不在 git 跟踪列表中。
+   - 说明：该子模块的工作区整体存在大量 CRLF（git status 显示的 200+ 个
+     “ M” 文件是环境预置的换行差异，不是本次改动）。本次未做全仓库转换，
+     以避免产生巨大的无关 diff。
+
+3) InfiniOps（third_party/InfiniCore/submodules/InfiniOps）
+   - 子模块上游源码：未修改。
+   - 当前安装的 libinfiniops.so 来自仓库外本地副本
+     /data/temp/InfiniOps-linked（从子模块复制），原因是
+     gemma4_unified 的 sliding-window attention 在 static cache 下
+     强制要求 FlashAttnVarlenFunc / FlashAttnWithKvcache，必须用
+     WITH_LINKED=ON 选中 MetaX flash_attn provider。副本上的最小 patch：
+       a) src/linked/torch/metax/ops/flash_attn_varlen_func/flash_attn.cc
+          及其 flash_attn.yaml：本机 flash_attn 2.6.3+metax 的
+          mha_varlen_fwd 实际是 22 个参数，上游 yaml 按 23 个参数
+          （末尾多一个 bool）声明；两边同步去掉该 bool 后符号匹配。
+       b) 删除副本里的 mcoplib.yaml、mcoplib_moe.yaml：这两个 linked
+          provider 依赖本机未安装的 vLLM/mcoplib，保留会使 CMake
+          配置阶段报缺包；本模型不使用它们。
+     其余源码与子模块一致。
+   - generated/ 目录是 CMake 配置时重新生成的（.gitignore 已忽略），
+     包括 generated/include/infini/operator_call_instantiations.h、
+     generated/src/operator_call_instantiations_*.cc、
+     generated/bindings/*、generated/base/* 等，约 100+ 个构建产物。
+   - 算子选择没有写进仓库，而是使用仓库外文件：
+       /data/infiniops_ops_lm.json         最初的非 linked 构建
+       /data/infiniops_ops_lm_linked.json  当前安装的 linked 构建
+     构建时通过 -DINFINI_OPS_OPS=... 传入。linked 文件在 84 个算子
+     基础上把 flash_attn_varlen_func、flash_attn_with_kvcache 设为
+     "all" 以选中 linked provider，并让 rms_norm/silu_and_mul 固定
+     使用原生 slot [0]。
+   - 安装后的 libinfiniops.so 因链接了 torch 扩展，额外做了：
+       patchelf --set-rpath '$ORIGIN:/opt/conda/lib/python3.10/site-packages/torch/lib:/opt/conda/lib/python3.10/site-packages:/opt/conda/lib:/opt/maca/mxgpu_llvm/lib' /data/infini_stack/lib/libinfiniops.so
+     并把 /opt/conda/lib/python3.10/site-packages/torch/lib 写入
+     /etc/ld.so.conf.d/conda-torch.conf 后执行 ldconfig。
+
+4) InfiniRT
+   - 未修改。
+
+5) 仓库外/系统级改动
+   - 新增 /data/infiniops_ops_lm.json、/data/infiniops_ops_lm_linked.json
+     （InfiniOps 算子选择文件；当前安装使用后者）。
+   - 新增 /data/temp/InfiniOps-linked（InfiniOps 本地构建副本，见第 3 条）。
+   - apt 安装 patchelf 0.18（用于给 _infinilm 扩展和 libinfiniops
+     修 RUNPATH）。
+   - 新增 /etc/ld.so.conf.d/conda-torch.conf（内容为
+     /opt/conda/lib/python3.10/site-packages/torch/lib），并执行 ldconfig；
+     解决 linked InfiniOps 在 import 时找不到 libtorch_python 的问题。
+   - pip 安装 janus（InfiniLM 运行依赖）。
+   - pip 安装 fastapi、uvicorn（inference_server.py 依赖；另带入
+     starlette/pydantic/click 等依赖，并升级了 typing-extensions）。
+   - 构建目录：/data/temp/infiniops-build、/data/temp/infiniops-build-linked、
+     /data/temp/infiniccl-build（可随时删除，不影响已安装的
+     /data/infini_stack）。
+   - 新增模型目录 /data/models/gemma-4-12B-it（来自 HF mirror，
+     9 个文件，约 23GB）。下载命令：
+       HF_ENDPOINT=https://hf-mirror.com hf download \
+           google/gemma-4-12B-it --local-dir /data/models/gemma-4-12B-it
+   - 新增 /data/venvs/gemma4-hf：独立 HF 参考环境（--system-site-packages，
+     复用 MetaX torch 2.6.0，安装 transformers 5.10.4 及依赖）。主环境
+     transformers 4.57.1 不支持该 checkpoint 的 Gemma4Unified 建模代码。
+   - 系统 pip 安装 hf_transfer 0.1.9（加速下载；HF_HUB_ENABLE_HF_TRANSFER
+     未全局设置，本次下载未使用）。
+   - HF_HOME=/data/huggingface_home、HF_ENDPOINT=https://hf-mirror.com
+     为环境已有的镜像配置，本次未修改。
+
+
+三、21 个 public_api_only 算子说明
+-----------------------------------
+1. 它们不是从 transformers / vLLM “导入”的 Python 实现，而是 InfiniOps
+   wrapper 生成器生成的“只有公共 API、没有执行实现”的桩：
+   - 头文件会声明该算子类型，InfiniLM 可以编译、链接；
+   - 没有 active implementation，CanMake 返回 false；
+   - 如果运行路径真的调用它，会抛“无可用实现”的错误。
+
+2. 为什么需要它们：
+   InfiniLM 的 C++ 源码无条件引用这些类型。CPU+MetaX 原生构建中，这些
+   算子没有对应实现，InfiniOps 默认不会把它们放进公共头
+   （operator_call_instantiations.h），于是 InfiniLM 编译失败，例如：
+       error: ‘MoeAlignBlockSize’ is not a member of ‘infini::ops’
+   用 public_api_only 保留声明即可让编译/链接通过。
+
+3. 哪些已经有现成实现来源：
+   - FlashAttnVarlenFunc、FlashAttnWithKvcache
+       来源：InfiniOps 的 linked provider，依赖 flash_attn
+             2.6.3+metax。当前安装的 libinfiniops.so 已用
+             WITH_LINKED=ON 构建并选中这两个实现（gemma4_unified
+             的 static sliding-window attention 依赖它们）。
+       适配：本机 mha_varlen_fwd 与上游 InfiniOps yaml 的签名尾参
+             不一致，已在仓库外副本上做最小 patch，详见第二节第 3 条。
+   - MoeAlignBlockSize、TopkSigmoid、QuickGelu、Pad
+       来源：linked vLLM MetaX provider，依赖 mcoplib / mcoplib_moe
+             （vLLM 的 MetaX 构建，本机未安装）。
+   - Sum、Take、UpsampleBicubic2d、UpsampleBilinear2d 等通用算子
+       来源：InfiniOps 的 ATen(torch) backend，可用 -DWITH_TORCH=ON 构建
+             （torch 2.6.0+metax 已安装；构建量大，建议按需裁剪算子）。
+   - FusedQkNorm、FusedQkRmsNorm、I8Gemm、PerChannelQuantI8、
+     MatmulWeightNz、TransMatmulWeightNz、W4MarlinGemm/Parameters/Repack、
+     DeepseekMoe、MoeFusedGate
+       当前 InfiniOps 版本没有 MetaX 实现（NVIDIA/其他后端专用，或需要
+       新增 MetaX kernel / linked provider）。Qwen3 这类 dense bf16 模型
+       运行路径不会调用它们。
+
+4. 对当前验证的影响：
+   Qwen3-0.6B（dense bf16、无 MoE、无量化）不会执行这些桩。
+   gemma4_unified 文本阶段的 sliding/full attention 已走 linked
+   flash_attn；图像阶段的 vision 投影与 image prefill manual
+   attention 只用到 Embedding/Add/Fill/RmsNorm/Linear/Gemm/Softmax/
+   Copy，均有 MetaX 实现；未实现的 Pad/Sum/Take/Upsample/
+   QuickGelu 等不在文本或图像路径上。后续 audio 阶段若用到它们，
+   需要按第 3 条补充真实实现，否则会在运行时报“无可用实现”。
+
+
+四、构建命令（可复现）
+----------------------
+公共环境变量：
+   export INFINI_ROOT=/data/infini_stack
+   export XMAKE_ROOT=y                       # xmake 3.1.2 拒绝 root
+   export CPATH=/opt/maca/include:/opt/maca/tools/cu-bridge/include
+   export LIBRARY_PATH=/opt/maca/lib:/opt/maca/mxgpu_llvm/lib:/data/infini_stack/lib
+
+1) InfiniOps（CPU + MetaX + LINKED flash_attn，当前安装版本）
+   cmake -S /data/temp/InfiniOps-linked \
+         -B /data/temp/infiniops-build-linked -G Ninja \
+         -DCMAKE_BUILD_TYPE=Release \
+         -DCMAKE_INSTALL_PREFIX=/data/infini_stack \
+         -DCMAKE_INSTALL_LIBDIR=lib \
+         -DINFINI_RT_ROOT=/data/infini_stack \
+         -DWITH_CPU=ON -DWITH_METAX=ON -DWITH_LINKED=ON \
+         -DGENERATE_PYTHON_BINDINGS=OFF \
+         -DINFINI_OPS_OPS=/data/infiniops_ops_lm_linked.json \
+         -DCMAKE_CXX_FLAGS="-I/opt/maca/tools/cu-bridge/include -include __macro_mxcc.h" \
+         -DCMAKE_SHARED_LINKER_FLAGS="-L/opt/maca/mxgpu_llvm/lib -lomp -L/opt/conda/lib -lpython3.10" \
+         -DCMAKE_EXE_LINKER_FLAGS="-L/opt/maca/mxgpu_llvm/lib -lomp -L/opt/conda/lib -lpython3.10"
+   cmake --build /data/temp/infiniops-build-linked -j32
+   cmake --install /data/temp/infiniops-build-linked
+   patchelf --set-rpath '$ORIGIN:/opt/conda/lib/python3.10/site-packages/torch/lib:/opt/conda/lib/python3.10/site-packages:/opt/conda/lib:/opt/maca/mxgpu_llvm/lib' /data/infini_stack/lib/libinfiniops.so
+   说明：cu-bridge include 与 __macro_mxcc.h 解决 cuda_bf16.h 找不到和
+         __nv_bfloat16 未定义；-lomp 解决 mxcc 产生的 LLVM OpenMP
+         __kmpc_* 未定义；-lpython3.10 解决 linked torch 扩展对
+         PyTuple_Size / PyUnicode_InternFromString 等符号的未定义引用。
+   若只构建 Qwen3 使用的非 linked 版本，可改用
+   -S third_party/InfiniCore/submodules/InfiniOps
+   -B /data/temp/infiniops-build -DINFINI_OPS_OPS=/data/infiniops_ops_lm.json，
+   并去掉 WITH_LINKED 相关参数。
+
+2) InfiniCCL（MetaX + MCCL）
+   cmake -S /data/InfiniLM/third_party/InfiniCore/submodules/InfiniCCL \
+         -B /data/temp/infiniccl-build -G Ninja \
+         -DCMAKE_BUILD_TYPE=Release \
+         -DCMAKE_INSTALL_PREFIX=/data/infini_stack \
+         -DCMAKE_INSTALL_LIBDIR=lib \
+         -DWITH_METAX=ON -DWITH_MCCL=ON \
+         -DAUTO_DETECT_DEVICES=OFF -DAUTO_DETECT_BACKENDS=OFF \
+         -DBUILD_EXAMPLES=OFF
+   cmake --build /data/temp/infiniccl-build -j32
+   cmake --install /data/temp/infiniccl-build
+
+3) InfiniLM
+   cd /data/InfiniLM
+   xmake f -y -m release --cxx11-abi=1
+       # torch 2.6.0+metax 使用 CXX11 ABI=1；
+       # README 里的 --capability-profile=release 在当前 xmake 版本不存在。
+   pip install -e . --no-build-isolation --no-deps
+   增量重建（改了 C++ 后，当前环境的做法）：
+       xmake build -j32 _infinilm
+       xmake install _infinilm
+       patchelf --set-rpath '$ORIGIN/infinilm/_lib:/opt/conda/lib' \
+           python/_infinilm.cpython-310-x86_64-linux-gnu.so
+   xmake install 会按 setup.py 的逻辑把 INFINI_ROOT/lib 下的
+   libinfiniops/libinfiniccl/libinfinirt 同步到 python/infinilm/_lib。
+   已核对 staging 的 libinfiniops.so 与 /data/infini_stack/lib 版本一致。
+
+4) 推理
+   python examples/test_infer.py --device metax \
+       --model /mnt/moark-models/Qwen3-0.6B \
+       --prompt "Hello, my name is" --max-new-tokens 16
+
+   注意：--model 是必填参数；只给 --device 会在参数解析阶段报错。
+
+5) gemma4_unified 测试（真实 12B 已就绪）
+   cd /data/InfiniLM
+   export GEMMA4_UNIFIED_MODEL_PATH=/data/models/gemma-4-12B-it
+   env -u LD_LIBRARY_PATH python -m unittest discover \
+       -s test/models/gemma4_unified -p 'test_*.py' -v
+   当前结果：Ran 18 tests，OK（无 skip）。
+   - test_config 7 项、test_checkpoint 5 项、tiny 文本
+     prefill+decode 1 项、tiny 单图/多图 prefill 2 项；
+   - 真实 12B 20 prompt 文本对齐 1 项：
+       13/20 逐 token 完全一致；
+       7 条在近 tie 处分叉（参考 top-1 margin 0.0~0.1875，
+       InfiniLM 选中的 token 均为 HF 的 top-1/top-2），测试校验
+       top-5 候选与 margin 后通过；
+   - 图像 processor 对齐 1 项：prompt ids、patch 坐标完全一致，
+     bf16 pixel values 与 HF 一致（测试用 0.01 容差，C550 数值
+     差异不会误报）；
+   - 图像 16 步 greedy 对齐 1 项：与 HF SDPA bf16 输出逐 token
+     完全一致。
+   生成/更新 golden：
+       HF_HOME=/data/huggingface_home \
+       HF_ENDPOINT=https://hf-mirror.com \
+       /data/venvs/gemma4-hf/bin/python \
+           test/models/gemma4_unified/generate_hf_golden.py \
+           --model-path /data/models/gemma-4-12B-it \
+           --output test/models/gemma4_unified/fixtures/text_golden.json
+   生成/更新图像 golden（HF，SDPA）：
+       /data/venvs/gemma4-hf/bin/python \
+           test/models/gemma4_unified/generate_hf_image_golden.py \
+           --model-path /data/models/gemma-4-12B-it \
+           --output-json \
+               test/models/gemma4_unified/fixtures/image_golden.json \
+           --output-pixels \
+               test/models/gemma4_unified/fixtures/image_pixel_values_bf16.npz
+   HF 环境说明：transformers 5.10.4 + 主环境 MetaX torch；脚本在
+   import transformers 前为 torch 补 float8_e8m0fnu 占位（MetaX
+   torch 2.6 没有该 dtype，bf16 推理不会用到）。
+   生成 golden 时关闭了 generation_config 的 suppress_tokens
+   （258883/258882，音频/图像结束符），与 InfiniLM 当前采样器一致；
+   文本评测不会产生这些 token。
+
+
+五、注意事项
+------------
+1. 如果重新构建/重新安装 InfiniLM（_infinilm*.so 被覆盖），patchelf 加的
+   RUNPATH 会丢失，需要重新执行：
+       patchelf --set-rpath '$ORIGIN/infinilm/_lib:/opt/conda/lib' \
+           /data/InfiniLM/python/_infinilm.cpython-310-x86_64-linux-gnu.so
+   或者运行时 export LD_LIBRARY_PATH=/opt/conda/lib。
+   重新安装 linked InfiniOps 后，libinfiniops.so 的 RUNPATH 也会丢，
+   需要按第二节第 3 条重新 patchelf。
+
+2. 当前 pip 的默认镜像配置（/root/.pip/pip.conf、/root/.config/pip/pip.conf）
+   把 trusted-host 写在 [install] 下，pip 24.3.1 不生效，直接 pip install
+   会报 “No matching distribution found”。可临时用：
+       PIP_TRUSTED_HOST=mirrors.aliyun.com pip install ...
+   或把 trusted-host 移到 [global]。
+
+3. InfiniOps 的 ops 选择文件（仓库外）：
+   - /data/infiniops_ops_lm.json        非 linked 构建
+     63 个 CPU/MetaX 原生算子保留全部实现，21 个算子使用 public_api_only。
+   - /data/infiniops_ops_lm_linked.json 当前安装的 linked 构建
+     在前者基础上选中 flash_attn 的 linked provider，并固定
+     rms_norm/silu_and_mul 使用原生 slot [0]。
+   切换实现时生成新的选择文件并重新构建 InfiniOps
+   （WITH_LINKED=ON/OFF），不要直接改仓库内文件。
+
+4. 该 checkout 的 InfiniCCL/InfiniOps 工作区有大量 CRLF 换行导致的
+   pre-existing git 修改（不是本次产生的）；提交自己的模型代码时注意
+   只 stage 自己的改动，避免把这些换行差异带进去。
+
+5. gemma4_unified 当前限制：tp=1、pp=1、static KV cache；
+   图像+文字已实现（batch=1，单图/多图均可，但图像预填充不支持
+   paged attention、prefix cache 或 batch>1）；audio 尚未实现。
+   image prefill 的 manual attention 是稠密 O(S²) 实现，适合当前
+   图像 prompt 长度；超长上下文+图像组合需要后续改成块稀疏或
+   专用 mask kernel。
+   C550 目标机验证尚未执行（本机为 MXC500），提交前需在 C550 上
+   重新跑构建与测试；图像路径已用 bf16 容差校验 pixel values，
+   避免不同 GPU 上 torchvision resize 的末位差异导致误报。
+
+6. 模型与对齐说明：
+   - Qwen3-0.6B 仍使用只读的 /mnt/moark-models；Gemma4 12B 按要求
+     下载到 /data/models/gemma-4-12B-it。
+   - 20 条 prompt 中 13 条逐 token 一致；7 条在 HF top-1 margin
+     ≤0.1875 的近 tie 处分叉。对照实验：HF 自身 SDPA 与 FA2 的
+     hidden state RMS 差为 0.211，InfiniLM 与 HF SDPA 的 RMS 差为
+     0.207（相关系数 0.99955），说明分叉来自 bf16 kernel 数值差异，
+     不是模型结构或权重错误。测试阈值 TIE_MARGIN=0.5、
+     MIN_COMMON_PREFIX=8、MIN_EXACT_MATCHES=10 写在
+     test_text_infer.py 顶部。
+   - 如果验收要求严格逐 token 一致，需要在 C550 上用同一 kernel
+     栈重新生成 golden，或接受近 tie 判定。

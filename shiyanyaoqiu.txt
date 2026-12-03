@@ -1,0 +1,211 @@
+总体目标
+
+1.0 目标平台：沐曦C550
+
+本赛题需要在 沐曦C550 完成适配。
+
+具体要求：
+
+- 沐曦C550 运行环境由主办方在赛前提供
+- 底层计算应走 InfiniOps 的沐曦C550 provider 或沐曦C550 兼容 kernel 路径
+- 选手提交的实现应在主办方提供的沐曦C550 环境中完成编译和推理验证
+- 不要求兼容 CPU 推理后端，也不要求为了入围而适配其他加速平台
+- 额外提供一个通过验收的其他平台实现，可获得可选加分，具体见各题评分规则
+1.1 设计目标
+
+本赛题希望选手完成的是可合并进 InfiniLM 主线的模型适配，不是一次性 demo。
+
+因此要求：
+
+- 代码结构符合 InfiniLM 现有模型组织方式
+- 除确有必要外，不修改公共框架
+- 必须提供模型级测试和推理验证
+- 所有改动的 Python / C++ / 头文件必须使用仓库自带格式化工具格式化：
+python scripts/format.py
+- 运行时关键张量计算路径必须全程驻留沐曦C550；不得因缺少沐曦C550 算子而将张量搬运到 CPU 计算后再搬回沐曦C550，即不允许出现 operator-level CPU fallback
+- 涉及 InfiniCore / InfiniRT / InfiniOps / InfiniCCL 等 submodule 的改动，必须符合对应仓库自己的代码风格、构建、测试和提交要求
+- 新增或扩展算子的公开接口、命名、输入输出语义和错误行为需与 Transformers、vLLM 等主流开源框架中的至少一个实现对齐，并在 PR 中说明对齐来源
+- 不同规模模型应通过同一套 config-driven 实现，而不是复制多份模型代码
+- 结赛时选手需将分支 rebase 到主办方指定的最新主分支，并配合主办方完成代码 review、冲突解决和合并工作
+1.2 不允许的做法
+题目 2：gemma4_unified
+- 把 gemma4_unified 做成 gemma4 的简单 scale-up
+- 在公共 TextCausalLM 或 models_registry 中加入 Gemma 4 专属侵入逻辑
+- 只实现 text 路径却声称完成多模态模型
+- 复用 gemma4 的独立 vision/audio encoder 去实现 gemma4_unified
+- 不提供 checkpoint remap 和最小正确性测试
+- 因缺少沐曦C550 算子而把运行时张量搬到 CPU 计算，再搬回沐曦C550
+- 在 submodule 中引入不符合对应仓库规范的代码
+- 自行发明与 Transformers / vLLM 等主流实现不一致的算子接口，且不提供语义说明和参考实现对照
+# 上面的为补充
+9. 目标模型
+
+模型
+状态
+模态
+结构要点
+google/gemma-4-12B-it
+必选
+text + image + audio -> text
+encoder-free unified multimodal
+
+本题目只处理：
+
+model_type = gemma4_unified
+
+不应把它混入 gemma4 的普通实现中。
+
+
+---
+
+10. 核心结构差异
+
+gemma4_unified 不是 E4B 的简单放大版。
+
+它的关键差异是：
+
+- encoder-free
+- 不使用独立 vision encoder tower
+- 不使用独立 audio encoder tower
+- 直接把 raw image patch 投影进统一 LLM embedding space
+- 直接把 raw audio waveform 投影进统一 LLM embedding space
+- 所有模态共享同一个 decoder-only backbone
+- 48 层，hidden 3840
+- 16 Q / 8 KV
+- sliding window 1024
+- 256K context
+这意味着：
+
+- 不能简单复用 gemma4 的 vision encoder
+- 不能简单复用 gemma4 的 audio encoder
+- 基础 attention、RoPE 和 tokenizer 应按 InfiniLM 已有通用组件或官方语义实现
+- 但 multimodal 输入路径必须重做
+
+---
+
+11. 必须实现的内容
+
+11.1 Unified text backbone
+
+需要实现：
+
+- 48 层 decoder-only backbone
+- hidden 3840
+- 16 Q / 8 KV
+- hybrid sliding/full attention
+- p-RoPE
+- 统一 K/V 表示
+- text-only forward
+- 256K context 配置支持
+
+---
+
+11.2 Unified image input
+
+需要实现：
+
+- raw image patch 投影
+- 轻量 linear projection
+- image patch 进入统一 embedding space
+- image token 与 text token 统一序列建模
+- image + text -> text 推理
+不应实现：
+
+- SigLIP / ViT 独立 vision tower
+- 独立 image encoder
+- 独立 image decoder
+
+---
+
+11.3 Unified audio input
+
+需要实现：
+
+- raw audio waveform 投影
+- 轻量 linear projection
+- audio token 与 text token 统一序列建模
+- audio + text -> text 推理
+不应实现：
+
+- 独立 audio encoder tower
+- 独立 speech tokenizer
+- 独立 audio decoder
+
+---
+
+12. 预期代码改动
+
+新增文件：
+
+csrc/models/gemma4_unified/
+├── gemma4_unified_for_conditional_generation.cpp
+├── gemma4_unified_for_conditional_generation.hpp
+├── gemma4_unified_text.cpp
+├── gemma4_unified_text.hpp
+├── gemma4_unified_image_projection.cpp
+├── gemma4_unified_image_projection.hpp
+├── gemma4_unified_audio_projection.cpp
+├── gemma4_unified_audio_projection.hpp
+├── gemma4_unified_attention.cpp
+├── gemma4_unified_attention.hpp
+├── gemma4_unified_config.cpp
+├── gemma4_unified_config.hpp
+└── gemma4_unified_checkpoint.cpp
+
+同步修改：
+
+python/infinilm/processors/
+python/infinilm/modeling_utils.py
+python/infinilm/multimodal/
+test/models/gemma4_unified/
+
+
+---
+
+13. 必选验收标准
+
+13.1 模型加载
+
+- 12B Unified 能加载 safetensors
+- model_type = gemma4_unified 注册成功
+- checkpoint remap 正确
+- 不会误走 gemma4 的 dense / PLE / encoder 路径
+13.2 文本推理
+
+- text-only 输入可正常生成
+- 至少 20 条固定 prompt 的 greedy 输出与 HuggingFace 对齐
+- 256K context 配置可解析
+13.3 图文推理
+
+- image + text -> text
+- 输出与 HuggingFace 参考实现一致
+- 不依赖独立 vision encoder
+13.4 音文推理
+
+- audio + text -> text
+- 输出与 HuggingFace 参考实现一致
+- 不依赖独立 audio encoder
+13.5 无 operator-level CPU fallback 验收
+
+- text-only、image+text、audio+text 必须在主办方指定的沐曦C550 设备参数下验证
+- image projection、audio projection 和 unified decoder forward 必须保持在沐曦C550 上
+- 不允许为了简化实现而把图像 patch、audio waveform 或中间 hidden state 搬到 CPU 计算后再搬回沐曦C550
+13.6 算子接口与 submodule 规范验收
+
+- unified image projection、audio projection、attention 等新增接口需对齐 Transformers 或 vLLM 至少一个实现
+- 若因 encoder-free 结构导致无法一一对应，必须说明与上游实现的拆解、组合和映射关系
+- 涉及 InfiniCore / InfiniOps 等 submodule 的改动需符合对应仓库的代码要求，并通过其本地测试或主办方认可的等价验证
+
+---
+
+14. 实现边界
+
+gemma4_unified 作为单独赛题交付，不要求选手先完成或协调另一道 Gemma 4 赛题。
+
+要求：
+
+- 直接使用 InfiniLM 已有的通用基础组件，或按本题目需要实现清晰的独立组件
+- 保持 encoder-free unified multimodal 结构，不引入独立 vision encoder 或 audio encoder
+- image projection、audio projection 和统一 decoder forward 的语义、shape 与 dtype 处理清晰
+- checkpoint remap、processor 行为和模型注册方式可被主线 review
+不应把 E2B / E4B 的独立 encoder、31B 的 dense multimodal wrapper 或 26B-A4B 的 MoE 路径作为本题实现基础。

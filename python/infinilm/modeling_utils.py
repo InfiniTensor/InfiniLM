@@ -310,7 +310,7 @@ def load_model_state_dict_by_file(
         "backbone.embeddings.weight"
         if remapper is _remap_mamba
         else "model.language_model.embed_tokens.weight"
-        if is_qwen35
+        if is_qwen35 or remapper is _remap_gemma4_unified
         else "model.embed_tokens.weight"
     )
     # Ernie uses selected native reads through its single group iterator below.
@@ -329,6 +329,7 @@ def load_model_state_dict_by_file(
                 _remap_qwen3_5,
                 _remap_qwen3_5_moe,
                 _remap_kimi_k3,
+                _remap_gemma4_unified,
             )
             or (
                 remapper is _remap_baichuan
@@ -1328,6 +1329,28 @@ def _remap_kimi_k3(state_dict, config):
     return state_dict
 
 
+def _remap_gemma4_unified(state_dict, config=None, *, defer_tie=False):
+    """Keep the text and vision tensors of the Gemma4-Unified checkpoint.
+
+    The composite checkpoint names text tensors under
+    ``model.language_model.*``, vision tensors under
+    ``model.vision_embedder.*`` / ``model.embed_vision.*``, and ties lm_head to
+    embed_tokens; all match the native layout, so no key rewrite is required.
+    The audio stage is not implemented yet, so audio tensors are dropped here
+    instead of becoming unexpected keys in native finalization.
+    """
+    _ = defer_tie
+    prefixes = ["model.language_model."]
+    if isinstance(config, dict) and config.get("vision_config"):
+        prefixes.extend(["model.vision_embedder.", "model.embed_vision."])
+    return {
+        name: tensor
+        for name, tensor in state_dict.items()
+        if name == "lm_head.weight"
+        or any(name.startswith(prefix) for prefix in prefixes)
+    }
+
+
 _WEIGHT_REMAPPER = {
     "glm4": _remap_glm4,
     "chatglm": _remap_chatglm,
@@ -1339,4 +1362,5 @@ _WEIGHT_REMAPPER = {
     "qwen3_5_moe": _remap_qwen3_5_moe,
     "qwen3_next": _remap_qwen3_next,
     "kimi_k3": _remap_kimi_k3,
+    "gemma4_unified": _remap_gemma4_unified,
 }
