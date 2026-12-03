@@ -4,14 +4,14 @@
 // q/k RMSNorm and optional k_eq_v.  Modelled after qwen3_attention.hpp but
 // deliberately custom: TextDecoderLayer cannot express these differences.
 
+#include "gemma4_config.hpp"
 #include "../../config/model_config.hpp"
-#include "../../layers/attention/backends/attention_layer.hpp"
-#include "../../layers/linear/fused_linear.hpp"
 #include "../../layers/linear/linear.hpp"
+#include "../../layers/linear/fused_linear.hpp"
 #include "../../layers/normalization/rmsnorm.hpp"
 #include "../../layers/rotary_embedding/rope.hpp"
+#include "../../layers/attention/backends/attention_layer.hpp"
 #include "../../weights/weights.hpp"
-#include "gemma4_config.hpp"
 
 namespace infinilm::models::gemma4_unified {
 
@@ -28,6 +28,14 @@ public:
         const infinilm::runtime::Tensor &positions,
         const infinilm::runtime::Tensor &hidden_states,
         infinilm::global_state::ForwardContext &forward_context) const;
+#if defined(GEMMA4_CUSTOM_ATTN)
+    infinilm::runtime::Tensor forward_custom_attention(
+        infinilm::runtime::Runtime &runtime,
+        const infinilm::runtime::Tensor &q_reshaped,
+        const infinilm::runtime::Tensor &k_reshaped,
+        const infinilm::runtime::Tensor &v_reshaped,
+        infinilm::global_state::ForwardContext &forward_context) const;
+#endif
 
     std::vector<std::shared_ptr<infinilm::weights::ModelWeights>> loading_children() const override {
         auto result = ModelWeights::loading_children();
@@ -57,6 +65,7 @@ protected:
     size_t num_key_value_heads_;
     bool sliding_;
     bool k_eq_v_;
+    size_t cfg_sliding_window_ = 1024;
     infinilm::runtime::Device device_;
 };
 
