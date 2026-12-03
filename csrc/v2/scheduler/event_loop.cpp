@@ -69,7 +69,7 @@ void EventLoop::run() noexcept {
         std::unique_ptr<CompletionWorker> completions;
         if (tickets_) {
             for (auto &slot : slots) {
-                slot = std::make_shared<ExecutionTicket>();
+                slot = std::make_shared<ExecutionTicket>(tp_size_);
             }
             completions = std::make_unique<CompletionWorker>();
         }
@@ -159,8 +159,10 @@ void EventLoop::run() noexcept {
                         if (batch.provisional) {
                             m.ahead_tokens += batch.num_decode_requests;
                         }
-                        m.table_hits += input.v2_ticket->reused_table;
-                        m.upload_bytes += input.v2_ticket->upload_bytes;
+                        for (const auto &rank : input.v2_ticket->ranks) {
+                            m.table_hits += rank.reused_table;
+                            m.upload_bytes += rank.upload_bytes;
+                        }
                         m.prefill += prefill;
                         m.queued += queued;
                         m.incomplete += incomplete;
