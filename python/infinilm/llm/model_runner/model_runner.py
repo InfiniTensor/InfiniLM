@@ -96,7 +96,11 @@ class ModelRunner:
             # Kunlun BKCL p2p requires every rank to see all peer devices, so
             # ranks cannot isolate themselves via XPU_VISIBLE_DEVICES; give
             # each PP rank its own physical device instead: stage k takes the
-            # contiguous device block [k * tp_size, (k+1) * tp_size).
+            # contiguous device block [k * tp_size, (k+1) * tp_size). The
+            # global device numbering assumes a SINGLE node — cross-node PP
+            # restarts device numbering per node, so stage>0 ranks there
+            # would request out-of-range ids; that topology needs explicit
+            # tp_device_ids plumbed from the launcher before it is legal.
             distributed_config=DistConfig(
                 tp_device_ids=[
                     config.pipeline_parallel_stage * config.tensor_parallel_size + i

@@ -106,14 +106,17 @@ target("infinilm_runtime")
     -- the header instead of the environment: enabling on a stack that
     -- lacks the declarations fails to compile, disabling on one that has
     -- them silently drops graph mode for every backend.
+    -- xmake's Lua sandbox has no stdlib `io`; probe through os instead:
+    -- os.isfile for existence (hard error — a missing public header means
+    -- the InfiniRT install prefix is incomplete) and grep for the content.
     local rt_header = INFINI_ROOT .. "/include/infini/rt/generated.h"
-    local rt_header_text = io.open(rt_header, "r")
-    if rt_header_text then
-        local body = rt_header_text:read("*a")
-        rt_header_text:close()
-        if body and body:find("StreamBeginCapture", 1, true) then
-            add_defines("USE_INFINIRT_GRAPH")
-        end
+    if not os.isfile(rt_header) then
+        error("INFINI_RT header not found at " .. rt_header
+              .. " — the InfiniRT install prefix is incomplete")
+    end
+    local body = os.readfile(rt_header)
+    if body and body:find("StreamBeginCapture", 1, true) then
+        add_defines("USE_INFINIRT_GRAPH")
     end
     if not is_plat("windows") then
         add_cxflags("-fPIC")
