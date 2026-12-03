@@ -39,12 +39,42 @@ responses still use the tokenizer's usual one-shot decode.
 | `--schedule-policy`, `--disable-radix-cache` | `fcfs`, cache enabled | Choose `fcfs` or `lpm`; disabling the cache turns off prefix reuse. |
 | `--max-prefill-tokens` | 16384 | Prefill admission budget. Pure decode is not limited by this flag. In mixed batches each scheduled decode row uses one token of the budget. |
 | `--chunked-prefill-size` | 8192 | Per-request chunk limit (fixed A100-80GB reference default, not hardware auto-tuned). `-1` disables chunking; `0` is a legacy alias. |
-| `--disable-cuda-graph` | eager | Explicit eager mode; V2 rejects graph mode until it supports completion tickets. |
+| `--enable-graph`, `--disable-cuda-graph` | eager | Opt in to V2 ticket-native NVIDIA TP1 full forward graphs after real weight loading. TP8 remains eager. |
 | `--sampling-defaults model\|openai` | `model` | For supported fields, read the checkpoint's generation defaults, or use temperature 1, top_p 1 and top_k -1 (unrestricted). |
 
 Previous V2 flag spellings remain aliases, including `--model`, `--tp`,
 `--block-size`, `--max-batch-size`, `--max-num-batched-tokens`,
 `--disable-prefix-caching`, `--attn`, and `--skip-load`.
+
+### CUDA graph coverage
+
+By default V2 captures **one exact decode shape** at the smaller of eight,
+the configured running rows and physical pages. Other batch sizes use V2 eager
+unless captured explicitly. This is a memory/coverage tradeoff: smaller batches
+are not padded, because changing physical batch size changed greedy output in
+a real-weight regression. No dummy rows write into KV or advance RNG at replay.
+
+For experiments, `INFINILM_V2_GRAPH_SHAPES=4:4,1:16,2:16` selects physical
+`rows:query_tokens` descriptors instead. It covers decode batches of four, a
+single 16-token chunk, and two rows with 16 aggregate tokens (including mixed
+decode/prefill). To also cover decode batches of one and two, add `1:1,2:2`.
+Both full paths require the live page table to fit the
+captured width (at most 16 pages per row). Misses are eager, not new captures.
+Piecewise attention, speculative graphs, and multi-rank capture are not enabled.
+
+Each rank captures on its own worker after weights are finalized, with the
+actual KV backing and protected warmup slots. Replay uploads live metadata once
+and relays sampled IDs on device; completion and cancellation use normal V2
+tickets. Only all-device plans qualify. See `graph_decode_steps` and
+`graph_extend_steps` in `/health` for scheduler rounds that actually replayed.
+The latter includes mixed batches and is classified by scheduler purpose, not
+by the particular kernel used for a one-token chunk.
+
+Startup logs report cumulative free-device-memory deltas, including warmup.
+`INFINILM_V2_GRAPH_BUDGET_MIB` (default 512) rejects startup when the observed
+increment exceeds budget **after a descriptor**. It is not a ceiling on transient
+peak allocation, nor a measure of host memory. Keep other processes off the GPU
+when comparing these numbers. More capture shapes can increase retained memory.
 
 For example, with an 8192-token budget and 16 decode rows, 8176 tokens
 remain for prefill. With chunking enabled, prefill fits that remainder.
