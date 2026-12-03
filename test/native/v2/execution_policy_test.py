@@ -19,6 +19,11 @@ class ExecutionPolicyTest(unittest.TestCase):
                     "model_type": model,
                     "position_id_axes": 1,
                     "hidden_size": 16,
+                    "head_dim": 8,
+                    "num_experts": 2,
+                    "num_experts_per_tok": 1,
+                    "moe_intermediate_size": 32,
+                    "norm_topk_prob": True,
                     "num_attention_heads": 2,
                     "num_key_value_heads": 1,
                     "vocab_size": 32,
@@ -43,9 +48,9 @@ class ExecutionPolicyTest(unittest.TestCase):
                 patch.dict(os.environ, INFINILM_V2_DISABLE_TICKETS=value),
             ):
                 with self.assertRaisesRegex(
-                    ValueError, "no optimized execution path for model_type=qwen2"
+                    ValueError, "no optimized execution path for model_type=qwen3_moe"
                 ):
-                    self.construct("qwen2")
+                    self.construct("qwen3_moe")
 
     def test_no_silent_synchronous_mode(self):
         for options in ({"tp": 2}, {"graph": True}):

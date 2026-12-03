@@ -253,10 +253,15 @@ limit in-flight tickets and completion queue growth.
 
 ### Implemented eager completion contract
 
-V2 enables completion tickets for eager, single-rank NVIDIA Qwen3 and Llama with paged
-attention. Set `INFINILM_V2_DISABLE_TICKETS=1` before engine construction to
+V2 enables completion tickets for eager NVIDIA Qwen2, Qwen3 and Llama with paged
+attention at TP1, and for dense Qwen2 at TP8. Each TP worker owns its ticket
+buffers and stream event. Rank zero samples once and broadcasts the IDs using
+the NCCL backend of InfiniCCL (`infinicclBcast` must be implemented). All ranks
+reuse their local IDs on the next decode; only rank zero returns them to the host.
+Completion waits for every rank before the batch can release its pages.
+Set `INFINILM_V2_DISABLE_TICKETS=1` before engine construction to
 explicitly compare the synchronous reference on these same supported configurations.
-Unsupported model types, non-NVIDIA devices, multi-rank, graph, or static attention
+Unsupported model types, non-NVIDIA devices, other parallel configurations, graph, or static attention
 configurations raise a startup error; V2 does not silently use the reference path.
 The rank worker is the only producer of GPU work. It gathers CPU metadata into
 a pinned slot, uploads it once, relays matching rows from the last device ID

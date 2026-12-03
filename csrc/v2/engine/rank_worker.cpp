@@ -870,7 +870,7 @@ void RankWorker::thread_loop() {
                                     forward_context_,
                                     attention_backend_ == backends::AttentionBackend::STATIC_ATTN,
                                     false,
-                                    logical_kv_upper_bound, nsa_proof, previous_v2_ids);
+                                    logical_kv_upper_bound, nsa_proof, previous_v2_ids, rank_info_.tp_rank);
                                 if (attention_backend_ == backends::AttentionBackend::STATIC_ATTN
                                     && model_config_->get_kv_quant_scheme() == quantization::KVQuantAlgo::NONE
                                     && model_args.input_ids && model_args.input_ids.value()->ndim() == 2
@@ -1045,8 +1045,6 @@ void RankWorker::thread_loop() {
                                 }
 
                                 if (local_args.v2_ticket) {
-                                    previous_v2_ids = output_ids;
-                                    output_ids = local_args.v2_ticket->publish(*runtime_, output_ids);
                                     logits.reset();
                                     hidden_states.reset();
                                 } else {
@@ -1063,6 +1061,32 @@ void RankWorker::thread_loop() {
                                                 std::move(graph_execution), eager_reason}};
 
                                 output_ = std::move(out);
+                            }
+
+                            if (local_args.v2_ticket) {
+                                const bool root = rank_info_.tp_rank == 0;
+                                auto &ticket = local_args.v2_ticket->ranks.at(rank_info_.tp_rank);
+                                if (rank_info_.tp_size > 1) {
+                                    // Sample once, then relay the exact IDs on the same stream
+                                    // as each rank's next forward. Never resample on peers.
+                                    const size_t rows = effective_args.input_offsets.value()->size(0) - 1;
+                                    previous_v2_ids = root ? output_.output_ids : runtime::Tensor::empty(*runtime_, {rows}, runtime::DataType::kInt64);
+                                    const auto status = infinicclBcast(previous_v2_ids->data(), rows, infinicclInt64, 0,
+                                                                       rank_info_.comm, reinterpret_cast<void *>(runtime_->stream()));
+                                    if (status != infinicclSuccess) {
+                                        // As for the other TP collectives, unwinding one worker
+                                        // cannot release peers that have already submitted work.
+                                        spdlog::critical("V2 sampled-ID broadcast failed on TP rank {}: InfiniCCL status {}", rank_info_.tp_rank, static_cast<int>(status));
+                                        std::_Exit(86);
+                                    }
+                                } else {
+                                    previous_v2_ids = output_.output_ids;
+                                }
+                                if (root) {
+                                    output_.output_ids = ticket.publish(*runtime_, previous_v2_ids);
+                                } else {
+                                    ticket.record(*runtime_);
+                                }
                             }
 
                             if (nsa_pool_epoch_ && rank_info_.tp_rank != 0) {
