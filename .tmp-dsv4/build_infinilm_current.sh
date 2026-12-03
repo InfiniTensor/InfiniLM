@@ -12,6 +12,6 @@ export XMAKE_ROOT=y
 export PYBIND11_INCLUDE_DIR=${PYBIND11_INCLUDE_DIR:-/usr/local/python3.12.13/lib/python3.12/site-packages/pybind11/include}
 export INFINI_ROOT=$INSTALL_ROOT
 export INFINI_ASCEND_CUSTOM_OPAPI_ROOT=$CUSTOM_TRANSFORMER_ROOT
-export INFINILM_CXX11_ABI=0
+export INFINILM_CXX11_ABI=1
 cd "$REPO_ROOT"
 "$XMAKE_BIN" --root -y -F xmake_compat.lua _infinilm
