@@ -15,6 +15,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True)
     parser.add_argument("--graph", action="store_true")
+    parser.add_argument("--tp", type=int, default=1)
     parser.add_argument("--rows", type=int, default=4)
     parser.add_argument("--output", type=int, default=128)
     parser.add_argument("--rounds", type=int, default=3)
@@ -27,7 +28,7 @@ def main():
         SimpleNamespace(
             model=args.model,
             device="nvidia",
-            tp=1,
+            tp=args.tp,
             num_blocks=64,
             block_size=256,
             max_batch_size=args.rows,

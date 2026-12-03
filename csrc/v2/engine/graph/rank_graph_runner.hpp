@@ -64,7 +64,7 @@ class RankGraphRunner {
     }
 
 public:
-    RankGraphRunner(InfinilmModel &model, runtime::Runtime &rt, global_state::ForwardContext &ctx) {
+    RankGraphRunner(InfinilmModel &model, runtime::Runtime &rt, global_state::ForwardContext &ctx, ::infinilm::engine::RankBarrier &ranks) {
         const auto *cfg = dynamic_cast<const cache::PagedKVCacheConfig *>(model.get_cache_config());
         if (!cfg || !model.supports_kv_only_prepare()) {
             throw std::invalid_argument("V2 CUDA graphs require an ordinary paged KV model");
@@ -122,16 +122,20 @@ public:
                 input.block_tables = v[6];
                 input.slot_mapping = v[7];
                 ctx.attn_metadata = {v[2], v[3], v[4], v[5], v[6], v[7], tokens, width_ * page};
+                // NCCL warmup, capture, and first replay must be collective on the same ranks.
+                ranks.wait();
                 (void)model.forward(input, ctx);
                 rt.syncStream();
                 ::infinilm::engine::GraphRecordingGuard recording(rt);
                 auto output = model.forward(input, ctx);
+                ranks.wait();
                 auto graph = recording.finish();
                 const auto report = graph->execution_report();
                 if (!report.device_graph_segments || report.host_segments) {
                     throw std::runtime_error("V2 full capture did not produce a device-only graph: " + report.fallback_reason);
                 }
                 auto logits = execution::graph::GraphTensor(rt, output.logits, execution::graph::GraphTensor::SnapshotPolicy::kBlob);
+                ranks.wait();
                 graph->run();
                 rt.syncStream();
                 restore.restore();
@@ -144,6 +148,7 @@ public:
                     throw std::runtime_error("V2 graph startup exceeded INFINILM_V2_GRAPH_BUDGET_MIB; reduce capture shapes");
                 }
             } catch (...) {
+                ranks.abort(std::current_exception());
                 // The warmup ticket owns an asynchronous upload source. Drain
                 // even when forward or recording fails before its normal fence.
                 try {
