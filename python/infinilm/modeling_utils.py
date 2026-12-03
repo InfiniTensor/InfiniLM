@@ -91,6 +91,28 @@ def _declares_tied_embeddings(config: dict | None) -> bool:
     )
 
 
+def _drop_nextn_predict_layers(
+    state_dict: Dict[str, torch.Tensor], config: dict | None
+) -> Dict[str, torch.Tensor]:
+    """Drop MTP-only decoder layers that the base model does not consume."""
+    if not config or config.get("model_type") != "glm_moe_dsa":
+        return state_dict
+    count = config.get("num_nextn_predict_layers", 0)
+    base = config.get("num_hidden_layers", 0)
+    if not isinstance(count, int) or count <= 0 or not isinstance(base, int):
+        return state_dict
+    prefixes = tuple(
+        f"{stem}.{base + index}."
+        for index in range(count)
+        for stem in ("model.layers", "layers")
+    )
+    return {
+        key: value
+        for key, value in state_dict.items()
+        if not key.startswith(prefixes)
+    }
+
+
 def _borrow_checkpoint_tensor(tensor) -> infinicore.Tensor:
     """Borrow a CPU checkpoint tensor until the rank-local copy has completed."""
     if isinstance(tensor, infinicore.Tensor):
@@ -529,6 +551,7 @@ def load_model_state_dict_by_file(
                 for key, tensor in model_param.items()
                 if key in model_key_set
             }
+        model_param = _drop_nextn_predict_layers(model_param, model.hf_config)
         already_loaded_keys.extend(model_param.keys())
         model_param_infini = {}
         for key in model_param:
