@@ -39,7 +39,7 @@ responses still use the tokenizer's usual one-shot decode.
 | `--schedule-policy`, `--disable-radix-cache` | `fcfs`, cache enabled | Choose `fcfs` or `lpm`; disabling the cache turns off prefix reuse. |
 | `--max-prefill-tokens` | 16384 | Prefill admission budget. Pure decode is not limited by this flag. In mixed batches each scheduled decode row uses one token of the budget. |
 | `--chunked-prefill-size` | 8192 | Per-request chunk limit (fixed A100-80GB reference default, not hardware auto-tuned). `-1` disables chunking; `0` is a legacy alias. |
-| `--enable-graph`, `--disable-cuda-graph` | eager | Opt in to V2 ticket-native NVIDIA TP1 full forward graphs after real weight loading. TP8 remains eager. |
+| `--enable-graph`, `--disable-cuda-graph` | eager | Capture V2 full forward graphs after real weight loading. Supports NVIDIA TP1 and single-node tensor-parallel dense Qwen2 with execution tickets. |
 | `--sampling-defaults model\|openai` | `model` | For supported fields, read the checkpoint's generation defaults, or use temperature 1, top_p 1 and top_k -1 (unrestricted). |
 
 Previous V2 flag spellings remain aliases, including `--model`, `--tp`,
@@ -60,7 +60,12 @@ single 16-token chunk, and two rows with 16 aggregate tokens (including mixed
 decode/prefill). To also cover decode batches of one and two, add `1:1,2:2`.
 Both full paths require the live page table to fit the
 captured width (at most 16 pages per row). Misses are eager, not new captures.
-Piecewise attention, speculative graphs, and multi-rank capture are not enabled.
+Piecewise attention, speculative graphs, and pipeline-parallel capture are not enabled.
+For tensor-parallel Qwen2, all rank workers capture the same ordered shapes.
+Startup barriers separate eager warmup, capture and first replay so NCCL
+collectives match on every rank. There is no additional host barrier on replay:
+all ranks select from the same batch metadata. Sampling and the sampled-ID
+broadcast remain outside the forward graph.
 
 Each rank captures on its own worker after weights are finalized, with the
 actual KV backing and protected warmup slots. Replay uploads live metadata once
@@ -284,14 +289,14 @@ limit in-flight tickets and completion queue growth.
 ### Implemented eager completion contract
 
 V2 enables completion tickets for eager NVIDIA Qwen2, Qwen3 and Llama with paged
-attention at TP1, and for dense Qwen2 at TP8. Each TP worker owns its ticket
+attention at TP1, and for dense Qwen2 with single-node TP. Each TP worker owns its ticket
 buffers and stream event. Rank zero samples once and broadcasts the IDs using
 the NCCL backend of InfiniCCL (`infinicclBcast` must be implemented). All ranks
 reuse their local IDs on the next decode; only rank zero returns them to the host.
 Completion waits for every rank before the batch can release its pages.
 Set `INFINILM_V2_DISABLE_TICKETS=1` before engine construction to
 explicitly compare the synchronous reference on these same supported configurations.
-Unsupported model types, non-NVIDIA devices, other parallel configurations, graph, or static attention
+Unsupported model types, non-NVIDIA devices, other parallel configurations, graphs without execution tickets, or static attention
 configurations raise a startup error; V2 does not silently use the reference path.
 The rank worker is the only producer of GPU work. It gathers CPU metadata into
 a pinned slot, uploads it once, relays matching rows from the last device ID
