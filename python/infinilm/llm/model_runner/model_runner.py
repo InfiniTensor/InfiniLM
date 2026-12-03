@@ -78,7 +78,7 @@ class ModelRunner:
                 "INFINICORE_GRAPH_FORCE_CAPTURE_OP",
                 "N6infini3ops9EmbeddingE,N6infini3ops18CompressorMetadataE,"
                 "N6infini3ops25VllmQuantLightningIndexerE,"
-                "N6infini3ops16DeepseekV4HcHeadE",
+                "N6infini3ops16HcHeadE",
             )
             logger.info("Using deferred host synchronization for DeepSeek V4 graphs")
 

@@ -635,8 +635,8 @@ void apply_v4_partial_rope(
             ->narrow({{0, start_position, tokens}})
             ->view({tokens, 1, 1, rotary_dim});
         auto eager_x4 = x->view({tokens, 1, x->size(1), head_dim});
-        infinilm::execution::submit<infini::ops::PartialRotaryMul>(
-            runtime, infini::ops::PartialRotaryMul::DefaultConfig(
+        infinilm::execution::submit<infini::ops::InplacePartialRotaryMul>(
+            runtime, infini::ops::InplacePartialRotaryMul::DefaultConfig(
                          runtime.device().type()),
             eager_x4, eager_cos, eager_sin, int64_t{1},
             static_cast<int64_t>(head_dim - rotary_dim),
@@ -646,8 +646,8 @@ void apply_v4_partial_rope(
     const auto &cos = state->cos;
     const auto &sin = inverse ? state->inverse_sin : state->sin;
     auto x4 = x->view({tokens, 1, x->size(1), head_dim});
-    infinilm::execution::submit<infini::ops::PartialRotaryMul>(
-        runtime, infini::ops::PartialRotaryMul::DefaultConfig(
+    infinilm::execution::submit<infini::ops::InplacePartialRotaryMul>(
+        runtime, infini::ops::InplacePartialRotaryMul::DefaultConfig(
                      runtime.device().type()),
         x4, cos, sin, int64_t{1},
         static_cast<int64_t>(head_dim - rotary_dim),
@@ -1313,9 +1313,9 @@ infinilm::runtime::Tensor apply_hc_head(
     auto flat = x->view({rows, streams, hidden});
     auto output = infinilm::runtime::Tensor::empty(
         runtime, {rows, hidden}, x->dtype());
-    infinilm::execution::submit<infini::ops::DeepseekV4HcHead>(
+    infinilm::execution::submit<infini::ops::HcHead>(
         runtime,
-        infini::ops::DeepseekV4HcHead::DefaultConfig(runtime.device().type()),
+        infini::ops::HcHead::DefaultConfig(runtime.device().type()),
         output, flat, hc_fn, hc_scale, hc_base, rms_weight, eps);
     if (x->ndim() == 4) {
         return output->view({shape[0], shape[1], hidden});
@@ -1896,8 +1896,8 @@ infinilm::runtime::Tensor DeepseekV4MoE::forward(
         runtime, {tokens, topk_}, infinilm::runtime::DataType::kInt32);
     auto normalized_scores = infinilm::runtime::Tensor::empty(
         runtime, {tokens, expert_count_}, infinilm::runtime::DataType::kFloat32);
-    infinilm::execution::submit<infini::ops::DeepseekV4MoeGatingTopK>(
-        runtime, infini::ops::DeepseekV4MoeGatingTopK::DefaultConfig(
+    infinilm::execution::submit<infini::ops::MoeGatingTopKHash>(
+        runtime, infini::ops::MoeGatingTopKHash::DefaultConfig(
                      runtime.device().type()),
         topk_weights, topk_ids, normalized_scores, logits, route_bias,
         route_input_ids, route_tid2eid, static_cast<int64_t>(topk_),
@@ -1913,8 +1913,8 @@ infinilm::runtime::Tensor DeepseekV4MoE::forward(
         runtime, {expert_count_}, infinilm::runtime::DataType::kInt32);
     auto input_scale = infinilm::runtime::Tensor::empty(
         runtime, {expanded_tokens}, infinilm::runtime::DataType::kFloat32);
-    infinilm::execution::submit<infini::ops::DeepseekV4MoeInitRoutingQuant>(
-        runtime, infini::ops::DeepseekV4MoeInitRoutingQuant::DefaultConfig(
+    infinilm::execution::submit<infini::ops::MoeInitRoutingQuantV2>(
+        runtime, infini::ops::MoeInitRoutingQuantV2::DefaultConfig(
                      runtime.device().type()),
         expanded_x, expanded_row_idx, expert_tokens_count_i32, input_scale,
         flat, topk_ids);
@@ -1940,9 +1940,9 @@ infinilm::runtime::Tensor DeepseekV4MoE::forward(
         runtime, {expanded_tokens}, infinilm::runtime::DataType::kFloat32);
     if (fused_w13_) {
         infinilm::execution::submit<
-            infini::ops::DeepseekV4MoeGroupedMatmulSwigluQuant>(
+            infini::ops::GroupedMatmulSwigluQuantWeightNz>(
             runtime,
-            infini::ops::DeepseekV4MoeGroupedMatmulSwigluQuant::DefaultConfig(
+            infini::ops::GroupedMatmulSwigluQuantWeightNz::DefaultConfig(
                 runtime.device().type()),
             activated, activated_scale, expanded_x,
             static_cast<infinilm::runtime::Tensor>(expert_bank_->w13_bank_),
@@ -1952,15 +1952,15 @@ infinilm::runtime::Tensor DeepseekV4MoE::forward(
         auto gate_up = infinilm::runtime::Tensor::empty(
             runtime, {expanded_tokens, 2 * local_intermediate_size_},
             infinilm::runtime::DataType::kInt32);
-        infinilm::execution::submit<infini::ops::DeepseekV4MoeGroupedMatmul>(
-            runtime, infini::ops::DeepseekV4MoeGroupedMatmul::DefaultConfig(
+        infinilm::execution::submit<infini::ops::MoeGroupedMatmul>(
+            runtime, infini::ops::MoeGroupedMatmul::DefaultConfig(
                          runtime.device().type()),
             gate_up, expanded_x,
             static_cast<infinilm::runtime::Tensor>(expert_bank_->w13_bank_),
             std::nullopt, std::nullopt, expert_tokens_count, 1);
         infinilm::execution::submit<
-            infini::ops::DeepseekV4MoeDequantSwigluQuant>(
-            runtime, infini::ops::DeepseekV4MoeDequantSwigluQuant::DefaultConfig(
+            infini::ops::DequantSwigluQuant>(
+            runtime, infini::ops::DequantSwigluQuant::DefaultConfig(
                          runtime.device().type()),
             activated, activated_scale, gate_up,
             static_cast<infinilm::runtime::Tensor>(expert_bank_->w13_scale_bank_),
@@ -1970,8 +1970,8 @@ infinilm::runtime::Tensor DeepseekV4MoE::forward(
     auto expert_output = infinilm::runtime::Tensor::empty(
         runtime, {expanded_tokens, hidden_size_},
         infinilm::runtime::DataType::kBFloat16);
-    infinilm::execution::submit<infini::ops::DeepseekV4MoeGroupedMatmul>(
-        runtime, infini::ops::DeepseekV4MoeGroupedMatmul::DefaultConfig(
+    infinilm::execution::submit<infini::ops::MoeGroupedMatmul>(
+        runtime, infini::ops::MoeGroupedMatmul::DefaultConfig(
                      runtime.device().type()),
         expert_output, activated,
         static_cast<infinilm::runtime::Tensor>(expert_bank_->grouped_w2_bank_),
@@ -1987,8 +1987,8 @@ infinilm::runtime::Tensor DeepseekV4MoE::forward(
         topk_weights, combine_weights);
     auto routed = infinilm::runtime::Tensor::empty(
         runtime, {tokens, hidden_size_}, infinilm::runtime::DataType::kBFloat16);
-    infinilm::execution::submit<infini::ops::DeepseekV4MoeTokenUnpermute>(
-        runtime, infini::ops::DeepseekV4MoeTokenUnpermute::DefaultConfig(runtime.device().type()),
+    infinilm::execution::submit<infini::ops::MoeTokenUnpermute>(
+        runtime, infini::ops::MoeTokenUnpermute::DefaultConfig(runtime.device().type()),
         routed, expert_output, expanded_row_idx, combine_weights);
 
     if (!shared_experts_) {
@@ -2167,9 +2167,9 @@ infinilm::runtime::Tensor DeepseekV4MTP::forward(
     infinilm::execution::submit<infini::ops::Copy>(
         runtime, infini::ops::Copy::DefaultConfig(runtime.device().type()),
         embedded, false, masked_embedding);
-    infinilm::execution::submit<infini::ops::DeepseekV4MtpMaskEmbedding>(
+    infinilm::execution::submit<infini::ops::MtpMaskEmbedding>(
         runtime,
-        infini::ops::DeepseekV4MtpMaskEmbedding::DefaultConfig(
+        infini::ops::MtpMaskEmbedding::DefaultConfig(
             runtime.device().type()),
         masked_embedding, positions);
     auto normalized_embedding = enorm_->forward(runtime, masked_embedding);
