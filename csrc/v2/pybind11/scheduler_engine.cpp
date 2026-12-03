@@ -79,8 +79,7 @@ void bind_native_serving_engine(py::module_ &module) {
         .def("close", &NativeServingEngine::close, py::call_guard<py::gil_scoped_release>())
         .def("submit", &NativeServingEngine::submit, py::arg("request_id"), py::arg("prompt_token_ids"), py::arg("max_new_tokens"), py::arg("eos_token_ids"), py::arg("ignore_eos") = false, py::arg("temperature") = 0.0f, py::arg("top_p") = 1.0f, py::arg("top_k") = 1, py::arg("server_pre_submit_ms") = 0.0, py::arg("cache_salt") = "", py::call_guard<py::gil_scoped_release>())
         .def("abort", &NativeServingEngine::abort, py::call_guard<py::gil_scoped_release>())
-        .def(
-            "poll", [](NativeServingEngine &engine, std::size_t max_events, std::size_t timeout_ms) {
+        .def("poll", [](NativeServingEngine &engine, std::size_t max_events, std::size_t timeout_ms) {
                 std::vector<NativeServingEngine::Event> events;
                 {
                     py::gil_scoped_release release;
@@ -98,9 +97,7 @@ void bind_native_serving_engine(py::module_ &module) {
                     item["admission_to_first_schedule_ms"] = event.admission_to_first_schedule_ms;
                     result.append(std::move(item));
                 }
-                return result;
-            },
-            py::arg("max_events") = 256, py::arg("timeout_ms") = 100)
+                return result; }, py::arg("max_events") = 256, py::arg("timeout_ms") = 100)
         .def("stats", &NativeServingEngine::stats);
 }
 
