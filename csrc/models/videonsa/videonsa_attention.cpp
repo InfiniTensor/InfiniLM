@@ -321,9 +321,6 @@ infinilm::runtime::Tensor VideoNSAAttention::forward(const infinilm::runtime::Te
         throw std::invalid_argument("NSA raw write requires complete worker/model preflight");
     }
     const bool can_use_paged_decode_nsa = is_paged && has_paged_metadata && is_decode;
-    if (can_use_paged_decode_nsa) {
-        throw std::runtime_error("Paged NSA decode requires InfiniOps compressed-cache and attention operators");
-    }
     if (can_use_paged_decode_nsa && !nsa_prepared_tail_) {
         throw std::invalid_argument("NSA one-tail evidence differs from actual model shape");
     }
@@ -540,6 +537,7 @@ infinilm::runtime::Tensor VideoNSAAttention::forward(const infinilm::runtime::Te
         INFINILM_TRACE_OP(Mul, ops_output);
         nsa_heads = std::move(ops_output);
     }
+    nsa_lane_.compression_enqueued();
 
     auto attn_output = nsa_heads->view({1, seq_len, num_attention_heads_ * head_dim_});
     return o_proj_->forward(runtime, attn_output);
