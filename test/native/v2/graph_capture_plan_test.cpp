@@ -1,9 +1,16 @@
 #include "v2/engine/graph/capture_plan.hpp"
 
 #include <stdexcept>
+#include <tuple>
 
 int main() {
     using namespace infinilm::v2;
+    for (auto [mib, small_tp, large_tp] : std::vector<std::tuple<size_t, size_t, size_t>>{
+             {0, 160, 160}, {20479, 8, 8}, {20480, 48, 160}, {35840, 32, 160}, {61440, 256, 512}, {81920, 256, 512}, {163840, 512, 512}}) {
+        if (auto_decode_graph_limit(mib, 3) != small_tp || auto_decode_graph_limit(mib, 4) != large_tp) {
+            throw std::logic_error("incorrect automatic decode coverage");
+        }
+    }
     for (size_t cap : {1, 7, 32}) {
         const auto plan = graph_capture_plan(cap);
         if (plan.size() != cap) {

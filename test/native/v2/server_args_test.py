@@ -53,6 +53,13 @@ class ServerArgsTest(unittest.TestCase):
             ):
                 parse_args(["--model-path", "/model", *flags])
 
+    def test_graph_coverage_independent_of_scheduler(self):
+        args = parse_args(["--model-path", "x", "--max-running-requests", "32", "--cuda-graph-max-bs", "4"])
+        self.assertEqual((args.max_batch_size, args.cuda_graph_max_bs), (32, 4))
+        self.assertIsNone(parse_args(["--model-path", "x"]).cuda_graph_max_bs)
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            parse_args(["--model-path", "x", "--cuda-graph-max-bs", "0"])
+
     def test_no_dummy_graph(self):
         with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
             parse_args(["--model-path", "/model", "--skip-load", "--enable-graph"])

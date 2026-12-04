@@ -14,6 +14,26 @@
 namespace infinilm::v2 {
 using GraphShape = std::pair<size_t, size_t>; // physical rows, query tokens
 
+// SGLang's decode capture ceiling uses total device memory, not remaining KV space.
+inline size_t auto_decode_graph_limit(size_t total_mib, size_t tp_size) {
+    if (!total_mib) {
+        return 160;
+    }
+    if (total_mib < 20 * 1024) {
+        return 8;
+    }
+    if (total_mib < 35 * 1024) {
+        return tp_size < 4 ? 48 : 160;
+    }
+    if (total_mib < 60 * 1024) {
+        return tp_size < 4 ? 32 : 160;
+    }
+    if (total_mib < 160 * 1024) {
+        return tp_size < 4 ? 256 : 512;
+    }
+    return 512;
+}
+
 inline size_t positive_graph_parameter(std::string_view s) {
     size_t n{};
     auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), n);

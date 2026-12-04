@@ -66,12 +66,13 @@ RankWorker::RankWorker(
     RankBarrier *barrier,
     bool enable_graph_compiling,
     backends::AttentionBackend attention_backend,
-    std::uint64_t nsa_pool_epoch)
+    std::uint64_t nsa_pool_epoch, std::optional<size_t> cuda_graph_max_bs)
     : infinilm_config_(infinilm_config),
       model_config_(infinilm_config->model_config),
       rank_info_(rank_info),
       attention_backend_(attention_backend),
       enable_graph_compiling_(enable_graph_compiling),
+      cuda_graph_max_bs_(cuda_graph_max_bs),
       job_cmd_(Command::INIT),
       has_job_(false),
       job_done_(false),
@@ -1168,7 +1169,7 @@ void RankWorker::thread_loop() {
                     }
                     if (enable_graph_compiling_ && rank_info_.pp_size == 1) {
                         graph_runner_.reset();
-                        graph_runner_ = std::make_unique<RankGraphRunner>(*model_, *runtime_, forward_context_, *barrier_);
+                        graph_runner_ = std::make_unique<RankGraphRunner>(*model_, *runtime_, forward_context_, *barrier_, rank_info_.tp_size, cuda_graph_max_bs_);
                     }
                     {
                         std::lock_guard<std::mutex> lk(mutex_);
