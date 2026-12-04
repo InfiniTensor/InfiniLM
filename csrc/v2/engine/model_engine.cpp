@@ -119,7 +119,7 @@ InferEngine::InferEngine(
     std::optional<infinilm::runtime::DataType> kv_cache_dtype,
     bool use_mla,
     const std::string &weight_load_mode,
-    bool pre_transpose)
+    bool pre_transpose, std::optional<size_t> cuda_graph_max_bs)
     : communication_group_(distributed_config, device_type),
       model_config_(std::move(model_config)),
       attention_backend_(attention_backend),
@@ -174,7 +174,7 @@ InferEngine::InferEngine(
                 cache_config_ != nullptr ? cache_config_.get() : nullptr,
                 barrier_.get(),
                 enable_graph_compiling,
-                attention_backend_, nsa_pool_epoch_));
+                attention_backend_, nsa_pool_epoch_, cuda_graph_max_bs));
         }
 
         for (auto &worker : workers_) {

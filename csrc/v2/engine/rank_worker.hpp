@@ -134,7 +134,7 @@ public:
                RankBarrier *barrier,
                bool enable_graph_compiling,
                backends::AttentionBackend attention_backend,
-               std::uint64_t nsa_pool_epoch = 0);
+               std::uint64_t nsa_pool_epoch = 0, std::optional<size_t> cuda_graph_max_bs = std::nullopt);
 
     void wait_for_init();
 
@@ -211,6 +211,7 @@ private:
 
     // Graph Compiling
     bool enable_graph_compiling_;
+    std::optional<size_t> cuda_graph_max_bs_;
     std::unique_ptr<RankGraphRunner> graph_runner_;
     StaticDecodeMetadata static_decode_metadata_;
     // Worker-owned cache configuration; refreshed only after model/cache creation.

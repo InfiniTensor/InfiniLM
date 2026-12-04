@@ -25,20 +25,35 @@ class RankGraphRunner {
     size_t width_{};
 
 public:
-    RankGraphRunner(InfinilmModel &model, runtime::Runtime &rt, global_state::ForwardContext &ctx, ::infinilm::engine::RankBarrier &ranks) {
+    RankGraphRunner(InfinilmModel &model, runtime::Runtime &rt, global_state::ForwardContext &ctx, ::infinilm::engine::RankBarrier &ranks,
+                    size_t tp_size, std::optional<size_t> requested_limit) {
         const auto *cfg = dynamic_cast<const cache::PagedKVCacheConfig *>(model.get_cache_config());
         if (!cfg || !model.supports_kv_only_prepare()) {
             throw std::invalid_argument("V2 CUDA graphs require an ordinary paged KV model");
         }
         const size_t pages = cfg->num_blocks(), page = cfg->block_size();
         width_ = std::min<size_t>(pages, 16);
-        const auto descriptors = graph_capture_plan(std::min(pages, cfg->max_batch_size()), std::getenv("INFINILM_V2_GRAPH_SHAPES"));
+        size_t initial_free{}, total{};
+        INFINILM_CHECK_ERROR(infini::rt::runtime::MemGetInfo(&initial_free, &total));
+        size_t limit = requested_limit.value_or(auto_decode_graph_limit(total >> 20, tp_size));
+        if (!requested_limit && tp_size > 1) {
+            // Heterogeneous TP ranks must agree on every NCCL capture.
+            for (size_t tier : {512, 256, 160, 48, 32, 8}) {
+                if (ranks.all(limit >= tier)) {
+                    limit = tier;
+                    break;
+                }
+            }
+        }
+        const auto cap = std::min({pages, cfg->max_batch_size(), limit});
+        const auto descriptors = graph_capture_plan(cap, std::getenv("INFINILM_V2_GRAPH_SHAPES"));
+        spdlog::info("V2 graph coverage: scheduler_rows={} graph_max_bs={} policy={} shapes={}", cfg->max_batch_size(), cap, requested_limit ? "explicit" : "auto", descriptors.size());
         auto free_bytes = [] {
             size_t free{}, total{};
             INFINILM_CHECK_ERROR(infini::rt::runtime::MemGetInfo(&free, &total));
             return free;
         };
-        const auto initial_free = free_bytes();
+
         const auto budget = std::getenv("INFINILM_V2_GRAPH_BUDGET_MIB");
         const size_t budget_mib = budget ? positive_graph_parameter(budget) : 0;
         for (auto [rows, tokens] : descriptors) {
