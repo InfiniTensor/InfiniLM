@@ -1,5 +1,32 @@
 # Native serving V2 architecture
 
+### CUDA graphs for chunked prefill and mixed batches
+
+Use `--enable-graph --piecewise-cuda-graph-tokens` to capture the configured
+chunk size (capped by the step token budget). Optionally supply exact **packed
+query-token counts**, for example `--piecewise-cuda-graph-tokens 16 256`.
+This is opt-in; it does not change scheduler capacity, force batch padding,
+or require a FlashInfer installation.
+
+- Full decode graphs use exact row counts. An exact full extend shape, when
+  configured with the developer override `INFINILM_V2_GRAPH_SHAPES`, takes
+  precedence. For example, `2:2,1:256` includes a full single-row chunk:
+  live positions, KV slots, offsets and page mappings are uploaded on replay.
+- A piecewise plan is keyed by tokens, not by request count or the split
+  between decode and prefill. KV append, projections, MLPs and norms run in
+  device graph segments. Between them, paged varlen attention reads the live
+  cumulative lengths, maxima and page table on the same worker stream.
+  The final hidden-state gather and vocabulary projection use live request
+  rows. No logits for unused prompt positions are materialized.
+- Exact token counts only. An unmatched batch or a table wider than the
+  captured arena runs eager. Tables cover at least 16 pages per row (or the
+  whole pool if smaller), or the number of pages needed by the capture chunk
+  if larger. Sampling and completion are outside the model graph.
+- Check `piecewise_prefill_steps` and `piecewise_mixed_steps` in engine stats.
+  `graph_extend_steps` includes both full and piecewise extend replays.
+  This does not implement PD transport or automatically enable full prefill
+  on a disaggregated worker.
+
 Status: eager single-stage text path implemented under `csrc/v2`; the
 legacy server is unchanged. Start V2 with
 `python -m infinilm.v2.server.inference_server --model-path MODEL`.

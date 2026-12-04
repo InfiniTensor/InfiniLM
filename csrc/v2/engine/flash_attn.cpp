@@ -1,5 +1,6 @@
 #include "layers/attention/backends/flash_attn.hpp"
 #include "execution/submit.hpp"
+#include "graph/piecewise_prefill.hpp"
 #include "layers/attention/backends/attention_layer.hpp"
 
 #include "execution/paged_cache_checks.hpp"
@@ -69,6 +70,10 @@ infinilm::runtime::Tensor FlashAttentionImpl::forward(const AttentionLayer &laye
     auto attn_output = infinilm::runtime::Tensor::empty(
         runtime, {seq_len, num_heads_, head_dim_}, query->dtype());
     if (is_prefill) {
+        if (auto *plan = v2::PiecewisePrefill::current()) {
+            plan->split(runtime, query, k_total, v_total, attn_output, scale_, layer.window_size());
+            return attn_output->view({1, seq_len, num_heads_ * head_dim_});
+        }
         infinilm::execution::submit<infini::ops::FlashAttnVarlenFunc>(
             runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
             infini::ops::Config::Automatic(),

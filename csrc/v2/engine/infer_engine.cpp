@@ -45,7 +45,7 @@ NativeServingEngine::NativeServingEngine(
     const std::string &weight_load_mode,
     bool pre_transpose,
     std::size_t max_num_batched_tokens, bool prefix_cache, const std::string &policy, std::size_t chunk_size,
-    std::optional<size_t> cuda_graph_max_bs)
+    std::optional<size_t> cuda_graph_max_bs, std::vector<size_t> prefill_graph_tokens)
     : InferEngine(
           checked_config(config_str, distributed_config, device_type, enable_graph_compiling, attention_backend),
           distributed_config,
@@ -56,7 +56,7 @@ NativeServingEngine::NativeServingEngine(
           kv_cache_dtype,
           use_mla,
           weight_load_mode,
-          pre_transpose, cuda_graph_max_bs),
+          pre_transpose, cuda_graph_max_bs, std::move(prefill_graph_tokens)),
       scheduler_(cache_config ? cache_config->num_blocks() : 0, cache_config ? cache_config->block_size() : 0, cache_config ? cache_config->max_batch_size() : 0, max_num_batched_tokens, prefix_cache, policy, chunk_size),
       loop_(
           scheduler_, [this](const Input &input) { return forward(input); },

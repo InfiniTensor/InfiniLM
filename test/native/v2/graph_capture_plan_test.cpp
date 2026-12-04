@@ -5,6 +5,15 @@
 
 int main() {
     using namespace infinilm::v2;
+    if (!normalized_prefill_tokens({}).empty() || normalized_prefill_tokens({16, 256, 16}) != std::vector<size_t>{256, 16}) {
+        throw std::logic_error("invalid prefill bucket order or opt-in");
+    }
+    for (size_t invalid : {0U, 1U, 2147483648U}) {
+        try {
+            (void)normalized_prefill_tokens({invalid});
+        } catch (const std::invalid_argument &) { continue; }
+        throw std::logic_error("accepted invalid prefill bucket");
+    }
     for (auto [mib, small_tp, large_tp] : std::vector<std::tuple<size_t, size_t, size_t>>{
              {0, 160, 160}, {20479, 8, 8}, {20480, 48, 160}, {35840, 32, 160}, {61440, 256, 512}, {81920, 256, 512}, {163840, 512, 512}}) {
         if (auto_decode_graph_limit(mib, 3) != small_tp || auto_decode_graph_limit(mib, 4) != large_tp) {
