@@ -315,8 +315,9 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
 
     infinilm::runtime::Tensor attn_output;
     if (seq_len == 1) {
-        // decode：沿框架路径（KV cache 已由 prefill 填充；因果可见全部历史）。
-        attn_output = attn_->forward(q_4d, k_4d, v_4d, forward_context);
+        // decode：P1-D 自定义路径（滑窗层 KV 截断到最近 window 个 token；与框架 generic
+        // decode 逐算子同构，前置条件不满足时回退框架 AttentionLayer）。
+        attn_output = forward_static_decode_(runtime, q_4d, k_4d, v_4d, forward_context);
     } else {
         // prefill：模型内自定义实现（因果 + 真滑窗 + 视觉块双向 mask，device 端构造）。
         attn_output = forward_static_prefill_(runtime, q_4d, k_4d, v_4d, forward_context);
@@ -518,6 +519,147 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_prefill_(
         ->permute({0, 2, 1, 3})
         ->contiguous(runtime)
         ->view({1, seq_len, num_heads * value_head_dim});
+}
+
+infinilm::runtime::Tensor Gemma4Attention::forward_static_decode_(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &q_4d,
+    const infinilm::runtime::Tensor &k_4d,
+    const infinilm::runtime::Tensor &v_4d,
+    infinilm::global_state::ForwardContext &forward_context) const {
+    runtime.assertOwnerThread();
+    if (attention_backend_ != ::infinilm::backends::AttentionBackend::STATIC_ATTN) {
+        throw std::invalid_argument(
+            "gemma4_unified custom decode requires the STATIC attention backend");
+    }
+    if (runtime.isGraphRecording()) {
+        // 与 prefill 同款防御：窗口起点来自宿主长度元数据，不可图记录。
+        throw std::invalid_argument(
+            "gemma4_unified static decode with window truncation is not recording-qualified; "
+            "run this model with an eager Runtime");
+    }
+
+    // 前置条件不满足 → 回退框架 AttentionLayer（行为与 P1-D 之前完全一致）。
+    auto framework_decode = [&]() {
+        auto q_mut = q_4d;
+        auto k_mut = k_4d;
+        auto v_mut = v_4d;
+        return attn_->forward(q_mut, k_mut, v_mut, forward_context);
+    };
+
+    const auto q_shape = q_4d->shape();
+    if (q_shape.size() != 4 || q_shape[0] != 1 || q_shape[1] != 1) {
+        return framework_decode();
+    }
+    const auto &attn_metadata = forward_context.attn_metadata;
+    if (!attn_metadata.first_past_sequence_length.has_value()
+        || !attn_metadata.first_total_sequence_length.has_value()) {
+        return framework_decode();
+    }
+    if (attn_metadata.static_decode_host.has_value()
+        && (!attn_metadata.static_decode_host->identity_rows
+            || !attn_metadata.static_decode_host->uniform_lengths)) {
+        return framework_decode();
+    }
+    if (layer_idx_ >= forward_context.kv_cache_vec.size()
+        || !forward_context.kv_cache_vec[layer_idx_]) {
+        return framework_decode();
+    }
+    auto kv_cache = forward_context.kv_cache_vec[layer_idx_];
+    // 自定义路径要求单行物理 cache（服务端既定配置 static_cache_capacity=1）。
+    if (kv_cache->ndim() != 5 || kv_cache->size(1) != 1 || kv_cache->dtype() != q_4d->dtype()) {
+        return framework_decode();
+    }
+    const size_t past = *attn_metadata.first_past_sequence_length;
+    const size_t total = *attn_metadata.first_total_sequence_length;
+    if (total != past + 1) {
+        return framework_decode();
+    }
+    const size_t num_heads = q_shape[2];
+    const size_t head_dim_q = q_shape[3];
+    const size_t kv_heads = k_4d->size(2);
+    const size_t value_head_dim = v_4d->size(3);
+    if (kv_heads == 0 || num_heads % kv_heads != 0 || k_4d->size(3) != head_dim_q) {
+        return framework_decode();
+    }
+
+    const auto device_type = runtime.device().type();
+    auto k_cache_layer = kv_cache->narrow({{0, 0, 1}})->squeeze(0); // [1, kvH, L, Dk]
+    auto v_cache_layer = kv_cache->narrow({{0, 1, 1}})->squeeze(0);
+    v_cache_layer = v_cache_layer->narrow({{3, 0, value_head_dim}});
+    if (k_cache_layer->size(0) != 1 || k_cache_layer->size(1) != kv_heads
+        || k_cache_layer->size(3) != head_dim_q || total > k_cache_layer->size(2)
+        || v_cache_layer->size(1) != kv_heads || v_cache_layer->size(3) != value_head_dim) {
+        return framework_decode();
+    }
+
+    // 图编译器探测位：与框架 generic decode 一致，报告本路径不可图记录。
+    if (attn_metadata.static_decode_recordable) {
+        *attn_metadata.static_decode_recordable = false;
+    }
+
+    // KV cache 写入：与框架 do_kv_cache_update 相同做法（batch=1、物理行 0）。
+    auto k_permuted = k_4d->permute({0, 2, 1, 3}); // [1, kvH, 1, D]
+    auto v_permuted = v_4d->permute({0, 2, 1, 3});
+    auto k_update = k_cache_layer->narrow({{2, past, 1}});
+    auto v_update = v_cache_layer->narrow({{2, past, 1}});
+    infinilm::execution::submit<infini::ops::Copy>(
+        runtime, infini::ops::Copy::DefaultConfig(device_type), k_permuted, false, k_update);
+    infinilm::execution::submit<infini::ops::Copy>(
+        runtime, infini::ops::Copy::DefaultConfig(device_type), v_permuted, false, v_update);
+
+    // 可见范围：HF sliding_window_overlay 语义（可见 ⇔ kv_idx > q_idx - window）；
+    // decode 的 query 位置为 past，故可见集 = [max(0, total - W), total)。
+    // 全局层不截断。该公式与 prefill 的 Tril(d = past - W) 掩码公式一致（已数值验证）。
+    size_t window_begin = 0;
+    if (is_sliding_) {
+        if (sliding_window_ == 0) {
+            throw std::invalid_argument("gemma4_unified sliding layer requires sliding_window > 0");
+        }
+        if (total > sliding_window_) {
+            window_begin = total - sliding_window_;
+        }
+    }
+    const size_t kv_len = total - window_begin;
+
+    // 注意力计算：与框架 StaticAttentionImpl 的 generic decode 逐算子同构
+    // （total <= window 时与旧框架路径输出位级一致）。
+    const size_t ngroup = num_heads / kv_heads;
+    auto Q = q_4d->permute({0, 2, 1, 3})->contiguous(runtime)->view({kv_heads, ngroup, head_dim_q});
+    auto K_win = k_cache_layer->narrow({{2, window_begin, kv_len}})->view({kv_heads, kv_len, head_dim_q});
+    auto V_win = v_cache_layer->narrow({{2, window_begin, kv_len}})->view({kv_heads, kv_len, value_head_dim});
+    auto K_transposed = K_win->permute({0, 2, 1}); // [kvH, D, kv_len]
+
+    auto attn_weight = Tensor::empty(runtime, {kv_heads, ngroup, kv_len}, q_4d->dtype());
+    const auto selected = infini::ops::Gemm::DefaultConfig(device_type);
+    infini::ops::GemmConfig gemm_config{infini::ops::GemmConfig::Fp32Precision::DefaultFast};
+    gemm_config.set_implementation_index(selected.implementation_index());
+    infinilm::execution::submit<infini::ops::Gemm>(
+        runtime, infinilm::execution::RecordingPolicy::DeviceOnly, gemm_config,
+        Q, K_transposed,
+        std::optional<Tensor>{}, std::optional<float>{1.0F},
+        std::optional<float>{0.0F}, std::optional<int>{}, std::optional<int>{}, attn_weight);
+    INFINILM_TRACE_OP(Gemm, attn_weight);
+
+    infinilm::execution::submit<infini::ops::Softmax>(
+        runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+        infini::ops::Softmax::DefaultConfig(device_type), attn_weight, int64_t{-1},
+        std::optional<infini::ops::DataType>{}, attn_weight);
+
+    // 教训同 prefill：第二个 GEMM 的 A 必须是 attn_weight 本体（batched GEMM 按形状解释批次维），
+    // 不能换成等价内存的其他视图。
+    auto out = Tensor::empty(runtime, {kv_heads, ngroup, value_head_dim}, q_4d->dtype());
+    infinilm::execution::submit<infini::ops::Gemm>(
+        runtime, infinilm::execution::RecordingPolicy::DeviceOnly, gemm_config,
+        attn_weight, V_win,
+        std::optional<Tensor>{}, std::optional<float>{1.0F},
+        std::optional<float>{0.0F}, std::optional<int>{}, std::optional<int>{}, out);
+    INFINILM_TRACE_OP(Gemm, out); // [kvH, ng, Dv]
+
+    return out->view({1, num_heads, 1, value_head_dim})
+        ->permute({0, 2, 1, 3})
+        ->contiguous(runtime)
+        ->view({1, 1, num_heads * value_head_dim});
 }
 
 } // namespace infinilm::models::gemma4_unified

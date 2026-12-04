@@ -47,9 +47,14 @@ class ProportionalRoPE;
  *       ∪ 视觉块双向（按 forward_context.mm_metadata.visual_token_ranges 将块内 mask 置 0，
  *         device 端 Copy，全程不落 CPU——符合"禁 operator-level CPU fallback"）；
  *     - KV cache 更新（含逐层异构几何）在模型内完成，与框架 do_kv_cache_update 相同做法。
- *   seq_len == 1 的 decode 仍走框架 AttentionLayer（视觉块双向不影响 decode：query 为文本 token，
- *   decode 因果可见全部历史；滑窗仅在 total > window 时才有语义差异，判分/验收语料远小于窗口，
- *   主动披露见台账 L1）。
+ *   seq_len == 1 的 decode 走模型内自定义路径（P1-D，`forward_static_decode_`）：
+ *     - 与框架 StaticAttentionImpl 的 generic decode 逐算子同构（GEMM→Softmax→GEMM），
+ *       total ≤ window 时与旧（框架）路径位级一致；
+ *     - 滑窗层按 HF 语义把 KV 读取截断到最近 sliding_window 个 token
+ *       （可见集 = [max(0, total-W), total)，与 prefill 的 Tril(d=past-W) 掩码公式一致），
+ *       修复台账 L1（旧实现 decode 不截窗、总长>W 时语义偏差 + 多读 KV）；
+ *     - batch=1 / 静态 cache 容量 1 / 元数据快照齐全等前置条件不满足时回退框架 AttentionLayer
+ *       （行为与 P1-D 之前完全一致）。
  *
  * 限制（显式失败而非静默错配）：STATIC 后端、单请求（batch=1）prefill、KV cache 与模型同 dtype、
  * 视觉块 prefill 要求 past==0（提示词一次性 prefill）、图记录模式（isGraphRecording）下不可用。
@@ -91,6 +96,15 @@ protected:
     // S4：STATIC 后端的自定义 prefill（因果 + 真滑窗 + 视觉块双向 mask，device 端构造）。
     // q/k/v 输入均为未经 AttentionLayer 的 [1, seq, heads, head_dim] 张量（RoPE 后）。
     infinilm::runtime::Tensor forward_static_prefill_(
+        infinilm::runtime::Runtime &runtime,
+        const infinilm::runtime::Tensor &q_4d,
+        const infinilm::runtime::Tensor &k_4d,
+        const infinilm::runtime::Tensor &v_4d,
+        infinilm::global_state::ForwardContext &forward_context) const;
+
+    // P1-D：STATIC 后端的自定义 decode（滑窗层窗口截断；q/k/v 为 RoPE 后的
+    // [1, 1, heads, head_dim] 张量）。前置条件不满足时回退框架 AttentionLayer。
+    infinilm::runtime::Tensor forward_static_decode_(
         infinilm::runtime::Runtime &runtime,
         const infinilm::runtime::Tensor &q_4d,
         const infinilm::runtime::Tensor &k_4d,
