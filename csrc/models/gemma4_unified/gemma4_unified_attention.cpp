@@ -6,6 +6,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -133,7 +134,7 @@ Gemma4Attention::Gemma4Attention(
         }
 
         // 层型驱动的维度解析（config-driven，tiny 与 12B 共用同一路径）：
-        //   sliding：head_dim + num_key_value_heads + v_proj + 标准 RoPE
+        //   sliding：head_dim + num_key_value_heads + qkv 融合投影（P1-A）+ 标准 RoPE
         //   full：   global_head_dim + num_global_key_value_heads，无 v_proj（attention_k_eq_v）
         head_dim_ = is_sliding_
                       ? model_config->get<size_t>("head_dim")
@@ -182,17 +183,25 @@ Gemma4Attention::Gemma4Attention(
                 "gemma4_unified full layers require a ProportionalRoPE matching global_head_dim");
         }
 
-        q_proj_ = this->bind_child(
-            "q_proj",
-            std::make_shared<infinilm::layers::linear::ColumnParallelLinear>(
-                runtime, hidden_size, q_dim, false, dtype, tp_rank, tp_size));
-        k_proj_ = this->bind_child(
-            "k_proj",
-            std::make_shared<infinilm::layers::linear::ColumnParallelLinear>(
-                runtime, hidden_size, kv_dim, false, dtype, tp_rank, tp_size));
         if (is_sliding_) {
-            v_proj_ = this->bind_child(
-                "v_proj",
+            // P1-A：滑窗层 q/k/v 融合为一个 GEMM（QKVParallelLinear，主线 qwen3 同款机制）。
+            // 融合权重按 checkpoint 原始键名 q_proj/k_proj/v_proj 拆分为视图注册（register_fn
+            // 直接挂到本节点，不新增 "qkv_proj." 前缀）→ 权重树/键名校验与逐投影时完全一致。
+            auto register_fn = [this](const std::string &name, infinilm::weights::Weight weight) {
+                this->bind_weight(name, std::move(weight));
+            };
+            qkv_proj_ = std::make_shared<infinilm::layers::linear::QKVParallelLinear>(
+                runtime, hidden_size, head_dim_, num_attention_heads_, num_key_value_heads_,
+                "q_proj", "k_proj", "v_proj", register_fn,
+                model_config->get_quantization_method(), /*bias=*/false, dtype, rank);
+        } else {
+            // 全局层无 v_proj（attention_k_eq_v），保持分立投影（仅 8 层，融合收益小）。
+            q_proj_ = this->bind_child(
+                "q_proj",
+                std::make_shared<infinilm::layers::linear::ColumnParallelLinear>(
+                    runtime, hidden_size, q_dim, false, dtype, tp_rank, tp_size));
+            k_proj_ = this->bind_child(
+                "k_proj",
                 std::make_shared<infinilm::layers::linear::ColumnParallelLinear>(
                     runtime, hidden_size, kv_dim, false, dtype, tp_rank, tp_size));
         }
@@ -258,12 +267,18 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
     const size_t batch = shape[0];
     const size_t seq_len = shape[1];
 
-    auto q = q_proj_->forward(runtime, hidden); // [B, S, num_heads*head_dim]
-    auto k = k_proj_->forward(runtime, hidden); // [B, S, kv*head_dim]
+    infinilm::runtime::Tensor q;
+    infinilm::runtime::Tensor k;
     infinilm::runtime::Tensor v;
     if (is_sliding_) {
-        v = v_proj_->forward(runtime, hidden);
+        // P1-A：一次 GEMM 产出 q/k/v 的打包输出，跟随三个 narrow 视图（零拷贝；与 qwen3 相同）。
+        const auto qkv_split = qkv_proj_->forward_split(runtime, hidden);
+        q = std::get<0>(qkv_split); // [B, S, num_heads*head_dim]
+        k = std::get<1>(qkv_split); // [B, S, kv*head_dim]
+        v = std::get<2>(qkv_split); // [B, S, kv*head_dim]
     } else {
+        q = q_proj_->forward(runtime, hidden); // [B, S, num_heads*head_dim]
+        k = k_proj_->forward(runtime, hidden); // [B, S, kv*head_dim]
         // attention_k_eq_v：v 与 k 来自同一次 k_proj 输出（随后仅做无权重 v_norm，不旋转）。
         v = k;
     }

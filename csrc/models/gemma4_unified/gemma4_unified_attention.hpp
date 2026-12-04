@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <vector>
 
 #include "../../layers/linear/linear.hpp"
 #include "../../models/infinilm_model.hpp"
@@ -25,7 +26,9 @@ class ProportionalRoPE;
  * @brief gemma4 自定义 Attention（S4：STATIC prefill 自定义加性 mask）。
  *
  * 按 layer_types[layer_idx] 解析两种层型（config-driven，tiny/12B 同一代码路径）：
- *   滑窗层 sliding_attention：head_dim=config.head_dim，KV 头=num_key_value_heads，有 v_proj；
+ *   滑窗层 sliding_attention：head_dim=config.head_dim，KV 头=num_key_value_heads，
+ *                             q/k/v 融合为单 GEMM（QKVParallelLinear，P1-A；训练权重仍按
+ *                             checkpoint 原始键名 q_proj/k_proj/v_proj 注册，权重键不变）；
  *                             RoPE=标准（θ=1e4 全维，复用框架 RoPE）
  *   全局层 full_attention：   head_dim=config.global_head_dim，KV 头=num_global_key_value_heads，
  *                             无 v_proj（attention_k_eq_v：v = v_norm(k_proj(x))，v_norm 无权重）；
@@ -67,6 +70,17 @@ public:
         const infinilm::runtime::Tensor &hidden_states,
         infinilm::global_state::ForwardContext &forward_context) const;
 
+    // P1-A：QKV 融合投影不新增 checkpoint 前缀（拆分权重 q_proj/k_proj/v_proj 经 register_fn
+    // 直接注册到本节点），但它必须参加 process_weights_after_loading 遍历（pre_transpose/量化
+    // 重排后重建拆分视图）。机制与主线 qwen3_attention.hpp 的 loading_children 覆写一致。
+    std::vector<std::shared_ptr<infinilm::weights::ModelWeights>> loading_children() const override {
+        auto result = infinilm::weights::ModelWeights::loading_children();
+        if (qkv_proj_) {
+            result.push_back(qkv_proj_);
+        }
+        return result;
+    }
+
     bool is_sliding() const { return is_sliding_; }
     size_t layer_idx() const { return layer_idx_; }
     size_t head_dim() const { return head_dim_; }
@@ -83,9 +97,12 @@ protected:
         const infinilm::runtime::Tensor &v_4d,
         infinilm::global_state::ForwardContext &forward_context) const;
 
+    // 全局层：分立 q/k 投影（无 v_proj，attention_k_eq_v）。
     std::shared_ptr<infinilm::layers::linear::ColumnParallelLinear> q_proj_;
     std::shared_ptr<infinilm::layers::linear::ColumnParallelLinear> k_proj_;
-    std::shared_ptr<infinilm::layers::linear::ColumnParallelLinear> v_proj_; // 仅滑窗层
+    // 滑窗层：q/k/v 融合单 GEMM（P1-A）。权重以 q_proj.weight / k_proj.weight / v_proj.weight
+    // 三组键名注册；本对象本身不占 checkpoint 前缀，经 loading_children() 参加加载后处理。
+    std::shared_ptr<infinilm::layers::linear::QKVParallelLinear> qkv_proj_;
     std::shared_ptr<infinilm::layers::linear::RowParallelLinear> o_proj_;
     std::shared_ptr<infinilm::layers::RMSNorm> q_norm_;
     std::shared_ptr<infinilm::layers::RMSNorm> k_norm_;
