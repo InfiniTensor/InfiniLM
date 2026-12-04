@@ -1,0 +1,83 @@
+#include "infer_engine.hpp"
+#include "../../config/config_factory.hpp"
+#include <cstdlib>
+#include <string_view>
+
+namespace infinilm::v2 {
+namespace {
+bool use_tickets() {
+    const char *disable = std::getenv("INFINILM_V2_DISABLE_TICKETS");
+    return !disable || std::string_view(disable) != "1";
+}
+std::shared_ptr<config::ModelConfig> checked_config(
+    const std::string &json, const engine::distributed::DistConfig &dist, runtime::Device::Type device,
+    bool graph, backends::AttentionBackend attention) {
+    auto cfg = config::ConfigFactory::createConfig(json);
+    const auto type = cfg->get<std::string>("model_type");
+    if (type != "qwen3" && type != "llama" && type != "qwen2") {
+        throw std::invalid_argument("V2 has no optimized execution path for model_type=" + type
+                                    + "; supported model types: llama, qwen2, qwen3");
+    }
+    const auto tp = dist.tp_device_ids.size();
+    if (dist.pp_size != 1 || !(tp == 1 || (tp == 8 && type == "qwen2")) || device != runtime::Device::Type::kNvidia
+        || graph || attention == backends::AttentionBackend::STATIC_ATTN) {
+        throw std::invalid_argument("V2 optimized execution requires NVIDIA, TP=1 (or TP=8 for Qwen2), PP=1, eager mode and paged attention");
+    }
+    if (cfg->get<std::size_t>("position_id_axes") != 1) {
+        throw std::invalid_argument("V2 optimized execution requires one-dimensional position IDs");
+    }
+    return cfg;
+}
+} // namespace
+
+NativeServingEngine::NativeServingEngine(
+    const std::string &config_str,
+    const engine::distributed::DistConfig &distributed_config,
+    runtime::Device::Type device_type,
+    const cache::PagedKVCacheConfig *cache_config,
+    bool enable_graph_compiling,
+    backends::AttentionBackend attention_backend,
+    std::optional<runtime::DataType> kv_cache_dtype,
+    bool use_mla,
+    const std::string &weight_load_mode,
+    bool pre_transpose,
+    std::size_t max_num_batched_tokens, bool prefix_cache, const std::string &policy, std::size_t chunk_size)
+    : InferEngine(
+          checked_config(config_str, distributed_config, device_type, enable_graph_compiling, attention_backend),
+          distributed_config,
+          device_type,
+          cache_config,
+          enable_graph_compiling,
+          attention_backend,
+          kv_cache_dtype,
+          use_mla,
+          weight_load_mode,
+          pre_transpose),
+      scheduler_(cache_config ? cache_config->num_blocks() : 0, cache_config ? cache_config->block_size() : 0, cache_config ? cache_config->max_batch_size() : 0, max_num_batched_tokens, prefix_cache, policy, chunk_size),
+      loop_(
+          scheduler_, [this](const Input &input) { return forward(input); },
+          use_tickets(), distributed_config.tp_device_ids.size()) {}
+
+NativeServingEngine::~NativeServingEngine() {
+    close();
+}
+
+void NativeServingEngine::start() { loop_.start(); }
+void NativeServingEngine::close() { loop_.close(); }
+bool NativeServingEngine::abort(const std::string &id) { return scheduler_.abort(id); }
+std::vector<NativeServingEngine::Event> NativeServingEngine::poll(std::size_t n, std::size_t ms) { return scheduler_.poll(n, ms); }
+std::unordered_map<std::string, double> NativeServingEngine::stats() const { return scheduler_.stats(); }
+void NativeServingEngine::submit(
+    std::string request_id,
+    std::vector<std::int64_t> prompt_token_ids,
+    std::size_t max_new_tokens,
+    std::vector<std::int64_t> eos_token_ids,
+    bool ignore_eos,
+    float temperature,
+    float top_p,
+    int top_k,
+    double server_pre_submit_ms, std::string cache_salt) {
+    scheduler_.submit(std::move(request_id), std::move(prompt_token_ids), max_new_tokens, std::move(eos_token_ids), ignore_eos, temperature, top_p, top_k, server_pre_submit_ms, std::move(cache_salt));
+}
+
+} // namespace infinilm::v2
