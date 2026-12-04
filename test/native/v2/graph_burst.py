@@ -17,6 +17,8 @@ def main():
     parser.add_argument("--graph", action="store_true")
     parser.add_argument("--tp", type=int, default=1)
     parser.add_argument("--rows", type=int, default=4)
+    parser.add_argument("--prompt-tokens", type=int, default=32)
+    parser.add_argument("--num-blocks", type=int, default=64)
     parser.add_argument("--output", type=int, default=128)
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--require-extend", action="store_true")
@@ -29,10 +31,11 @@ def main():
             model=args.model,
             device="nvidia",
             tp=args.tp,
-            num_blocks=64,
+            num_blocks=args.num_blocks,
             block_size=256,
             max_batch_size=args.rows,
             enable_graph=args.graph,
+            cuda_graph_max_bs=None,
             attn="flash-attn",
             max_num_batched_tokens=2048,
             disable_prefix_caching=True,
@@ -51,7 +54,8 @@ def main():
         output = [[] for _ in range(count)]
         pending = set(range(count))
         for i in pending:
-            engine.submit(str(i), [100 + i, 101] * (prompt_size // 2), length, [], True)
+            prompt = ([100 + i, 101] * ((prompt_size + 1) // 2))[:prompt_size]
+            engine.submit(str(i), prompt, length, [], True)
         while pending:
             if time.monotonic() - start > 120:
                 raise TimeoutError("V2 graph burst timed out")
@@ -99,7 +103,7 @@ def main():
                 digest.update(json.dumps(out).encode())
                 samples.append(out)
         for _ in range(args.rounds):
-            runs.append(burst(args.rows, args.output, 32))
+            runs.append(burst(args.rows, args.output, args.prompt_tokens))
         stats = engine.stats()
         if args.dump_tokens:
             args.dump_tokens.write_text(json.dumps(samples))
