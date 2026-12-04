@@ -48,11 +48,13 @@ Previous V2 flag spellings remain aliases, including `--model`, `--tp`,
 
 ### CUDA graph coverage
 
-By default V2 captures **one exact decode shape** at the smaller of eight,
-the configured running rows and physical pages. Other batch sizes use V2 eager
-unless captured explicitly. This is a memory/coverage tradeoff: smaller batches
-are not padded, because changing physical batch size changed greedy output in
-a real-weight regression. No dummy rows write into KV or advance RNG at replay.
+With graphs enabled, V2 captures **every exact decode row count** from
+`min(max_running_requests, num_blocks)` down to 1 during startup, following
+SGLang's no-padding policy. A server with capacity for 32 requests covers BS32
+through BS1 without a shape list. Smaller batches are not padded because
+changing physical batch size changed greedy output in a real-weight regression.
+No dummy rows write into KV or advance RNG at replay. Prefill and mixed batches
+remain eager by default; this policy is for ordinary one-token decode.
 
 For experiments, `INFINILM_V2_GRAPH_SHAPES=4:4,1:16,2:16` selects physical
 `rows:query_tokens` descriptors instead. It covers decode batches of four, a
@@ -76,7 +78,7 @@ The latter includes mixed batches and is classified by scheduler purpose, not
 by the particular kernel used for a one-token chunk.
 
 Startup logs report cumulative free-device-memory deltas, including warmup.
-`INFINILM_V2_GRAPH_BUDGET_MIB` (default 512) rejects startup when the observed
+`INFINILM_V2_GRAPH_BUDGET_MIB` (optional; unset means no explicit budget) rejects startup when the observed
 increment exceeds budget **after a descriptor**. It is not a ceiling on transient
 peak allocation, nor a measure of host memory. Keep other processes off the GPU
 when comparing these numbers. More capture shapes can increase retained memory.

@@ -1,19 +1,18 @@
 #pragma once
 
 #include "../execution_ticket.hpp"
+#include "capture_plan.hpp"
 #include "engine/compiler/graph_compiler.hpp"
 #include "engine/compiler/prepare_state_guard.hpp"
-#include <charconv>
+#include <cstdlib>
 #include <map>
-#include <set>
 #include <spdlog/spdlog.h>
-#include <sstream>
 
 namespace infinilm::v2 {
 // Keep both axes exact. Padding live decode into a different GEMM/attention
 // shape changed greedy IDs on a real-weight mixed regression.
 class RankGraphRunner {
-    using Shape = std::pair<size_t, size_t>;
+    using Shape = GraphShape;
     using Graph = execution::graph::Graph;
     using Tensor = runtime::Tensor;
     struct Plan {
@@ -25,44 +24,6 @@ class RankGraphRunner {
     std::map<Shape, Plan> plans_;
     size_t width_{};
 
-    static size_t positive(std::string_view s) {
-        size_t n{};
-        auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), n);
-        if (ec != std::errc{} || p != s.data() + s.size() || !n) {
-            throw std::invalid_argument("V2 graph shapes must be positive rows:tokens");
-        }
-        return n;
-    }
-
-    static std::set<Shape> shapes(size_t max_rows) {
-        std::set<Shape> out;
-        if (auto value = std::getenv("INFINILM_V2_GRAPH_SHAPES")) {
-            std::stringstream list(value);
-            std::string item;
-            while (std::getline(list, item, ',')) {
-                auto colon = item.find(':');
-                if (colon == std::string::npos) {
-                    throw std::invalid_argument("V2 graph shape requires rows:tokens");
-                }
-                auto r = positive(std::string_view(item).substr(0, colon));
-                auto t = positive(std::string_view(item).substr(colon + 1));
-                if (r > max_rows || t < r || t > INT32_MAX) {
-                    throw std::invalid_argument("V2 graph shape outside configured capacity");
-                }
-                out.emplace(r, t);
-            }
-        } else {
-            const auto r = std::min<size_t>(max_rows, 8);
-            if (r) {
-                out.emplace(r, r);
-            }
-        }
-        if (out.empty()) {
-            throw std::invalid_argument("no eligible V2 graph shapes");
-        }
-        return out;
-    }
-
 public:
     RankGraphRunner(InfinilmModel &model, runtime::Runtime &rt, global_state::ForwardContext &ctx, ::infinilm::engine::RankBarrier &ranks) {
         const auto *cfg = dynamic_cast<const cache::PagedKVCacheConfig *>(model.get_cache_config());
@@ -71,7 +32,7 @@ public:
         }
         const size_t pages = cfg->num_blocks(), page = cfg->block_size();
         width_ = std::min<size_t>(pages, 16);
-        const auto descriptors = shapes(std::min(pages, cfg->max_batch_size()));
+        const auto descriptors = graph_capture_plan(std::min(pages, cfg->max_batch_size()), std::getenv("INFINILM_V2_GRAPH_SHAPES"));
         auto free_bytes = [] {
             size_t free{}, total{};
             INFINILM_CHECK_ERROR(infini::rt::runtime::MemGetInfo(&free, &total));
@@ -79,7 +40,7 @@ public:
         };
         const auto initial_free = free_bytes();
         const auto budget = std::getenv("INFINILM_V2_GRAPH_BUDGET_MIB");
-        const size_t budget_mib = budget ? positive(budget) : 512;
+        const size_t budget_mib = budget ? positive_graph_parameter(budget) : 0;
         for (auto [rows, tokens] : descriptors) {
             const size_t longest = (tokens + rows - 1) / rows;
             const auto page_count = [page](size_t n) { return (n + page - 1) / page; };
@@ -144,7 +105,7 @@ public:
                 const size_t remaining = free_bytes();
                 const auto used = initial_free - std::min(initial_free, remaining);
                 spdlog::info("V2 graph startup device memory delta={:.1f} MiB after rows={} tokens={}", used / 1048576.0, rows, tokens);
-                if (used / 1048576.0 > budget_mib) {
+                if (budget_mib && used / 1048576.0 > budget_mib) {
                     throw std::runtime_error("V2 graph startup exceeded INFINILM_V2_GRAPH_BUDGET_MIB; reduce capture shapes");
                 }
             } catch (...) {
