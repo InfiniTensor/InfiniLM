@@ -68,6 +68,7 @@ class NativeModelEngine(_native_v2.NativeServingEngine):
             args.schedule_policy,
             args.chunked_prefill_size,
             args.cuda_graph_max_bs,
+            getattr(args, "piecewise_cuda_graph_tokens", None) or [],
         )
 
     @property
@@ -491,6 +492,11 @@ def parse_args(argv=None):
         "--skip-load", dest="load_format", action="store_const", const="dummy"
     )
     parser.add_argument("--cuda-graph-max-bs", type=int, help="Maximum decode batch size to capture (default: infer from GPU capacity and TP).")
+    parser.add_argument(
+        "--piecewise-cuda-graph-tokens", type=int, nargs="*", metavar="N",
+        help="Capture prefill and mixed transformer bodies by exact packed token count. "
+             "With no sizes, use the configured chunk/token budget. Requires --enable-graph.",
+    )
     args = parser.parse_args(argv)
     if args.cuda_graph_max_bs is not None and args.cuda_graph_max_bs < 1:
         parser.error("--cuda-graph-max-bs must be positive")
@@ -514,6 +520,15 @@ def parse_args(argv=None):
     if args.chunked_prefill_size < -1:
         parser.error("--chunked-prefill-size must be positive, -1, or 0 (legacy alias)")
     args.chunked_prefill_size = max(0, args.chunked_prefill_size)
+    if args.piecewise_cuda_graph_tokens is not None:
+        if not args.enable_graph:
+            parser.error("--piecewise-cuda-graph-tokens requires --enable-graph")
+        if not args.piecewise_cuda_graph_tokens:
+            args.piecewise_cuda_graph_tokens = [
+                min(args.chunked_prefill_size or args.max_num_batched_tokens, args.max_num_batched_tokens)
+            ]
+        if any(n < 2 or n > 2**31 - 1 for n in args.piecewise_cuda_graph_tokens):
+            parser.error("piecewise token buckets must be between 2 and INT32_MAX")
     args.skip_load = args.load_format == "dummy"
     if args.skip_load and args.enable_graph:
         parser.error("V2 CUDA graph capture requires finalized model weights")
