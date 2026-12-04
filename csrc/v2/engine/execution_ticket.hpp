@@ -22,6 +22,7 @@ struct RankTicket {
     size_t table_offset{}, upload_bytes{};
     bool reused_table{};
     bool full_graph{};
+    bool piecewise_graph{};
     infini::rt::runtime::Event event{};
     runtime::Device device{runtime::Device::Type::kCpu};
     bool pending{};
@@ -48,12 +49,14 @@ struct RankTicket {
 
     std::array<Tensor, 8> stage(runtime::Runtime &rt, const Fields &fields, const Tensor &previous,
                                 const std::vector<size_t> &source_rows, const Tensor &source_table,
-                                const std::shared_ptr<runtime::Memory> &fixed_gpu = {}, size_t fixed_width = 0) {
+                                const std::shared_ptr<runtime::Memory> &fixed_gpu = {}, size_t fixed_width = 0,
+                                size_t piecewise_rows = 0) {
         if (pending) {
             throw std::logic_error("reused a pending V2 ticket");
         }
         device = rt.device();
-        full_graph = static_cast<bool>(fixed_gpu);
+        piecewise_graph = fixed_gpu && piecewise_rows;
+        full_graph = fixed_gpu && !piecewise_graph;
         if (!event) {
             INFINILM_CHECK_ERROR(infini::rt::runtime::EventCreate(&event));
         }
@@ -72,7 +75,10 @@ struct RankTicket {
         // Compute the metadata offsets relative to the end of the ID array.
         // Keep the page table last so a hit still needs only one H2D.
         constexpr size_t table = 6;
-        for (auto i : {1, 2, 3, 4, 5, 7, 6}) {
+        // Slot mapping is consumed by captured KV writes. Put it before
+        // variable-length row metadata so its address depends only on tokens.
+        const std::array<int, 7> order = piecewise_rows ? std::array<int, 7>{1, 7, 2, 3, 4, 5, 6} : std::array<int, 7>{1, 2, 3, 4, 5, 7, 6};
+        for (auto i : order) {
             bytes = (bytes + 7) & ~size_t{7};
             offsets[i] = bytes;
             bytes += i == table && fixed_width ? fields[i]->value()->size(0) * fixed_width * sizeof(int32_t) : fields[i]->value()->nbytes();
@@ -88,8 +94,11 @@ struct RankTicket {
         if (fixed_gpu && fixed_gpu->size() < total) {
             throw std::logic_error("graph input arena too small");
         }
-        if (!fixed_gpu && (!gpu || gpu->size() < total)) {
-            gpu = rt.allocateMemory(total);
+        // One stable allocation and one packed upload. Only copy the live
+        // rows; reserve metadata space for the other rows at capture time.
+        const auto reserve = !fixed_gpu && piecewise_rows ? total + piecewise_rows * (fixed_width + 4) * sizeof(int32_t) + 32 : total;
+        if (!fixed_gpu && (!gpu || gpu->size() < reserve)) {
+            gpu = rt.allocateMemory(reserve);
             resident_table.reset();
         }
         const auto new_offset = id_bytes + offsets[table];

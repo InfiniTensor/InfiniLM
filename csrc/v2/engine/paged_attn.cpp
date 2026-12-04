@@ -1,5 +1,6 @@
 #include "layers/attention/backends/paged_attn.hpp"
 #include "execution/submit.hpp"
+#include "graph/piecewise_prefill.hpp"
 #include "layers/attention/backends/attention_layer.hpp"
 
 #include "execution/paged_cache_checks.hpp"
@@ -54,6 +55,10 @@ infinilm::runtime::Tensor PagedAttentionImpl::forward(const AttentionLayer &laye
     const size_t value_head_dim = value->size(value->ndim() - 1);
     infinilm::runtime::Tensor attn_output = infinilm::runtime::Tensor::empty(runtime, {seq_len, num_heads_, value_head_dim}, query->dtype());
     if (is_prefill) {
+        if (auto *plan = v2::PiecewisePrefill::current()) {
+            plan->split(runtime, query, k_total, v_total, attn_output, scale_, layer.window_size());
+            return attn_output->view({1, seq_len, num_heads_ * value_head_dim});
+        }
         ASSERT(input_offsets.has_value());
         ASSERT(cu_seqlens.has_value());
         const auto block_width = block_tables.value()->shape().at(1);
