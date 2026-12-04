@@ -149,6 +149,8 @@ target(extension)
     add_files("csrc/**.cc|runtime/**.cc|execution/graph/graph.cc|execution/trace/op_trace.cc")
 
     if extension == "_native_v2" then
+        remove_files("csrc/layers/attention/backends/flash_attn.cpp")
+        remove_files("csrc/layers/attention/backends/paged_attn.cpp")
         remove_files("csrc/pybind11/**.cc", "csrc/pybind11/**.cpp")
         remove_files("csrc/engine/infer_engine.cpp", "csrc/engine/rank_worker.cpp")
         set_installdir("python/infinilm/v2")
