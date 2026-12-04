@@ -67,6 +67,7 @@ class NativeModelEngine(_native_v2.NativeServingEngine):
             not args.disable_prefix_caching,
             args.schedule_policy,
             args.chunked_prefill_size,
+            args.cuda_graph_max_bs,
         )
 
     @property
@@ -489,7 +490,10 @@ def parse_args(argv=None):
     load.add_argument(
         "--skip-load", dest="load_format", action="store_const", const="dummy"
     )
+    parser.add_argument("--cuda-graph-max-bs", type=int, help="Maximum decode batch size to capture (default: infer from GPU capacity and TP).")
     args = parser.parse_args(argv)
+    if args.cuda_graph_max_bs is not None and args.cuda_graph_max_bs < 1:
+        parser.error("--cuda-graph-max-bs must be positive")
     if (
         min(
             args.tp,

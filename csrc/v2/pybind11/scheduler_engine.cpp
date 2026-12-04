@@ -29,7 +29,8 @@ void bind_native_serving_engine(py::module_ &module) {
                          bool use_mla,
                          const std::string &weight_load_mode,
                          bool pre_transpose,
-                         std::size_t max_num_batched_tokens, bool prefix_cache, const std::string &policy, std::size_t chunk_size) {
+                         std::size_t max_num_batched_tokens, bool prefix_cache, const std::string &policy, std::size_t chunk_size,
+                         std::optional<size_t> cuda_graph_max_bs) {
                 const auto *paged_cache = dynamic_cast<const cache::PagedKVCacheConfig *>(cache_config.get());
                 if (paged_cache == nullptr) {
                     throw py::value_error("NativeServingEngine requires PagedKVCacheConfig");
@@ -47,7 +48,7 @@ void bind_native_serving_engine(py::module_ &module) {
                     use_mla,
                     weight_load_mode,
                     pre_transpose,
-                    max_num_batched_tokens, prefix_cache, policy, chunk_size);
+                    max_num_batched_tokens, prefix_cache, policy, chunk_size, cuda_graph_max_bs);
             }),
             py::arg("config_str"),
             py::arg("distributed_config"),
@@ -59,7 +60,7 @@ void bind_native_serving_engine(py::module_ &module) {
             py::arg("use_mla") = false,
             py::arg("weight_load_mode") = "async",
             py::arg("pre_transpose") = false,
-            py::arg("max_num_batched_tokens") = 8192, py::arg("prefix_cache") = true, py::arg("policy") = "fcfs", py::arg("chunk_size") = 0)
+            py::arg("max_num_batched_tokens") = 8192, py::arg("prefix_cache") = true, py::arg("policy") = "fcfs", py::arg("chunk_size") = 0, py::arg("cuda_graph_max_bs") = py::none())
         .def("load_params", &NativeServingEngine::load_params, py::arg("params"), py::arg("strict") = true, py::call_guard<py::gil_scoped_release>())
         .def("state_dict_keyname", &NativeServingEngine::state_dict_keys)
         .def("state_dict", [](NativeServingEngine &self) {

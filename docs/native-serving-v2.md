@@ -49,12 +49,18 @@ Previous V2 flag spellings remain aliases, including `--model`, `--tp`,
 ### CUDA graph coverage
 
 With graphs enabled, V2 captures **every exact decode row count** from
-`min(max_running_requests, num_blocks)` down to 1 during startup, following
+`min(cuda_graph_max_bs, max_running_requests, num_blocks)` down to 1 during startup, following
 SGLang's no-padding policy. A server with capacity for 32 requests covers BS32
 through BS1 without a shape list. Smaller batches are not padded because
 changing physical batch size changed greedy output in a real-weight regression.
 No dummy rows write into KV or advance RNG at replay. Prefill and mixed batches
 remain eager by default; this policy is for ordinary one-token decode.
+
+Omit `--cuda-graph-max-bs` to use SGLang's total GPU memory heuristic, or pass
+a positive integer. For TP < 4 / TP >= 4 the caps are: <20 GiB: 8/8;
+20 to <35: 48/160; 35 to <60: 32/160; 60 to <160: 256/512; >=160: 512/512.
+With unequal GPUs the lowest rank cap wins. This is capture coverage, not an
+admission limit: a larger legal decode batch runs eager without being split.
 
 For experiments, `INFINILM_V2_GRAPH_SHAPES=4:4,1:16,2:16` selects physical
 `rows:query_tokens` descriptors instead. It covers decode batches of four, a
