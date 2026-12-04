@@ -52,6 +52,9 @@ protected:
     std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> lm_head_;
     double softcap_{0.0};                        // final_logit_softcapping；<=0 表示不做 softcap（HF None 语义）
     infinilm::runtime::Tensor last_token_shift_; // int32 [-1]，packed prefill 末 token gather 用
+    // P1-C：softcap 两个常量缩放张量（1/cap 与 cap）按形状缓存（decode 固定形状 → 只 Fill 一次）。
+    mutable infinilm::runtime::Tensor softcap_scale_inv_;
+    mutable infinilm::runtime::Tensor softcap_scale_;
 };
 
 std::shared_ptr<infinilm::config::ModelConfig> create_gemma4_unified_model_config(

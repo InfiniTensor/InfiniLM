@@ -134,14 +134,20 @@ infinilm::runtime::Tensor Gemma4DecoderLayer::forward(
     hidden = post_feedforward_layernorm_->forward(runtime, hidden);
     hidden = add_rt(runtime, residual, hidden); // residual + post_ff_ln(mlp)
 
-    // × layer_scalar：Fill 广播常量（值已在 finalize 钩子读回宿主）。
-    auto scale = infinilm::runtime::Tensor::empty(runtime, hidden->shape(), hidden->dtype());
-    infinilm::execution::submit<infini::ops::Fill>(
-        runtime, infini::ops::Fill::DefaultConfig(runtime.device().type()),
-        scale, layer_scalar_value_, scale);
+    // × layer_scalar：常量缩放张量按形状缓存（P1-C；值已在 finalize 钩子读回宿主）。
+    // decode 形状固定 → 只 Fill 一次，之后每 token 只发 Mul；prefill 形状变化时重建一次。
+    // Fill(double) 按 dtype 取整，复用常量张量与逐次 Fill 位级一致。
+    if (!layer_scalar_scale_ || layer_scalar_scale_->shape() != hidden->shape()
+        || layer_scalar_scale_->dtype() != hidden->dtype()) {
+        layer_scalar_scale_ = infinilm::runtime::Tensor::empty(runtime, hidden->shape(), hidden->dtype());
+        infinilm::execution::submit<infini::ops::Fill>(
+            runtime, infini::ops::Fill::DefaultConfig(runtime.device().type()),
+            layer_scalar_scale_, layer_scalar_value_, layer_scalar_scale_);
+    }
     auto scaled = infinilm::runtime::Tensor::empty(runtime, hidden->shape(), hidden->dtype());
     infinilm::execution::submit<infini::ops::Mul>(
-        runtime, infini::ops::Mul::DefaultConfig(runtime.device().type()), hidden, scale, scaled);
+        runtime, infini::ops::Mul::DefaultConfig(runtime.device().type()),
+        hidden, layer_scalar_scale_, scaled);
     INFINILM_TRACE_OP(Mul, scaled);
     return scaled;
 }

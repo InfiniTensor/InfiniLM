@@ -68,6 +68,8 @@ protected:
     size_t num_hidden_layers_{0};
     size_t hidden_size_{0};
     double embed_scale_{1.0};
+    // P1-C：×√hidden 常量缩放张量按形状缓存（decode 固定形状 → 只 Fill 一次）。
+    mutable infinilm::runtime::Tensor embed_scale_tensor_;
     int pp_size_{1};
 };
 

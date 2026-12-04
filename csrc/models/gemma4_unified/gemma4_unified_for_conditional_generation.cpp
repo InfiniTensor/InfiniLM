@@ -285,10 +285,19 @@ InfinilmModel::Output Gemma4UnifiedForConditionalGeneration::forward(
     const auto device_type = runtime.device().type();
     const auto fill_config = infini::ops::Fill::DefaultConfig(device_type);
     const auto mul_config = infini::ops::Mul::DefaultConfig(device_type);
-    auto scale = Tensor::empty(runtime, logits->shape(), logits->dtype());
+    // P1-C：两个 softcap 缩放常量按形状缓存。decode（含 gather 后的 prefill 末 token 路径）
+    // 形状固定 [1, num_requests, vocab] → 只 Fill 一次，之后每步只发 Mul；数值位级不变。
+    if (!softcap_scale_inv_ || softcap_scale_inv_->shape() != logits->shape()
+        || softcap_scale_inv_->dtype() != logits->dtype()) {
+        softcap_scale_inv_ = Tensor::empty(runtime, logits->shape(), logits->dtype());
+        softcap_scale_ = Tensor::empty(runtime, logits->shape(), logits->dtype());
+        infinilm::execution::submit<infini::ops::Fill>(
+            runtime, fill_config, softcap_scale_inv_, 1.0 / softcap_, softcap_scale_inv_);
+        infinilm::execution::submit<infini::ops::Fill>(
+            runtime, fill_config, softcap_scale_, softcap_, softcap_scale_);
+    }
     auto scaled = Tensor::empty(runtime, logits->shape(), logits->dtype());
-    infinilm::execution::submit<infini::ops::Fill>(runtime, fill_config, scale, 1.0 / softcap_, scale);
-    infinilm::execution::submit<infini::ops::Mul>(runtime, mul_config, logits, scale, scaled);
+    infinilm::execution::submit<infini::ops::Mul>(runtime, mul_config, logits, softcap_scale_inv_, scaled);
     INFINILM_TRACE_OP(Mul, scaled);
 
     auto tanh_out = Tensor::empty(runtime, scaled->shape(), scaled->dtype());
@@ -297,8 +306,7 @@ InfinilmModel::Output Gemma4UnifiedForConditionalGeneration::forward(
     INFINILM_TRACE_OP(Tanh, tanh_out);
 
     auto capped = Tensor::empty(runtime, tanh_out->shape(), tanh_out->dtype());
-    infinilm::execution::submit<infini::ops::Fill>(runtime, fill_config, scale, softcap_, scale);
-    infinilm::execution::submit<infini::ops::Mul>(runtime, mul_config, tanh_out, scale, capped);
+    infinilm::execution::submit<infini::ops::Mul>(runtime, mul_config, tanh_out, softcap_scale_, capped);
     INFINILM_TRACE_OP(Mul, capped);
 
     return {capped, hidden_states};

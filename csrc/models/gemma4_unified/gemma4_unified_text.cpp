@@ -170,15 +170,20 @@ infinilm::runtime::Tensor Gemma4TextModel::embed_scaled(
             "gemma4_unified text embedding requires embed_tokens (PP stage 0 / PP=1)");
     }
     auto embeds = embed_tokens_->forward(runtime, input_ids);
-    // ×√hidden：Fill 广播常量；Fill(double) 按 dtype 取整，与 HF embed_scale.to(dtype) 一致。
-    auto scale = infinilm::runtime::Tensor::empty(runtime, embeds->shape(), embeds->dtype());
-    infinilm::execution::submit<infini::ops::Fill>(
-        runtime, infini::ops::Fill::DefaultConfig(runtime.device().type()),
-        scale, embed_scale_, scale);
+    // ×√hidden：常量缩放张量按形状缓存（P1-C）。decode 形状固定 → 只 Fill 一次；
+    // Fill(double) 按 dtype 取整，与 HF embed_scale.to(dtype) 一致；复用常量张量与
+    // 逐次 Fill 位级一致。
+    if (!embed_scale_tensor_ || embed_scale_tensor_->shape() != embeds->shape()
+        || embed_scale_tensor_->dtype() != embeds->dtype()) {
+        embed_scale_tensor_ = infinilm::runtime::Tensor::empty(runtime, embeds->shape(), embeds->dtype());
+        infinilm::execution::submit<infini::ops::Fill>(
+            runtime, infini::ops::Fill::DefaultConfig(runtime.device().type()),
+            embed_scale_tensor_, embed_scale_, embed_scale_tensor_);
+    }
     auto hidden = infinilm::runtime::Tensor::empty(runtime, embeds->shape(), embeds->dtype());
     infinilm::execution::submit<infini::ops::Mul>(
         runtime, infini::ops::Mul::DefaultConfig(runtime.device().type()),
-        embeds, scale, hidden);
+        embeds, embed_scale_tensor_, hidden);
     INFINILM_TRACE_OP(Mul, hidden);
     return hidden;
 }

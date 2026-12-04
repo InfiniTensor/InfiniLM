@@ -64,6 +64,9 @@ protected:
     std::shared_ptr<infinilm::layers::RMSNorm> pre_feedforward_layernorm_;
     std::shared_ptr<infinilm::layers::RMSNorm> post_feedforward_layernorm_;
     infinilm::runtime::Tensor layer_scalar_; // 标量 [1]
+    // P1-C：×layer_scalar 的常量缩放张量按形状缓存（decode 形状固定 → 只 Fill 一次；
+    // prefill 形状变化时重建一次）。数值与逐次 Fill 位级一致。
+    mutable infinilm::runtime::Tensor layer_scalar_scale_;
     std::shared_ptr<Gemma4Attention> self_attn_;
     std::shared_ptr<Gemma4GeGLUMLP> mlp_;
     size_t layer_idx_{0};
