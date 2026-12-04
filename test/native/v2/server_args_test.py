@@ -62,6 +62,10 @@ class ServerArgsTest(unittest.TestCase):
 
     def test_no_dummy_graph(self):
         with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            parse_args(["--model-path", "x", "--piecewise-cuda-graph-tokens", "16"])
+        args = parse_args(["--model-path", "x", "--enable-graph", "--chunked-prefill-size", "256", "--piecewise-cuda-graph-tokens"])
+        self.assertEqual(args.piecewise_cuda_graph_tokens, [256])
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
             parse_args(["--model-path", "/model", "--skip-load", "--enable-graph"])
 
     def test_disabled_chunking_reaches_native_as_zero(self):

@@ -155,7 +155,11 @@ void EventLoop::run() noexcept {
                         }
                         auto &m = scheduler_.timing_metrics_;
                         ++m.ticket_rounds;
-                        if (input.v2_ticket->ranks.front().full_graph) {
+                        const auto &ticket = input.v2_ticket->ranks.front();
+                        if (ticket.piecewise_graph) {
+                            ++(batch.num_decode_requests ? m.piecewise_mixed_steps : m.piecewise_prefill_steps);
+                        }
+                        if (ticket.full_graph || ticket.piecewise_graph) {
                             ++(prefill ? m.graph_extend_steps : m.graph_decode_steps);
                         }
                         m.decode_tokens += batch.num_decode_requests;

@@ -18,11 +18,14 @@ def main():
     parser.add_argument("--tp", type=int, default=1)
     parser.add_argument("--rows", type=int, default=4)
     parser.add_argument("--prompt-tokens", type=int, default=32)
+    parser.add_argument("--attn", choices=["flash-attn", "paged-attn"], default="flash-attn")
     parser.add_argument("--num-blocks", type=int, default=64)
     parser.add_argument("--output", type=int, default=128)
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--require-extend", action="store_true")
     parser.add_argument("--mixed-probe", action="store_true")
+    parser.add_argument("--require-piecewise", action="store_true")
+    parser.add_argument("--piecewise-tokens", nargs="+", type=int)
     parser.add_argument("--probe-tokens", type=int, default=16)
     parser.add_argument("--dump-tokens", type=Path)
     args = parser.parse_args()
@@ -36,7 +39,8 @@ def main():
             max_batch_size=args.rows,
             enable_graph=args.graph,
             cuda_graph_max_bs=None,
-            attn="flash-attn",
+            piecewise_cuda_graph_tokens=args.piecewise_tokens,
+            attn=args.attn,
             max_num_batched_tokens=2048,
             disable_prefix_caching=True,
             schedule_policy="fcfs",
@@ -77,6 +81,8 @@ def main():
         burst(1, 4, args.probe_tokens)
         burst(args.rows, 8, 32)
         if args.mixed_probe:
+            # Replay the same full chunk twice, the second time with cached KV.
+            burst(1, 4, 2 * max(256, args.probe_tokens) + 11)
             # Change context lengths and live cache pages under the same 2:16
             # descriptor: one continuing decode plus 15 fresh query tokens.
             for prompt_len in (37, 259):
@@ -111,6 +117,9 @@ def main():
             assert stats["graph_decode_steps"] > 0, stats
         if args.require_extend:
             assert stats["graph_extend_steps"] >= (3 if args.mixed_probe else 1), stats
+        if args.require_piecewise:
+            assert stats["piecewise_prefill_steps"] > 0, stats
+            assert stats["piecewise_mixed_steps"] >= 2, stats
         print(
             json.dumps(
                 dict(
@@ -119,6 +128,8 @@ def main():
                     output_tps=args.output * args.rows * args.rounds / sum(runs),
                     decode_hits=stats["graph_decode_steps"],
                     extend_hits=stats["graph_extend_steps"],
+                    piecewise_prefill=stats["piecewise_prefill_steps"],
+                    piecewise_mixed=stats["piecewise_mixed_steps"],
                 )
             ),
             flush=True,

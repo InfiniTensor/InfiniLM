@@ -43,6 +43,17 @@ inline size_t positive_graph_parameter(std::string_view s) {
     return n;
 }
 
+inline std::vector<size_t> normalized_prefill_tokens(std::vector<size_t> result) {
+    for (const auto n : result) {
+        if (n < 2 || n > INT32_MAX) {
+            throw std::invalid_argument("invalid V2 prefill token bucket");
+        }
+    }
+    std::sort(result.rbegin(), result.rend());
+    result.erase(std::unique(result.begin(), result.end()), result.end());
+    return result;
+}
+
 inline std::vector<GraphShape> graph_capture_plan(size_t max_rows, const char *override_shapes = nullptr) {
     if (!max_rows || max_rows > INT32_MAX) {
         throw std::invalid_argument("invalid V2 graph row capacity");
