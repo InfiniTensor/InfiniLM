@@ -100,6 +100,12 @@ public:
 
         std::optional<nsa::Snapshot> nsa_owner_snapshot;
 
+        // gemma4_unified（S4）：视觉 patch 位置坐标（每图一份 [n_patches,2] int64，已 clamp>=0）。
+        std::optional<std::vector<infinilm::runtime::Tensor>> image_position_ids;
+        // gemma4_unified（S5）：音频波形特征（每条 [frames,640]）与有效帧掩码（[frames]）。
+        std::optional<std::vector<infinilm::runtime::Tensor>> input_features;
+        std::optional<std::vector<infinilm::runtime::Tensor>> input_features_mask;
+
         infinilm::InfinilmModel::Input to_model_input(
             infinilm::runtime::Device device,
             ForwardContext &forward_context,

@@ -313,6 +313,9 @@ def load_model_state_dict_by_file(
         if is_qwen35
         else "model.embed_tokens.weight"
     )
+    # gemma4_unified：tied lm_head 的源权重位于 model.language_model.embed_tokens.weight
+    if model_type == "gemma4_unified":
+        tie_embedding_key = "model.language_model.embed_tokens.weight"
     # Ernie uses selected native reads through its single group iterator below.
     raw_checkpoint = (
         not is_ernie

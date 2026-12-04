@@ -234,6 +234,9 @@ inline void bind_infer_engine(py::module &m) {
                     "random_values",
                     "sampling_rows",
                     "nsa_owner_snapshot",
+                    "image_position_ids",
+                    "input_features",
+                    "input_features_mask",
                 };
 
                 for (auto &item : kwargs) {
@@ -262,6 +265,18 @@ inline void bind_infer_engine(py::module &m) {
                     } else if (key == "sampling_rows") {
                         if (!item.second.is_none()) {
                             input.sampling_rows = py::cast<std::vector<std::tuple<float, float, int>>>(item.second);
+                        }
+                    } else if (key == "image_position_ids") {
+                        if (!item.second.is_none()) {
+                            input.image_position_ids = py::cast<std::vector<infinilm::runtime::Tensor>>(item.second);
+                        }
+                    } else if (key == "input_features") {
+                        if (!item.second.is_none()) {
+                            input.input_features = py::cast<std::vector<infinilm::runtime::Tensor>>(item.second);
+                        }
+                    } else if (key == "input_features_mask") {
+                        if (!item.second.is_none()) {
+                            input.input_features_mask = py::cast<std::vector<infinilm::runtime::Tensor>>(item.second);
                         }
                     }
                 }
@@ -308,7 +323,10 @@ inline void bind_infer_engine(py::module &m) {
         .def_readwrite("top_k", &InferEngine::Input::top_k)
         .def_readwrite("top_p", &InferEngine::Input::top_p)
         .def_readwrite("random_values", &InferEngine::Input::random_values)
-        .def_readwrite("sampling_rows", &InferEngine::Input::sampling_rows);
+        .def_readwrite("sampling_rows", &InferEngine::Input::sampling_rows)
+        .def_readwrite("image_position_ids", &InferEngine::Input::image_position_ids)
+        .def_readwrite("input_features", &InferEngine::Input::input_features)
+        .def_readwrite("input_features_mask", &InferEngine::Input::input_features_mask);
 
     py::class_<InferEngine::Output>(infer_engine, "Output")
         .def_readwrite("output_ids", &InferEngine::Output::output_ids, "Sampled token IDs")

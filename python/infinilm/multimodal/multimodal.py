@@ -1,10 +1,23 @@
 import base64
 import binascii
 import hashlib
+import io
+import shutil
+import subprocess
+import wave
 from io import BytesIO
 from typing import List, Union
 
 from PIL import Image
+
+# 音频解码（S4-3c 官方评测包对标）：
+#   1) 16 kHz 单声道 16-bit PCM WAV —— stdlib 精确快路径（与既有判分口径逐位一致）；
+#   2) 其他格式/采样率（24 kHz WAV、MP3、立体声……）—— ffmpeg 解码为 16 kHz 单声道
+#      float32（与 HF audio_utils 的参考路径一致；系统 ffmpeg 缺失或不可运行时
+#      回退到 pip 安装的 imageio-ffmpeg 自带静态二进制，运行前用 -version 探活）；
+#   3) 无 ffmpeg 的 WAV —— stdlib 通用路径（任意位宽/声道，线性重采样到 16 kHz）。
+# 官方评测包音频：assets/audio/bajie.wav(24 kHz mono 16-bit) 与
+# Trump_WEF_2018_10s.mp3(44.1 kHz stereo)，均经第 2 条路径。
 
 
 def _load_image(image_url):
@@ -23,6 +36,178 @@ def _load_image(image_url):
         return Image.open(BytesIO(image_data)).convert("RGB"), image_id
 
     return Image.open(image_url).convert("RGB"), image_url
+
+
+def _decode_wav_bytes(data: bytes):
+    """16 kHz 单声道 16-bit PCM WAV → float32 波形（[-1,1]）——精确快路径。"""
+    import numpy as np
+
+    with wave.open(io.BytesIO(data), "rb") as wav:
+        if (
+            wav.getframerate() != 16000
+            or wav.getnchannels() != 1
+            or wav.getsampwidth() != 2
+        ):
+            raise ValueError("not a 16 kHz mono 16-bit PCM WAV")
+        pcm = np.frombuffer(wav.readframes(wav.getnframes()), dtype=np.int16)
+    return pcm.astype("float32") / 32768.0
+
+
+def _ffmpeg_exe():
+    """返回一个"能真正运行"的 ffmpeg 路径；缺失或损坏（如缺共享库）均跳过。
+
+    顺序：系统 PATH 上的 ffmpeg → imageio-ffmpeg 自带静态二进制。
+    用 `-version` 探活，因为"存在"≠"可用"（C500 实测：/usr/bin/ffmpeg
+    缺 libxcb-shm.so.0，动态加载即失败）。
+    """
+    candidates = []
+    exe = shutil.which("ffmpeg")
+    if exe:
+        candidates.append(exe)
+    try:
+        import imageio_ffmpeg
+
+        candidates.append(imageio_ffmpeg.get_ffmpeg_exe())
+    except Exception:  # noqa: BLE001  imageio-ffmpeg 可选依赖
+        pass
+    for candidate in candidates:
+        try:
+            probe = subprocess.run(
+                [candidate, "-version"], capture_output=True, timeout=10
+            )
+        except Exception:  # noqa: BLE001  存在但不可运行
+            continue
+        if probe.returncode == 0:
+            return candidate
+    return None
+
+
+def _ffmpeg_to_waveform(exe, input_args, input_data=None):
+    import numpy as np
+
+    cmd = list(input_args) + [
+        "-f",
+        "f32le",
+        "-acodec",
+        "pcm_f32le",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "pipe:1",
+    ]
+    try:
+        proc = subprocess.run(cmd, input=input_data, capture_output=True, timeout=120)
+    except Exception:  # noqa: BLE001  解码失败统一走回退
+        return None
+    if proc.returncode != 0 or not proc.stdout:
+        return None
+    return np.frombuffer(proc.stdout, dtype=np.float32).copy()
+
+
+def _ffmpeg_decode_bytes(data: bytes):
+    """任意音频字节 → ffmpeg → 16 kHz 单声道 float32；不可用/失败返回 None。"""
+    exe = _ffmpeg_exe()
+    if exe is None:
+        return None
+    return _ffmpeg_to_waveform(exe, [exe, "-v", "error", "-i", "pipe:0"], data)
+
+
+def _ffmpeg_decode_path(path: str):
+    """本地音频文件路径 → ffmpeg → 16 kHz 单声道 float32；不可用/失败返回 None。"""
+    exe = _ffmpeg_exe()
+    if exe is None:
+        return None
+    return _ffmpeg_to_waveform(exe, [exe, "-v", "error", "-i", path])
+
+
+def _decode_wav_general(data: bytes):
+    """WAV 通用回退：任意位宽/声道/采样率 → 16 kHz 单声道 float32（线性重采样）。"""
+    import numpy as np
+
+    with wave.open(io.BytesIO(data), "rb") as wav:
+        channels = wav.getnchannels()
+        rate = wav.getframerate()
+        width = wav.getsampwidth()
+        frames = wav.readframes(wav.getnframes())
+    if width == 2:
+        pcm = np.frombuffer(frames, dtype=np.int16).astype("float32") / 32768.0
+    elif width == 1:
+        pcm = (np.frombuffer(frames, dtype=np.uint8).astype("float32") - 128.0) / 128.0
+    elif width == 4:
+        pcm = np.frombuffer(frames, dtype=np.int32).astype("float32") / 2147483648.0
+    else:
+        raise ValueError(f"unsupported WAV sample width: {width} bytes")
+    if channels > 1:
+        pcm = pcm.reshape(-1, channels).mean(axis=1)
+    if rate != 16000 and pcm.size:
+        n_out = max(1, int(round(pcm.size * 16000.0 / rate)))
+        x_old = np.linspace(0.0, 1.0, pcm.size, endpoint=False)
+        x_new = np.linspace(0.0, 1.0, n_out, endpoint=False)
+        pcm = np.interp(x_new, x_old, pcm).astype("float32")
+    return pcm.astype("float32")
+
+
+def _decode_audio_bytes(data: bytes):
+    try:
+        return _decode_wav_bytes(data)
+    except Exception:  # noqa: BLE001  非 16k 单声道 WAV，走通用路径
+        pass
+    waveform = _ffmpeg_decode_bytes(data)
+    if waveform is not None:
+        return waveform
+    try:
+        return _decode_wav_general(data)
+    except Exception as exc:
+        raise ValueError(
+            "audio decode failed: 16 kHz mono 16-bit PCM WAV works without ffmpeg; "
+            "other WAV rates / MP3 require ffmpeg "
+            "(or `pip install imageio-ffmpeg` as a bundled fallback)"
+        ) from exc
+
+
+def _decode_audio_file(path: str):
+    waveform = _ffmpeg_decode_path(path)
+    if waveform is not None:
+        return waveform
+    with open(path, "rb") as audio_file:
+        return _decode_audio_bytes(audio_file.read())
+
+
+def _load_audio(audio_url):
+    """音频输入：预解码数组（float32/16 kHz 单声道）/ data:audio URI / 本地音频路径。
+
+    本地路径与 data URI 均支持 WAV（任意采样率/声道）与 MP3 等格式（经 ffmpeg；
+    无 ffmpeg 时 WAV 走 stdlib 通用回退）。输出统一为 16 kHz 单声道 float32。
+    """
+    import numpy as np
+
+    if hasattr(audio_url, "detach"):  # torch.Tensor
+        audio_url = audio_url.detach().cpu().numpy()
+    if isinstance(audio_url, (list, tuple)):
+        audio_url = np.asarray(audio_url, dtype=np.float32)
+    if isinstance(audio_url, np.ndarray):
+        waveform = audio_url.astype(np.float32, copy=False).reshape(-1)
+        return waveform, f"predecoded_audio:{waveform.size}"
+
+    if isinstance(audio_url, str) and audio_url.startswith("data:audio/"):
+        try:
+            _, encoded = audio_url.split(",", 1)
+        except ValueError as exc:
+            raise ValueError("Invalid data audio URL.") from exc
+
+        try:
+            audio_data = base64.b64decode(encoded, validate=True)
+        except binascii.Error as exc:
+            raise ValueError("Invalid base64 audio data.") from exc
+
+        audio_id = f"data:audio:{hashlib.sha256(audio_data).hexdigest()}"
+        return _decode_audio_bytes(audio_data), audio_id
+
+    if isinstance(audio_url, str):
+        return _decode_audio_file(audio_url), audio_url
+
+    raise ValueError("Invalid audio URL.")
 
 
 def has_multimodal_inputs(messages: Union[List[dict], dict]) -> bool:
@@ -75,8 +260,14 @@ def resolve_multimodal_inputs(messages: Union[List[dict], dict]):
                     video_urls.append(
                         f"predecoded_video:{len(video_urls)}:{len(video)}"
                     )
-            else:  # TODO support audio
-                raise NotImplementedError("Only image/video input is supported for now")
+            elif item.get("type") == "audio_url":
+                audio, audio_id = _load_audio(item["audio_url"]["url"])
+                audios.append(audio)
+                audio_urls.append(audio_id)
+            else:
+                raise NotImplementedError(
+                    "Only image/video/audio input is supported for now"
+                )
 
     return {
         "images": images,
