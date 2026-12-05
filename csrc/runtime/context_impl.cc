@@ -8,6 +8,9 @@
 namespace infinilm::runtime {
 namespace {
 
+// Every device type must appear exactly once — the array length is
+// kCount, so a missing entry value-initializes to kCpu and silently ends
+// auto selection there.
 constexpr std::array<Device::Type, static_cast<size_t>(Device::Type::kCount)> kDefaultDevicePriority{
     Device::Type::kNvidia,
     Device::Type::kCambricon,
@@ -16,8 +19,27 @@ constexpr std::array<Device::Type, static_cast<size_t>(Device::Type::kCount)> kD
     Device::Type::kMoore,
     Device::Type::kIluvatar,
     Device::Type::kHygon,
+    Device::Type::kThead,
+    Device::Type::kMars,
+    Device::Type::kKunlun,
     Device::Type::kCpu,
 };
+static_assert([] {
+    bool seen[static_cast<size_t>(Device::Type::kCount)] = {};
+    for (const auto t : kDefaultDevicePriority) {
+        if (seen[static_cast<size_t>(t)]) {
+            return false;
+        }
+        seen[static_cast<size_t>(t)] = true;
+    }
+    for (const bool s : seen) {
+        if (!s) {
+            return false;
+        }
+    }
+    return true;
+}(),
+              "kDefaultDevicePriority must list every device type exactly once");
 
 } // namespace
 
@@ -94,6 +116,9 @@ void ContextImpl::initializeDeviceTypeLocked(Device::Type type) {
         break;
     case Device::Type::kHygon:
         initializeDeviceType<Device::Type::kHygon>();
+        break;
+    case Device::Type::kKunlun:
+        initializeDeviceType<Device::Type::kKunlun>();
         break;
     default:
         break;
