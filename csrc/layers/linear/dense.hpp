@@ -90,6 +90,9 @@ inline infinilm::runtime::Tensor dense_projection_nz(
     infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &input,
     const infinilm::runtime::Tensor &weight, const std::optional<infinilm::runtime::Tensor> &bias,
     float alpha = 1.0F, std::optional<infinilm::runtime::DataType> output_dtype = std::nullopt) {
+#ifdef INFINILM_DISABLE_UNSUPPORTED_OPS
+    throw std::runtime_error("dense_projection_nz is disabled in this build");
+#else
     const auto dtype = output_dtype.value_or(input->dtype());
     validate_projection(runtime, input, weight, bias, dtype, true);
     auto shape = input->shape();
@@ -121,6 +124,7 @@ inline infinilm::runtime::Tensor dense_projection_nz(
         INFINILM_TRACE_OP(Add, output);
     }
     return output;
+#endif
 }
 
 } // namespace infinilm::layers::linear

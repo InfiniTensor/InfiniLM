@@ -84,6 +84,9 @@ Tensor upload_i32(Runtime &runtime, const std::vector<int32_t> &values) {
 w4_detail::Metadata w4_detail::validate_metadata(Runtime &runtime, const ParamsMap &raw,
                                                  const nlohmann::json &config, int split_dim, bool retained_global_scale_table) {
     runtime.assertOwnerThread();
+#ifdef INFINILM_DISABLE_UNSUPPORTED_OPS
+    throw std::runtime_error("W4 Marlin adapter is disabled in this build");
+#else
     require(split_dim >= -1 && split_dim <= 1, "W4 binding split dimension is invalid");
     require(runtime.graphCaptureState() == infinilm::execution::graph::GraphManager::CaptureState::kInactive,
             "W4 checkpoint preparation requires inactive graph state");
@@ -133,6 +136,7 @@ w4_detail::Metadata w4_detail::validate_metadata(Runtime &runtime, const ParamsM
                 "W4 bias differs from local output contract");
     }
     return {k, n, groups, scheme, group, desc, full};
+#endif
 }
 
 PreparedW4 prepare_w4_marlin(Runtime &runtime, const ParamsMap &raw, const nlohmann::json &config,
@@ -204,6 +208,7 @@ PreparedW4 prepare_w4_marlin(Runtime &runtime, const ParamsMap &raw, const nlohm
         packed = Tensor::empty(runtime, {k / 16, n * 2}, DataType::kInt32);
         reordered_scales = Tensor::empty(runtime, {groups, n}, scales->dtype());
         reordered_zeros = scheme == 0 ? Tensor::empty(runtime, {groups, n / 8}, DataType::kInt32) : empty;
+#ifndef INFINILM_DISABLE_UNSUPPORTED_OPS
         infinilm::execution::submit<infini::ops::W4MarlinRepack>(
             runtime, infinilm::execution::RecordingPolicy::HostOnly,
             infini::ops::Config::Automatic(), qw, perm,
@@ -214,6 +219,9 @@ PreparedW4 prepare_w4_marlin(Runtime &runtime, const ParamsMap &raw, const nlohm
             static_cast<int64_t>(scheme), static_cast<int64_t>(k),
             static_cast<int64_t>(n), static_cast<int64_t>(group),
             reordered_scales, reordered_zeros);
+#else
+        throw std::runtime_error("W4 Marlin repacking is disabled in this build");
+#endif
         if (raw.count("bias")) {
             bias = w4_detail::contiguous(runtime, raw.at("bias"));
         }

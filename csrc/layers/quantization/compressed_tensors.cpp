@@ -39,6 +39,9 @@ infinilm::runtime::Tensor CompressedTensors::forward(
     bool has_bias,
     float alpha) const {
     runtime.assertOwnerThread();
+#ifdef INFINILM_DISABLE_UNSUPPORTED_OPS
+    throw std::runtime_error("CompressedTensors W8A8 is disabled in this build");
+#else
     auto weight = params.at("weight");
     auto weight_scale = params.at("weight_scale");
 
@@ -128,6 +131,7 @@ infinilm::runtime::Tensor CompressedTensors::forward(
         } catch (...) { std::terminate(); }
         std::rethrow_exception(failure);
     }
+#endif
 }
 
 std::vector<SplitParam> CompressedTensors::split_params(

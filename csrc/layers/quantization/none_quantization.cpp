@@ -159,6 +159,7 @@ std::shared_ptr<BaseQuantization> NoneQuantization::process_weights_after_loadin
             const size_t packed_n = pending->size(1);
             const bool pad_eligible = packed_n % 16 != 0 && split_dim < 0
                                    && params.find("bias") == params.end();
+#ifndef INFINILM_DISABLE_UNSUPPORTED_OPS
             if (runtime.device().type() == infinilm::runtime::Device::Type::kAscend
                 && dtype_eligible && output_eligible && pending->ndim() == 2
                 && packed_k % 16 == 0 && (packed_n % 16 == 0 || pad_eligible)) {
@@ -179,6 +180,7 @@ std::shared_ptr<BaseQuantization> NoneQuantization::process_weights_after_loadin
                 erase_weight_layout(pending);
                 set_weight_layout(nz_weight, WeightLayout::AscendNz, packed_n);
             }
+#endif
         } catch (...) {
             const auto failure = std::current_exception();
             try {

@@ -3,6 +3,7 @@
 #include "../../weights/weights.hpp"
 #include "checks.hpp"
 #include "runtime/runtime.hpp"
+#include <base/layer_norm.h>
 #include <cmath>
 #include <exception>
 #include <stdexcept>
@@ -39,6 +40,9 @@ LayerNorm::LayerNorm(Runtime &runtime, size_t normalized_shape, double eps, cons
 }
 
 Tensor LayerNorm::forward(Runtime &runtime, const Tensor &x) const {
+#ifdef INFINILM_DISABLE_UNSUPPORTED_OPS
+    throw std::runtime_error("LayerNorm is disabled in this build");
+#else
     const Tensor weight = weight_.tensor();
     const Tensor bias = bias_.tensor();
     infinilm::layers::check_layer_norm(runtime, x, weight, bias);
@@ -49,6 +53,7 @@ Tensor LayerNorm::forward(Runtime &runtime, const Tensor &x) const {
                                                         infini::ops::LayerNorm::DefaultConfig(runtime.device().type()), x, weight, ops_bias, epsilon, y);
     INFINILM_TRACE_OP(LayerNorm, y);
     return y;
+#endif
 }
 
 std::string LayerNorm::extra_repr() const {

@@ -1,6 +1,8 @@
 #include "flash_attn.hpp"
 #include "../../../execution/submit.hpp"
 #include "attention_layer.hpp"
+#include <linked/torch/cambricon/ops/flash_attn_varlen_func/flash_attn.h>
+#include <linked/torch/cambricon/ops/flash_attn_with_kvcache/flash_attn.h>
 
 #include "../../../execution/paged_cache_checks.hpp"
 #include "../../../execution/submit.hpp"
@@ -72,15 +74,18 @@ infinilm::runtime::Tensor FlashAttentionImpl::forward(const AttentionLayer &laye
         runtime, {seq_len, num_heads_, head_dim_}, query->dtype());
     if (is_prefill) {
         const auto prefill_query = pre_transpose && !query->is_contiguous()
-                                       ? query->contiguous(runtime)
-                                       : query;
-        const auto prefill_block_tables =
-            pre_transpose && !block_tables.value()->is_contiguous()
-                ? block_tables.value()->contiguous(runtime)
-                : block_tables.value();
+                                     ? query->contiguous(runtime)
+                                     : query;
+        const auto prefill_block_tables = pre_transpose && !block_tables.value()->is_contiguous()
+                                            ? block_tables.value()->contiguous(runtime)
+                                            : block_tables.value();
+        auto flash_config = infini::ops::Config::Automatic();
+        if (runtime.device().type() == infinilm::runtime::Device::Type::kCambricon) {
+            flash_config.set_implementation_index(16);
+        }
         infinilm::execution::submit<infini::ops::FlashAttnVarlenFunc>(
             runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-            infini::ops::Config::Automatic(),
+            flash_config,
             prefill_query, k_total, v_total, input_offsets.value(), cu_seqlens.value(),
             std::optional<infinilm::runtime::Tensor>{},
             std::optional<infinilm::runtime::Tensor>{prefill_block_tables},
@@ -101,7 +106,10 @@ infinilm::runtime::Tensor FlashAttentionImpl::forward(const AttentionLayer &laye
             runtime, attn_out_4d, q_for_fa, k_total, v_total, total_sequence_lengths.value(), block_tables.value(),
             std::nullopt, attn_metadata.logical_kv_upper_bound);
         infini::ops::FlashAttnWithKvcacheConfig kv_config(kv_bound);
-        kv_config.set_implementation_index(infini::ops::Config::kAutomaticImplementation);
+        kv_config.set_implementation_index(
+            runtime.device().type() == infinilm::runtime::Device::Type::kCambricon
+                ? 16
+                : infini::ops::Config::kAutomaticImplementation);
         const std::optional<infinilm::runtime::Tensor> kv_none;
         infinilm::execution::submit<infini::ops::FlashAttnWithKvcache>(
             runtime, infinilm::execution::RecordingPolicy::DeviceOnly,

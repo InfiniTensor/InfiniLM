@@ -32,6 +32,9 @@ std::shared_ptr<const W4Execution> W4Execution::prepare(Runtime &runtime, const 
 }
 Tensor W4Execution::forward(Runtime &runtime, const Tensor &input, bool has_bias, float alpha) const {
     runtime.assertOwnerThread();
+#ifdef INFINILM_DISABLE_UNSUPPORTED_OPS
+    throw std::runtime_error("W4Execution is disabled in this build");
+#else
     auto owner = owner_.lock();
     require(owner && owner.get() == &runtime, "W4 binding belongs to a different or expired Runtime");
     require(input && input->ndim() > 0 && input->shape().back() == k_ && input->device() == runtime.device() && input->dtype() == scales_->dtype(), "W4 input differs from fixed binding");
@@ -55,6 +58,7 @@ Tensor W4Execution::forward(Runtime &runtime, const Tensor &input, bool has_bias
         w4_detail::drain_or_terminate(runtime);
         throw;
     }
+#endif
 }
 Tensor W4Execution::forward_allreduce(Runtime &runtime, const Tensor &input, bool has_bias,
                                       infinicclComm_t communicator, float alpha) const {

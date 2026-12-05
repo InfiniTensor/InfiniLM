@@ -226,6 +226,7 @@ infinilm::runtime::Tensor DeepseekV2Experts::forward(infinilm::runtime::Runtime 
     if (hidden_states->device() != runtime.device() || top_k_index->device() != runtime.device() || top_k_weights->device() != runtime.device()) {
         throw std::invalid_argument("Deepseek MoE inputs must belong to the supplied Runtime device");
     }
+#ifndef INFINILM_DISABLE_UNSUPPORTED_OPS
     if (supports_fused_deepseek_moe(hidden_states->device().type())
         && (hidden_states->dtype() == infinilm::runtime::DataType::kBFloat16
             || hidden_states->dtype() == infinilm::runtime::DataType::kFloat16)) {
@@ -244,6 +245,7 @@ infinilm::runtime::Tensor DeepseekV2Experts::forward(infinilm::runtime::Runtime 
         }
         return output;
     }
+#endif
     return forward_cpu_routed_(runtime, hidden_states, top_k_index, top_k_weights);
 }
 

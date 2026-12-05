@@ -42,6 +42,9 @@ inline infinilm::runtime::Tensor pad_constant_alloc(infinilm::runtime::Runtime &
                                                     const infinilm::runtime::Tensor &input,
                                                     const std::vector<int> &padding,
                                                     double value) {
+#ifdef INFINILM_DISABLE_UNSUPPORTED_OPS
+    throw std::runtime_error("pad_constant_alloc is disabled in this build");
+#else
     const auto layout = tensor_checks::pad::analyze(input, padding);
     auto output = infinilm::runtime::Tensor::empty(runtime, layout.output_shape, input->dtype());
     if (output->numel()) {
@@ -51,6 +54,7 @@ inline infinilm::runtime::Tensor pad_constant_alloc(infinilm::runtime::Runtime &
             std::string{"constant"}, std::optional<double>{value}, output);
     }
     return output;
+#endif
 }
 
 inline infinilm::runtime::Tensor broadcast_materialized(infinilm::runtime::Runtime &runtime,

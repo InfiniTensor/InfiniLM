@@ -4,6 +4,8 @@
 #include "runtime/runtime.hpp"
 
 #include "cuda_fused_moe_runner_fail_stop.hpp"
+#include <base/moe_align_block_size.h>
+#include <base/moe_fused_dense.h>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
@@ -135,6 +137,9 @@ CombineInput CudaFusedMoeRunner::run(infinilm::runtime::Runtime &runtime,
 CudaFusedMoeRunnerInput CudaFusedMoeRunner::prepare_runner_input(infinilm::runtime::Runtime &runtime,
                                                                  const DispatchOutput &dispatch_output,
                                                                  MoeWorkspace &workspace) const {
+#ifdef INFINILM_DISABLE_UNSUPPORTED_OPS
+    throw std::runtime_error("CudaFusedMoeRunner is disabled in this build");
+#else
     const auto &topk_ids = dispatch_output.topk_output.topk_ids;
     const auto &topk_shape = topk_ids->shape();
     if (topk_shape.size() != 2) {
@@ -195,12 +200,16 @@ CudaFusedMoeRunnerInput CudaFusedMoeRunner::prepare_runner_input(infinilm::runti
             workspace.num_tokens_post_padded,
         },
     };
+#endif
 }
 
 CudaFusedMoeRunnerOutput CudaFusedMoeRunner::run_fused_core(infinilm::runtime::Runtime &runtime,
                                                             const CudaFusedMoeRunnerInput &runner_input,
                                                             const MoeWeights &weights,
                                                             MoeWorkspace &workspace) const {
+#ifdef INFINILM_DISABLE_UNSUPPORTED_OPS
+    throw std::runtime_error("CudaFusedMoeRunner fused core is disabled in this build");
+#else
     if (!weights.has_packed_dense_weights()) {
         throw std::runtime_error("MoE fused dense runner requires load-time packed w13/w2 weights");
     }
@@ -248,6 +257,7 @@ CudaFusedMoeRunnerOutput CudaFusedMoeRunner::run_fused_core(infinilm::runtime::R
     return CudaFusedMoeRunnerOutput{
         workspace.fused_moe_output,
     };
+#endif
 }
 
 } // namespace infinilm::layers::moe

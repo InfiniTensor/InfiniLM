@@ -139,6 +139,7 @@ std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> TopKRouter::for
         INFINILM_TRACE_OP(MoeTopkSoftmax, router_scores);
         break;
     }
+#ifndef INFINILM_DISABLE_UNSUPPORTED_OPS
     case TopKRouterBackend::Sigmoid: {
         auto token_expert_indices = infinilm::runtime::Tensor::empty(
             runtime, router_scores->shape(), infinilm::runtime::DataType::kInt32);
@@ -169,6 +170,7 @@ std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> TopKRouter::for
             apply_routed_scaling_factor_on_output_);
         INFINILM_TRACE_OP(MoeFusedGate, router_scores);
         break;
+#endif
     }
 
     return std::make_tuple(router_scores, router_indices);

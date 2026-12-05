@@ -25,7 +25,11 @@ void KVQuantUtils::quantize(
     infinilm::quantization::KVQuantAlgo algo,
     const infinilm::runtime::Tensor &k_scale,
     const infinilm::runtime::Tensor &v_scale) {
-
+#ifdef INFINILM_DISABLE_UNSUPPORTED_OPS
+    if (algo != infinilm::quantization::KVQuantAlgo::NONE) {
+        throw std::runtime_error("KV quantization is disabled in this build");
+    }
+#else
     if (algo == infinilm::quantization::KVQuantAlgo::NONE) {
         return;
     }
@@ -50,6 +54,7 @@ void KVQuantUtils::quantize(
     INFINILM_TRACE_OP(PerTensorQuantI8, v);
     k = std::move(k_quant);
     v = std::move(v_quant);
+#endif
 }
 
 void KVQuantUtils::dequantize(
@@ -60,7 +65,11 @@ void KVQuantUtils::dequantize(
     const infinilm::runtime::Tensor &k_scale,
     const infinilm::runtime::Tensor &v_scale,
     const infinilm::runtime::Tensor &reference) {
-
+#ifdef INFINILM_DISABLE_UNSUPPORTED_OPS
+    if (algo != infinilm::quantization::KVQuantAlgo::NONE) {
+        throw std::runtime_error("KV dequantization is disabled in this build");
+    }
+#else
     if (algo == infinilm::quantization::KVQuantAlgo::NONE) {
         return; // 无需反量化
     }
@@ -90,6 +99,7 @@ void KVQuantUtils::dequantize(
 
     k = std::move(k_dequant);
     v = std::move(v_dequant);
+#endif
 }
 
 } // namespace infinilm

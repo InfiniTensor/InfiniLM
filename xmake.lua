@@ -93,6 +93,10 @@ target("infinilm_runtime")
     add_includedirs("csrc", { public = true })
     add_includedirs(INFINI_ROOT .. "/include", { public = true })
     add_includedirs(INFINI_ROOT .. "/include/infiniccl", { public = true })
+    add_includedirs("third_party/InfiniCore/submodules/InfiniOps/src", { public = true })
+    add_includedirs("/torch/venv3/pytorch_training/lib/python3.12/site-packages/torch/include", { public = true })
+    add_includedirs("/torch/venv3/pytorch_training/lib/python3.12/site-packages/torch/include/torch/csrc/api/include", { public = true })
+    add_includedirs("/torch/venv3/pytorch_training/lib/python3.12/site-packages/torch_mlu/csrc/include", { public = true })
 
     add_linkdirs(INFINI_ROOT .. "/lib", INFINI_ROOT .. "/lib64", { public = true })
     if is_plat("linux") then
@@ -104,7 +108,7 @@ target("infinilm_runtime")
     elseif is_plat("macosx") then
         add_rpathdirs("@loader_path")
     end
-    add_links("infiniops", "infiniccl", "infinirt", { public = true })
+    add_links("infiniops", "infiniccl", "infinirt", "cnnl", "cnrt", "cnnl_extra", { public = true })
 
     add_files("csrc/runtime/*.cc")
     add_files("csrc/runtime/tensor/*.cc")
@@ -143,9 +147,19 @@ target("_infinilm")
     add_includedirs("csrc")
     add_includedirs(INFINI_ROOT .. "/include")
     add_includedirs(INFINI_ROOT .. "/include/infiniccl")
+    add_includedirs("third_party/InfiniCore/submodules/InfiniOps/src")
+    add_includedirs("/torch/venv3/pytorch_training/lib/python3.12/site-packages/torch/include")
+    add_includedirs("/torch/venv3/pytorch_training/lib/python3.12/site-packages/torch/include/torch/csrc/api/include")
+    add_includedirs("/torch/venv3/pytorch_training/lib/python3.12/site-packages/torch_mlu/csrc/include")
 
-    add_files("csrc/**.cpp|runtime/**.cpp")
-    add_files("csrc/**.cc|runtime/**.cc|execution/graph/graph.cc|execution/trace/op_trace.cc")
+    add_files("csrc/**.cpp|runtime/**.cpp|models/**.cpp")
+    add_files("csrc/**.cc|runtime/**.cc|execution/graph/graph.cc|execution/trace/op_trace.cc|models/**.cc")
+    add_files(
+        "csrc/models/infinilm_model.cpp",
+        "csrc/models/models_registry.cpp",
+        "csrc/models/model_factory.cpp",
+        "csrc/models/qwen3/*.cpp"
+    )
 
     set_installdir("python")
     on_install(function (target)
