@@ -232,6 +232,10 @@ GlmForCausalLM::GlmForCausalLM(infinilm::runtime::Runtime &runtime, std::shared_
     }
 }
 
+bool GlmForCausalLM::supports_kv_only_prepare() const {
+    return true;
+}
+
 infinilm::InfinilmModel::Output GlmForCausalLM::forward(
     const infinilm::InfinilmModel::Input &input, infinilm::global_state::ForwardContext &forward_context) const {
     auto &runtime = forward_context.require_runtime();

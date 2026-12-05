@@ -218,6 +218,12 @@ void Graph::instantiate() {
     execution_report_.operator_count = op_list_.size();
 #ifdef USE_INFINIRT_GRAPH
     segments_.clear();
+    const bool force_capture_safe =
+        std::getenv("INFINILM_FORCE_CAPTURE_SAFE") != nullptr;
+    const bool trace_capture_ops =
+        std::getenv("INFINICORE_GRAPH_TRACE_OPERATORS") != nullptr;
+
+    runtime_lease_->syncStream();
 
     // Keep recorded-operator replay available as a diagnostic escape hatch.
     if (std::getenv("INFINICORE_DISABLE_DEVICE_GRAPH_SEGMENTS") != nullptr) {
@@ -230,10 +236,25 @@ void Graph::instantiate() {
         return;
     }
 
+    size_t max_device_segment_ops = 512;
+    if (const char *configured = std::getenv("INFINILM_GRAPH_MAX_DEVICE_OPS")) {
+        size_t consumed = 0;
+        const size_t value = std::stoul(configured, &consumed);
+        if (consumed != std::string(configured).size() || value == 0) {
+            throw std::runtime_error("Invalid INFINILM_GRAPH_MAX_DEVICE_OPS");
+        }
+        max_device_segment_ops = value;
+    }
+
     for (const auto &op : op_list_) {
-        const bool capture_safe = op->is_device_graph_capture_safe();
-        if (segments_.empty()
-            || segments_.back()->capture_safe != capture_safe) {
+        const bool force_this_op =
+            force_capture_safe && op->name() != "N6infini3ops6MatmulE";
+        const bool capture_safe =
+            force_this_op || op->is_device_graph_capture_safe();
+        const bool split_segment = segments_.empty()
+            || segments_.back()->capture_safe != capture_safe
+            || (capture_safe && segments_.back()->ops.size() >= max_device_segment_ops);
+        if (split_segment) {
             segments_.push_back(std::make_unique<Segment>(capture_safe));
         }
         segments_.back()->ops.push_back(op);
@@ -248,25 +269,37 @@ void Graph::instantiate() {
 
     // Only explicitly declared host calls may split captured device segments.
     // An unqualified legacy operator keeps the conservative whole-host path.
-    const auto first_unqualified = std::find_if(
-        op_list_.begin(), op_list_.end(),
-        [](const auto &op) {
-            return !op->is_device_graph_capture_safe()
-                && !op->is_explicit_host_replay();
-        });
-    if (first_unqualified != op_list_.end()) {
-        const auto index = std::distance(op_list_.begin(), first_unqualified);
-        const auto detail = "operator #" + std::to_string(index) + " (RecordedCall)";
-        if (require_device_graph_) {
-            throw std::runtime_error(
-                "device graph is required but " + detail + " is not capture-qualified");
+    if (!force_capture_safe) {
+        const auto first_unqualified = std::find_if(
+            op_list_.begin(), op_list_.end(),
+            [](const auto &op) {
+                return !op->is_device_graph_capture_safe()
+                    && !op->is_explicit_host_replay();
+            });
+        if (first_unqualified != op_list_.end()) {
+            const auto index = std::distance(op_list_.begin(), first_unqualified);
+            const auto detail = "operator #" + std::to_string(index) + " ("
+                                + (*first_unqualified)->name() + ")";
+            if (require_device_graph_) {
+                throw std::runtime_error(
+                    "device graph is required but " + detail + " is not capture-qualified");
+            }
+            execution_report_.host_segments = 1;
+            execution_report_.fallback_reason = "unqualified_capture_operator";
+            spdlog::warn("Device graph disabled: {} is not capture-qualified", detail);
+            segments_.clear();
+            return;
         }
-        execution_report_.host_segments = 1;
-        execution_report_.fallback_reason = "unqualified_capture_operator";
-        spdlog::warn("Device graph disabled: {} is not capture-qualified", detail);
-        segments_.clear();
-        return;
     }
+
+    if (std::getenv("INFINICORE_GRAPH_DEBUG") != nullptr) {
+        for (size_t i = 0; i < segments_.size(); ++i) {
+            if (!segments_[i]->capture_safe) {
+                spdlog::info("host graph segment {} with {} operators, first={}", i, segments_[i]->ops.size(), segments_[i]->ops.front()->name());
+            }
+        }
+    }
+
 
     // An explicitly declared all-host plan does not attempt device capture.
     // Keep it available as a diagnostic, even without graph backend support.
@@ -287,6 +320,7 @@ void Graph::instantiate() {
         throw std::runtime_error("device graph candidate device selection failed");
     }
 
+    size_t segment_index = 0;
     for (auto &segment : segments_) {
         if (!segment->capture_safe) {
             continue; // Do not execute a host segment while assembling the plan.
@@ -295,6 +329,9 @@ void Graph::instantiate() {
         segment->device_graph_->device_type = current_device.type();
         segment->device_graph_->device_index = current_device.index();
         segment->device_graph_->stream = runtime_lease_->stream();
+        if (std::getenv("INFINICORE_GRAPH_DEBUG") != nullptr) {
+            spdlog::info("capturing graph segment {} with {} operators, first={}", segment_index, segment->ops.size(), segment->ops.front()->name());
+        }
 
         StreamCaptureGuard capture_guard{segment->device_graph_->stream};
         execution_report_.capture_attempted = true;
@@ -322,8 +359,17 @@ void Graph::instantiate() {
             segment->device_graph_->graph);
         if (instantiate_status != rt_runtime::kSuccess) {
             throw std::runtime_error("device graph segment instantiation failed (RT error "
-                                     + std::to_string(static_cast<int>(instantiate_status)) + ")");
+                                     + std::to_string(static_cast<int>(instantiate_status))
+                                     + ", segment " + std::to_string(segment_index) + ")");
         }
+        auto destroy_status = rt_runtime::GraphDestroy(segment->device_graph_->graph);
+        if (destroy_status != rt_runtime::kSuccess) {
+            throw std::runtime_error("device graph segment source destruction failed (RT error "
+                                     + std::to_string(static_cast<int>(destroy_status))
+                                     + ", segment " + std::to_string(segment_index) + ")");
+        }
+        segment->device_graph_->graph = nullptr;
+        ++segment_index;
     }
 
     for (const auto &segment : segments_) {

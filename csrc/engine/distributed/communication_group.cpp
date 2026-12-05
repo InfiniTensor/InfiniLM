@@ -321,7 +321,7 @@ void allgather_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor o
     requireCommunicator(communicator);
     const auto dtype = cclDataType(input->dtype());
     const auto count = input->numel();
-    submitCollective(runtime, output, input, false,
+    submitCollective(runtime, output, input, true,
                      [count, dtype, communicator](const void *src, void *dst, void *stream) {
                          return infinicclAllGather(src, dst, count, dtype, communicator, stream);
                      });
@@ -339,7 +339,7 @@ void reduce_scatter_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Ten
     requireCommunicator(communicator);
     const auto dtype = cclDataType(input->dtype());
     const auto count = output->numel();
-    submitCollective(runtime, output, input, false,
+    submitCollective(runtime, output, input, true,
                      [count, dtype, op, communicator](const void *src, void *dst, void *stream) {
                          return infinicclReduceScatter(src, dst, count, dtype, op, communicator, stream);
                      });
@@ -355,7 +355,7 @@ void send(infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &
     requireCommunicator(communicator);
     const auto dtype = cclDataType(input->dtype());
     const auto count = input->numel();
-    submitCollective(runtime, {}, input, false,
+    submitCollective(runtime, {}, input, true,
                      [count, dtype, peer, communicator](const void *src, void *, void *stream) {
                          return infinicclSend(src, count, dtype, peer, communicator, stream);
                      });
@@ -370,7 +370,7 @@ void recv_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor output
     requireCommunicator(communicator);
     const auto dtype = cclDataType(output->dtype());
     const auto count = output->numel();
-    submitCollective(runtime, output, {}, false,
+    submitCollective(runtime, output, {}, true,
                      [count, dtype, peer, communicator](const void *, void *dst, void *stream) {
                          return infinicclRecv(dst, count, dtype, peer, communicator, stream);
                      });

@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <tuple>
 #include <type_traits>
+#include <typeinfo>
 #include <utility>
 #include <vector>
 
@@ -166,7 +167,11 @@ void submit(infinilm::runtime::Runtime &runtime, RecordingPolicy policy,
     auto instance = std::shared_ptr<infini::ops::Operator<OpsKey>>{
         std::apply([&](const auto &...values) { return OpsKey::Make(config, values...); }, views)};
     const auto bytes = instance->workspace_size_in_bytes();
-    auto workspace = bytes ? runtime.allocateMemory(bytes) : std::shared_ptr<infinilm::runtime::Memory>{};
+    auto workspace = bytes ? runtime.allocateGraphWorkspace(bytes) : std::shared_ptr<infinilm::runtime::Memory>{};
+    if (workspace) {
+        instance->set_workspace(workspace->data());
+        instance->set_workspace_size_in_bytes(workspace->size());
+    }
     auto recorded = std::make_tuple(detail::snapshot(runtime, args)...);
     const bool capture_safe = policy != RecordingPolicy::HostOnly && instance->capture_safe();
     runtime.addGraphOperator(std::make_shared<infinilm::execution::graph::RecordedCall>(
@@ -186,7 +191,8 @@ void submit(infinilm::runtime::Runtime &runtime, RecordingPolicy policy,
                                            recorded);
             std::apply([&](const auto &...args) { (*instance)(handle, args...); }, values);
         },
-        capture_safe, policy == RecordingPolicy::AllowHostReplay || policy == RecordingPolicy::HostOnly));
+        capture_safe, policy == RecordingPolicy::AllowHostReplay || policy == RecordingPolicy::HostOnly,
+        typeid(OpsKey).name()));
 }
 
 template <class OpsKey, class... Args>

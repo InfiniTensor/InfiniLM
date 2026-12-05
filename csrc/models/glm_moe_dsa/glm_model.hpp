@@ -61,6 +61,7 @@ public:
                    const engine::distributed::RankInfo &rank_info, backends::AttentionBackend attention_backend,
                    const layers::moe::EPConfig &ep_config, bool use_mla);
     Output forward(const Input &input, infinilm::global_state::ForwardContext &forward_context) const override;
+    bool supports_kv_only_prepare() const override;
     void reset_cache(const cache::CacheConfig *cache_config, global_state::ForwardContext &forward_context,
                      backends::AttentionBackend attention_backend, const engine::distributed::RankInfo &rank) override;
 

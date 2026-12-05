@@ -59,6 +59,32 @@ inline std::vector<infinilm::runtime::Tensor> paged_prepare_views(
     size_t num_blocks, size_t block_size, size_t prepare_blocks, size_t token_count) {
     runtime.assertOwnerThread();
     detail::require_no_recurrent_prepare_state(context);
+    if (context.kv_cache_vec.empty()
+        && (!context.mla_fp8_cache_vec.empty()
+            || !context.indexer_cache_vec.empty()
+            || !context.mla_vendor_cache_vec.empty())) {
+        std::vector<infinilm::runtime::Tensor> views;
+        auto append_dsa_views = [&](const std::vector<infinilm::runtime::Tensor> &caches) {
+            for (const auto &cache : caches) {
+                if (!cache) {
+                    continue;
+                }
+                if (cache->device() != runtime.device() || !cache->is_contiguous()
+                    || cache->ndim() != 3 || cache->size(0) != num_blocks
+                    || cache->size(1) != block_size || cache->size(2) == 0) {
+                    throw std::invalid_argument("paged prepare requires contiguous DSA caches");
+                }
+                views.push_back(cache->narrow({{0, 0, prepare_blocks}, {1, 0, token_count}}));
+            }
+        };
+        append_dsa_views(context.mla_fp8_cache_vec);
+        append_dsa_views(context.mla_vendor_cache_vec);
+        append_dsa_views(context.indexer_cache_vec);
+        if (views.empty()) {
+            throw std::invalid_argument("paged prepare requires at least one DSA cache");
+        }
+        return views;
+    }
     if (num_blocks == 0 || block_size == 0 || prepare_blocks == 0 || token_count == 0
         || prepare_blocks > num_blocks || token_count > block_size) {
         throw std::invalid_argument("paged prepare write region is out of bounds");
