@@ -336,6 +336,8 @@ class InferEngine(_infinilm.InferEngine):
         image_grid_thw=None,
         image_req_ids=None,
         visual_token_ranges=None,
+        input_features=None,
+        audio_token_ranges=None,
         target_hidden_states=None,
         sample_all_positions=False,
         temperature=None,
@@ -375,6 +377,7 @@ class InferEngine(_infinilm.InferEngine):
         image_bound = convert_tensor_list(image_bound)
         tgt_sizes = convert_tensor_list(tgt_sizes)
         image_grid_thw = convert_tensor_list(image_grid_thw)
+        input_features = convert_tensor_list(input_features)
 
         temperature = 1.0 if temperature is None else temperature
         top_k = 1 if top_k is None else top_k
@@ -397,6 +400,8 @@ class InferEngine(_infinilm.InferEngine):
             image_grid_thw=image_grid_thw,
             image_req_ids=image_req_ids,
             visual_token_ranges=visual_token_ranges,
+            input_features=input_features,
+            audio_token_ranges=audio_token_ranges,
             target_hidden_states=target_hidden_states,
             sample_all_positions=sample_all_positions,
             temperature=temperature,
@@ -426,6 +431,8 @@ class InferEngine(_infinilm.InferEngine):
         image_grid_thw=None,
         image_req_ids=None,
         visual_token_ranges=None,
+        input_features=None,
+        audio_token_ranges=None,
         target_hidden_states=None,
         temperature=None,
         top_k=None,
@@ -480,6 +487,7 @@ class InferEngine(_infinilm.InferEngine):
             image_bound = convert_tensor_list(image_bound)
             tgt_sizes = convert_tensor_list(tgt_sizes)
             image_grid_thw = convert_tensor_list(image_grid_thw)
+            input_features = convert_tensor_list(input_features)
 
             return infinicore.Tensor(
                 super()
@@ -501,6 +509,8 @@ class InferEngine(_infinilm.InferEngine):
                         image_grid_thw=image_grid_thw,
                         image_req_ids=image_req_ids,
                         visual_token_ranges=visual_token_ranges,
+                        input_features=input_features,
+                        audio_token_ranges=audio_token_ranges,
                         target_hidden_states=target_hidden_states,
                         temperature=temperature,
                         top_k=top_k,
@@ -532,6 +542,8 @@ class InferEngine(_infinilm.InferEngine):
         tgt_sizes=None,
         image_req_ids=None,
         visual_token_ranges=None,
+        input_features=None,
+        audio_token_ranges=None,
         target_hidden_states=None,
         sample_all_positions=True,
         temperature=None,
@@ -555,6 +567,8 @@ class InferEngine(_infinilm.InferEngine):
                     tgt_sizes=tgt_sizes,
                     image_req_ids=image_req_ids,
                     visual_token_ranges=visual_token_ranges,
+                    input_features=input_features,
+                    audio_token_ranges=audio_token_ranges,
                     target_hidden_states=target_hidden_states,
                     sample_all_positions=sample_all_positions,
                     temperature=temperature,

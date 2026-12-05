@@ -25,6 +25,24 @@ def _load_image(image_url):
     return Image.open(image_url).convert("RGB"), image_url
 
 
+def _load_audio(audio_url):
+    if isinstance(audio_url, str) and audio_url.startswith("data:audio/"):
+        try:
+            _, encoded = audio_url.split(",", 1)
+        except ValueError as exc:
+            raise ValueError("Invalid data audio URL.") from exc
+
+        try:
+            audio_data = base64.b64decode(encoded, validate=True)
+        except binascii.Error as exc:
+            raise ValueError("Invalid base64 audio data.") from exc
+
+        audio_id = f"data:audio:{hashlib.sha256(audio_data).hexdigest()}"
+        return audio_data, audio_id
+
+    return audio_url, audio_url
+
+
 def has_multimodal_inputs(messages: Union[List[dict], dict]) -> bool:
     """Check if the input messages contain any multimodal inputs."""
     if isinstance(messages, dict):
@@ -75,8 +93,26 @@ def resolve_multimodal_inputs(messages: Union[List[dict], dict]):
                     video_urls.append(
                         f"predecoded_video:{len(video_urls)}:{len(video)}"
                     )
-            else:  # TODO support audio
-                raise NotImplementedError("Only image/video input is supported for now")
+            elif item.get("type") in ("audio_url", "audio", "input_audio"):
+                if item.get("type") == "audio_url":
+                    audio = item["audio_url"]["url"]
+                elif item.get("type") == "input_audio" and isinstance(
+                    item.get("input_audio"), dict
+                ):
+                    audio_format = item["input_audio"].get("format") or "wav"
+                    audio_data = item["input_audio"].get("data")
+                    if audio_data is None:
+                        raise ValueError("input_audio requires base64 data")
+                    audio = f"data:audio/{audio_format};base64,{audio_data}"
+                else:
+                    audio = item.get("audio", item.get("url", item.get("path")))
+                if audio is None:
+                    raise ValueError("Audio content is missing its source")
+                audio, audio_id = _load_audio(audio)
+                audios.append(audio)
+                audio_urls.append(audio_id)
+            else:
+                raise NotImplementedError("Unsupported multimodal content type")
 
     return {
         "images": images,

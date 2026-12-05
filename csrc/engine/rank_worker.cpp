@@ -749,6 +749,7 @@ void RankWorker::thread_loop() {
                                     || local_args.sample_all_positions || local_args.target_hidden_states || local_args.pixel_values
                                     || local_args.image_bound || local_args.tgt_sizes || local_args.image_grid_thw
                                     || local_args.image_req_ids || local_args.visual_token_ranges
+                                    || local_args.input_features || local_args.audio_token_ranges
                                     || local_args.mamba_init_state_indices || local_args.mamba_final_state_indices
                                     || !local_args.nsa_owner_snapshot || local_args.nsa_owner_snapshot->pool_epoch != nsa_pool_epoch_) {
                                     throw std::invalid_argument("NSA RUN requires current ordinary text owner DTO and eager worker");

@@ -4,6 +4,7 @@
 #include "../../layers/linear/linear.hpp"
 #include "../../weights/weights.hpp"
 #include "../infinilm_model.hpp"
+#include "gemma4_unified_audio_projection.hpp"
 #include "gemma4_unified_config.hpp"
 #include "gemma4_unified_image_projection.hpp"
 #include "gemma4_unified_text.hpp"
@@ -28,11 +29,11 @@ struct EPConfig;
 
 namespace infinilm::models::gemma4_unified {
 
-// Text+image stages of the composite Gemma4-Unified model. The weight tree is
-// intentionally `model.language_model.*` plus the encoder-free
-// `model.vision_embedder.*` / `model.embed_vision.*` children, matching both
-// the released checkpoint and the upstream
-// Gemma4UnifiedForConditionalGeneration layout. Audio is not implemented yet.
+// Text+image+audio stages of the composite Gemma4-Unified model. The weight
+// tree is intentionally `model.language_model.*` plus the encoder-free
+// `model.vision_embedder.*` / `model.embed_vision.*` and
+// `model.embed_audio.*` children, matching both the released checkpoint and
+// the upstream Gemma4UnifiedForConditionalGeneration layout.
 class Gemma4UnifiedModel : public infinilm::weights::ModelWeights {
 public:
     Gemma4UnifiedModel(infinilm::runtime::Runtime &runtime,
@@ -51,6 +52,7 @@ private:
     std::shared_ptr<Gemma4UnifiedTextModel> language_model_;
     std::shared_ptr<Gemma4UnifiedVisionEmbedder> vision_embedder_;
     std::shared_ptr<Gemma4UnifiedImageProjection> image_projection_;
+    std::shared_ptr<Gemma4UnifiedAudioProjection> audio_projection_;
 };
 
 class Gemma4UnifiedForConditionalGeneration : public infinilm::InfinilmModel {

@@ -527,6 +527,39 @@ Gemma4UnifiedTextSpec parse_gemma4_unified_text_spec(
         }
         spec.vision = vision_spec;
     }
+
+    if (config.contains("audio_config") && !config.at("audio_config").is_null()) {
+        const json &audio = config.at("audio_config");
+        if (!audio.is_object()) {
+            fail("audio_config must be an object");
+        }
+        Gemma4UnifiedAudioSpec audio_spec;
+        audio_spec.audio_embed_dim = checked_size(
+            positive_int(audio, "audio_embed_dim", "audio_config"),
+            "audio_embed_dim");
+        audio_spec.output_proj_dims = checked_size(
+            positive_int(audio, "output_proj_dims", "audio_config"),
+            "output_proj_dims");
+        audio_spec.rms_norm_eps = positive_double(audio, "rms_norm_eps", "audio_config");
+        if (audio_spec.audio_embed_dim != audio_spec.output_proj_dims) {
+            fail("audio audio_embed_dim must equal output_proj_dims");
+        }
+        audio_spec.audio_token_id = checked_size(
+            positive_int(config, "audio_token_id", "config"), "audio_token_id");
+        if (config.contains("boa_token_id")
+            && !config.at("boa_token_id").is_null()) {
+            audio_spec.boa_token_id = checked_size(
+                positive_int(config, "boa_token_id", "config"), "boa_token_id");
+        }
+        const char *eoa_key = config.contains("eoa_token_index")
+                                ? "eoa_token_index"
+                                : "eoa_token_id";
+        if (config.contains(eoa_key) && !config.at(eoa_key).is_null()) {
+            audio_spec.eoa_token_id = checked_size(
+                positive_int(config, eoa_key, "config"), eoa_key);
+        }
+        spec.audio = audio_spec;
+    }
     return spec;
 }
 

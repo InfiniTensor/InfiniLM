@@ -81,6 +81,23 @@ def tiny_vision_config():
     return config
 
 
+def tiny_audio_config():
+    """A tiny config with the released encoder-free audio parameters."""
+    config = tiny_config()
+    config["audio_token_id"] = 5
+    config["boa_token_id"] = 3
+    config["eoa_token_index"] = 4
+    config["audio_config"] = {
+        "model_type": "gemma4_unified_audio",
+        "audio_embed_dim": 64,
+        "audio_samples_per_token": 8,
+        "hidden_size": 64,
+        "output_proj_dims": 64,
+        "rms_norm_eps": 1e-6,
+    }
+    return config
+
+
 def write_model_dir(directory, config):
     root = Path(directory)
     (root / "config.json").write_text(json.dumps(config), encoding="utf-8")
@@ -135,6 +152,14 @@ class Gemma4UnifiedConfigTest(unittest.TestCase):
         self.assertEqual(config["image_token_id"], 258880)
         self.assertEqual(config["boi_token_id"], 255999)
         self.assertEqual(config["eoi_token_id"], 258882)
+        audio = config["audio_config"]
+        self.assertEqual(audio["audio_embed_dim"], 640)
+        self.assertEqual(audio["audio_samples_per_token"], 640)
+        self.assertEqual(audio["output_proj_dims"], 640)
+        self.assertEqual(audio["rms_norm_eps"], 1e-6)
+        self.assertEqual(config["audio_token_id"], 258881)
+        self.assertEqual(config["boa_token_id"], 256000)
+        self.assertEqual(config["eoa_token_index"], 258883)
 
     def _construct(self, max_position_embeddings=256, config=None):
         config = config or tiny_config(max_position_embeddings)
@@ -230,6 +255,23 @@ class Gemma4UnifiedConfigTest(unittest.TestCase):
     def test_rejects_non_divisible_patch_merge(self):
         config = tiny_vision_config()
         config["vision_config"]["model_patch_size"] = 5
+        with self.assertRaises(Exception):
+            self._construct(config=config)
+
+    def test_audio_engine_registers_expected_tree(self):
+        key_set = set(self._construct(config=tiny_audio_config()))
+        self.assertIn("model.embed_audio.embedding_projection.weight", key_set)
+        self.assertNotIn("model.embed_audio.embedding_projection.bias", key_set)
+
+    def test_rejects_audio_projection_size_mismatch(self):
+        config = tiny_audio_config()
+        config["audio_config"]["audio_embed_dim"] = 32
+        with self.assertRaises(Exception):
+            self._construct(config=config)
+
+    def test_rejects_audio_without_audio_token(self):
+        config = tiny_audio_config()
+        del config["audio_token_id"]
         with self.assertRaises(Exception):
             self._construct(config=config)
 

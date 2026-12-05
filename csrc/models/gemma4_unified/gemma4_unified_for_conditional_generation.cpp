@@ -44,6 +44,11 @@ Gemma4UnifiedModel::Gemma4UnifiedModel(
                 runtime, model_config);
             this->bind_child("embed_vision", image_projection_);
         }
+        if (spec.audio.has_value()) {
+            audio_projection_ = std::make_shared<Gemma4UnifiedAudioProjection>(
+                runtime, model_config);
+            this->bind_child("embed_audio", audio_projection_);
+        }
         if (runtime.device().type() != infinilm::runtime::Device::Type::kCpu) {
             runtime.syncStream();
         }
@@ -62,27 +67,49 @@ Gemma4UnifiedModel::Gemma4UnifiedModel(
 infinilm::runtime::Tensor Gemma4UnifiedModel::forward(
     const infinilm::InfinilmModel::Input &input,
     infinilm::global_state::ForwardContext &forward_context) const {
-    if (!input.pixel_values.has_value() || input.pixel_values->empty()) {
+    const bool has_images = input.pixel_values.has_value() && !input.pixel_values->empty();
+    const bool has_audio = input.input_features.has_value() && !input.input_features->empty();
+    if (!has_images && !has_audio) {
         return language_model_->forward(input, forward_context);
     }
-    if (!vision_embedder_ || !image_projection_) {
+    if (has_images && (!vision_embedder_ || !image_projection_)) {
         throw std::runtime_error(
             "Gemma4 image input requires a checkpoint with vision_config");
     }
+    if (has_audio && !audio_projection_) {
+        throw std::runtime_error(
+            "Gemma4 audio input requires a checkpoint with audio_config");
+    }
     if (!input.input_ids.has_value() || !input.position_ids.has_value()) {
         throw std::invalid_argument(
-            "Gemma4 image input requires input_ids and position_ids");
+            "Gemma4 media input requires input_ids and position_ids");
     }
-    if (!input.tgt_sizes.has_value()
-        || input.tgt_sizes->size() != input.pixel_values->size()) {
-        throw std::invalid_argument(
-            "Gemma4 image input requires one tgt_sizes entry per image");
+
+    const std::vector<size_t> *visual_ranges = nullptr;
+    if (has_images) {
+        if (!input.tgt_sizes.has_value()
+            || input.tgt_sizes->size() != input.pixel_values->size()) {
+            throw std::invalid_argument(
+                "Gemma4 image input requires one tgt_sizes entry per image");
+        }
+        const auto &ranges = forward_context.mm_metadata.visual_token_ranges;
+        if (!ranges.has_value() || ranges->empty()
+            || ranges->size() != 2 * input.pixel_values->size()) {
+            throw std::invalid_argument(
+                "Gemma4 image input requires one visual token range per image");
+        }
+        visual_ranges = &ranges.value();
     }
-    const auto &ranges = forward_context.mm_metadata.visual_token_ranges;
-    if (!ranges.has_value() || ranges->empty()
-        || ranges->size() != 2 * input.pixel_values->size()) {
-        throw std::invalid_argument(
-            "Gemma4 image input requires one visual token range per image");
+    const std::vector<size_t> *audio_ranges = nullptr;
+    if (has_audio) {
+        if (!input.audio_token_ranges.has_value()
+            || input.audio_token_ranges->empty()
+            || input.audio_token_ranges->size()
+                   != 2 * input.input_features->size()) {
+            throw std::invalid_argument(
+                "Gemma4 audio input requires one audio token range per audio");
+        }
+        audio_ranges = &input.audio_token_ranges.value();
     }
 
     auto &runtime = forward_context.require_runtime();
@@ -90,31 +117,57 @@ infinilm::runtime::Tensor Gemma4UnifiedModel::forward(
                                                 forward_context);
     if (hidden->ndim() != 3 || hidden->size(0) != 1) {
         throw std::invalid_argument(
-            "Gemma4 image input currently supports batch size 1");
+            "Gemma4 media input currently supports batch size 1");
     }
-    for (size_t image_idx = 0; image_idx < input.pixel_values->size();
-         ++image_idx) {
-        const auto &pixels = input.pixel_values->at(image_idx);
-        const auto &positions = input.tgt_sizes->at(image_idx);
-        auto features = vision_embedder_->forward(runtime, pixels, positions);
-        features = image_projection_->forward(runtime, features);
-        const size_t start = ranges->at(2 * image_idx);
-        const size_t end = ranges->at(2 * image_idx + 1);
-        if (end < start || end > hidden->size(1)) {
-            throw std::invalid_argument(
-                "Gemma4 visual token range is outside the text sequence");
+    if (has_images) {
+        for (size_t image_idx = 0; image_idx < input.pixel_values->size();
+             ++image_idx) {
+            const auto &pixels = input.pixel_values->at(image_idx);
+            const auto &positions = input.tgt_sizes->at(image_idx);
+            auto features = vision_embedder_->forward(runtime, pixels, positions);
+            features = image_projection_->forward(runtime, features);
+            const size_t start = visual_ranges->at(2 * image_idx);
+            const size_t end = visual_ranges->at(2 * image_idx + 1);
+            if (end < start || end > hidden->size(1)) {
+                throw std::invalid_argument(
+                    "Gemma4 visual token range is outside the text sequence");
+            }
+            const size_t length = end - start;
+            if (length != features->size(0)) {
+                throw std::invalid_argument(
+                    "Gemma4 image features do not match the visual token range");
+            }
+            auto destination = hidden->narrow({{1, start, length}});
+            auto source = features->view({1, length, features->size(1)});
+            infinilm::execution::submit<infini::ops::Copy>(
+                runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                infini::ops::Copy::DefaultConfig(runtime.device().type()),
+                source, false, destination);
         }
-        const size_t length = end - start;
-        if (length != features->size(0)) {
-            throw std::invalid_argument(
-                "Gemma4 image features do not match the visual token range");
+    }
+    if (has_audio) {
+        for (size_t audio_idx = 0; audio_idx < input.input_features->size();
+             ++audio_idx) {
+            const auto &features = input.input_features->at(audio_idx);
+            auto projected = audio_projection_->forward(runtime, features);
+            const size_t start = audio_ranges->at(2 * audio_idx);
+            const size_t end = audio_ranges->at(2 * audio_idx + 1);
+            if (end < start || end > hidden->size(1)) {
+                throw std::invalid_argument(
+                    "Gemma4 audio token range is outside the text sequence");
+            }
+            const size_t length = end - start;
+            if (length != projected->size(0)) {
+                throw std::invalid_argument(
+                    "Gemma4 audio features do not match the audio token range");
+            }
+            auto destination = hidden->narrow({{1, start, length}});
+            auto source = projected->view({1, length, projected->size(1)});
+            infinilm::execution::submit<infini::ops::Copy>(
+                runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                infini::ops::Copy::DefaultConfig(runtime.device().type()),
+                source, false, destination);
         }
-        auto destination = hidden->narrow({{1, start, length}});
-        auto source = features->view({1, length, features->size(1)});
-        infinilm::execution::submit<infini::ops::Copy>(
-            runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-            infini::ops::Copy::DefaultConfig(runtime.device().type()), source,
-            false, destination);
     }
     return language_model_->forward_embeddings(
         hidden, *input.position_ids, forward_context);

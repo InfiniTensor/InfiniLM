@@ -76,6 +76,22 @@ def tiny_vision_config():
     return config
 
 
+def tiny_audio_config():
+    config = tiny_config()
+    config["audio_token_id"] = 5
+    config["boa_token_id"] = 3
+    config["eoa_token_index"] = 4
+    config["audio_config"] = {
+        "model_type": "gemma4_unified_audio",
+        "audio_embed_dim": 64,
+        "audio_samples_per_token": 8,
+        "hidden_size": 64,
+        "output_proj_dims": 64,
+        "rms_norm_eps": 1e-6,
+    }
+    return config
+
+
 def build_engine(root):
     return InferEngine(
         model_path=str(root),
@@ -127,6 +143,66 @@ class Gemma4UnifiedCheckpointTest(unittest.TestCase):
                 "model.embed_vision.embedding_projection.weight",
             },
         )
+
+    def test_remapper_keeps_audio_weights(self):
+        state = {
+            "model.language_model.embed_tokens.weight": torch.zeros(1),
+            "model.embed_audio.embedding_projection.weight": torch.zeros(1),
+            "model.audio_embedder.fake.weight": torch.zeros(1),
+            "model.vision_embedder.fake.weight": torch.zeros(1),
+        }
+        result = _remap_gemma4_unified(
+            state,
+            {
+                "model_type": "gemma4_unified",
+                "audio_config": {"output_proj_dims": 640},
+            },
+        )
+        self.assertEqual(
+            set(result),
+            {
+                "model.language_model.embed_tokens.weight",
+                "model.embed_audio.embedding_projection.weight",
+            },
+        )
+
+    def test_remapper_keeps_both_vision_and_audio_weights(self):
+        state = {
+            "model.vision_embedder.patch_ln1.weight": torch.zeros(1),
+            "model.embed_vision.embedding_projection.weight": torch.zeros(1),
+            "model.embed_audio.embedding_projection.weight": torch.zeros(1),
+        }
+        result = _remap_gemma4_unified(
+            state,
+            {
+                "model_type": "gemma4_unified",
+                "vision_config": {"mm_embed_dim": 64},
+                "audio_config": {"output_proj_dims": 640},
+            },
+        )
+        self.assertEqual(
+            set(result),
+            {
+                "model.vision_embedder.patch_ln1.weight",
+                "model.embed_vision.embedding_projection.weight",
+                "model.embed_audio.embedding_projection.weight",
+            },
+        )
+
+    def test_tiny_audio_checkpoint_loads(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "config.json").write_text(json.dumps(tiny_audio_config()))
+            engine = build_engine(root)
+            state = engine.state_dict()[0]
+            self.assertIn("model.embed_audio.embedding_projection.weight", state)
+            tensors = {
+                name: torch.zeros(tuple(tensor.shape), dtype=torch.float32)
+                for name, tensor in state.items()
+                if name != "lm_head.weight"
+            }
+            save_file(tensors, str(root / "model.safetensors"))
+            load_model_state_dict_by_file(engine, str(root), dtype=infinicore.float32)
 
     def test_tiny_vision_checkpoint_loads(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -196,6 +196,8 @@ inline void bind_infer_engine(py::module &m) {
                          std::optional<std::vector<infinilm::runtime::Tensor>> image_grid_thw,
                          std::optional<std::vector<size_t>> image_req_ids,
                          std::optional<std::vector<size_t>> visual_token_ranges,
+                         std::optional<std::vector<infinilm::runtime::Tensor>> input_features,
+                         std::optional<std::vector<size_t>> audio_token_ranges,
                          std::optional<infinilm::runtime::Tensor> target_hidden_states,
                          bool sample_all_positions,
                          py::kwargs kwargs) {
@@ -216,6 +218,8 @@ inline void bind_infer_engine(py::module &m) {
                     std::move(image_grid_thw),
                     std::move(image_req_ids),
                     std::move(visual_token_ranges),
+                    std::move(input_features),
+                    std::move(audio_token_ranges),
                     std::move(target_hidden_states),
                     sample_all_positions,
                 };
@@ -283,6 +287,8 @@ inline void bind_infer_engine(py::module &m) {
             py::arg("image_grid_thw") = std::nullopt,
             py::arg("image_req_ids") = std::nullopt,
             py::arg("visual_token_ranges") = std::nullopt,
+            py::arg("input_features") = std::nullopt,
+            py::arg("audio_token_ranges") = std::nullopt,
             py::arg("target_hidden_states") = std::nullopt,
             py::arg("sample_all_positions") = false)
         .def_readwrite("input_ids", &InferEngine::Input::input_ids)
@@ -301,6 +307,8 @@ inline void bind_infer_engine(py::module &m) {
         .def_readwrite("image_grid_thw", &InferEngine::Input::image_grid_thw)
         .def_readwrite("image_req_ids", &InferEngine::Input::image_req_ids)
         .def_readwrite("visual_token_ranges", &InferEngine::Input::visual_token_ranges)
+        .def_readwrite("input_features", &InferEngine::Input::input_features)
+        .def_readwrite("audio_token_ranges", &InferEngine::Input::audio_token_ranges)
         .def_readwrite("target_hidden_states", &InferEngine::Input::target_hidden_states)
         .def_readwrite("sample_all_positions", &InferEngine::Input::sample_all_positions)
         .def_readwrite("temperature", &InferEngine::Input::temperature)

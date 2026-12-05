@@ -1330,19 +1330,22 @@ def _remap_kimi_k3(state_dict, config):
 
 
 def _remap_gemma4_unified(state_dict, config=None, *, defer_tie=False):
-    """Keep the text and vision tensors of the Gemma4-Unified checkpoint.
+    """Keep the text, vision and audio tensors of the Gemma4-Unified checkpoint.
 
     The composite checkpoint names text tensors under
     ``model.language_model.*``, vision tensors under
-    ``model.vision_embedder.*`` / ``model.embed_vision.*``, and ties lm_head to
-    embed_tokens; all match the native layout, so no key rewrite is required.
-    The audio stage is not implemented yet, so audio tensors are dropped here
-    instead of becoming unexpected keys in native finalization.
+    ``model.vision_embedder.*`` / ``model.embed_vision.*``, audio tensors under
+    ``model.embed_audio.*``, and ties lm_head to embed_tokens; all match the
+    native layout, so no key rewrite is required. Modalities that are not
+    enabled by the config are filtered out instead of becoming unexpected keys
+    in native finalization.
     """
     _ = defer_tie
     prefixes = ["model.language_model."]
     if isinstance(config, dict) and config.get("vision_config"):
         prefixes.extend(["model.vision_embedder.", "model.embed_vision."])
+    if isinstance(config, dict) and config.get("audio_config"):
+        prefixes.append("model.embed_audio.")
     return {
         name: tensor
         for name, tensor in state_dict.items()

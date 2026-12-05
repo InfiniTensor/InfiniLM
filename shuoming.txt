@@ -76,14 +76,41 @@ MetaX（沐曦 MACA 3.2.1.10）环境构建说明与改动清单
        sliding window）后，prefill 的 top-1（818）和 top-10 仍与
        HF 一致，logits 最大差 1.25（bf16 kernel 量级）。
 
+8. gemma4_unified 音频+文字阶段已实现并通过（tp=1 + static KV cache）：
+   - processor 用 librosa 以 16 kHz/mono 读取 WAV/MP3，按
+     audio_samples_per_token=640（40 ms/token）切帧；不足一帧补零，
+     输出 [N,640] bf16 waveform frames。
+   - C++ 新增 encoder-free audio projection：
+     RMSNorm(640, eps=1e-6, no scale) → Linear(640→3840, no bias)；
+     checkpoint 只有 model.embed_audio.embedding_projection.weight
+     [3840,640]。没有独立 audio encoder / speech tokenizer /
+     audio decoder，也没有 operator 级 CPU fallback。
+   - 音频占位符为 boa(256000) + N×audio_token(258881) +
+     eoa(258883)。HF 的 audio mm_token_type_ids=3，不进入
+     vision-block（只对 type 1/2 生效），因此 audio prefill 直接
+     复用现有 flash causal/sliding attention，没有新增 mask 语义。
+   - 固定合成音频 fixture（16 kHz mono，1.2 s）验证结果：
+     - prompt ids、audio span、bf16 input_features 与 HF 完全一致；
+     - 32 步 greedy 输出与 HF（transformers 5.10.4、SDPA、bf16）
+       逐 token 完全一致。
+   - 官方两个音频（bajie.wav / Trump_WEF_2018_10s.mp3）：
+     - prompt ids / ranges / features 与 HF 完全一致；
+     - audio-002 前 16 步与 HF 逐 token 一致；
+     - audio-001 首 token 是 HF 的 near-tie：HF SDPA 为
+       19697(22.0) / 1018(21.875)，HF eager 为 19697(21.875) /
+       1018(21.875)（并列）；InfiniLM 选 top-2。说明该分叉来自
+       bf16 kernel 数值噪声，和文本阶段同类。
+   - 官方 run_audio_inference.py：total=2、failed=0、exit 0。
+
 
 二、对原仓库的修改清单（尽量保持最小）
 --------------------------------------
 结论：
-  - InfiniLM 增加了 gemma4_unified 文本 + 图像阶段的实现与测试，
-    并对 processor 注册表 / modeling_utils 做了最小接入改动；共享的
-    runtime、graph、attention、RoPE、cache 框架均未修改
-    （forward_context.hpp、static_attn.cpp 未改）。
+  - InfiniLM 增加了 gemma4_unified 文本 + 图像 + 音频阶段的实现与
+    测试，并对 processor 注册表 / modeling_utils / 多模态输入
+    dispatch 做了最小接入改动；共享的 runtime、graph、attention、
+    RoPE、cache 框架语义均未修改（forward_context.hpp、
+    static_attn.cpp 未改）。
   - InfiniOps / InfiniRT 上游仓库源码未修改；当前安装的 InfiniOps
     使用仓库外本地副本构建（见第 3 条），副本上只有为适配本机
     flash_attn 2.6.3+metax 的最小 patch。
@@ -91,7 +118,7 @@ MetaX（沐曦 MACA 3.2.1.10）环境构建说明与改动清单
   - 其余都是构建产物或仓库外的文件。
 
 1) InfiniLM（/data/InfiniLM）
-   - 新增 csrc/models/gemma4_unified/（文本骨干 + 图像投影）：
+   - 新增 csrc/models/gemma4_unified/（文本骨干 + 图像/音频投影）：
        gemma4_unified_config.hpp/.cpp
            从 HF config 构造逐层 Gemma4 规格：layer_types、
            sliding/global head_dim、KV heads、p-RoPE 旋转维度、
@@ -100,6 +127,12 @@ MetaX（沐曦 MACA 3.2.1.10）环境构建说明与改动清单
            vision_config（patch/model patch/pooling、mm_embed_dim、
            mm_posemb_size、output_proj_dims、rms_norm_eps、
            image/boi/eoi token id），校验投影维度等于文本 hidden。
+           同时解析 audio_config（audio_embed_dim、
+           output_proj_dims、rms_norm_eps）和顶层
+           audio/boa/eoa token id（eoa 兼容 eoa_token_index /
+           eoa_token_id），校验 audio_embed_dim 等于
+           output_proj_dims；audio 的 640→3840 投影不要求等于
+           text hidden。
        gemma4_unified_attention.hpp/.cpp
            per-layer 几何的 Gemma4 attention：q/k/v/o 投影、
            q_norm/k_norm、无参数 v_norm、比例式 p-RoPE、
@@ -129,14 +162,23 @@ MetaX（沐曦 MACA 3.2.1.10）环境构建说明与改动清单
            Linear）。权重树对齐 checkpoint 的
            model.vision_embedder.* 与
            model.embed_vision.embedding_projection.weight。
+       gemma4_unified_audio_projection.hpp/.cpp
+           encoder-free 音频投影：对每个 640-sample waveform frame
+           做 unit RMSNorm(eps=1e-6)，再 Linear(640→3840, no bias)。
+           权重树对齐 checkpoint 的
+           model.embed_audio.embedding_projection.weight。
+           输入 [N,640] bf16，输出 [N,3840] bf16；全部为 MetaX
+           RmsNorm/Linear，无 CPU fallback。
        gemma4_unified_for_conditional_generation.hpp/.cpp
            顶层壳：绑定 model.language_model.* 权重树、tied lm_head、
            final logit softcapping（复用 Sigmoid 实现
            60*sigmoid(x/15)-30）、static KV cache（逐层不同
            head_dim）、模型注册。仅支持 tp=1/pp=1 + static。
            有 pixel_values 时先算每个图像特征，再按
-           visual_token_ranges 写入 text embedding 对应位置，然后
-           复用同一个文本 backbone。
+           visual_token_ranges 写入 text embedding 对应位置；
+           有 input_features 时按 audio_token_ranges 写入音频特征；
+           最后复用同一个文本 backbone。audio 不使用 vision-block
+           mask，因此可以同时支持 image+audio 混合输入。
    - 新增 python/infinilm/processors/gemma4_unified_processor.py
        读取独立 chat_template.jinja，enable_thinking=False。
        该 checkpoint 的 tokenizer_config.json 使用 transformers 5 的
@@ -146,31 +188,56 @@ MetaX（沐曦 MACA 3.2.1.10）环境构建说明与改动清单
        图像路径：PIL → numpy uint8 → MetaX CUDA tensor → uint8 上
        bicubic/antialias resize → /255.0 → patchify → 3x3 merge，
        返回 bf16 patches、int64 patch 坐标、image_bound、
-       visual_token_ranges；多图用 split 一次替换所有
-       <|image|>，避免替换串自身包含占位符导致二次匹配。
+       visual_token_ranges。
+       音频路径：librosa.load(sr=16000, mono=True) → 补零到 640
+       的倍数 → [N,640] bf16 frames，返回 input_features、
+       audio_token_ranges、audio_bound。
+       图像/音频占位符用一次正则 split 按出现顺序展开，避免替换
+       串自身包含占位符导致二次匹配；支持单图、多图、单音频、
+       多音频以及 image+audio 混合。
    - 修改 python/infinilm/processors/processor.py
        注册 "gemma4_unified" -> Gemma4UnifiedProcessor。
+   - 修改 python/infinilm/multimodal/multimodal.py
+       新增 audio_url / audio / input_audio 解析；本地路径直接
+       传给 processor，data:audio/... base64 解码为 bytes。
    - 修改 python/infinilm/modeling_utils.py
        新增 _remap_gemma4_unified：保留 model.language_model.*
-       （可选 lm_head）；当 config 含 vision_config 时还保留
-       model.vision_embedder.* / model.embed_vision.*；audio 权重
-       继续丢弃。tied embedding 键使用
-       model.language_model.embed_tokens.weight；接入
+       （可选 lm_head）；当 config 含 vision_config 时保留
+       model.vision_embedder.* / model.embed_vision.*；当 config
+       含 audio_config 时保留 model.embed_audio.*。tied embedding
+       键使用 model.language_model.embed_tokens.weight；接入
        _WEIGHT_REMAPPER 与 raw_checkpoint 路径。
+   - 修改多模态输入 dispatch（engine 通用接口）：
+       csrc/models/infinilm_model.hpp
+       csrc/engine/rank_worker.hpp/.cpp
+       csrc/engine/infer_engine.cpp
+       csrc/pybind11/engine/engine.hpp
+       python/infinilm/infer_engine.py
+       python/infinilm/llm/nsa_paged_owner.py
+       在 Input 中新增可选 input_features（向量 Tensor）和
+       audio_token_ranges（向量 size_t），默认 nullopt；仅
+       gemma4_unified audio 路径使用。未修改 forward_context.hpp、
+       attention 或 KV cache 语义；NSA 路径显式拒绝 audio 输入。
    - 新增 test/models/gemma4_unified/：
-       test_config.py          配置结构、tiny 引擎权重树、vision
-                               权重树与非法 vision 配置等 7 项
+       test_config.py          配置结构、tiny 引擎权重树、vision/
+                               audio 权重树与非法配置等 10 项
        test_checkpoint.py      严格加载/媒体键丢弃/tied head/
-                               vision remap 等 5 项
+                               vision+audio remap 等 8 项
        test_text_infer.py      tiny MetaX prefill+decode；真实 12B
                                20 prompt 对齐；近 tie 分叉校验
        test_image_infer.py     tiny 单图/多图 prefill；真实 12B
                                processor 对齐；16 步 greedy 对齐
+       test_audio_infer.py     tiny 单音频/多音频/image+audio
+                               prefill；真实 12B processor 对齐；
+                               32 步 greedy 对齐；官方音频对齐
        generate_hf_golden.py   用 HF transformers 5 生成 golden，
                                同时记录每步 top-5 token/logits
        generate_hf_image_golden.py
                                用 HF 生成图像 prompt ids / ranges /
                                greedy token，以及 bf16 patch fixture
+       generate_hf_audio_golden.py
+                               用 HF 生成音频 prompt ids / span /
+                               greedy token / top-5，以及 bf16 frames
        text_prompts.json       20 条固定 golden prompts
        fixtures/config_12b.json 官方 12B config 副本
        fixtures/text_golden.json 20 条 prompt 的 HF golden 及
@@ -180,13 +247,24 @@ MetaX（沐曦 MACA 3.2.1.10）环境构建说明与改动清单
                                HF greedy token
        fixtures/image_pixel_values_bf16.npz HF bf16 patches 与
                                patch 坐标（用来校验预处理）
+       fixtures/gemma_test_audio.wav 固定合成音频（16 kHz mono，
+                               1.2 s）
+       fixtures/audio_golden.json 音频 prompt ids / span / 32 步
+                               HF greedy token 与 top-5 记录
+       fixtures/audio_features_bf16.npz HF bf16 audio frames
+       fixtures/audio_official_golden.json 官方两个音频的 prompt
+                               ids / span / 前 16 步 token / 首步
+                               top-5（用于官方包存在时的对齐测试）
    - 未修改 shiyanyaoqiu.txt。
    - 说明：文档第 12 节预期文件树中的 gemma4_unified_checkpoint.cpp
      未新增。InfiniLM 现有架构的 checkpoint remap 全部位于
      python/infinilm/modeling_utils.py（_WEIGHT_REMAPPER），C++ 侧
      只负责按名字绑定权重树；本实现遵循该架构，避免新增没有被调用
-     的 C++ 文件。图像阶段的 vision/embed_vision 映射已按同样方式
-     在 modeling_utils.py 中扩展；后续 audio 阶段继续在此扩展。
+     的 C++ 文件。文本、图像、音频的权重映射均在 modeling_utils.py
+     中按同一方式扩展。官方预期文件可能对应 HF
+     conversion_mapping.py 的 vision_embedder→embed_vision 等
+     重命名；本实现的 native 模块名直接对齐 checkpoint，因此无需
+     额外 C++ remap 层。
    - 新增：/data/InfiniLM/shuoming.txt（本文件）。
    - 构建产物（非源码，可删除后重建）：
        build/                               xmake 构建目录
@@ -322,9 +400,10 @@ MetaX（沐曦 MACA 3.2.1.10）环境构建说明与改动清单
    gemma4_unified 文本阶段的 sliding/full attention 已走 linked
    flash_attn；图像阶段的 vision 投影与 image prefill manual
    attention 只用到 Embedding/Add/Fill/RmsNorm/Linear/Gemm/Softmax/
-   Copy，均有 MetaX 实现；未实现的 Pad/Sum/Take/Upsample/
-   QuickGelu 等不在文本或图像路径上。后续 audio 阶段若用到它们，
-   需要按第 3 条补充真实实现，否则会在运行时报“无可用实现”。
+   Copy；音频投影只用到 Fill/RmsNorm/Linear/Copy，均有 MetaX
+   实现。未实现的 Pad/Sum/Take/Upsample/QuickGelu 等不在文本、
+   图像或音频路径上，因此当前无需为 gemma4_unified 修改
+   InfiniOps/InfiniCore submodule。
 
 
 四、构建命令（可复现）
@@ -399,9 +478,10 @@ MetaX（沐曦 MACA 3.2.1.10）环境构建说明与改动清单
    export GEMMA4_UNIFIED_MODEL_PATH=/data/models/gemma-4-12B-it
    env -u LD_LIBRARY_PATH python -m unittest discover \
        -s test/models/gemma4_unified -p 'test_*.py' -v
-   当前结果：Ran 18 tests，OK（无 skip）。
-   - test_config 7 项、test_checkpoint 5 项、tiny 文本
-     prefill+decode 1 项、tiny 单图/多图 prefill 2 项；
+   当前结果：Ran 30 tests，OK（无 skip）。
+   - test_config 10 项、test_checkpoint 8 项；
+   - tiny 文本 prefill+decode 1 项、tiny 单图/多图 prefill 2 项、
+     tiny 单音频/多音频/image+audio prefill 3 项；
    - 真实 12B 20 prompt 文本对齐 1 项：
        13/20 逐 token 完全一致；
        7 条在近 tie 处分叉（参考 top-1 margin 0.0~0.1875，
@@ -411,7 +491,19 @@ MetaX（沐曦 MACA 3.2.1.10）环境构建说明与改动清单
      bf16 pixel values 与 HF 一致（测试用 0.01 容差，C550 数值
      差异不会误报）；
    - 图像 16 步 greedy 对齐 1 项：与 HF SDPA bf16 输出逐 token
-     完全一致。
+     完全一致；
+   - 音频 processor 对齐 1 项：prompt ids、audio span、bf16
+     input_features 与 HF 完全一致；
+   - 音频 32 步 greedy 对齐 1 项：与 HF SDPA bf16 输出逐 token
+     完全一致；
+   - 官方音频对齐 1 项：两个官方音频的 prompt ids/span 与 HF
+     一致；audio-002 前 16 步逐 token 一致；audio-001 首 token
+     是 HF top-1/top-2 的 near-tie（margin 0.125），按 top-k/
+     margin 规则通过。
+   官方评估脚本（服务端 static KV cache、batch=1）：
+       text   total=20 passed=20 failed=0 exit 0
+       image  total=3  failed=0 exit 0
+       audio  total=2  failed=0 exit 0
    生成/更新 golden：
        HF_HOME=/data/huggingface_home \
        HF_ENDPOINT=https://hf-mirror.com \
@@ -427,6 +519,19 @@ MetaX（沐曦 MACA 3.2.1.10）环境构建说明与改动清单
                test/models/gemma4_unified/fixtures/image_golden.json \
            --output-pixels \
                test/models/gemma4_unified/fixtures/image_pixel_values_bf16.npz
+   生成/更新音频 golden（HF，SDPA）：
+       /data/venvs/gemma4-hf/bin/python \
+           test/models/gemma4_unified/generate_hf_audio_golden.py \
+           --model-path /data/models/gemma-4-12B-it \
+           --audio \
+               test/models/gemma4_unified/fixtures/gemma_test_audio.wav \
+           --output-json \
+               test/models/gemma4_unified/fixtures/audio_golden.json \
+           --output-features \
+               test/models/gemma4_unified/fixtures/audio_features_bf16.npz
+   音频预处理依赖（主环境，版本与 HF 参考环境一致）：
+       librosa 0.11.0、soundfile 0.14.0、soxr 1.2.0；
+       实测官方 WAV/MP3 切帧结果与 HF float32 features 完全相同。
    HF 环境说明：transformers 5.10.4 + 主环境 MetaX torch；脚本在
    import transformers 前为 torch 补 float8_e8m0fnu 占位（MetaX
    torch 2.6 没有该 dtype，bf16 推理不会用到）。
@@ -465,11 +570,14 @@ MetaX（沐曦 MACA 3.2.1.10）环境构建说明与改动清单
    只 stage 自己的改动，避免把这些换行差异带进去。
 
 5. gemma4_unified 当前限制：tp=1、pp=1、static KV cache；
-   图像+文字已实现（batch=1，单图/多图均可，但图像预填充不支持
-   paged attention、prefix cache 或 batch>1）；audio 尚未实现。
+   文本、图像+文字、音频+文字均已实现（batch=1；单图/多图、
+   单音频/多音频均可；image+audio 混合为 best-effort）。多模态
+   prefill 不支持 paged attention、prefix cache 或 batch>1。
    image prefill 的 manual attention 是稠密 O(S²) 实现，适合当前
    图像 prompt 长度；超长上下文+图像组合需要后续改成块稀疏或
-   专用 mask kernel。
+   专用 mask kernel。audio prefill 走现有 flash causal/sliding，
+   不需要 manual mask；但 audio 解码/重采样目前在 CPU 用 librosa，
+   投影和 decoder 在 MetaX，需与主办方确认该边界。
    C550 目标机验证尚未执行（本机为 MXC500），提交前需在 C550 上
    重新跑构建与测试；图像路径已用 bf16 容差校验 pixel values，
    避免不同 GPU 上 torchvision resize 的末位差异导致误报。

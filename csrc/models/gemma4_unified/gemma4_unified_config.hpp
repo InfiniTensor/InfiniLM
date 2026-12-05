@@ -43,6 +43,15 @@ struct Gemma4UnifiedVisionSpec {
     size_t eoi_token_id{0};
 };
 
+struct Gemma4UnifiedAudioSpec {
+    size_t audio_embed_dim{0};
+    size_t output_proj_dims{0};
+    double rms_norm_eps{0.0};
+    size_t audio_token_id{0};
+    std::optional<size_t> boa_token_id;
+    std::optional<size_t> eoa_token_id;
+};
+
 struct Gemma4UnifiedTextSpec {
     size_t hidden_size{0};
     size_t intermediate_size{0};
@@ -56,6 +65,7 @@ struct Gemma4UnifiedTextSpec {
     std::string hidden_activation;
     std::string use_bidirectional_attention;
     std::optional<Gemma4UnifiedVisionSpec> vision;
+    std::optional<Gemma4UnifiedAudioSpec> audio;
     std::vector<Gemma4UnifiedLayerSpec> layers;
 };
 

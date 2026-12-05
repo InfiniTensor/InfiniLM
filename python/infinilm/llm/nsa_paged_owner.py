@@ -269,6 +269,8 @@ def freeze_model_input(engine, batch, model_input, core):
             "image_grid_thw",
             "image_req_ids",
             "visual_token_ranges",
+            "input_features",
+            "audio_token_ranges",
             "target_hidden_states",
             "mamba_init_state_indices",
             "mamba_final_state_indices",

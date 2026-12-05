@@ -8,14 +8,14 @@ from .basic_llm_processor import BasicLLMProcessor
 
 
 class Gemma4UnifiedProcessor(BasicLLMProcessor):
-    """Gemma4-Unified processor for text-only and image+text inference.
+    """Gemma4-Unified processor for text, image+text and audio+text inference.
 
     The checkpoint ships its chat template as a standalone
     ``chat_template.jinja`` file rather than embedding it in
-    ``tokenizer_config.json``. The image path follows the encoder-free
-    Gemma4-Unified preprocessing: raw 16x16 patches are merged 3x3 into
-    48x48 model patches and projected by the language model. No independent
-    vision tower is involved.
+    ``tokenizer_config.json``. Both media paths are encoder-free: raw 16x16
+    image patches are merged 3x3 into 48x48 model patches, and raw 16 kHz
+    audio is chunked into 640-sample waveform frames. The language model
+    projects them directly; no independent vision/audio tower is involved.
     """
 
     def __init__(self, model_dir_path: str):
@@ -59,6 +59,48 @@ class Gemma4UnifiedProcessor(BasicLLMProcessor):
         self._boi_token = getattr(self.tokenizer, "boi_token", "<|image>")
         self._eoi_token = getattr(self.tokenizer, "eoi_token", "<image|>")
         self._image_token = getattr(self.tokenizer, "image_token", "<|image|>")
+
+        audio_config = self._config.get("audio_config") or {}
+        self._audio_config = audio_config if audio_config else None
+        processor_config_path = Path(model_dir_path) / "processor_config.json"
+        processor_config = (
+            json.loads(processor_config_path.read_text(encoding="utf-8"))
+            if processor_config_path.is_file()
+            else {}
+        )
+        feature_extractor = processor_config.get("feature_extractor") or {}
+        self._audio_sampling_rate = int(feature_extractor.get("sampling_rate", 16000))
+        self._audio_samples_per_token = int(
+            feature_extractor.get(
+                "audio_samples_per_token",
+                audio_config.get("audio_samples_per_token", 640),
+            )
+        )
+        self._audio_feature_size = int(
+            feature_extractor.get(
+                "feature_size", audio_config.get("audio_embed_dim", 640)
+            )
+        )
+        if self._audio_samples_per_token <= 0 or self._audio_feature_size <= 0:
+            raise ValueError("Gemma4 audio processor config is invalid")
+        self._audio_token_id = int(self._config.get("audio_token_id", 258881))
+        self._boa_token_id = int(self._config.get("boa_token_id", 256000))
+        self._eoa_token_id = int(
+            self._config.get(
+                "eoa_token_index", self._config.get("eoa_token_id", 258883)
+            )
+        )
+        self._audio_token = getattr(self.tokenizer, "audio_token", None) or "<|audio|>"
+        self._boa_token = getattr(self.tokenizer, "boa_token", None) or "<|audio>"
+        self._eoa_token = getattr(self.tokenizer, "eoa_token", None) or "<audio|>"
+        if self._audio_config is not None:
+            output_proj_dims = int(
+                audio_config.get("output_proj_dims", self._audio_feature_size)
+            )
+            if output_proj_dims != self._audio_feature_size:
+                raise ValueError(
+                    "Gemma4 audio feature_size does not match output_proj_dims"
+                )
 
     @staticmethod
     def _aspect_ratio_preserving_size(
@@ -193,6 +235,108 @@ class Gemma4UnifiedProcessor(BasicLLMProcessor):
             num_soft_tokens,
         )
 
+    def _preprocess_audio(self, audio):
+        import numpy as np
+        import torch
+
+        if self._audio_config is None:
+            raise RuntimeError("Gemma4 checkpoint has no audio_config")
+
+        if isinstance(audio, (str, Path)):
+            import librosa
+
+            waveform, _ = librosa.load(
+                str(audio), sr=self._audio_sampling_rate, mono=True
+            )
+        elif isinstance(audio, bytes):
+            import io
+
+            import librosa
+
+            waveform, _ = librosa.load(
+                io.BytesIO(audio), sr=self._audio_sampling_rate, mono=True
+            )
+        elif isinstance(audio, np.ndarray):
+            waveform = audio
+        elif torch.is_tensor(audio):
+            waveform = audio.detach().cpu().numpy()
+        else:
+            raise TypeError(
+                "Gemma4 audio input must be a path, bytes, numpy array or tensor"
+            )
+
+        waveform = np.asarray(waveform, dtype=np.float32).reshape(-1)
+        if waveform.size == 0:
+            raise ValueError("Gemma4 audio input is empty")
+        pad = (-waveform.size) % self._audio_samples_per_token
+        if pad:
+            waveform = np.pad(waveform, (0, pad))
+        num_soft_tokens = waveform.size // self._audio_samples_per_token
+        frames = torch.from_numpy(
+            waveform.reshape(num_soft_tokens, self._audio_samples_per_token)
+        )
+        # HuggingFace extracts float32 features and casts to the model dtype
+        # inside the multimodal embedder.
+        return frames.to(torch.bfloat16).cpu(), num_soft_tokens
+
+    @staticmethod
+    def _find_token_runs(token_ids, token_id):
+        runs = []
+        index = 0
+        while index < len(token_ids):
+            if token_ids[index] != token_id:
+                index += 1
+                continue
+            start = index
+            while index < len(token_ids) and token_ids[index] == token_id:
+                index += 1
+            runs.append((start, index))
+        return runs
+
+    def _expand_media_placeholders(self, prompt, image_counts, audio_counts):
+        import re
+
+        pattern = re.compile(
+            f"({re.escape(self._image_token)}|{re.escape(self._audio_token)})"
+        )
+        parts = pattern.split(prompt)
+        expanded = [parts[0]]
+        image_index = 0
+        audio_index = 0
+        for index in range(1, len(parts), 2):
+            placeholder = parts[index]
+            text = parts[index + 1]
+            if placeholder == self._image_token:
+                if image_index >= len(image_counts):
+                    raise ValueError(
+                        "Gemma4 image placeholders exceed the number of images"
+                    )
+                expanded.append(
+                    self._boi_token
+                    + self._image_token * image_counts[image_index]
+                    + self._eoi_token
+                )
+                image_index += 1
+            elif placeholder == self._audio_token:
+                if audio_index >= len(audio_counts):
+                    raise ValueError(
+                        "Gemma4 audio placeholders exceed the number of audios"
+                    )
+                expanded.append(
+                    self._boa_token
+                    + self._audio_token * audio_counts[audio_index]
+                    + self._eoa_token
+                )
+                audio_index += 1
+            else:
+                raise ValueError("Gemma4 media placeholder is unsupported")
+            expanded.append(text)
+        if image_index != len(image_counts) or audio_index != len(audio_counts):
+            raise ValueError(
+                "Gemma4 media placeholders do not match the preprocessed inputs"
+            )
+        return "".join(expanded)
+
     @override
     def __call__(
         self,
@@ -203,43 +347,49 @@ class Gemma4UnifiedProcessor(BasicLLMProcessor):
         return_tensors: str = None,
         **kwargs,
     ) -> dict:
-        if videos or audios:
+        if videos:
             raise NotImplementedError(
-                "Gemma4-Unified processor currently supports text and image only"
+                "Gemma4-Unified processor currently supports text, image and audio"
             )
-        if not images:
+        images = list(images) if images else []
+        audios = list(audios) if audios else []
+        if not images and not audios:
             return self.tokenizer(
                 prompt, add_special_tokens=False, return_tensors=return_tensors
             )
 
         import torch
 
-        if self._vision_config is None:
+        if images and self._vision_config is None:
             raise RuntimeError("Gemma4 checkpoint has no vision_config")
+        if audios and self._audio_config is None:
+            raise RuntimeError("Gemma4 checkpoint has no audio_config")
         if prompt.count(self._image_token) != len(images):
             raise ValueError(
                 "Gemma4 image placeholders do not match the number of images"
             )
+        if prompt.count(self._audio_token) != len(audios):
+            raise ValueError(
+                "Gemma4 audio placeholders do not match the number of audios"
+            )
 
         pixel_values = []
         tgt_sizes = []
-        num_soft_tokens = []
+        image_counts = []
         for image in images:
             patches, positions, count = self._preprocess_image(image)
             pixel_values.append(patches)
             tgt_sizes.append(positions)
-            num_soft_tokens.append(count)
+            image_counts.append(count)
 
-        # Split once instead of repeatedly replacing the placeholder: the
-        # replacement itself contains image tokens, so a later str.replace
-        # would match a token inside an earlier expansion.
-        parts = prompt.split(self._image_token)
-        expanded = parts[0]
-        for part, count in zip(parts[1:], num_soft_tokens):
-            expanded += (
-                self._boi_token + self._image_token * count + self._eoi_token + part
-            )
+        input_features = []
+        audio_counts = []
+        for audio in audios:
+            features, count = self._preprocess_audio(audio)
+            input_features.append(features)
+            audio_counts.append(count)
 
+        expanded = self._expand_media_placeholders(prompt, image_counts, audio_counts)
         encoded = self.tokenizer(
             expanded,
             add_special_tokens=False,
@@ -247,30 +397,38 @@ class Gemma4UnifiedProcessor(BasicLLMProcessor):
         )
         input_ids = encoded["input_ids"]
         token_ids = input_ids[0].tolist() if input_ids.ndim == 2 else input_ids.tolist()
-        runs = []
-        index = 0
-        while index < len(token_ids):
-            if token_ids[index] != self._image_token_id:
-                index += 1
-                continue
-            start = index
-            while index < len(token_ids) and token_ids[index] == self._image_token_id:
-                index += 1
-            runs.append((start, index))
-        if len(runs) != len(num_soft_tokens) or any(
-            end - start != count for (start, end), count in zip(runs, num_soft_tokens)
+
+        image_runs = self._find_token_runs(token_ids, self._image_token_id)
+        audio_runs = self._find_token_runs(token_ids, self._audio_token_id)
+        if len(image_runs) != len(image_counts) or any(
+            end - start != count
+            for (start, end), count in zip(image_runs, image_counts)
         ):
             raise ValueError(
                 "Gemma4 image token spans do not match the preprocessed images"
             )
+        if len(audio_runs) != len(audio_counts) or any(
+            end - start != count
+            for (start, end), count in zip(audio_runs, audio_counts)
+        ):
+            raise ValueError(
+                "Gemma4 audio token spans do not match the preprocessed audios"
+            )
 
         result = dict(encoded)
-        result["pixel_values"] = pixel_values
-        result["tgt_sizes"] = tgt_sizes
-        result["image_bound"] = torch.tensor(runs, dtype=torch.int64)
-        result["visual_token_ranges"] = [
-            value for start, end in runs for value in (start, end)
-        ]
+        if images:
+            result["pixel_values"] = pixel_values
+            result["tgt_sizes"] = tgt_sizes
+            result["image_bound"] = torch.tensor(image_runs, dtype=torch.int64)
+            result["visual_token_ranges"] = [
+                value for start, end in image_runs for value in (start, end)
+            ]
+        if audios:
+            result["input_features"] = input_features
+            result["audio_bound"] = torch.tensor(audio_runs, dtype=torch.int64)
+            result["audio_token_ranges"] = [
+                value for start, end in audio_runs for value in (start, end)
+            ]
         return result
 
     @override
@@ -294,6 +452,8 @@ class Gemma4UnifiedProcessor(BasicLLMProcessor):
                     items.append({"type": "text", "text": item.get("text", "")})
                 elif item_type in ("image", "image_url"):
                     items.append({"type": "image"})
+                elif item_type in ("audio", "audio_url", "input_audio"):
+                    items.append({"type": "audio"})
                 else:
                     raise NotImplementedError(
                         f"Unsupported Gemma4 content type: {item_type}"
@@ -329,14 +489,19 @@ class Gemma4UnifiedProcessor(BasicLLMProcessor):
                 scheduler_output, temperature, top_p, top_k
             )
             self._append_static_image_inputs(model_inputs, scheduler_output)
+            self._append_static_audio_inputs(model_inputs, scheduler_output)
             return model_inputs
         if isinstance(scheduler_output, SchedulerOutput):
             if any(
-                req.processed_inputs and req.processed_inputs.get("pixel_values")
+                req.processed_inputs
+                and (
+                    req.processed_inputs.get("pixel_values")
+                    or req.processed_inputs.get("input_features")
+                )
                 for req in scheduler_output.scheduled_requests
             ):
                 raise NotImplementedError(
-                    "Gemma4 image input currently supports the static cache path"
+                    "Gemma4 media input currently supports the static cache path"
                 )
             return self._build_model_input_from_batch_scheduler_output(
                 scheduler_output, temperature, top_p, top_k
@@ -382,34 +547,75 @@ class Gemma4UnifiedProcessor(BasicLLMProcessor):
         ]
         model_inputs["visual_token_ranges"] = list(ranges)
 
+    def _append_static_audio_inputs(self, model_inputs, scheduler_output):
+        if not scheduler_output.is_prefill:
+            return
+        if scheduler_output.num_requests != 1:
+            raise NotImplementedError(
+                "Gemma4 audio input currently supports batch size 1"
+            )
+        request = scheduler_output.scheduled_requests[0]
+        processed = request.processed_inputs
+        if not processed or not processed.get("input_features"):
+            return
+        if scheduler_output.prefix_hit_len:
+            raise NotImplementedError(
+                "Gemma4 audio prefill does not support prefix cache reuse yet"
+            )
+
+        from .. import _core as infinicore
+
+        input_features = processed["input_features"]
+        ranges = processed.get("audio_token_ranges")
+        if ranges is None:
+            raise RuntimeError("Gemma4 audio input requires audio_token_ranges")
+        if len(ranges) != 2 * len(input_features):
+            raise RuntimeError(
+                "Gemma4 audio input requires one audio_token_ranges entry per audio"
+            )
+
+        model_inputs["input_features"] = [
+            infinicore.from_torch(tensor.contiguous()) for tensor in input_features
+        ]
+        model_inputs["audio_token_ranges"] = list(ranges)
+
     @override
     def get_mm_token_index_list(
         self, prompt_token_ids, image_ids=None, video_ids=None, audio_ids=None, **kwargs
     ):
         image_ids = image_ids or []
+        audio_ids = audio_ids or []
         result = []
         image_index = 0
+        audio_index = 0
         index = 0
         while index < len(prompt_token_ids):
-            if prompt_token_ids[index] != self._image_token_id:
+            token_id = prompt_token_ids[index]
+            if token_id not in (self._image_token_id, self._audio_token_id):
                 index += 1
                 continue
             start = index
-            while (
-                index < len(prompt_token_ids)
-                and prompt_token_ids[index] == self._image_token_id
-            ):
+            while index < len(prompt_token_ids) and prompt_token_ids[index] == token_id:
                 index += 1
-            if image_index >= len(image_ids):
-                raise RuntimeError("Gemma4 image token spans exceed image inputs")
+            if token_id == self._image_token_id:
+                if image_index >= len(image_ids):
+                    raise RuntimeError("Gemma4 image token spans exceed image inputs")
+                identifier = image_ids[image_index]
+                image_index += 1
+            else:
+                if audio_index >= len(audio_ids):
+                    raise RuntimeError("Gemma4 audio token spans exceed audio inputs")
+                identifier = audio_ids[audio_index]
+                audio_index += 1
             result.append(
                 {
                     "start_index": start,
                     "end_index": index - 1,
-                    "identifier": image_ids[image_index],
+                    "identifier": identifier,
                 }
             )
-            image_index += 1
         if image_index != len(image_ids):
             raise RuntimeError("Gemma4 image token spans do not match image inputs")
+        if audio_index != len(audio_ids):
+            raise RuntimeError("Gemma4 audio token spans do not match audio inputs")
         return result
