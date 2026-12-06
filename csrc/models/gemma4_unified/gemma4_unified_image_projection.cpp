@@ -1,5 +1,6 @@
 #include "gemma4_unified_image_projection.hpp"
 #include "../../execution/submit.hpp"
+#include "gemma4_unified_linear.hpp"
 #include "runtime/runtime.hpp"
 
 #include <base/embedding.h>
@@ -46,7 +47,7 @@ Gemma4UnifiedImageProjection::Gemma4UnifiedImageProjection(
     try {
         patch_ln1_ = this->bind_child("patch_ln1", std::make_shared<infinilm::layers::LayerNorm>(
                                                        runtime, patch_dim, eps, dtype));
-        patch_dense_ = this->bind_child("patch_dense", std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
+        patch_dense_ = this->bind_child("patch_dense", make_gemma4_linear(
                                                            runtime, patch_dim, mm_embed_dim_, true, dtype));
         patch_ln2_ = this->bind_child("patch_ln2", std::make_shared<infinilm::layers::LayerNorm>(
                                                        runtime, mm_embed_dim_, eps, dtype));
@@ -57,7 +58,7 @@ Gemma4UnifiedImageProjection::Gemma4UnifiedImageProjection(
             std::make_shared<Gemma4RMSNorm>(runtime, mm_embed_dim_, eps, dtype, false));
         embedding_projection_ = this->bind_child(
             "multimodal_embedder.embedding_projection",
-            std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
+            make_gemma4_linear(
                 runtime, mm_embed_dim_, hidden, false, dtype));
         pos_embedding_ = this->bind_weight(
             "pos_embedding", infinilm::weights::Weight(runtime, {posemb_size * 2, mm_embed_dim_}, dtype));

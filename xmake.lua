@@ -45,6 +45,12 @@ option("cxx11-abi")
     set_values("0", "1")
 option_end()
 
+option("gemma4-cuda-bonus")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Build the Gemma 4 CUDA bonus model target")
+option_end()
+
 local cxx11_abi = os.getenv("INFINILM_CXX11_ABI")
 if not cxx11_abi or cxx11_abi == "" then
     cxx11_abi = get_config("cxx11-abi")
@@ -144,8 +150,19 @@ target("_infinilm")
     add_includedirs(INFINI_ROOT .. "/include")
     add_includedirs(INFINI_ROOT .. "/include/infiniccl")
 
-    add_files("csrc/**.cpp|runtime/**.cpp")
-    add_files("csrc/**.cc|runtime/**.cc|execution/graph/graph.cc|execution/trace/op_trace.cc")
+    if has_config("gemma4-cuda-bonus") then
+        -- The bonus target needs only Gemma 4 and common model plumbing; the
+        -- full registry also includes models with platform-only operators.
+        add_files("csrc/**.cpp|runtime/**.cpp|models/**.cpp")
+        add_files("csrc/**.cc|runtime/**.cc|execution/graph/graph.cc|execution/trace/op_trace.cc|models/**.cc")
+        add_files("csrc/models/infinilm_model.cpp",
+                  "csrc/models/model_factory.cpp",
+                  "csrc/models/models_registry.cpp",
+                  "csrc/models/gemma4_unified/*.cpp")
+    else
+        add_files("csrc/**.cpp|runtime/**.cpp")
+        add_files("csrc/**.cc|runtime/**.cc|execution/graph/graph.cc|execution/trace/op_trace.cc")
+    end
 
     set_installdir("python")
     on_install(function (target)

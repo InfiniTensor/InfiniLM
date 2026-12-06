@@ -1,6 +1,7 @@
 #include "gemma4_unified_text.hpp"
 #include "../../execution/submit.hpp"
 #include "../../models/models_registry.hpp"
+#include "gemma4_unified_linear.hpp"
 #include "runtime/runtime.hpp"
 
 #include <cmath>
@@ -39,11 +40,11 @@ Gemma4UnifiedDecoderLayer::Gemma4UnifiedDecoderLayer(
         self_attn_ = this->bind_child("self_attn", std::make_shared<Gemma4UnifiedAttention>(
                                                        runtime, model_config, layer_idx, rank_info, attention_backend, geometry));
 
-        gate_proj_ = this->bind_child("mlp.gate_proj", std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
+        gate_proj_ = this->bind_child("mlp.gate_proj", make_gemma4_linear(
                                                            runtime, hidden, intermediate, false, dtype));
-        up_proj_ = this->bind_child("mlp.up_proj", std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
+        up_proj_ = this->bind_child("mlp.up_proj", make_gemma4_linear(
                                                        runtime, hidden, intermediate, false, dtype));
-        down_proj_ = this->bind_child("mlp.down_proj", std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
+        down_proj_ = this->bind_child("mlp.down_proj", make_gemma4_linear(
                                                            runtime, intermediate, hidden, false, dtype));
 
         layer_scalar_ = this->bind_weight(

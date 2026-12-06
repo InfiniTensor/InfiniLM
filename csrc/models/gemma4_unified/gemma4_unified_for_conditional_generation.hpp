@@ -51,14 +51,8 @@ private:
     std::shared_ptr<Gemma4UnifiedAudioProjection> embed_audio_;
     bool has_vision_{false};
     bool has_audio_{false};
-    // HF `final_logit_softcapping` (30.0 for gemma-4-12B-it): tanh-cap logits.
-    // Applied in place, mirroring vLLM's `LogitsProcessor` (`div_.tanh_().mul_`)
-    // so no second logits-sized tensor is ever live.  The C500 op profile has
-    // no `Tanh`, so we use cap*tanh(x/cap) == 2*cap*sigmoid(2*x/cap) - cap,
-    // folding the constants into four in-place elementwise passes.
-    infinilm::runtime::Tensor two_over_cap_; // 2 / cap
-    infinilm::runtime::Tensor two_cap_;      // 2 * cap
-    infinilm::runtime::Tensor neg_cap_;      // -cap
+    // HF final logit cap: (logits / cap).tanh() * cap, in model dtype.
+    double softcap_{0.0};
 };
 
 } // namespace infinilm::models::gemma4_unified

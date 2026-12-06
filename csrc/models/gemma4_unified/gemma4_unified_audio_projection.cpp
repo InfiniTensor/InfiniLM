@@ -1,5 +1,6 @@
 #include "gemma4_unified_audio_projection.hpp"
 #include "../../execution/submit.hpp"
+#include "gemma4_unified_linear.hpp"
 #include "runtime/runtime.hpp"
 
 #include <exception>
@@ -36,7 +37,7 @@ Gemma4UnifiedAudioProjection::Gemma4UnifiedAudioProjection(
             std::make_shared<Gemma4RMSNorm>(runtime, embed_dim, eps, dtype, false));
         embedding_projection_ = this->bind_child(
             "embedding_projection",
-            std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
+            make_gemma4_linear(
                 runtime, embed_dim, hidden, false, dtype));
         if (runtime.device().type() != infinilm::runtime::Device::Type::kCpu) {
             runtime.syncStream();

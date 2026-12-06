@@ -36,7 +36,9 @@ public:
                    infinilm::runtime::Tensor v_scale,
                    ::infinilm::backends::AttentionBackend attention_backend,
                    infinilm::quantization::KVQuantAlgo kv_quant_scheme,
-                   std::vector<int64_t> window_size = {-1, -1});
+                   std::vector<int64_t> window_size = {-1, -1},
+                   bool fuse_static_prefill = true,
+                   bool use_reference_sdpa = false);
 
     infinilm::runtime::Tensor forward(
         infinilm::runtime::Tensor &query,
@@ -54,9 +56,13 @@ public:
     inline infinilm::runtime::Tensor get_k_scale() const { return k_scale_; }
     inline infinilm::runtime::Tensor get_v_scale() const { return v_scale_; }
     const std::vector<int64_t> &window_size() const { return window_size_; }
+    bool fuse_static_prefill() const { return fuse_static_prefill_; }
+    bool use_reference_sdpa() const { return use_reference_sdpa_; }
 
 private:
     const std::vector<int64_t> window_size_;
+    const bool fuse_static_prefill_;
+    const bool use_reference_sdpa_;
     infinilm::runtime::Tensor k_scale_;
     infinilm::runtime::Tensor v_scale_;
     size_t layer_idx_;

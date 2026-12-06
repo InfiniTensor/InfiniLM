@@ -2,6 +2,10 @@
 #include "../../execution/submit.hpp"
 #include "../../global_state/global_state.hpp"
 #include "../models_registry.hpp"
+#include "gemma4_unified_linear.hpp"
+
+#include <base/div.h>
+#include <base/tanh.h>
 
 #include <algorithm>
 #include <cmath>
@@ -120,29 +124,13 @@ Gemma4UnifiedForConditionalGeneration::Gemma4UnifiedForConditionalGeneration(
         const size_t vocab = model_config->get<size_t>("vocab_size");
         has_vision_ = json.contains("vision_config") && json.at("vision_config").is_object();
         has_audio_ = json.contains("audio_config") && json.at("audio_config").is_object();
-        const double softcap = json.value("final_logit_softcapping", 0.0);
-        if (softcap > 0.0 && std::isfinite(softcap)) {
-            // Scalar broadcast constants, filled once. `cap*tanh(x/cap)` is
-            // evaluated in place on the logits as
-            //   2*cap*sigmoid((2/cap)*x) - cap
-            // using only profile-supported Mul / Sigmoid / Add ops.
-            const auto fill_config = infini::ops::Fill::DefaultConfig(runtime.device().type());
-            two_over_cap_ = infinilm::runtime::Tensor::empty(runtime, {1}, dtype);
-            two_cap_ = infinilm::runtime::Tensor::empty(runtime, {1}, dtype);
-            neg_cap_ = infinilm::runtime::Tensor::empty(runtime, {1}, dtype);
-            infinilm::execution::submit<infini::ops::Fill>(
-                runtime, fill_config, two_over_cap_, 2.0 / softcap, two_over_cap_);
-            infinilm::execution::submit<infini::ops::Fill>(
-                runtime, fill_config, two_cap_, 2.0 * softcap, two_cap_);
-            infinilm::execution::submit<infini::ops::Fill>(
-                runtime, fill_config, neg_cap_, -softcap, neg_cap_);
-        }
+        softcap_ = json.value("final_logit_softcapping", 0.0);
 
         language_model_ = this->bind_child(
             "language_model", std::make_shared<Gemma4UnifiedTextModel>(
                                   runtime, model_config, rank, attention_backend));
         lm_head_ = this->bind_child(
-            "lm_head", std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
+            "lm_head", make_gemma4_linear(
                            runtime, hidden, vocab, false, dtype));
         if (has_vision_) {
             vision_embedder_ = this->bind_child(
@@ -248,27 +236,41 @@ infinilm::InfinilmModel::Output Gemma4UnifiedForConditionalGeneration::forward(
         || (input.audio_features.has_value() && !input.audio_features->empty())) {
         replace_multimodal_embeds(input, inputs_embeds, forward_context);
     }
+    auto saved_visual_ranges = forward_context.attn_metadata.bidirectional_visual_ranges;
+    struct RestoreVisualRanges {
+        infinilm::global_state::ForwardContext &context;
+        std::optional<std::vector<size_t>> saved;
+        ~RestoreVisualRanges() { context.attn_metadata.bidirectional_visual_ranges = std::move(saved); }
+    } restore{forward_context, std::move(saved_visual_ranges)};
+    forward_context.attn_metadata.bidirectional_visual_ranges.reset();
+    const auto &config_json = model_config_->get_config_json();
+    const auto &text_config = config_json.contains("text_config") ? config_json.at("text_config") : config_json;
+    if (text_config.value("use_bidirectional_attention", std::string{}) == "vision"
+        && input.image_bound && !input.image_bound->empty()) {
+        std::vector<size_t> ranges;
+        for (const auto &bound : *input.image_bound) {
+            const auto [start, end] = read_bound(bound, runtime, inputs_embeds->size(1));
+            ranges.push_back(start);
+            ranges.push_back(end);
+        }
+        forward_context.attn_metadata.bidirectional_visual_ranges = std::move(ranges);
+    }
     auto hidden_states = language_model_->forward_embeds(
         inputs_embeds, *input.position_ids, forward_context);
     auto logits = lm_head_->forward(runtime, hidden_states);
-    if (two_over_cap_) {
-        // HF: logits = tanh(logits / cap) * cap.  Evaluated in place so no
-        // second logits-sized tensor is live (vLLM LogitsProcessor pattern).
-        const auto mul_config = infini::ops::Mul::DefaultConfig(runtime.device().type());
+    if (softcap_ > 0.0) {
+        // HF rounds each operation to the model dtype. In BF16, the cap can
+        // create a tie and change greedy argmax, so it must run for all modes.
+        const auto config = infini::ops::Config::Automatic();
+        infinilm::execution::submit<infini::ops::Div>(
+            runtime, config, logits, softcap_, logits);
+        INFINILM_TRACE_OP(Div, logits);
+        infinilm::execution::submit<infini::ops::Tanh>(
+            runtime, config, logits, logits);
+        INFINILM_TRACE_OP(Tanh, logits);
         infinilm::execution::submit<infini::ops::Mul>(
-            runtime, mul_config, logits, two_over_cap_, logits);
+            runtime, config, logits, softcap_, logits);
         INFINILM_TRACE_OP(Mul, logits);
-        infinilm::execution::submit<infini::ops::Sigmoid>(
-            runtime, infini::ops::Sigmoid::DefaultConfig(runtime.device().type()),
-            logits, logits);
-        INFINILM_TRACE_OP(Sigmoid, logits);
-        infinilm::execution::submit<infini::ops::Mul>(
-            runtime, mul_config, logits, two_cap_, logits);
-        INFINILM_TRACE_OP(Mul, logits);
-        infinilm::execution::submit<infini::ops::Add>(
-            runtime, infini::ops::Add::DefaultConfig(runtime.device().type()),
-            logits, neg_cap_, logits);
-        INFINILM_TRACE_OP(Add, logits);
     }
     return {logits};
 }
