@@ -4,11 +4,13 @@
 #include "../../../utils.hpp"
 #include "../attention_checks.hpp"
 #include "attention_layer.hpp"
+#include "metax_flash_attn.hpp"
 #include "runtime/runtime.hpp"
 #include <algorithm>
 #include <base/flash_attn_varlen_func.h>
 #include <base/gemm.h>
 #include <base/reshape_and_cache_flash.h>
+#include <base/scaled_dot_product_attention.h>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -95,6 +97,11 @@ infinilm::runtime::Tensor StaticAttentionImpl::forward(const AttentionLayer &lay
     const bool finite_window = window_size[0] >= 0;
     bool varlen_candidate = finite_window;
     varlen_candidate = varlen_candidate || (prefill && seq_len > 1 && kv_quant_scheme_ == infinilm::quantization::KVQuantAlgo::NONE && (q_rope->dtype() == infinilm::runtime::DataType::kFloat16 || q_rope->dtype() == infinilm::runtime::DataType::kBFloat16));
+    const bool visual_bidir = attn_metadata.bidirectional_visual_ranges
+                           && !attn_metadata.bidirectional_visual_ranges->empty();
+    if (visual_bidir || !layer.fuse_static_prefill() || layer.use_reference_sdpa()) {
+        varlen_candidate = false;
+    }
     if (finite_window && seq_len > 1 && !prefill) {
         throw std::invalid_argument("Static finite window requires validated prefill row/past/total metadata");
     }
@@ -120,7 +127,8 @@ infinilm::runtime::Tensor StaticAttentionImpl::forward(const AttentionLayer &lay
     }
 
     if (seq_len == 1) {
-        if (kv_quant_scheme_ == infinilm::quantization::KVQuantAlgo::NONE
+        if (!layer.use_reference_sdpa()
+            && kv_quant_scheme_ == infinilm::quantization::KVQuantAlgo::NONE
             && use_cache_decode_(q_reshaped, k_permuted, v_permuted, kv_cache, attn_metadata, runtime, window_size)) {
             return forward_decode_(q_reshaped, k_permuted, v_permuted, kv_cache, attn_metadata, runtime, window_size);
         }
@@ -170,6 +178,81 @@ infinilm::runtime::Tensor StaticAttentionImpl::forward(const AttentionLayer &lay
 
     k_total = k_total->narrow({{2, 0, total_seq_len}}); // [bs, n_kv_head, total_seq_len, head_dim]
     v_total = v_total->narrow({{2, 0, total_seq_len}}); // [bs, n_kv_head, total_seq_len, head_dim]
+
+    if (layer.use_reference_sdpa()) {
+        // HF uses an explicit mask and expands KV heads for Gemma4 Unified.
+        // The text-only mask is also explicit when vision attention is enabled.
+        std::optional<infinilm::runtime::Tensor> mask;
+        {
+            auto additive = infinilm::runtime::Tensor::empty(
+                runtime, {seq_len, total_seq_len}, q_reshaped->dtype());
+            const auto device = runtime.device().type();
+            constexpr auto policy = infinilm::execution::RecordingPolicy::DeviceOnly;
+            infinilm::execution::submit<infini::ops::Fill>(
+                runtime, policy, infini::ops::Fill::DefaultConfig(device),
+                additive, -std::numeric_limits<double>::infinity(), additive);
+            infinilm::execution::submit<infini::ops::Triu>(
+                runtime, policy, infini::ops::Triu::DefaultConfig(device),
+                additive, static_cast<int64_t>(cache_pos) + 1, additive);
+            if (finite_window) {
+                auto band = infinilm::runtime::Tensor::empty(
+                    runtime, {seq_len, total_seq_len}, q_reshaped->dtype());
+                infinilm::execution::submit<infini::ops::Fill>(
+                    runtime, policy, infini::ops::Fill::DefaultConfig(device),
+                    band, -std::numeric_limits<double>::infinity(), band);
+                infinilm::execution::submit<infini::ops::Tril>(
+                    runtime, policy, infini::ops::Tril::DefaultConfig(device),
+                    band, static_cast<int64_t>(cache_pos) - window_size[0] - 1, band);
+                infinilm::execution::submit<infini::ops::Add>(
+                    runtime, policy, infini::ops::Add::DefaultConfig(device),
+                    additive, band, additive);
+            }
+            if (visual_bidir) {
+                const auto &ranges = *attn_metadata.bidirectional_visual_ranges;
+                if (batch_size != 1 || cache_pos != 0 || ranges.size() % 2 != 0) {
+                    throw std::invalid_argument("visual bidirectional attention requires an uncached single prefill");
+                }
+                for (size_t i = 0; i < ranges.size(); i += 2) {
+                    const size_t start = ranges[i], end = ranges[i + 1];
+                    if (start > end || end > seq_len) {
+                        throw std::invalid_argument("invalid visual attention range");
+                    }
+                    auto block = additive->narrow({{0, start, end - start}, {1, start, end - start}});
+                    infinilm::execution::submit<infini::ops::Fill>(
+                        runtime, policy, infini::ops::Fill::DefaultConfig(device),
+                        block, 0.0, block);
+                }
+            }
+            mask = additive;
+        }
+        auto expand_kv = [&](const infinilm::runtime::Tensor &tensor) {
+            const size_t groups = num_heads_ / num_kv_heads_;
+            if (groups == 1) {
+                return tensor;
+            }
+            const auto &strides = tensor->strides();
+            auto expanded = tensor->as_strided(
+                {batch_size, num_kv_heads_, groups, total_seq_len, tensor->size(3)},
+                {strides[0], strides[1], 0, strides[2], strides[3]});
+            return expanded->contiguous(runtime)->view(
+                {batch_size, num_heads_, total_seq_len, tensor->size(3)});
+        };
+        auto key = expand_kv(k_total);
+        auto value = expand_kv(v_total);
+        auto out_shape = q_reshaped->shape();
+        out_shape.back() = value_head_dim;
+        auto output = infinilm::runtime::Tensor::empty(runtime, out_shape, q_reshaped->dtype());
+        if (MetaXFlashAttention::applicable(runtime, q_reshaped, key, value, mask.value())
+            && MetaXFlashAttention::forward(runtime, q_reshaped, key, value, mask.value(), output, scale_)) {
+            INFINILM_TRACE_OP(ScaledDotProductAttention, output);
+            return output->permute({0, 2, 1, 3})->contiguous(runtime)->view({batch_size, seq_len, num_heads_ * value_head_dim});
+        }
+        infinilm::execution::submit<infini::ops::ScaledDotProductAttention>(
+            runtime, infini::ops::Config::Automatic(), q_reshaped, key, value,
+            mask, 0.0, false, std::optional<double>{scale_}, false, output);
+        INFINILM_TRACE_OP(ScaledDotProductAttention, output);
+        return output->permute({0, 2, 1, 3})->contiguous(runtime)->view({batch_size, seq_len, num_heads_ * value_head_dim});
+    }
 
     if (varlen_candidate && seq_len > 1) {
         // Flat, nonpaged Varlen: complete prefixes remain stored; only visibility changes.
@@ -282,15 +365,9 @@ infinilm::runtime::Tensor StaticAttentionImpl::forward(const AttentionLayer &lay
             infinilm::execution::submit<infini::ops::Triu>(
                 runtime, causal_policy, infini::ops::Triu::DefaultConfig(causal_device),
                 mask, columns - rows + 1, mask);
-            infinilm::execution::submit<infini::ops::Tril>(
-                runtime, causal_policy, infini::ops::Tril::DefaultConfig(causal_device),
-                attn_weight_softmax, columns - rows, attn_weight_softmax);
-            infinilm::execution::submit<infini::ops::Add>(
-                runtime, causal_policy, infini::ops::Add::DefaultConfig(causal_device),
-                attn_weight_softmax, mask, attn_weight_softmax);
             if (finite_window) {
-                // Sliding-window band: mask keys older than `window_left` behind
-                // each query's absolute position (columns - rows == past).
+                // Build the sliding band before the visual overlay: HF uses
+                // (causal AND window) OR same-image-block for both layer types.
                 auto band = infinilm::runtime::Tensor::empty(
                     runtime, {seq_len, total_seq_len}, attn_weight_softmax->dtype());
                 infinilm::execution::submit<infini::ops::Fill>(
@@ -301,8 +378,27 @@ infinilm::runtime::Tensor StaticAttentionImpl::forward(const AttentionLayer &lay
                     band, columns - rows - static_cast<int64_t>(window_size[0]) - 1, band);
                 infinilm::execution::submit<infini::ops::Add>(
                     runtime, causal_policy, infini::ops::Add::DefaultConfig(causal_device),
-                    attn_weight_softmax, band, attn_weight_softmax);
+                    mask, band, mask);
             }
+            if (visual_bidir) {
+                const auto &ranges = *attn_metadata.bidirectional_visual_ranges;
+                if (batch_size != 1 || cache_pos != 0 || ranges.size() % 2 != 0) {
+                    throw std::invalid_argument("visual bidirectional attention requires an uncached single prefill");
+                }
+                for (size_t i = 0; i < ranges.size(); i += 2) {
+                    const size_t start = ranges[i], end = ranges[i + 1];
+                    if (start > end || end > seq_len) {
+                        throw std::invalid_argument("invalid visual attention range");
+                    }
+                    auto block = mask->narrow({{0, start, end - start}, {1, start, end - start}});
+                    infinilm::execution::submit<infini::ops::Fill>(
+                        runtime, causal_policy, infini::ops::Fill::DefaultConfig(causal_device),
+                        block, 0.0, block);
+                }
+            }
+            infinilm::execution::submit<infini::ops::Add>(
+                runtime, causal_policy, infini::ops::Add::DefaultConfig(causal_device),
+                attn_weight_softmax, mask, attn_weight_softmax);
         }
         infinilm::execution::submit<infini::ops::Softmax>(
             runtime, causal_policy, infini::ops::Softmax::DefaultConfig(causal_device),

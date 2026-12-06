@@ -69,7 +69,8 @@ public:
      * @param in_place If true, modify input tensor in place (default: false)
      * @return Rotated tensor with same shape as input
      */
-    Tensor forward(Runtime &runtime, const Tensor &x, const Tensor &pos, bool in_place = false) const;
+    Tensor forward(Runtime &runtime, const Tensor &x, const Tensor &pos, bool in_place = false,
+                   std::optional<size_t> implementation = std::nullopt) const;
 
     /**
      * @brief Apply MRoPE to q and k.

@@ -1,12 +1,12 @@
 """Numerical checks for the device-only final-logit softcap implementation.
 
-The C500 operator profile has no ``Tanh``.  The model therefore evaluates
+The C500 operator profile has no ``Tanh``. The model therefore evaluates
 
     cap * tanh(x / cap)  ==  2 * cap * sigmoid(2 * x / cap) - cap
 
-with in-place ``Mul -> Sigmoid -> Mul -> Add`` passes.  This test locks in the
-identity (including bf16 constant rounding) and the monotonicity that makes
-the softcap unnecessary for greedy decoding, without needing an accelerator.
+with in-place operations. The approximation has BF16 rounding differences
+from HF. Monotonicity in real arithmetic does not justify skipping softcap
+before greedy selection: BF16 rounding can change the tie break.
 """
 
 import numpy as np
@@ -28,13 +28,17 @@ def _cap_reference(x):
 
 
 def _cap_sigmoid(x, dtype=np.float32):
-    # Mirror the four device passes. Constants are filled in the model dtype.
-    two_over_cap = np.float32(2.0 / CAP).astype(dtype)
-    two_cap = np.float32(2.0 * CAP).astype(dtype)
-    neg_cap = np.float32(-CAP).astype(dtype)
-    z = (x.astype(dtype) * two_over_cap).astype(dtype)
+    # Mirror the staged device passes and their model-dtype rounding.
+    inv_cap = np.float32(1.0 / CAP).astype(dtype)
+    two = np.float32(2.0).astype(dtype)
+    neg_one = np.float32(-1.0).astype(dtype)
+    cap = np.float32(CAP).astype(dtype)
+    z = (x.astype(dtype) * inv_cap).astype(dtype)
+    z = (z * two).astype(dtype)
     s = _sigmoid(z).astype(dtype)
-    return (s * two_cap).astype(dtype) + neg_cap
+    t = (s * two).astype(dtype)
+    t = (t + neg_one).astype(dtype)
+    return (t * cap).astype(dtype)
 
 
 def test_softcap_identity_fp32():
@@ -51,7 +55,7 @@ def test_softcap_identity_fp32():
 
 def test_softcap_identity_bf16_constants():
     # Use real bf16 rounding (round-to-nearest-even), matching the device dtype
-    # and vLLM's in-place `logits.div_(cap).tanh_().mul_(cap)` on bf16 logits.
+    # and HF's `logits = tanh(logits / cap) * cap` on bf16 logits.
     import torch
 
     def bf(a):
@@ -59,17 +63,34 @@ def test_softcap_identity_bf16_constants():
 
     x = np.linspace(-60.0, 60.0, 1201, dtype=np.float32)
     xb = bf(x).astype(np.float64)
-    two_over_cap = float(bf(np.float32(2.0 / CAP)))
-    two_cap = float(bf(np.float32(2.0 * CAP)))
-    neg_cap = float(bf(np.float32(-CAP)))
-    z = bf((xb.astype(np.float32) * two_over_cap).astype(np.float32))
+    inv_cap = float(bf(np.float32(1.0 / CAP)))
+    two = float(bf(np.float32(2.0)))
+    neg_one = float(bf(np.float32(-1.0)))
+    cap = float(bf(np.float32(CAP)))
+    z = bf((xb.astype(np.float32) * inv_cap).astype(np.float32))
+    z = bf((z.astype(np.float32) * two).astype(np.float32))
     s = bf(_sigmoid(z).astype(np.float32))
-    got = bf((s * two_cap).astype(np.float32)).astype(np.float64) + neg_cap
-    ref = _cap_reference(xb)
+    t = bf((s.astype(np.float32) * two).astype(np.float32))
+    t = bf((t.astype(np.float32) + neg_one).astype(np.float32))
+    got = bf((t.astype(np.float32) * cap).astype(np.float32)).astype(np.float64)
+    ref = (torch.tensor(x, dtype=torch.bfloat16) / CAP).tanh().mul(CAP).float().numpy()
     np.testing.assert_allclose(got, ref, rtol=1e-2, atol=2e-1)
 
 
 def test_softcap_is_monotonic_greedy_argmax_invariant():
+    # This property holds in real-valued arithmetic; finite-precision ties
+    # can change argmax and must be checked separately.
     rng = np.random.default_rng(0)
     x = rng.normal(size=(64, 262144)).astype(np.float32)
     assert np.array_equal(np.argmax(x, axis=-1), np.argmax(_cap_reference(x), axis=-1))
+
+
+def test_bf16_softcap_can_change_greedy_tie_break():
+    import torch
+
+    # Values from a C500 comparison: the smaller token id wins an HF tie.
+    logits = torch.tensor([37.75, 38.0], dtype=torch.bfloat16)
+    capped = (logits / CAP).tanh() * CAP
+    assert logits.argmax().item() == 1
+    assert capped[0] == capped[1]
+    assert capped.argmax().item() == 0

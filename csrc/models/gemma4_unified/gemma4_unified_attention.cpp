@@ -3,6 +3,7 @@
 #include "../../global_state/global_state.hpp"
 #include "../../layers/rotary_embedding/rotary_embedding.hpp"
 #include "../../models/models_registry.hpp"
+#include "gemma4_unified_linear.hpp"
 #include "runtime/runtime.hpp"
 
 #include <exception>
@@ -45,15 +46,15 @@ Gemma4UnifiedAttention::Gemma4UnifiedAttention(
         const size_t max_positions = model_config->get<size_t>("max_position_embeddings");
         const bool bias = model_config->get<bool>("attention_bias");
 
-        q_proj_ = this->bind_child("q_proj", std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
+        q_proj_ = this->bind_child("q_proj", make_gemma4_linear(
                                                  runtime, hidden_size_, num_heads_ * head_dim_, bias, dtype));
-        k_proj_ = this->bind_child("k_proj", std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
+        k_proj_ = this->bind_child("k_proj", make_gemma4_linear(
                                                  runtime, hidden_size_, num_kv_heads_ * head_dim_, bias, dtype));
         if (!k_eq_v_) {
-            v_proj_ = this->bind_child("v_proj", std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
+            v_proj_ = this->bind_child("v_proj", make_gemma4_linear(
                                                      runtime, hidden_size_, num_kv_heads_ * head_dim_, bias, dtype));
         }
-        o_proj_ = this->bind_child("o_proj", std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
+        o_proj_ = this->bind_child("o_proj", make_gemma4_linear(
                                                  runtime, num_heads_ * head_dim_, hidden_size_, bias, dtype));
 
         q_norm_ = this->bind_child("q_norm", std::make_shared<Gemma4RMSNorm>(
@@ -77,10 +78,15 @@ Gemma4UnifiedAttention::Gemma4UnifiedAttention(
         const std::vector<int64_t> window = geometry.sliding
                                               ? std::vector<int64_t>{geometry.window_left, 0}
                                               : std::vector<int64_t>{-1, -1};
+        // The unfused CUDA prefill matches more BF16 greedy reference outputs.
+        // Decode still uses the static cache backend's device fast path.
+        const bool fuse_prefill = model_config->get_or<bool>(
+            "fuse_static_prefill", runtime.device().type() != infinilm::runtime::Device::Type::kNvidia);
         attn_ = std::make_shared<infinilm::layers::attention::AttentionLayer>(
             num_heads_, head_dim_, 1.0f, num_kv_heads_, layer_idx_,
             infinilm::runtime::Tensor(), infinilm::runtime::Tensor(),
-            attention_backend_, infinilm::quantization::KVQuantAlgo::NONE, window);
+            attention_backend_, infinilm::quantization::KVQuantAlgo::NONE, window, fuse_prefill,
+            true);
 
         if (runtime.device().type() != infinilm::runtime::Device::Type::kCpu) {
             runtime.syncStream();
@@ -170,8 +176,15 @@ Tensor Gemma4UnifiedAttention::forward(const Tensor &positions,
         v_attn = v_view->view({batch_size, seq_len, num_kv_heads_, head_dim_});
     }
 
-    rotary_emb_->forward(runtime, q_attn, position_ids, true);
-    rotary_emb_->forward(runtime, k_attn, position_ids, true);
+    // HF rounds each product to the model dtype before the final addition.
+    // Slot 1 is the staged-rounding implementation on CUDA and MetaX.
+    const auto type = runtime.device().type();
+    const std::optional<size_t> rope_impl = type == infinilm::runtime::Device::Type::kMetax
+                                                 || type == infinilm::runtime::Device::Type::kNvidia
+                                              ? std::optional<size_t>{1}
+                                              : std::nullopt;
+    rotary_emb_->forward(runtime, q_attn, position_ids, true, rope_impl);
+    rotary_emb_->forward(runtime, k_attn, position_ids, true, rope_impl);
 
     auto attn_output = attn_->forward(q_attn, k_attn, v_attn, forward_context);
     return o_proj_->forward(runtime, attn_output);

@@ -10,6 +10,25 @@
 
 namespace infinilm::quantization {
 
+namespace {
+
+template <bool AscendEnabled>
+void submit_ascend_trans_matmul_weight_nz(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &input,
+    const infinilm::runtime::Tensor &output) {
+    if constexpr (AscendEnabled) {
+        infinilm::execution::submit<infini::ops::TransMatmulWeightNz>(
+            runtime, infinilm::execution::RecordingPolicy::HostOnly,
+            infini::ops::TransMatmulWeightNz::DefaultConfig(runtime.device().type()),
+            input, output);
+    } else {
+        throw std::runtime_error("Ascend NZ packing requires the Ascend backend");
+    }
+}
+
+} // namespace
+
 NoneQuantization::NoneQuantization() : NoneQuantization(nlohmann::json()) {}
 
 std::vector<ParamDescriptor> NoneQuantization::get_param_layout(
@@ -88,9 +107,11 @@ infinilm::runtime::Tensor NoneQuantization::forward(
     if (current_layout == WeightLayout::PackedNd) {
         return infinilm::layers::linear::dense_projection(
             runtime, input_contiguous, static_cast<infinilm::runtime::Tensor>(weight),
-            bias_opt, alpha, output_dtype_, true);
+            bias_opt, alpha, output_dtype_, true, {}, gemm_implementation_);
     }
-    return infinilm::layers::linear::dense_projection(runtime, input_contiguous, static_cast<infinilm::runtime::Tensor>(weight->contiguous(runtime)), bias_opt, alpha, output_dtype_, false);
+    return infinilm::layers::linear::dense_projection(
+        runtime, input_contiguous, weight->contiguous(runtime), bias_opt,
+        alpha, output_dtype_, false, {}, gemm_implementation_);
 }
 
 std::vector<SplitParam> NoneQuantization::split_params(
@@ -171,10 +192,9 @@ std::shared_ptr<BaseQuantization> NoneQuantization::process_weights_after_loadin
                 }
                 nz_weight = infinilm::runtime::Tensor::empty(
                     runtime, (*conversion_source)->shape(), dtype);
-                infinilm::execution::submit<infini::ops::TransMatmulWeightNz>(
-                    runtime, infinilm::execution::RecordingPolicy::HostOnly,
-                    infini::ops::TransMatmulWeightNz::DefaultConfig(runtime.device().type()),
-                    *conversion_source, nz_weight);
+                submit_ascend_trans_matmul_weight_nz<
+                    infini::rt::DeviceEnabled<infini::rt::Device::Type::kAscend>::value>(
+                    runtime, *conversion_source, nz_weight);
                 weight_it->second = nz_weight;
                 erase_weight_layout(pending);
                 set_weight_layout(nz_weight, WeightLayout::AscendNz, packed_n);

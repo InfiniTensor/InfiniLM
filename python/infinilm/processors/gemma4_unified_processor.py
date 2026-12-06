@@ -149,6 +149,13 @@ class Gemma4UnifiedProcessor(BasicLLMProcessor):
             audio_features.append(features)
             audio_bound.append(torch.tensor([start, end], dtype=torch.int64))
 
+        if len(image_bound) != len(images or []) or len(audio_bound) != len(
+            audios or []
+        ):
+            raise RuntimeError(
+                "Gemma4Unified media count does not match prompt placeholders"
+            )
+
         result["input_ids"] = input_ids
         if pixel_values:
             result["pixel_values"] = pixel_values
@@ -163,7 +170,29 @@ class Gemma4UnifiedProcessor(BasicLLMProcessor):
 
     @override
     def apply_chat_template(self, conversation, **kwargs):
-        return self.tokenizer.apply_chat_template(conversation, **kwargs)
+        normalized = []
+        for message in conversation:
+            content = message.get("content") if isinstance(message, dict) else None
+            if not isinstance(content, list):
+                normalized.append(message)
+                continue
+
+            normalized_content = []
+            for item in content:
+                item_type = item.get("type") if isinstance(item, dict) else None
+                if item_type in ("image_url", "audio_url"):
+                    media = item[item_type]
+                    normalized_content.append(
+                        {
+                            "type": item_type.removesuffix("_url"),
+                            "url": media["url"] if isinstance(media, dict) else media,
+                        }
+                    )
+                else:
+                    normalized_content.append(item)
+            normalized.append({**message, "content": normalized_content})
+
+        return self.tokenizer.apply_chat_template(normalized, **kwargs)
 
     @override
     def build_model_inputs(
@@ -178,7 +207,7 @@ class Gemma4UnifiedProcessor(BasicLLMProcessor):
             scheduler_output, temperature, top_p, top_k, **kwargs
         )
         if (
-            isinstance(scheduler_output, SchedulerOutput)
+            isinstance(scheduler_output, (SchedulerOutput, StaticSchedulerOutput))
             and scheduler_output.is_prefill
         ):
             self._append_multimodal_inputs(model_inputs, scheduler_output)

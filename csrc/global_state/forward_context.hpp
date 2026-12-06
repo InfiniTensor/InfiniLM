@@ -31,6 +31,7 @@ struct StaticPrefillHostDescription {
 };
 
 struct AttentionMetadata {
+    std::optional<std::vector<size_t>> bidirectional_visual_ranges;
     /// Past Lengths of cached sequence for each request, of shape `[num_requests]`.
     std::optional<infinilm::runtime::Tensor> past_sequence_lengths;
     /// ToTal Lengths for each request sequence, of shape `[num_requests]`.

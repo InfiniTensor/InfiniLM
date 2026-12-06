@@ -50,7 +50,8 @@ inline infinilm::runtime::Tensor dense_projection(
     infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &input,
     const infinilm::runtime::Tensor &weight, const std::optional<infinilm::runtime::Tensor> &bias,
     float alpha = 1.0F, std::optional<infinilm::runtime::DataType> output_dtype = std::nullopt,
-    bool packed = false, infinilm::runtime::Tensor output = {}) {
+    bool packed = false, infinilm::runtime::Tensor output = {},
+    std::optional<size_t> gemm_implementation = std::nullopt) {
     const auto dtype = output ? output->dtype() : output_dtype.value_or(input ? input->dtype() : infinilm::runtime::DataType::kFloat32);
     validate_projection(runtime, input, weight, bias, dtype, packed);
     auto shape = input->shape();
@@ -69,9 +70,13 @@ inline infinilm::runtime::Tensor dense_projection(
     const auto input_view = input->view({rows, packed_weight->size(0)});
     const auto output_view = output->view({rows, packed_weight->size(1)});
     const auto device = runtime.device().type();
+    auto gemm_config = infini::ops::Gemm::DefaultConfig(device);
+    if (gemm_implementation.has_value()) {
+        gemm_config.set_implementation_index(*gemm_implementation);
+    }
     infinilm::execution::submit<infini::ops::Gemm>(
         runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-        infini::ops::Gemm::DefaultConfig(device), input_view, packed_weight,
+        gemm_config, input_view, packed_weight,
         std::optional<infinilm::runtime::Tensor>{}, std::optional<float>{alpha},
         std::optional<float>{0.0F}, std::optional<int>{}, std::optional<int>{}, output_view);
     INFINILM_TRACE_OP(Gemm, output_view);
@@ -81,6 +86,22 @@ inline infinilm::runtime::Tensor dense_projection(
         INFINILM_TRACE_OP(Add, output_view);
     }
     return output;
+}
+
+template <bool AscendEnabled>
+inline void submit_ascend_matmul_weight_nz(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &input,
+    const infinilm::runtime::Tensor &weight,
+    const infinilm::runtime::Tensor &output) {
+    if constexpr (AscendEnabled) {
+        const auto device = runtime.device().type();
+        infinilm::execution::submit<infini::ops::MatmulWeightNz>(
+            runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+            infini::ops::MatmulWeightNz::DefaultConfig(device), input, weight, output);
+    } else {
+        throw std::runtime_error("Ascend NZ weights require the Ascend backend");
+    }
 }
 
 // NZ weights retain the same logical [IC, OC] contract as packed ND weights.
@@ -102,9 +123,9 @@ inline infinilm::runtime::Tensor dense_projection_nz(
     const auto input_view = input->view({rows, weight->size(0)});
     const auto output_view = output->view({rows, weight->size(1)});
     const auto device = runtime.device().type();
-    infinilm::execution::submit<infini::ops::MatmulWeightNz>(
-        runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-        infini::ops::MatmulWeightNz::DefaultConfig(device), input_view, weight, output_view);
+    submit_ascend_matmul_weight_nz<
+        infini::rt::DeviceEnabled<infini::rt::Device::Type::kAscend>::value>(
+        runtime, input_view, weight, output_view);
     INFINILM_TRACE_OP(MatmulWeightNz, output_view);
     if (alpha != 1.0F) {
         auto scale = infinilm::runtime::Tensor::empty(runtime, shape, dtype);

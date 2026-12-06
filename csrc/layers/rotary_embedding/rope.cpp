@@ -235,7 +235,8 @@ void RoPE::initialize_cache(Runtime &runtime) {
     cos_sin_cache_ = cos_sin_cache_next;
 }
 
-Tensor RoPE::forward(Runtime &runtime, const Tensor &x, const Tensor &pos, bool in_place) const {
+Tensor RoPE::forward(Runtime &runtime, const Tensor &x, const Tensor &pos, bool in_place,
+                     std::optional<size_t> implementation) const {
     runtime.assertOwnerThread();
     if (cache_runtime_owner_.get() != &runtime) {
         throw std::invalid_argument("RoPE cache belongs to another Runtime owner");
@@ -263,9 +264,13 @@ Tensor RoPE::forward(Runtime &runtime, const Tensor &x, const Tensor &pos, bool 
     }
 
     if (cos_sin_cache_) {
+        auto config = infini::ops::RotaryEmbedding::DefaultConfig(runtime.device().type());
+        if (implementation) {
+            config.set_implementation_index(*implementation);
+        }
         execution::submit<infini::ops::RotaryEmbedding>(
             runtime, execution::RecordingPolicy::AllowHostReplay,
-            infini::ops::RotaryEmbedding::DefaultConfig(runtime.device().type()),
+            config,
             pos, y, std::optional<Tensor>{}, cos_sin_cache_,
             static_cast<int64_t>(
                 x->ndim() == pos->ndim() + 2
