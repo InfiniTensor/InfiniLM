@@ -27,6 +27,25 @@ class ServerArgsTest(unittest.TestCase):
         self.assertFalse(args.ignore_eos)
         self.assertFalse(args.skip_load)
         self.assertFalse(args.enable_graph)
+        self.assertIsNone(args.max_batch_size)
+
+    def test_request_capacity(self):
+        resolve = inference_server.resolve_max_running_requests
+        cfg = {"max_position_embeddings": 8192}
+        self.assertEqual(resolve(None, 147456, cfg), 4096)
+        self.assertEqual(resolve(None, 32768, cfg), 2048)
+        self.assertEqual(resolve(None, 49152, {"text_config": cfg}), 3072)
+        self.assertEqual(resolve(None, 511, cfg), 255)
+        self.assertEqual(resolve(32, 147456, {}), 32)
+        self.assertEqual(resolve(4096, 512, cfg), 256)
+        for requested, capacity, config in (
+            (None, 1, cfg),
+            (None, 512, {}),
+            (0, 512, cfg),
+        ):
+            with self.subTest(requested=requested, capacity=capacity, config=config):
+                with self.assertRaises(ValueError):
+                    resolve(requested, capacity, config)
 
     def test_aliases_feed_same_engine_settings(self):
         old = parse_args(
@@ -43,6 +62,7 @@ class ServerArgsTest(unittest.TestCase):
 
     def test_reject_invalid_capacity(self):
         for flags in (
+            ["--max-running-requests", "0"],
             ["--num-blocks", "1", "--max-total-tokens", "512"],
             ["--page-size", "256", "--max-total-tokens", "255"],
         ):

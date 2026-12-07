@@ -84,7 +84,7 @@ responses still use the tokenizer's usual one-shot decode.
 | `--load-format auto\|dummy` | `auto` | Load the checkpoint or skip weights for compute-only tests. Dummy outputs are not meaningful. |
 | `--attention-backend` | `flash-attn` | V2 paged backend names: `flash-attn`, `paged-attn`, `default`. |
 | `--page-size`, `--max-total-tokens` | 256 tokens/page, 128 pages | KV capacity rounds down to full pages. Alternatively set `--num-blocks`; cannot set both capacities. |
-| `--max-running-requests` | 32 | Cap on concurrent scheduled requests. V2 does not auto-size it or the KV pool from free memory. |
+| `--max-running-requests` | auto | Dense scheduler request slots, independent of graph coverage. For usable KV capacity T (after page rounding) and model context length L, auto uses `min(T // 2, clamp(T * 512 // L, 2048, 4096))`. An explicit cap uses `min(T // 2, cap)`. Actual concurrency can be lower under KV pressure. This does not resize the KV pool. |
 | `--schedule-policy`, `--disable-radix-cache` | `fcfs`, cache enabled | Choose `fcfs` or `lpm`; disabling the cache turns off prefix reuse. |
 | `--max-prefill-tokens` | 16384 | Prefill admission budget. Pure decode is not limited by this flag. In mixed batches each scheduled decode row uses one token of the budget. |
 | `--chunked-prefill-size` | 8192 | Per-request chunk limit (fixed A100-80GB reference default, not hardware auto-tuned). `-1` disables chunking; `0` is a legacy alias. |
