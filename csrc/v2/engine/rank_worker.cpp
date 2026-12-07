@@ -21,6 +21,17 @@ namespace infinilm::v2::engine {
 using namespace ::infinilm::engine;
 
 namespace {
+// The scheduler never allocates this private page referenced by padding queries.
+std::unique_ptr<cache::CacheConfig> physical_cache_config(const cache::CacheConfig &cfg, bool padded) {
+    if (!padded) {
+        return cfg.unique_copy();
+    }
+    const auto *p = dynamic_cast<const cache::PagedKVCacheConfig *>(&cfg);
+    if (!p || p->num_blocks() >= INT32_MAX) {
+        throw std::invalid_argument("padded graph requires a paged cache with room for a private page");
+    }
+    return std::make_unique<cache::PagedKVCacheConfig>(p->num_blocks() + 1, p->block_size(), p->max_batch_size());
+}
 infinilm::runtime::Tensor clone_nsa_cpu(const std::optional<infinilm::runtime::Tensor> &value,
                                         infinilm::runtime::DataType dtype, std::size_t rank) {
     if (!value || !value.value() || value.value()->device().type() != infinilm::runtime::Device::Type::kCpu
@@ -66,14 +77,14 @@ RankWorker::RankWorker(
     RankBarrier *barrier,
     bool enable_graph_compiling,
     backends::AttentionBackend attention_backend,
-    std::uint64_t nsa_pool_epoch, std::optional<size_t> cuda_graph_max_bs, std::vector<size_t> prefill_graph_tokens)
+    std::uint64_t nsa_pool_epoch, std::optional<size_t> cuda_graph_max_bs, std::vector<size_t> prefill_graph_tokens, bool padded_full)
     : infinilm_config_(infinilm_config),
       model_config_(infinilm_config->model_config),
       rank_info_(rank_info),
       attention_backend_(attention_backend),
       enable_graph_compiling_(enable_graph_compiling),
       cuda_graph_max_bs_(cuda_graph_max_bs),
-      prefill_graph_tokens_(std::move(prefill_graph_tokens)),
+      prefill_graph_tokens_(std::move(prefill_graph_tokens)), padded_full_(padded_full),
       job_cmd_(Command::INIT),
       has_job_(false),
       job_done_(false),
@@ -81,8 +92,11 @@ RankWorker::RankWorker(
       init_done_(false),
       rng_(std::random_device{}()),
       barrier_(barrier) {
+    if (padded_full_ && (!enable_graph_compiling_ || attention_backend_ != backends::AttentionBackend::FLASH_ATTN)) {
+        throw std::invalid_argument("padded full prefill graphs require FlashAttention and CUDA graphs");
+    }
     if (cache_config != nullptr) {
-        pending_cache_config_ = cache_config->unique_copy();
+        pending_cache_config_ = physical_cache_config(*cache_config, padded_full_);
     }
     nsa_pool_epoch_ = nsa_pool_epoch;
     // start the thread
@@ -402,7 +416,7 @@ void RankWorker::reset_cache(const cache::CacheConfig *new_config, std::uint64_t
     }
     pending_nsa_pool_epoch_ = nsa_pool_epoch;
     // Store both the position and the new config
-    pending_cache_config_ = new_config->unique_copy();
+    pending_cache_config_ = physical_cache_config(*new_config, padded_full_);
     job_cmd_ = Command::RESET_CACHE;
     has_job_ = true;
     job_done_ = false;
@@ -1170,7 +1184,7 @@ void RankWorker::thread_loop() {
                     }
                     if (enable_graph_compiling_ && rank_info_.pp_size == 1) {
                         graph_runner_.reset();
-                        graph_runner_ = std::make_unique<RankGraphRunner>(*model_, *runtime_, forward_context_, *barrier_, rank_info_.tp_size, cuda_graph_max_bs_, prefill_graph_tokens_);
+                        graph_runner_ = std::make_unique<RankGraphRunner>(*model_, *runtime_, forward_context_, *barrier_, rank_info_.tp_size, cuda_graph_max_bs_, prefill_graph_tokens_, padded_full_);
                     }
                     {
                         std::lock_guard<std::mutex> lk(mutex_);

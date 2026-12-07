@@ -152,6 +152,8 @@ std::unordered_map<std::string, double> Scheduler::stats() const {
         {"graph_decode_steps", static_cast<double>(timing_metrics_.graph_decode_steps)},
         {"graph_extend_steps", static_cast<double>(timing_metrics_.graph_extend_steps)},
         {"piecewise_prefill_steps", static_cast<double>(timing_metrics_.piecewise_prefill_steps)},
+        {"padded_prefill_steps", static_cast<double>(timing_metrics_.padded_prefill_steps)},
+        {"padded_mixed_steps", static_cast<double>(timing_metrics_.padded_mixed_steps)},
         {"piecewise_mixed_steps", static_cast<double>(timing_metrics_.piecewise_mixed_steps)},
     };
 }

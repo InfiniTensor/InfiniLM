@@ -69,6 +69,7 @@ class NativeModelEngine(_native_v2.NativeServingEngine):
             args.chunked_prefill_size,
             args.cuda_graph_max_bs,
             getattr(args, "piecewise_cuda_graph_tokens", None) or [],
+            getattr(args, "prefill_cuda_graph_backend", "piecewise") == "full",
         )
 
     @property
@@ -493,11 +494,16 @@ def parse_args(argv=None):
     )
     parser.add_argument("--cuda-graph-max-bs", type=int, help="Maximum decode batch size to capture (default: infer from GPU capacity and TP).")
     parser.add_argument(
-        "--piecewise-cuda-graph-tokens", type=int, nargs="*", metavar="N",
-        help="Capture prefill and mixed transformer bodies by exact packed token count. "
+        "--piecewise-cuda-graph-tokens", "--prefill-cuda-graph-tokens", type=int, nargs="*", metavar="N",
+        help="Capture prefill and mixed transformer bodies by packed token count (exact for piecewise; rounded up for full). "
              "With no sizes, use the configured chunk/token budget. Requires --enable-graph.",
     )
+    parser.add_argument("--prefill-cuda-graph-backend", choices=("piecewise", "full"), default="piecewise", help="Full captures attention with padded rows and tokens; piecewise keeps attention eager.")
     args = parser.parse_args(argv)
+    if args.prefill_cuda_graph_backend == "full" and args.attn != "flash-attn":
+        parser.error("full prefill graphs require --attention-backend flash-attn")
+    if args.prefill_cuda_graph_backend == "full" and args.piecewise_cuda_graph_tokens is None:
+        args.piecewise_cuda_graph_tokens = []
     if args.cuda_graph_max_bs is not None and args.cuda_graph_max_bs < 1:
         parser.error("--cuda-graph-max-bs must be positive")
     if (
@@ -524,9 +530,15 @@ def parse_args(argv=None):
         if not args.enable_graph:
             parser.error("--piecewise-cuda-graph-tokens requires --enable-graph")
         if not args.piecewise_cuda_graph_tokens:
-            args.piecewise_cuda_graph_tokens = [
-                min(args.chunked_prefill_size or args.max_num_batched_tokens, args.max_num_batched_tokens)
-            ]
+            ceiling = min(args.chunked_prefill_size or args.max_num_batched_tokens, args.max_num_batched_tokens)
+            # Keep exact piecewise behavior; full replay can round up to the next bucket.
+            sizes = []
+            if args.prefill_cuda_graph_backend == "full":
+                size = 16
+                while size < ceiling:
+                    sizes.append(size)
+                    size *= 4
+            args.piecewise_cuda_graph_tokens = [*sizes, ceiling]
         if any(n < 2 or n > 2**31 - 1 for n in args.piecewise_cuda_graph_tokens):
             parser.error("piecewise token buckets must be between 2 and INT32_MAX")
     args.skip_load = args.load_format == "dummy"
