@@ -159,6 +159,9 @@ void EventLoop::run() noexcept {
                         if (ticket.piecewise_graph) {
                             ++(batch.num_decode_requests ? m.piecewise_mixed_steps : m.piecewise_prefill_steps);
                         }
+                        if (ticket.padded_prefill_graph) {
+                            ++(batch.num_decode_requests ? m.padded_mixed_steps : m.padded_prefill_steps);
+                        }
                         if (ticket.full_graph || ticket.piecewise_graph) {
                             ++(prefill ? m.graph_extend_steps : m.graph_decode_steps);
                         }

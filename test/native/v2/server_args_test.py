@@ -60,6 +60,13 @@ class ServerArgsTest(unittest.TestCase):
         with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
             parse_args(["--model-path", "x", "--cuda-graph-max-bs", "0"])
 
+    def test_full_prefill_capture_policy(self):
+        flags = "--model x --enable-graph --chunked-prefill-size 250 --prefill-cuda-graph-backend full".split()
+        self.assertEqual(parse_args(flags).piecewise_cuda_graph_tokens, [16, 64, 250])
+        self.assertEqual(parse_args(flags + ["--prefill-cuda-graph-tokens", "50"]).piecewise_cuda_graph_tokens, [50])
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            parse_args(flags + ["--attn", "paged-attn"])
+
     def test_no_dummy_graph(self):
         with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
             parse_args(["--model-path", "x", "--piecewise-cuda-graph-tokens", "16"])

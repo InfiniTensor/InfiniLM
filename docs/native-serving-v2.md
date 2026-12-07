@@ -18,7 +18,7 @@ or require a FlashInfer installation.
   cumulative lengths, maxima and page table on the same worker stream.
   The final hidden-state gather and vocabulary projection use live request
   rows. No logits for unused prompt positions are materialized.
-- Exact token counts only. An unmatched batch or a table wider than the
+- Piecewise replay uses exact token counts only. An unmatched batch or a table wider than the
   captured arena runs eager. Tables cover at least 16 pages per row (or the
   whole pool if smaller), or the number of pages needed by the capture chunk
   if larger. Sampling and completion are outside the model graph.
@@ -26,6 +26,28 @@ or require a FlashInfer installation.
   `graph_extend_steps` includes both full and piecewise extend replays.
   This does not implement PD transport or automatically enable full prefill
   on a disaggregated worker.
+
+For opt-in **padded full prefill** on NVIDIA FlashAttention:
+```bash
+--enable-graph --prefill-cuda-graph-backend full --prefill-cuda-graph-tokens 16 64 256
+```
+Each bucket captures the entire dense transformer body, attention included, once at
+startup, largest prefill bucket first. A single capture accepts different live row
+counts and query splits. Without explicit sizes, the full policy uses 16, 64,
+256, ... below the configured chunk/token ceiling and includes the ceiling itself.
+Replay chooses the smallest bucket with enough tokens, rows and page-table width.
+One dummy row absorbs excess query tokens; unused rows have zero length. Dummy
+KV slots are -1 and their page tables refer to one extra private zero page per
+layer, not part of the scheduler's pool. Last-token projection and sampling use
+only live requests outside the graph. Pure decode is unchanged. A coverage miss
+runs eager; `padded_prefill_steps` and `padded_mixed_steps` count actual hits.
+Rounding changes GEMM dimensions: BF16 logits are not guaranteed bit-identical to
+unpadded eager. There is no guarantee that rounding saves time for a given workload.
+
+Run `bash test/native/v2/run_packed_graph_probe.sh --model /path/to/Qwen3-0.6B`
+in the built NVIDIA environment for the exact piecewise oracle; append `--full`
+to also exercise token padding, comparing logits and complete KV pools with a
+physically shape-matched eager reference.
 
 Status: eager single-stage text path implemented under `csrc/v2`; the
 legacy server is unchanged. Start V2 with
