@@ -30,6 +30,24 @@ from infinilm.v2.server.detokenizer import DecoderFactory
 logger = logging.getLogger("infinilm.server.native_v2")
 
 
+def resolve_max_running_requests(requested, token_capacity, model_config):
+    """Size a dense scheduler's request pool, independently of graph coverage."""
+    if token_capacity < 2:
+        raise ValueError("V2 needs at least two usable KV tokens")
+    if requested is None:
+        text_config = model_config.get("text_config", model_config)
+        context_len = text_config.get("max_position_embeddings")
+        if not isinstance(context_len, int) or context_len <= 0:
+            raise ValueError(
+                "Automatic max-running-requests needs a positive "
+                "max_position_embeddings; specify --max-running-requests"
+            )
+        requested = min(4096, max(2048, token_capacity * 512 // context_len))
+    elif requested <= 0:
+        raise ValueError("max-running-requests must be positive")
+    return min(requested, token_capacity // 2)
+
+
 class NativeModelEngine(_native_v2.NativeServingEngine):
     def __init__(self, args):
         self.hf_config = read_hf_config(args.model)
@@ -47,10 +65,20 @@ class NativeModelEngine(_native_v2.NativeServingEngine):
             device._underlying.type
         )
         distributed = DistConfig(args.tp)
+        tokens = args.num_blocks * args.block_size
+        self.max_running_requests = resolve_max_running_requests(
+            args.max_batch_size, tokens, self.hf_config
+        )
+        logger.info(
+            "V2 request capacity: max_running_requests=%d, requested=%s, KV tokens=%d",
+            self.max_running_requests,
+            args.max_batch_size if args.max_batch_size is not None else "auto",
+            tokens,
+        )
         cache_config = PagedKVCacheConfig(
             args.num_blocks,
             args.block_size,
-            args.max_batch_size,
+            self.max_running_requests,
         )
         super().__init__(
             json.dumps(self.hf_config),
@@ -213,7 +241,7 @@ class NativeServer:
             logger.info(
                 "Native scheduler V2 ready: model=%s, max_batch_size=%d, port=%d",
                 self.model_id,
-                self.args.max_batch_size,
+                self.engine.max_running_requests,
                 self.args.port,
             )
             try:
@@ -430,7 +458,7 @@ def parse_args(argv=None):
         "--max-batch-size",
         dest="max_batch_size",
         type=int,
-        default=32,
+        help="Maximum running requests (default: auto from KV capacity and model context length)",
     )
     parser.add_argument(
         "--max-prefill-tokens",
@@ -510,7 +538,6 @@ def parse_args(argv=None):
         min(
             args.tp,
             args.block_size,
-            args.max_batch_size,
             args.max_num_batched_tokens,
             args.max_new_tokens,
         )
@@ -523,6 +550,8 @@ def parse_args(argv=None):
         args.num_blocks = args.max_total_tokens // args.block_size
     if args.num_blocks < 1:
         parser.error("KV capacity must contain at least one full page")
+    if args.max_batch_size is not None and args.max_batch_size < 1:
+        parser.error("--max-running-requests must be positive")
     if args.chunked_prefill_size < -1:
         parser.error("--chunked-prefill-size must be positive, -1, or 0 (legacy alias)")
     args.chunked_prefill_size = max(0, args.chunked_prefill_size)
