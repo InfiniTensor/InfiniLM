@@ -23,6 +23,7 @@ struct RankTicket {
     bool reused_table{};
     bool full_graph{};
     bool piecewise_graph{};
+    bool padded_prefill_graph{};
     infini::rt::runtime::Event event{};
     runtime::Device device{runtime::Device::Type::kCpu};
     bool pending{};
@@ -55,6 +56,7 @@ struct RankTicket {
             throw std::logic_error("reused a pending V2 ticket");
         }
         device = rt.device();
+        padded_prefill_graph = false;
         piecewise_graph = fixed_gpu && piecewise_rows;
         full_graph = fixed_gpu && !piecewise_graph;
         if (!event) {

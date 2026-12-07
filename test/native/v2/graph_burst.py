@@ -25,6 +25,7 @@ def main():
     parser.add_argument("--require-extend", action="store_true")
     parser.add_argument("--mixed-probe", action="store_true")
     parser.add_argument("--require-piecewise", action="store_true")
+    parser.add_argument("--padded-full", action="store_true")
     parser.add_argument("--piecewise-tokens", nargs="+", type=int)
     parser.add_argument("--probe-tokens", type=int, default=16)
     parser.add_argument("--dump-tokens", type=Path)
@@ -40,6 +41,7 @@ def main():
             enable_graph=args.graph,
             cuda_graph_max_bs=None,
             piecewise_cuda_graph_tokens=args.piecewise_tokens,
+            prefill_cuda_graph_backend="full" if args.padded_full else "piecewise",
             attn=args.attn,
             max_num_batched_tokens=2048,
             disable_prefix_caching=True,
@@ -117,6 +119,10 @@ def main():
             assert stats["graph_decode_steps"] > 0, stats
         if args.require_extend:
             assert stats["graph_extend_steps"] >= (3 if args.mixed_probe else 1), stats
+        if args.padded_full:
+            assert stats["padded_prefill_steps"] > 0, stats
+            if args.mixed_probe:
+                assert stats["padded_mixed_steps"] >= 2, stats
         if args.require_piecewise:
             assert stats["piecewise_prefill_steps"] > 0, stats
             assert stats["piecewise_mixed_steps"] >= 2, stats
@@ -129,6 +135,8 @@ def main():
                     decode_hits=stats["graph_decode_steps"],
                     extend_hits=stats["graph_extend_steps"],
                     piecewise_prefill=stats["piecewise_prefill_steps"],
+                    padded_prefill=stats["padded_prefill_steps"],
+                    padded_mixed=stats["padded_mixed_steps"],
                     piecewise_mixed=stats["piecewise_mixed_steps"],
                 )
             ),

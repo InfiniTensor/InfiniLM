@@ -4,6 +4,7 @@
 #include "capture_plan.hpp"
 #include "engine/compiler/graph_compiler.hpp"
 #include "engine/compiler/prepare_state_guard.hpp"
+#include "padded_prefill.hpp"
 #include "piecewise_prefill.hpp"
 #include "prefill_body.hpp"
 #include <cstdlib>
@@ -11,8 +12,7 @@
 #include <spdlog/spdlog.h>
 
 namespace infinilm::v2 {
-// Keep both axes exact. Padding live decode into a different GEMM/attention
-// shape changed greedy IDs on a real-weight mixed regression.
+// Decode uses exact shapes. Prefill may opt into padded full-body capture.
 class RankGraphRunner {
     using Shape = GraphShape;
     using Graph = execution::graph::Graph;
@@ -23,21 +23,26 @@ class RankGraphRunner {
         Tensor result;
         std::shared_ptr<PiecewisePrefill> piecewise;
         size_t width;
+        size_t padded_rows{};
         size_t hits{};
     };
     std::map<Shape, Plan> plans_;
     size_t width_{};
     size_t row_capacity_{};
+    size_t scratch_page_{};
+    PaddedPrefillInputs padded_inputs_;
+    bool padded_full_{};
     std::unique_ptr<PrefillBody> prefill_body_;
 
 public:
     RankGraphRunner(InfinilmModel &model, runtime::Runtime &rt, global_state::ForwardContext &ctx, ::infinilm::engine::RankBarrier &ranks,
-                    size_t tp_size, std::optional<size_t> requested_limit, const std::vector<size_t> &requested_tokens) {
+                    size_t tp_size, std::optional<size_t> requested_limit, const std::vector<size_t> &requested_tokens, bool padded_full = false) : padded_full_(padded_full) {
         const auto *cfg = dynamic_cast<const cache::PagedKVCacheConfig *>(model.get_cache_config());
         if (!cfg || !model.supports_kv_only_prepare()) {
             throw std::invalid_argument("V2 CUDA graphs require an ordinary paged KV model");
         }
         const size_t pages = cfg->num_blocks(), page = cfg->block_size();
+        scratch_page_ = pages - 1;
         width_ = std::min<size_t>(pages, 16);
         size_t initial_free{}, total{};
         INFINILM_CHECK_ERROR(infini::rt::runtime::MemGetInfo(&initial_free, &total));
@@ -51,8 +56,9 @@ public:
                 }
             }
         }
-        const auto cap = std::min({pages, cfg->max_batch_size(), limit});
-        row_capacity_ = std::min(pages, cfg->max_batch_size());
+        const auto usable = pages - size_t(padded_full_);
+        const auto cap = std::min({usable, cfg->max_batch_size(), limit});
+        row_capacity_ = std::min(usable, cfg->max_batch_size());
         auto descriptors = graph_capture_plan(cap, std::getenv("INFINILM_V2_GRAPH_SHAPES"));
         const auto prefill_tokens = normalized_prefill_tokens(requested_tokens);
         for (auto n : prefill_tokens) {
@@ -71,13 +77,15 @@ public:
         const auto budget = std::getenv("INFINILM_V2_GRAPH_BUDGET_MIB");
         const size_t budget_mib = budget ? positive_graph_parameter(budget) : 0;
         for (auto [key_rows, tokens] : descriptors) {
-            auto piece = key_rows ? nullptr : std::make_shared<PiecewisePrefill>();
-            const auto rows = key_rows ? key_rows : size_t{1};
+            const bool full_bucket = !key_rows && padded_full_;
+            auto piece = key_rows || full_bucket ? nullptr : std::make_shared<PiecewisePrefill>();
+            const auto rows = key_rows ? key_rows : full_bucket ? std::min({row_capacity_ + 1, tokens - 1, pages})
+                                                                : size_t{1};
             const size_t longest = (tokens + rows - 1) / rows;
             const auto page_count = [page](size_t n) { return (n + page - 1) / page; };
             const size_t more = tokens % rows;
             const size_t touched = more * page_count(longest) + (rows - more) * page_count(tokens / rows);
-            const size_t width = piece ? std::max(width_, page_count(longest)) : width_;
+            const size_t width = !key_rows ? std::max(width_, page_count(tokens)) : width_;
             if (page_count(longest) > width || touched > pages) {
                 throw std::invalid_argument("V2 graph warmup exceeds paged KV capacity");
             }
@@ -121,7 +129,7 @@ public:
                 rt.syncStream();
                 ::infinilm::engine::GraphRecordingGuard recording(rt);
                 PiecewisePrefill::Scope scope(piece.get());
-                auto output = piece ? prefill_body_->forward(input, ctx) : model.forward(input, ctx).logits;
+                auto output = !key_rows ? prefill_body_->forward(input, ctx) : model.forward(input, ctx).logits;
                 ranks.wait();
                 auto graph = recording.finish();
                 const auto report = graph->execution_report();
@@ -141,7 +149,7 @@ public:
                 if (piece) {
                     spdlog::info("V2 piecewise prefill bucket tokens={} attention_boundaries={}", tokens, piece->boundaries());
                 }
-                plans_.emplace(Shape{key_rows, tokens}, Plan{dummy.gpu, std::move(graph), std::move(result), std::move(piece), width});
+                plans_.emplace(Shape{key_rows, tokens}, Plan{dummy.gpu, std::move(graph), std::move(result), std::move(piece), width, full_bucket ? rows : 0});
                 const size_t remaining = free_bytes();
                 const auto used = initial_free - std::min(initial_free, remaining);
                 spdlog::info("V2 graph startup device memory delta={:.1f} MiB after rows={} tokens={}", used / 1048576.0, rows, tokens);
@@ -166,12 +174,23 @@ public:
         auto it = plans_.find(shape);
         if ((it == plans_.end() || fields[6]->value()->size(1) > width_) && shape.first < shape.second && shape.first <= row_capacity_) {
             it = plans_.find({0, shape.second});
+            if (padded_full_) {
+                it = plans_.lower_bound({0, shape.second});
+                while (it != plans_.end() && it->first.first == 0 && (fields[6]->value()->size(1) > it->second.width || shape.first > it->second.padded_rows || (shape.second < it->first.second && shape.first == it->second.padded_rows))) {
+                    ++it;
+                }
+                if (it != plans_.end() && it->first.first != 0) {
+                    it = plans_.end();
+                }
+            }
         }
         if (it == plans_.end() || fields[6]->value()->size(1) > it->second.width) {
             return {};
         }
         auto &plan = it->second;
-        auto v = ticket.stage(rt, fields, previous, batch.source_rows, batch.source_table, plan.arena, plan.width, plan.piecewise ? row_capacity_ : 0);
+        auto physical = plan.padded_rows ? padded_inputs_.pack(fields, it->first.second, plan.padded_rows, plan.width, scratch_page_) : fields;
+        auto v = ticket.stage(rt, physical, previous, batch.source_rows, batch.source_table, plan.arena, plan.width, plan.piecewise ? row_capacity_ : 0);
+        ticket.padded_prefill_graph = plan.padded_rows != 0;
         if (plan.piecewise) {
             const auto *offsets = reinterpret_cast<const int32_t *>(fields[4]->value()->data());
             const auto *lengths = reinterpret_cast<const int32_t *>(fields[3]->value()->data());
@@ -191,6 +210,9 @@ public:
             spdlog::info("V2 first CUDA graph replay rows={} tokens={}", shape.first, shape.second);
         }
         auto result = plan.result->resume_from_blob_(rt);
+        if (plan.padded_rows) {
+            return prefill_body_->project(rt, result, v[4]->narrow({{0, 0, shape.first + 1}}));
+        }
         return plan.piecewise ? prefill_body_->project(rt, result, v[4]) : result;
     }
 };
