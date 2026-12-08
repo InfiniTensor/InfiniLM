@@ -2,6 +2,7 @@
 
 #include "runtime/runtime.hpp"
 #include "runtime/utils.hpp"
+#include <ascend_paged_attention_capture_handle.h>
 #include <infini/rt/device_guard.h>
 
 #ifdef USE_INFINIRT_GRAPH
@@ -104,7 +105,7 @@ GraphTensor::GraphTensor(::infinilm::runtime::Runtime &runtime, const ::infinilm
 
 #ifdef USE_INFINIRT_GRAPH
 struct Graph::DeviceGraph {
-    infini::ops::GraphCaptureHandle::Updates updates;
+    infini::ops::AscendPagedAttentionCaptureHandle::Updates updates;
     rt_runtime::Graph graph = nullptr;
     rt_runtime::GraphExec exec = nullptr;
     rt_runtime::Stream stream = nullptr;
@@ -318,7 +319,7 @@ void Graph::instantiate() {
 
         if (lengths_input_ != nullptr) {
             for (const auto &op : segment->ops) {
-                infini::ops::GraphCaptureHandle handle(
+                infini::ops::AscendPagedAttentionCaptureHandle handle(
                     lengths_input_, sequence_lengths_, segment->device_graph_->updates);
                 op->capture(handle);
             }
