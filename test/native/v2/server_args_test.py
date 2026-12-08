@@ -113,6 +113,7 @@ class ServerArgsTest(unittest.TestCase):
         ):
             engine = factory.return_value
             engine.hf_config = {"vocab_size": 100}
+            engine.max_running_requests = 2
             engine.hf_generation_config = {"temperature": 0.7, "top_k": 20}
             engine.eos_token_ids = [2]
             server = NativeServer(args)
