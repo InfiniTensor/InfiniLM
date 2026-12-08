@@ -1,7 +1,7 @@
 #pragma once
 
 #include <functional>
-#include <graph_capture_handle.h>
+#include <handle.h>
 #include <memory>
 #include <string>
 #include <thread>
@@ -46,7 +46,7 @@ public:
         infini::ops::Handle handle;
         call_(handle);
     }
-    void capture(infini::ops::GraphCaptureHandle &handle) const { call_(handle); }
+    void capture(infini::ops::Handle &handle) const { call_(handle); }
     bool is_device_graph_capture_safe() const {
         return device_graph_capture_safe_;
     }
