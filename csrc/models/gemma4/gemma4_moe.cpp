@@ -6,6 +6,7 @@
 #include "gemma4_ops.hpp"
 #include <base/embedding.h>
 #include <base/fill.h>
+#include <base/gemm.h>
 #include <base/topk_softmax.h>
 #include <cmath>
 #include <cstring>
@@ -153,95 +154,127 @@ infinilm::runtime::Tensor Gemma4TextExperts::forward(
     const size_t num_tokens = hidden_states_2d->size(0);
     const auto dtype = hidden_states_2d->dtype();
 
-    // Read small routing metadata [num_tokens, top_k] to host to dispatch only active experts.
+    // Read small routing indices [num_tokens, top_k] to host to dispatch only active experts.
     const size_t total_assignments = num_tokens * top_k_experts_;
     std::vector<int32_t> host_indices(total_assignments);
-    std::vector<float> host_weights(total_assignments);
     if (runtime.device().type() == infinilm::runtime::Device::Type::kCpu) {
         std::memcpy(host_indices.data(), top_k_index->data(), total_assignments * sizeof(int32_t));
-        std::memcpy(host_weights.data(), top_k_weights->data(), total_assignments * sizeof(float));
     } else {
         runtime.memcpyD2H(host_indices.data(), top_k_index->data(), total_assignments * sizeof(int32_t));
-        runtime.memcpyD2H(host_weights.data(), top_k_weights->data(), total_assignments * sizeof(float));
         runtime.syncStream();
     }
 
-    // Group assignments by active expert id.
-    struct ExpertAssignment {
-        std::vector<int32_t> token_ids;
-        std::vector<float> weights;
-    };
-    std::unordered_map<int32_t, ExpertAssignment> by_expert;
-    for (size_t t = 0; t < num_tokens; ++t) {
+    infinilm::runtime::Tensor final_out;
+    if (num_tokens == 1) {
+        // Ultra-fast single-token decode path: fold scalar routing weight into Gemm alpha
+        // and reuse one [1, H] scratch buffer across active experts.
+        std::vector<float> host_weights(total_assignments);
+        if (runtime.device().type() == infinilm::runtime::Device::Type::kCpu) {
+            std::memcpy(host_weights.data(), top_k_weights->data(), total_assignments * sizeof(float));
+        } else {
+            runtime.memcpyD2H(host_weights.data(), top_k_weights->data(), total_assignments * sizeof(float));
+            runtime.syncStream();
+        }
+        final_out = ops::make_filled_tensor(runtime, {1, hidden_size_}, dtype, 0.0);
+        auto single_out_buf = infinilm::runtime::Tensor::empty(runtime, {1, hidden_size_}, dtype);
         for (size_t k = 0; k < top_k_experts_; ++k) {
-            const int32_t eid = host_indices[t * top_k_experts_ + k];
-            const float w = host_weights[t * top_k_experts_ + k];
+            const int32_t eid = host_indices[k];
             if (eid < 0 || static_cast<size_t>(eid) >= num_experts_) {
                 continue;
             }
-            auto &bucket = by_expert[eid];
-            bucket.token_ids.push_back(static_cast<int32_t>(t));
-            bucket.weights.push_back(w);
-        }
-    }
+            auto w_gate = gate_proj_.tensor()->narrow({{0, static_cast<size_t>(eid), 1}})->squeeze(0);
+            auto w_up = up_proj_.tensor()->narrow({{0, static_cast<size_t>(eid), 1}})->squeeze(0);
+            auto w_down = down_proj_.tensor()->narrow({{0, static_cast<size_t>(eid), 1}})->squeeze(0);
 
-    auto final_out = ops::make_filled_tensor(runtime, {num_tokens, hidden_size_}, dtype, 0.0);
-    const auto cpu_device = infinilm::runtime::Device(infinilm::runtime::Device::Type::kCpu, 0);
-    infinilm::runtime::Tensor single_out_buf;
-
-    for (const auto &[eid, bucket] : by_expert) {
-        const size_t count = bucket.token_ids.size();
-        infinilm::runtime::Tensor x_e;
-        if (count == 1) {
-            x_e = (num_tokens == 1)
-                    ? hidden_states_2d
-                    : hidden_states_2d->narrow({{0, static_cast<size_t>(bucket.token_ids[0]), 1}})->contiguous(runtime);
-        } else {
-            auto idx_host = infinilm::runtime::Tensor::from_blob(
-                const_cast<int32_t *>(bucket.token_ids.data()), {count}, infinilm::runtime::DataType::kInt32, cpu_device);
-            auto idx_dev = infinilm::runtime::Tensor::empty(runtime, {count}, infinilm::runtime::DataType::kInt32);
-            idx_dev->copy_from(runtime, idx_host);
-            x_e = infinilm::runtime::Tensor::empty(runtime, {count, hidden_size_}, dtype);
-            infinilm::execution::submit<infini::ops::Embedding>(
-                runtime, infini::ops::Embedding::DefaultConfig(runtime.device().type()),
-                idx_dev, hidden_states_2d, x_e);
-        }
-
-        // Expert weights: gate [M/tp, H], up [M/tp, H], down [H, M/tp]
-        auto w_gate = gate_proj_.tensor()->narrow({{0, static_cast<size_t>(eid), 1}})->squeeze(0);
-        auto w_up = up_proj_.tensor()->narrow({{0, static_cast<size_t>(eid), 1}})->squeeze(0);
-        auto w_down = down_proj_.tensor()->narrow({{0, static_cast<size_t>(eid), 1}})->squeeze(0);
-
-        auto gate = infinilm::layers::linear::dense_projection(runtime, x_e, w_gate, std::nullopt);
-        auto up = infinilm::layers::linear::dense_projection(runtime, x_e, w_up, std::nullopt);
-        auto act = ops::mul(runtime, ops::gelu_tanh(runtime, gate), up);
-
-        if (count == 1) {
-            // Fold scalar routing weight directly into Gemm alpha and reuse one [1, H] scratch buffer.
-            if (!single_out_buf) {
-                single_out_buf = infinilm::runtime::Tensor::empty(runtime, {1, hidden_size_}, dtype);
-            }
+            auto gate = infinilm::layers::linear::dense_projection(runtime, hidden_states_2d, w_gate, std::nullopt);
+            auto up = infinilm::layers::linear::dense_projection(runtime, hidden_states_2d, w_up, std::nullopt);
+            auto act = ops::mul(runtime, ops::gelu_tanh(runtime, gate), up);
             infinilm::layers::linear::dense_projection(
-                runtime, act, w_down, std::nullopt, bucket.weights[0], std::nullopt, false, single_out_buf);
-            auto dst = (num_tokens == 1)
-                         ? final_out
-                         : final_out->narrow({{0, static_cast<size_t>(bucket.token_ids[0]), 1}});
-            ops::add_inplace(runtime, dst, single_out_buf);
-        } else {
-            auto y_e = infinilm::layers::linear::dense_projection(runtime, act, w_down, std::nullopt);
-            // Multiply each row by its routing weight on GPU, then accumulate into final_out rows.
-            auto w_host = infinilm::runtime::Tensor::from_blob(
-                const_cast<float *>(bucket.weights.data()), {count, 1}, infinilm::runtime::DataType::kFloat32, cpu_device);
-            auto w_dev_f32 = infinilm::runtime::Tensor::empty(runtime, {count, 1}, infinilm::runtime::DataType::kFloat32);
-            w_dev_f32->copy_from(runtime, w_host);
-            auto w_dev = ops::cast(runtime, w_dev_f32, dtype);
-            ops::mul_inplace(runtime, y_e, w_dev);
-            for (size_t j = 0; j < count; ++j) {
-                auto src_row = y_e->narrow({{0, j, 1}});
-                auto dst_row = final_out->narrow({{0, static_cast<size_t>(bucket.token_ids[j]), 1}});
-                ops::add_inplace(runtime, dst_row, src_row);
+                runtime, act, w_down, std::nullopt, host_weights[k], std::nullopt, false, single_out_buf);
+            ops::add_inplace(runtime, final_out, single_out_buf);
+        }
+    } else {
+        // Batched prefill path: 1 global Embedding gather -> per-expert contiguous slices ->
+        // 1 global Embedding un-permute -> 1 batched Gemm weighted reduction across top_k.
+        // Zero per-token scatter loops and zero H2D weight copies; 100% native slot-0 ops.
+        struct ExpertSlice {
+            size_t eid;
+            size_t offset;
+            size_t count;
+        };
+        std::vector<std::vector<int32_t>> bucket_slots(num_experts_);
+        for (size_t s = 0; s < total_assignments; ++s) {
+            const int32_t eid = host_indices[s];
+            if (eid >= 0 && static_cast<size_t>(eid) < num_experts_) {
+                bucket_slots[static_cast<size_t>(eid)].push_back(static_cast<int32_t>(s));
             }
         }
+
+        std::vector<int32_t> gather_token_ids;
+        gather_token_ids.reserve(total_assignments);
+        std::vector<int32_t> inv_perm(total_assignments, 0);
+        std::vector<ExpertSlice> active_experts;
+        active_experts.reserve(num_experts_);
+        for (size_t eid = 0; eid < num_experts_; ++eid) {
+            const auto &slots = bucket_slots[eid];
+            if (slots.empty()) {
+                continue;
+            }
+            const size_t offset = gather_token_ids.size();
+            for (int32_t slot : slots) {
+                inv_perm[static_cast<size_t>(slot)] = static_cast<int32_t>(gather_token_ids.size());
+                gather_token_ids.push_back(static_cast<int32_t>(static_cast<size_t>(slot) / top_k_experts_));
+            }
+            active_experts.push_back({eid, offset, slots.size()});
+        }
+
+        const size_t active_total = gather_token_ids.size();
+        const auto cpu_device = infinilm::runtime::Device(infinilm::runtime::Device::Type::kCpu, 0);
+        const auto dev_type = runtime.device().type();
+        const auto emb_cfg = infini::ops::Embedding::DefaultConfig(dev_type);
+
+        auto idx_dev = infinilm::runtime::Tensor::empty(runtime, {active_total}, infinilm::runtime::DataType::kInt32);
+        idx_dev->copy_from(runtime, infinilm::runtime::Tensor::from_blob(
+                                        gather_token_ids.data(), {active_total},
+                                        infinilm::runtime::DataType::kInt32, cpu_device));
+        auto all_x = infinilm::runtime::Tensor::empty(runtime, {active_total, hidden_size_}, dtype);
+        infinilm::execution::submit<infini::ops::Embedding>(runtime, emb_cfg, idx_dev, hidden_states_2d, all_x);
+
+        auto all_y = infinilm::runtime::Tensor::empty(runtime, {active_total, hidden_size_}, dtype);
+        for (const auto &ex : active_experts) {
+            auto x_e = all_x->narrow({{0, ex.offset, ex.count}});
+            auto y_e = all_y->narrow({{0, ex.offset, ex.count}});
+            auto w_gate = gate_proj_.tensor()->narrow({{0, ex.eid, 1}})->squeeze(0);
+            auto w_up = up_proj_.tensor()->narrow({{0, ex.eid, 1}})->squeeze(0);
+            auto w_down = down_proj_.tensor()->narrow({{0, ex.eid, 1}})->squeeze(0);
+
+            auto gate = infinilm::layers::linear::dense_projection(runtime, x_e, w_gate, std::nullopt);
+            auto up = infinilm::layers::linear::dense_projection(runtime, x_e, w_up, std::nullopt);
+            auto act = ops::mul(runtime, ops::gelu_tanh(runtime, gate), up);
+            infinilm::layers::linear::dense_projection(
+                runtime, act, w_down, std::nullopt, 1.0F, std::nullopt, false, y_e);
+        }
+
+        // Un-permute expert outputs to [num_tokens, top_k_experts_, hidden_size_] in 1 Embedding op
+        auto inv_dev = infinilm::runtime::Tensor::empty(
+            runtime, {total_assignments}, infinilm::runtime::DataType::kInt32);
+        inv_dev->copy_from(runtime, infinilm::runtime::Tensor::from_blob(
+                                        inv_perm.data(), {total_assignments},
+                                        infinilm::runtime::DataType::kInt32, cpu_device));
+        auto gathered_y = infinilm::runtime::Tensor::empty(
+            runtime, {total_assignments, hidden_size_}, dtype);
+        infinilm::execution::submit<infini::ops::Embedding>(runtime, emb_cfg, inv_dev, all_y, gathered_y);
+
+        // Weighted sum across top_k in 1 batched Gemm: [T, 1, K] @ [T, K, H] -> [T, 1, H]
+        auto w_3d = ops::cast(runtime, top_k_weights, dtype)->view({num_tokens, 1, top_k_experts_});
+        auto y_3d = gathered_y->view({num_tokens, top_k_experts_, hidden_size_});
+        auto out_3d = infinilm::runtime::Tensor::empty(runtime, {num_tokens, 1, hidden_size_}, dtype);
+        infinilm::execution::submit<infini::ops::Gemm>(
+            runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+            infini::ops::Gemm::DefaultConfig(dev_type), w_3d, y_3d,
+            std::optional<infinilm::runtime::Tensor>{}, std::optional<float>{1.0F},
+            std::optional<float>{0.0F}, std::optional<int>{}, std::optional<int>{}, out_3d);
+        final_out = out_3d->view({num_tokens, hidden_size_});
     }
 
     if (tp_size_ > 1) {
