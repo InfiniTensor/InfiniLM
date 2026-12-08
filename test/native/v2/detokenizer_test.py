@@ -3,7 +3,7 @@ import json
 import os
 import random
 import unittest
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import Mock, patch
 
 from fastapi.testclient import TestClient
 from infinilm.v2.server import inference_server
@@ -97,6 +97,7 @@ class DetokenizerTest(unittest.TestCase):
         ):
             engine = factory.return_value
             engine.hf_config = {"vocab_size": len(t)}
+            engine.max_running_requests = 2
             engine.hf_generation_config = {}
             server = inference_server.NativeServer(args)
             ids = t.convert_tokens_to_ids(["a", "<0xE4>", "<end>"])
@@ -168,10 +169,12 @@ class DisconnectTest(unittest.IsolatedAsyncioTestCase):
         queue = asyncio.Queue()
         server.request_queues = {"cancel": queue, "peer": asyncio.Queue()}
         queue.put_nowait({"token_id": 1, "finished": False})
-        http = AsyncMock()
-        http.is_disconnected.side_effect = [False, True]
-        events = [e async for e in server.generate_events("cancel", queue, http)]
-        self.assertEqual(len(events), 1)
+        events = server.generate_events("cancel", queue)
+        self.assertEqual((await anext(events))["token_id"], 1)
+        server.interrupt("cancel", 499, "Client disconnected")
+        with self.assertRaises(inference_server.HTTPException) as error:
+            await anext(events)
+        self.assertEqual(error.exception.status_code, 499)
         self.assertEqual(list(server.request_queues), ["peer"])
         server.engine.abort.assert_called_once_with("cancel")
 

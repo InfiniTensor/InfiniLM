@@ -341,6 +341,35 @@ not consumed until its prior result is ready. Keep independent request state
 out of the model-owner thread's blocking forward path. Backpressure must
 limit in-flight tickets and completion queue growth.
 
+## Admission and recovery
+
+The V2 HTTP server bounds outstanding requests, including clients still
+uploading their bodies. The limit is the resolved running slots plus
+`--max-queued-requests` (by default one extra slot per running slot). A full
+server returns 429 before tokenization. `--max-request-bytes` limits individual
+JSON bodies (default 8 MiB; 413 on overflow). A slow consumer with more than
+`--max-buffered-events` pending events (default 1024) is aborted individually.
+
+For a prompt of P tokens and a requested output of O tokens, admission requires
+P + O <= model context and P + O - 1 <= usable KV token capacity. The last
+sample is returned without another forward. This is a per-request feasibility
+check, not a reservation of every requested token. Under contention the scheduler
+can retract a request and recompute its KV; it does not offload pages to host.
+Before allocating a dense model, each rank also rejects a KV pool that by itself
+exceeds free device memory. This is not a bound on weights, graph or workspace
+allocations, fragmentation, or other processes' subsequent allocations.
+
+`--request-timeout` sets an optional wall-clock deadline in seconds (disabled
+by default). It covers body upload, waiting and generation. A timeout before
+response headers returns 504; a started stream emits an SSE error and `[DONE]`
+when the connection is writable. Disconnection aborts queued or running work;
+already-launched device work can finish before its pages become reusable.
+
+Live regression drivers in `test/native/v2/`: `serving_pressure.py` checks
+HTTP errors, cleanup and recovery, `pressure_token_oracle.py` compares raw
+tokens under actual retraction, and `long_prefix_oracle.py` compares cold,
+radix-hit and evicted states against optional external references.
+
 ## Delivery sequence and tests
 
 ### Implemented eager completion contract

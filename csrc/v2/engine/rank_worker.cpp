@@ -21,6 +21,29 @@ namespace infinilm::v2::engine {
 using namespace ::infinilm::engine;
 
 namespace {
+// Necessary, not sufficient: the dense paged KV tensors alone must fit on each
+// rank. Model weights, graph pools and execution workspaces need additional room.
+void check_dense_kv_capacity(const config::ModelConfig &model, const cache::PagedKVCacheConfig &pages,
+                             const distributed::RankInfo &rank) {
+    const auto heads = model.get<size_t>("num_key_value_heads");
+    const auto local_heads = std::max<size_t>(1, heads / static_cast<size_t>(rank.tp_size));
+    const auto layers = model.get<size_t>("num_hidden_layers");
+    size_t bytes = runtime::dsize(model.get_kv_cache_dtype());
+    for (size_t n : {size_t{2}, local_heads, layers, model.get_head_dim(), pages.block_size(), pages.num_blocks()}) {
+        if (n == 0 || bytes > std::numeric_limits<size_t>::max() / n) {
+            throw std::invalid_argument("invalid V2 dense KV pool dimensions");
+        }
+        bytes *= n;
+    }
+    size_t free{}, total{};
+    INFINILM_CHECK_ERROR(infini::rt::runtime::MemGetInfo(&free, &total));
+    if (bytes > free) {
+        throw std::invalid_argument("V2 dense KV pool alone needs " + std::to_string(bytes)
+                                    + " bytes on TP rank " + std::to_string(rank.tp_rank)
+                                    + "; only " + std::to_string(free) + " bytes free; reduce --max-total-tokens");
+    }
+}
+
 // The scheduler never allocates this private page referenced by padding queries.
 std::unique_ptr<cache::CacheConfig> physical_cache_config(const cache::CacheConfig &cfg, bool padded) {
     if (!padded) {
@@ -570,6 +593,9 @@ void RankWorker::thread_loop() {
             // Initialize device & model outside of holding the main mutex to avoid blocking callers.
             runtime_ = infinilm::runtime::Runtime::create(rank_info_.device);
             runtime_->activate();
+            if (const auto *pages = dynamic_cast<const cache::PagedKVCacheConfig *>(pending_cache_config_.get())) {
+                check_dense_kv_capacity(*model_config_, *pages, rank_info_);
+            }
             forward_context_.runtime = runtime_.get();
             // Submission failure is terminal for this dedicated job-host process.
             // This also opts every worker into the existing strict failure-drain paths.
