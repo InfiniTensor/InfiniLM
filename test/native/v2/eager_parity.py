@@ -21,6 +21,7 @@ def run(model, chunk, prefix, tp, pressure=False, graph=False):
         block_size=256,
         max_batch_size=4,
         enable_graph=graph,
+        cuda_graph_max_bs=None,
         attn="flash-attn",
         max_num_batched_tokens=2048,
         disable_prefix_caching=not prefix,

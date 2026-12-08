@@ -1,5 +1,6 @@
 #include "infer_engine.hpp"
 #include "../../config/config_factory.hpp"
+#include <algorithm>
 #include <cstdlib>
 #include <string_view>
 
@@ -81,6 +82,14 @@ void NativeServingEngine::submit(
     float top_p,
     int top_k,
     double server_pre_submit_ms, std::string cache_salt) {
+    const auto context = model_config_->get<std::size_t>("max_position_embeddings");
+    if (prompt_token_ids.size() > context || max_new_tokens > context - prompt_token_ids.size()) {
+        throw std::invalid_argument("request maximum sequence length exceeds model context");
+    }
+    const auto vocab = model_config_->get<int64_t>("vocab_size");
+    if (std::any_of(prompt_token_ids.begin(), prompt_token_ids.end(), [vocab](int64_t id) { return id < 0 || id >= vocab; })) {
+        throw std::invalid_argument("prompt token ID outside model vocabulary");
+    }
     scheduler_.submit(std::move(request_id), std::move(prompt_token_ids), max_new_tokens, std::move(eos_token_ids), ignore_eos, temperature, top_p, top_k, server_pre_submit_ms, std::move(cache_salt));
 }
 
