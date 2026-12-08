@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_STREAM_TIMEOUT = 100.0
 DEFAULT_REQUEST_TIMEOUT = float(
-    os.environ.get("INFINILM_SERVER_REQUEST_TIMEOUT", "1000.0")
+    os.environ.get("INFINILM_SERVER_REQUEST_TIMEOUT", "21600.0")
 )
 
 
@@ -131,6 +131,7 @@ class InferenceServer:
         moe_ep_size: int = 1,
         cache_type: str = "paged",
         max_tokens: int = 4096,
+        num_draft_tokens: int = 1,
         max_batch_size: int = 16,
         num_blocks: int = 512,
         block_size: int = 256,
@@ -195,6 +196,7 @@ class InferenceServer:
         self.moe_ep_size = moe_ep_size
         self.cache_type = cache_type
         self.max_tokens = max_tokens
+        self.num_draft_tokens = num_draft_tokens
         self.max_batch_size = max_batch_size
         self.num_blocks = num_blocks
         self.block_size = block_size
@@ -250,6 +252,7 @@ class InferenceServer:
                 cache_type=self.cache_type,
                 max_batch_size=self.max_batch_size,
                 max_tokens=self.max_tokens,
+                num_draft_tokens=self.num_draft_tokens,
                 num_blocks=self.num_blocks,
                 block_size=self.block_size,
                 max_cache_len=self.max_cache_len,
@@ -787,6 +790,7 @@ def main():
         moe_ep_size=ep,
         cache_type="paged" if cfg.enable_paged_attn else "static",
         max_tokens=cfg.max_new_tokens,
+        num_draft_tokens=cfg.num_draft_tokens,
         max_batch_size=cfg.max_batch_size,
         num_blocks=cfg.num_blocks,
         block_size=cfg.block_size,
