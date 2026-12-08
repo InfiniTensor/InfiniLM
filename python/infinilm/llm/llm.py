@@ -7,6 +7,7 @@ This module provides:
 """
 
 import asyncio
+import ctypes
 import logging
 import os
 import queue
@@ -16,7 +17,9 @@ import uuid
 from typing import AsyncIterator, List, Optional, Union
 
 import janus
+import numpy as np
 
+from infinilm import _core as infinicore
 from infinilm.config.engine_config import EngineConfig
 from infinilm.config.kv_transfer import KVTransferConfig
 from infinilm.infer_engine import model_uses_mamba_cache, read_hf_config
@@ -115,6 +118,7 @@ class LLMEngine:
     def __init__(self, config: EngineConfig):
         self.config = config
         self._async_abort_owner = False
+        self._model_lock = threading.RLock()
         hf_config = read_hf_config(config.model_path)
         has_mamba_cache = model_uses_mamba_cache(hf_config)
         if has_mamba_cache and config.enable_prefix_caching:
@@ -244,6 +248,71 @@ class LLMEngine:
     def close(self):
         self.model_runner.close()
 
+    def prompt_logprobs(self, prompt: str) -> dict:
+        """Return teacher-forced log probabilities for a prompt.
+
+        The first token has no conditioning context and is reported as None,
+        matching the OpenAI completions ``token_logprobs`` convention.
+        """
+        token_ids = self.tokenizer.encode(prompt, add_special_tokens=False)
+        if len(token_ids) < 2:
+            raise ValueError("prompt must tokenize to at least two tokens")
+        if len(token_ids) > self.config.max_cache_len:
+            raise ValueError("prompt exceeds the engine maximum cache length")
+
+        input_ids = infinicore.from_list([token_ids], dtype=infinicore.int64)
+        position_ids = infinicore.from_list(
+            [list(range(len(token_ids)))], dtype=infinicore.int64
+        )
+        past_lengths = infinicore.from_list([0], dtype=infinicore.int32)
+        total_lengths = infinicore.from_list([len(token_ids)], dtype=infinicore.int32)
+        cu_seqlens = infinicore.from_list([0, len(token_ids)], dtype=infinicore.int32)
+        input_offsets = infinicore.from_list(
+            [0, len(token_ids)], dtype=infinicore.int32
+        )
+
+        with self._model_lock:
+            output = self.model_runner.model_engine.forward_raw(
+                input_ids,
+                position_ids=position_ids,
+                past_kv_lengths=past_lengths,
+                total_kv_lengths=total_lengths,
+                input_offsets=input_offsets,
+                cu_seqlens=cu_seqlens,
+                sample_all_positions=True,
+            )
+
+        logits = self._logits_to_numpy(output["logits"])
+        token_logprobs = self._prompt_logprobs(logits, token_ids)
+        return {
+            "token_ids": token_ids,
+            "token_logprobs": token_logprobs,
+            "prompt_tokens": len(token_ids),
+        }
+
+    def _logits_to_numpy(self, tensor) -> np.ndarray:
+        """Copy an InfiniCore logits tensor to a float32 NumPy array."""
+        cpu = tensor.to(infinicore.device("cpu", 0))
+        if cpu.dtype == infinicore.bfloat16:
+            raw = np.empty(cpu.shape, dtype=np.uint16)
+            if raw.nbytes:
+                ctypes.memmove(raw.ctypes.data, cpu.data_ptr(), raw.nbytes)
+            bits = raw.astype(np.uint32) << 16
+            return bits.view(np.float32)
+        return np.asarray(cpu.to_numpy(), dtype=np.float32)
+
+    @staticmethod
+    def _prompt_logprobs(logits: np.ndarray, token_ids: list[int]) -> list:
+        """Compute log probabilities for tokens 1..N from causal logits."""
+        rows = logits[0, :-1, :]
+        targets = np.asarray(token_ids[1:], dtype=np.int64)
+        max_logits = np.max(rows, axis=-1, keepdims=True)
+        shifted = np.exp(rows - max_logits)
+        log_z = max_logits + np.log(np.sum(shifted, axis=-1, keepdims=True))
+        target_logits = np.take_along_axis(rows, targets[:, None], axis=-1).squeeze(-1)
+        values = target_logits - log_z.squeeze(-1)
+        return [None] + values.tolist()
+
     def _on_static_scheduler_abort(self, req: InferenceRequest) -> None:
         # The async queue owns both the terminal reason and final output.
         # A standalone synchronous engine has no such queue.
@@ -278,7 +347,8 @@ class LLMEngine:
             or scheduler_output.num_requests != len(requests)
         ):
             raise RuntimeError("scheduled batch has conflicting request identity")
-        runner_output = self.model_runner.execute_model(scheduler_output)
+        with self._model_lock:
+            runner_output = self.model_runner.execute_model(scheduler_output)
         # Validate the entire returned batch before connector, KV, token or queue
         # consumption. Native writes/SPEC reservation commits already happened.
         if (
@@ -897,6 +967,10 @@ class AsyncLLMEngine:
         """The inner engine's tokenizer, for callers that only hold the
         async wrapper (e.g. template introspection in the API server)."""
         return self.engine.tokenizer
+
+    async def prompt_logprobs(self, prompt: str) -> dict:
+        """Return prompt log probabilities without blocking the event loop."""
+        return await asyncio.to_thread(self.engine.prompt_logprobs, prompt)
 
     def start(self):
         """Start the background inference loop."""
