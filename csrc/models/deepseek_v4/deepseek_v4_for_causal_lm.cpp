@@ -69,162 +69,6 @@ namespace infinilm::models::deepseek_v4 {
 namespace {
 using NoneQuant = infinilm::quantization::NoneQuantization;
 
-float v4_bfloat16_to_float(uint16_t value) {
-    const uint32_t bits = static_cast<uint32_t>(value) << 16;
-    float result;
-    std::memcpy(&result, &bits, sizeof(result));
-    return result;
-}
-
-
-void v4_debug_stats(infinilm::runtime::Runtime &runtime,
-                    const infinilm::runtime::Tensor &tensor,
-                    const std::string &label) {
-    if (std::getenv("INFINILM_V4_DEBUG_STATS") == nullptr ||
-        runtime.device().index() != 0 || !tensor) {
-        return;
-    }
-    auto host = tensor->contiguous(runtime)->to(
-        runtime, infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
-    const size_t count = host->numel();
-    double sum = 0.0;
-    double square_sum = 0.0;
-    double max_abs = 0.0;
-    std::array<float, 8> first{};
-    std::array<float, 8> last_token_first{};
-    const size_t hidden = host->shape().back();
-    const size_t streams = host->ndim() >= 2 && host->size(host->ndim() - 2) == 4 ? 4 : 1;
-    const size_t last_token_offset = count >= streams * hidden
-        ? count - streams * hidden : 0;
-    const auto accumulate = [&](size_t index, float value) {
-        sum += value;
-        square_sum += static_cast<double>(value) * value;
-        max_abs = std::max(max_abs, std::abs(static_cast<double>(value)));
-        if (index < first.size()) first[index] = value;
-        if (index >= last_token_offset &&
-            index < last_token_offset + last_token_first.size()) {
-            last_token_first[index - last_token_offset] = value;
-        }
-    };
-    if (host->dtype() == infinilm::runtime::DataType::kBFloat16) {
-        const auto *data = reinterpret_cast<const uint16_t *>(host->data());
-        for (size_t i = 0; i < count; ++i) accumulate(i, v4_bfloat16_to_float(data[i]));
-    } else if (host->dtype() == infinilm::runtime::DataType::kFloat32) {
-        const auto *data = reinterpret_cast<const float *>(host->data());
-        for (size_t i = 0; i < count; ++i) accumulate(i, data[i]);
-    } else {
-        std::cout << "V4STAT " << label << " unsupported_dtype="
-                  << static_cast<int>(host->dtype()) << std::endl;
-        return;
-    }
-    std::cout << std::setprecision(10) << "V4STAT " << label
-              << " count=" << count << " sum=" << sum
-              << " rms=" << std::sqrt(square_sum / std::max<size_t>(count, 1))
-              << " maxabs=" << max_abs << " first=";
-    for (size_t i = 0; i < first.size(); ++i) {
-        if (i) std::cout << ",";
-        std::cout << first[i];
-    }
-    std::cout << " last_token_first=";
-    for (size_t i = 0; i < last_token_first.size(); ++i) {
-        if (i) std::cout << ",";
-        std::cout << last_token_first[i];
-    }
-    std::cout << std::endl;
-}
-
-void v4_debug_indices(infinilm::runtime::Runtime &runtime,
-                      const infinilm::runtime::Tensor &tensor,
-                      const std::string &label) {
-    if (std::getenv("INFINILM_V4_DEBUG_STATS") == nullptr ||
-        runtime.device().index() != 0 || !tensor) {
-        return;
-    }
-    auto host = tensor->contiguous(runtime)->to(
-        runtime, infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
-    std::cout << "V4META " << label << " shape=";
-    for (size_t i = 0; i < host->shape().size(); ++i) {
-        if (i) std::cout << "x";
-        std::cout << host->shape()[i];
-    }
-    std::cout << " values=";
-    const size_t count = std::min<size_t>(host->numel(), 32);
-    if (host->dtype() == infinilm::runtime::DataType::kInt32) {
-        const auto *data = reinterpret_cast<const int32_t *>(host->data());
-        for (size_t i = 0; i < count; ++i) {
-            if (i) std::cout << ",";
-            std::cout << data[i];
-        }
-    } else if (host->dtype() == infinilm::runtime::DataType::kInt64) {
-        const auto *data = reinterpret_cast<const int64_t *>(host->data());
-        for (size_t i = 0; i < count; ++i) {
-            if (i) std::cout << ",";
-            std::cout << data[i];
-        }
-    } else {
-        std::cout << "unsupported_dtype=" << static_cast<int>(host->dtype());
-    }
-    std::cout << std::endl;
-}
-
-int64_t v4_debug_first_index(infinilm::runtime::Runtime &runtime,
-                             const infinilm::runtime::Tensor &tensor) {
-    auto host = tensor->contiguous(runtime)->to(
-        runtime, infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
-    if (host->numel() == 0) return -1;
-    if (host->dtype() == infinilm::runtime::DataType::kInt32) {
-        return reinterpret_cast<const int32_t *>(host->data())[0];
-    }
-    if (host->dtype() == infinilm::runtime::DataType::kInt64) {
-        return reinterpret_cast<const int64_t *>(host->data())[0];
-    }
-    return -1;
-}
-
-void v4_debug_topk(infinilm::runtime::Runtime &runtime,
-                   const infinilm::runtime::Tensor &logits,
-                   const std::string &label) {
-    if (std::getenv("INFINILM_V4_DEBUG_STATS") == nullptr ||
-        runtime.device().index() != 0 || !logits || logits->numel() == 0) {
-        return;
-    }
-    auto host = logits->contiguous(runtime)->to(
-        runtime, infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
-    const size_t width = host->shape().back();
-    const size_t offset = host->numel() - width;
-    std::array<std::pair<float, size_t>, 10> top;
-    for (auto &item : top) item = {-std::numeric_limits<float>::infinity(), 0};
-    for (size_t i = 0; i < width; ++i) {
-        float value;
-        if (host->dtype() == infinilm::runtime::DataType::kBFloat16) {
-            value = v4_bfloat16_to_float(
-                reinterpret_cast<const uint16_t *>(host->data())[offset + i]);
-        } else if (host->dtype() == infinilm::runtime::DataType::kFloat32) {
-            value = reinterpret_cast<const float *>(host->data())[offset + i];
-        } else {
-            return;
-        }
-        if (value <= top.back().first) continue;
-        size_t position = top.size() - 1;
-        while (position > 0 && value > top[position - 1].first) {
-            top[position] = top[position - 1];
-            --position;
-        }
-        top[position] = {value, i};
-    }
-    std::cout << "V4TOPK " << label << " ids=";
-    for (size_t i = 0; i < top.size(); ++i) {
-        if (i) std::cout << ",";
-        std::cout << top[i].second;
-    }
-    std::cout << " values=";
-    for (size_t i = 0; i < top.size(); ++i) {
-        if (i) std::cout << ",";
-        std::cout << top[i].first;
-    }
-    std::cout << std::endl;
-}
-
 std::shared_ptr<infinilm::quantization::BaseQuantization> dense_quant() {
     return std::make_shared<NoneQuant>(nullptr);
 }
@@ -703,28 +547,6 @@ infinilm::runtime::Tensor sparse_shared_kv_attention(
     update_shared_kv_cache(runtime, kv, cache, *metadata.slot_mapping);
     auto ori_kv = cache->narrow({{0, 0, 1}})->squeeze(0);
     const size_t past = metadata.first_past_sequence_length.value_or(0);
-    if (layer_idx == 0 && std::getenv("INFINILM_V4_DEBUG_STATS") != nullptr) {
-        const std::string suffix = ".past" + std::to_string(past);
-        v4_debug_indices(runtime, *metadata.input_offsets,
-                         "layer0.input_offsets" + suffix);
-        v4_debug_indices(runtime, *metadata.total_sequence_lengths,
-                         "layer0.total_sequence_lengths" + suffix);
-        v4_debug_indices(runtime, *metadata.block_tables,
-                         "layer0.block_tables" + suffix);
-        v4_debug_indices(runtime, *metadata.slot_mapping,
-                         "layer0.slot_mapping" + suffix);
-        const int64_t block = v4_debug_first_index(runtime, *metadata.block_tables);
-        const int64_t total = v4_debug_first_index(
-            runtime, *metadata.total_sequence_lengths);
-        if (block >= 0 && static_cast<size_t>(block) < ori_kv->size(0) && total > 0) {
-            const size_t rows = std::min<size_t>(
-                static_cast<size_t>(total), ori_kv->size(1));
-            auto active = ori_kv->narrow({
-                {0, static_cast<size_t>(block), 1}, {1, 0, rows}})
-                ->view({rows, ori_kv->size(3)});
-            v4_debug_stats(runtime, active, "layer0.k_cache_active" + suffix);
-        }
-    }
     const size_t block_size = ori_kv->size(1);
     const size_t max_query = metadata.max_query_length != 0
         ? metadata.max_query_length : query->size(0);
@@ -1281,7 +1103,7 @@ infinilm::runtime::Tensor hc_post(infinilm::runtime::Runtime &runtime,
     if (std::getenv("INFINILM_V4_HC_FALLBACK") != nullptr) {
         const auto &shape = residual->shape();
         auto broadcast = v4_broadcast_materialized(
-            runtime, x, {static_cast<int64_t>(shape[0]), static_cast<int64_t>(shape[1]), 4, static_cast<int64_t>(shape[3])});
+            runtime, x->view({shape[0], shape[1], 1, shape[3]}), {static_cast<int64_t>(shape[0]), static_cast<int64_t>(shape[1]), 4, static_cast<int64_t>(shape[3])});
         infinilm::execution::submit<infini::ops::Add>(
             runtime, infini::ops::Add::DefaultConfig(runtime.device().type()),
             residual, broadcast, out);
@@ -1446,21 +1268,6 @@ infinilm::runtime::Tensor DeepseekV4MLA::forward(const infinilm::runtime::Tensor
         q_norm_input, q_head_norm_weight_,
         static_cast<float>(1e-6), q_norm_output);
     q_linear = q_norm_output->view({batch, seq, local_heads_ * head_dim_});
-    if (layer_idx_ == 0 && std::getenv("INFINILM_V4_DEBUG_STATS") != nullptr) {
-        auto last_hidden = hidden_flat->narrow(
-            {{0, batch * seq - 1, 1}})->contiguous(runtime);
-        auto last_q_latent = q_norm_->forward(
-            runtime, wq_a_->forward(runtime, last_hidden));
-        auto last_q_linear = wq_b_->forward(runtime, last_q_latent)
-            ->view({local_heads_, head_dim_});
-        auto last_q_norm = infinilm::runtime::Tensor::empty(
-            runtime, last_q_linear->shape(), last_q_linear->dtype());
-        infinilm::execution::submit<infini::ops::RmsNorm>(
-            runtime, infini::ops::RmsNorm::DefaultConfig(runtime.device().type()),
-            last_q_linear, q_head_norm_weight_, static_cast<float>(1e-6),
-            last_q_norm);
-        v4_debug_stats(runtime, last_q_norm, "layer0.q_last_individual");
-    }
     auto kv_linear = kv_norm_->forward(
         runtime,
         hidden_packed ? wkv_->forward_quantized(runtime, hidden_packed, hidden_scale)
@@ -1515,16 +1322,6 @@ infinilm::runtime::Tensor DeepseekV4MLA::forward(const infinilm::runtime::Tensor
             runtime, {q_main, q_rot}, q->ndim() - 1, q->shape());
         k_rope = v4_cat_alloc(
             runtime, {k_main, k_rot}, k->ndim() - 1, k->shape());
-    }
-    if (layer_idx_ == 0) {
-        const auto past = forward_context.attn_metadata
-            .first_past_sequence_length.value_or(0);
-        const std::string suffix = ".past" + std::to_string(past);
-        v4_debug_stats(runtime,
-                       q_rope->view({seq, local_heads_ * head_dim_}),
-                       "layer0.q_rope" + suffix);
-        v4_debug_stats(runtime, k_rope->view({seq, head_dim_}),
-                       "layer0.k_rope" + suffix);
     }
     infinilm::runtime::Tensor attn_out;
     if (attention_backend_ != backends::AttentionBackend::STATIC_ATTN) {
@@ -1583,13 +1380,6 @@ infinilm::runtime::Tensor DeepseekV4MLA::forward(const infinilm::runtime::Tensor
     } else {
         attn_out = attn_->forward(q_rope, k_rope, v, forward_context);
     }
-    if (layer_idx_ == 0) {
-        const auto past = forward_context.attn_metadata
-            .first_past_sequence_length.value_or(0);
-        v4_debug_stats(runtime,
-                       attn_out->view({seq, local_heads_ * head_dim_}),
-                       "layer0.attn_raw.past" + std::to_string(past));
-    }
     if (ascend_partial_rope) {
         const size_t start_position = forward_context.attn_metadata
             .first_past_sequence_length.value_or(0);
@@ -1604,20 +1394,10 @@ infinilm::runtime::Tensor DeepseekV4MLA::forward(const infinilm::runtime::Tensor
         attn_out = v4_cat_alloc(runtime, {output_main, output_rot},
                                 attn_out->ndim() - 1, attn_out->shape());
     }
-    if (layer_idx_ == 0) {
-        const auto past = forward_context.attn_metadata
-            .first_past_sequence_length.value_or(0);
-        v4_debug_stats(runtime,
-                       attn_out->view({seq, local_heads_ * head_dim_}),
-                       "layer0.attn_inverse.past" + std::to_string(past));
-    }
     const size_t rows = attn_out->numel() / (local_heads_ * head_dim_);
     auto attn_flat = attn_out->view({rows, local_heads_ * head_dim_});
     auto projected = wo_a_->forward(runtime, attn_flat);
     auto output = wo_b_->forward(runtime, projected);
-    if (layer_idx_ == 0) {
-        v4_debug_stats(runtime, output, "layer0.attn_projected");
-    }
     if (paged) return output->view({1, seq, hidden_states->shape()[2]});
     return output->view({batch, seq, hidden_states->shape()[2]});
 }
@@ -1999,7 +1779,8 @@ infinilm::runtime::Tensor DeepseekV4MoE::forward(
 
     // Routed and shared experts both produce TP partial sums. Add locally,
     // then reduce once instead of sending two small messages per layer.
-    auto shared = shared_experts_->forward(runtime, hidden_states, false);
+    auto shared = shared_experts_->forward(runtime, hidden_states, false)
+                      ->view({tokens, hidden_size_});
     auto combined = infinilm::runtime::Tensor::empty(
         runtime, routed->shape(), routed->dtype());
     infinilm::execution::submit<infini::ops::Add>(
@@ -2302,13 +2083,10 @@ infinilm::runtime::Tensor DeepseekV4Model::forward(
         runtime, stream_view,
         {static_cast<int64_t>(shape[0]), static_cast<int64_t>(shape[1]),
          static_cast<int64_t>(hc_mult_), static_cast<int64_t>(shape[2])});
-    v4_debug_stats(runtime, hidden_states, "embed");
     infinilm::runtime::Tensor residual;
     for (size_t layer_index = 0; layer_index < layers_.size(); ++layer_index) {
         hidden_states = layers_[layer_index]->forward(
             positions, input_ids, hidden_states, residual, forward_context);
-        v4_debug_stats(runtime, hidden_states,
-                       "layer." + std::to_string(layer_index));
     }
     return hidden_states->view(
         {shape[0], shape[1], hc_mult_ * shape[2]});
@@ -2331,9 +2109,7 @@ infinilm::runtime::Tensor DeepseekV4Model::head_hidden(
     auto compressed = apply_hc_head(
         runtime, streams, hc_head_fn_, hc_head_scale_, hc_head_base_,
         hc_head_rms_weight_, config_->get<double>("rms_norm_eps"));
-    v4_debug_stats(runtime, compressed, "hc_head");
     auto normalized = norm_->forward(runtime, compressed);
-    v4_debug_stats(runtime, normalized, "final_norm");
     return normalized;
 }
 
@@ -2391,7 +2167,6 @@ infinilm::InfinilmModel::Output DeepseekV4ForCausalLM::forward(const Input &inpu
                                         input.target_hidden_states.value(), forward_context);
         auto &runtime = forward_context.require_runtime();
         auto mtp_logits = mtp_->logits(runtime, mtp_hidden);
-        v4_debug_topk(runtime, mtp_logits, "mtp");
         return {mtp_logits, mtp_hidden};
     }
     auto target_hidden = model_->forward(input, forward_context);
@@ -2418,7 +2193,6 @@ infinilm::InfinilmModel::Output DeepseekV4ForCausalLM::forward(const Input &inpu
     auto hidden = model_->head_hidden(runtime, target_hidden);
     auto local_logits = lm_head_->forward(runtime, hidden);
     if (tp_size_ == 1) {
-        v4_debug_topk(runtime, local_logits, "target");
         return {local_logits, target_hidden};
     }
     const auto &shape = local_logits->shape();
@@ -2437,7 +2211,6 @@ infinilm::InfinilmModel::Output DeepseekV4ForCausalLM::forward(const Input &inpu
         ->permute({1, 2, 0, 3})
         ->contiguous(runtime)
         ->view({batch, seq, tp_size_ * local_vocab});
-    v4_debug_topk(runtime, logits, "target");
     return {logits, target_hidden};
 }
 
