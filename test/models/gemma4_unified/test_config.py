@@ -13,9 +13,8 @@
 模型目录经 GEMMA4_UNIFIED_MODEL_DIR 注入；权重缺失时引擎用例 skip。
 """
 
-import pytest
-
 import _gemma4_unified_test_utils as utils
+import pytest
 
 
 def test_model_type_and_processor_registry(model_dir):

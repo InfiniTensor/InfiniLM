@@ -15,9 +15,8 @@ import logging
 import os
 import types
 
-import pytest
-
 import _gemma4_unified_test_utils as utils
+import pytest
 
 
 class _CollectHandler(logging.Handler):

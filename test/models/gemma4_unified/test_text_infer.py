@@ -10,9 +10,8 @@
 对应内容用例会 skip 并注明（plumbing 仍被其余文件覆盖）。
 """
 
-import pytest
-
 import _gemma4_unified_test_utils as utils
+import pytest
 
 CAPITAL_PROMPT = "What is the capital of France?"
 PLANET_PROMPT = "Which planet is known as the Red Planet?"
