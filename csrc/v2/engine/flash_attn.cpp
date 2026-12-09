@@ -1,4 +1,5 @@
 #include "layers/attention/backends/flash_attn.hpp"
+#include "device_resource_cache.hpp"
 #include "execution/submit.hpp"
 #include "graph/piecewise_prefill.hpp"
 #include "layers/attention/backends/attention_layer.hpp"
@@ -84,6 +85,14 @@ infinilm::runtime::Tensor FlashAttentionImpl::forward(const AttentionLayer &laye
             attn_output, std::optional<infinilm::runtime::Tensor>{}, std::optional<infinilm::runtime::Tensor>{});
         INFINILM_TRACE_OP(MultiheadAttentionVarlen, attn_output);
     } else {
+        auto &resources = v2::DeviceResourceCache::current();
+        if (resources.enabled()) {
+            if (layer.window_size() != std::vector<int64_t>{-1, -1}) {
+                throw std::invalid_argument("FlashInfer decode module requires global attention");
+            }
+            resources.decode(runtime, query, k_total, v_total, attn_output, scale_);
+            return attn_output->view({1, seq_len, num_heads_ * head_dim_});
+        }
         // FA2 decode path: flash::mha_fwd_kvcache
         // In paged-attn mode, seq_len = actual batch_size (one query token per sequence).
         // q_reshaped: [seq_len, num_heads, head_dim] → [seq_len, 1, num_heads, head_dim]

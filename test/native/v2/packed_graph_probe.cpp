@@ -13,6 +13,7 @@ PYBIND11_MODULE(_packed_graph_probe, m) {
     m.def("run", [](std::string config, py::function weight, py::list batches, bool capture, bool padded, bool pad_eager) {
         auto rt = runtime::Runtime::create({runtime::Device::Type::kNvidia, 0});
         rt->activate();
+        v2::DeviceResourceCache resources;
         global_state::ForwardContext ctx{};
         ctx.runtime = rt.get();
         cache::PagedKVCacheConfig cache(12, 256, 4);

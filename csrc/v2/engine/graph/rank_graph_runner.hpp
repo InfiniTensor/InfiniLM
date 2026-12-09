@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../device_resource_cache.hpp"
+
 #include "../execution_ticket.hpp"
 #include "capture_plan.hpp"
 #include "engine/compiler/graph_compiler.hpp"
@@ -28,6 +30,7 @@ class RankGraphRunner {
     };
     std::map<Shape, Plan> plans_;
     size_t width_{};
+    size_t page_size_{}, physical_pages_{};
     size_t row_capacity_{};
     size_t scratch_page_{};
     PaddedPrefillInputs padded_inputs_;
@@ -43,6 +46,8 @@ public:
         }
         const size_t pages = cfg->num_blocks(), page = cfg->block_size();
         scratch_page_ = pages - 1;
+        page_size_ = page;
+        physical_pages_ = pages;
         width_ = std::min<size_t>(pages, 16);
         size_t initial_free{}, total{};
         INFINILM_CHECK_ERROR(infini::rt::runtime::MemGetInfo(&initial_free, &total));
@@ -125,6 +130,7 @@ public:
                 ctx.attn_metadata = {v[2], v[3], v[4], v[5], v[6], v[7], tokens, width * page};
                 // NCCL warmup, capture, and first replay must be collective on the same ranks.
                 ranks.wait();
+                DeviceResourceCache::current().select(rt, *h[3], *h[6], tokens, page, pages, width);
                 (void)model.forward(input, ctx);
                 rt.syncStream();
                 ::infinilm::engine::GraphRecordingGuard recording(rt);
@@ -188,6 +194,8 @@ public:
             return {};
         }
         auto &plan = it->second;
+        // Plan decode from live rows only; synthetic padding rows must never enter FlashInfer.
+        DeviceResourceCache::current().select(rt, fields[3]->value(), fields[6]->value(), shape.second, page_size_, physical_pages_, plan.width);
         auto physical = plan.padded_rows ? padded_inputs_.pack(fields, it->first.second, plan.padded_rows, plan.width, scratch_page_) : fields;
         auto v = ticket.stage(rt, physical, previous, batch.source_rows, batch.source_table, plan.arena, plan.width, plan.piecewise ? row_capacity_ : 0);
         ticket.padded_prefill_graph = plan.padded_rows != 0;

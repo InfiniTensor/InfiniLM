@@ -3,6 +3,7 @@
 #include "../../layers/moe/ep/ep_config.hpp"
 #include "../../models/model_factory.hpp"
 #include "../../weights/weights.hpp"
+#include "device_resource_cache.hpp"
 #include "engine/compiler/paged_compiler.hpp"
 #include "engine/compiler/paged_decode_bucket.hpp"
 #include "engine/compiler/static_batching_compiler.hpp"
@@ -587,6 +588,10 @@ RankWorker::Output RankWorker::get_output() {
 void RankWorker::thread_loop() {
     runtime::Tensor previous_v2_ids;
     try {
+        DeviceResourceCache resources;
+        if (resources.enabled() && attention_backend_ != ::infinilm::backends::AttentionBackend::FLASH_ATTN) {
+            throw std::invalid_argument("FlashInfer decode provider requires the V2 flash-attn backend");
+        }
         {
             std::lock_guard<std::mutex> lk(mutex_);
 
@@ -963,6 +968,13 @@ void RankWorker::thread_loop() {
                                         effective_args.input_offsets, local_args.cu_seqlens,
                                         effective_args.block_tables, local_args.slot_mapping);
                                 }
+                                if (resources.enabled()) {
+                                    auto *cfg = dynamic_cast<const cache::PagedKVCacheConfig *>(model_->get_cache_config());
+                                    if (!cfg) {
+                                        throw std::invalid_argument("FlashInfer decode requires paged KV");
+                                    }
+                                    resources.select(*runtime_, effective_args.total_sequence_lengths.value(), effective_args.block_tables.value(), effective_args.input_ids.value()->numel(), cfg->block_size(), cfg->num_blocks());
+                                }
                                 auto model_output = model_->forward(model_args, forward_context_);
                                 logits = model_output.logits;
                                 hidden_states = model_output.hidden_states;
@@ -1172,6 +1184,7 @@ void RankWorker::thread_loop() {
                     }
                     graph_runner_.reset();
                     static_decode_metadata_.reset();
+                    resources.reset();
                     finite_paged_decode_profile_.reset();
                     model_->reset_cache(local_cache_config != nullptr ? local_cache_config.get() : nullptr,
                                         forward_context_, attention_backend_, rank_info_);
