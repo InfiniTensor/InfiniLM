@@ -3,6 +3,7 @@
 #include "../../layers/moe/ep/ep_config.hpp"
 #include "../../models/model_factory.hpp"
 #include "../../weights/weights.hpp"
+#include "device_resource_cache.hpp"
 #include "engine/compiler/paged_compiler.hpp"
 #include "engine/compiler/paged_decode_bucket.hpp"
 #include "engine/compiler/static_batching_compiler.hpp"
@@ -185,6 +186,10 @@ void RankExecutor::initialize() {
     ExpertScope expert_scope(experts_ ? &*experts_ : nullptr);
     runtime_ = infinilm::runtime::Runtime::create(rank_info_.device);
     runtime_->activate();
+    resources_ = std::make_unique<DeviceResourceCache>();
+    if (resources_->enabled() && attention_backend_ != backends::AttentionBackend::FLASH_ATTN) {
+        throw std::invalid_argument("FlashInfer decode provider requires the V2 flash-attn backend");
+    }
     if (const auto *pages = dynamic_cast<const cache::PagedKVCacheConfig *>(pending_cache_config_.get())) {
         kv_page_bytes_ = check_dense_kv_capacity(*model_config_, *pages, rank_info_, initial_free_bytes_);
     }
@@ -484,6 +489,13 @@ void RankExecutor::run(const Input &local_args) {
                         effective_args.input_offsets, local_args.cu_seqlens,
                         effective_args.block_tables, local_args.slot_mapping);
                 }
+                if (resources_->enabled()) {
+                    const auto *cfg = dynamic_cast<const cache::PagedKVCacheConfig *>(model_->get_cache_config());
+                    if (!cfg) {
+                        throw std::invalid_argument("FlashInfer decode requires paged KV");
+                    }
+                    resources_->select(*runtime_, effective_args.total_sequence_lengths.value(), effective_args.block_tables.value(), effective_args.input_ids.value()->numel(), cfg->block_size(), cfg->num_blocks());
+                }
                 auto model_output = model_->forward(model_args, forward_context_);
                 logits = model_output.logits;
                 hidden_states = model_output.hidden_states;
@@ -687,6 +699,7 @@ void RankExecutor::reset_cache(const cache::CacheConfig *config, std::uint64_t l
         nsa_drain_required_ = true; // covers new allocation/initialization work
     }
     graph_runner_.reset();
+    resources_->reset();
     static_decode_metadata_.reset();
     finite_paged_decode_profile_.reset();
     model_->reset_cache(local_cache_config != nullptr ? local_cache_config.get() : nullptr,
@@ -727,6 +740,7 @@ void RankExecutor::shutdown() {
     }
     if (drain_nsa_owner_noexcept()) {
         graph_runner_.reset();
+        resources_.reset();
     }
 
     previous_v2_ids_.reset();
