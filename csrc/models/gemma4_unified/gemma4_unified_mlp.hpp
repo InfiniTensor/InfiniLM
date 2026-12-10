@@ -40,8 +40,10 @@ public:
     size_t intermediate_size() const { return intermediate_size_; }
 
 protected:
-    std::shared_ptr<infinilm::layers::linear::ColumnParallelLinear> gate_proj_;
-    std::shared_ptr<infinilm::layers::linear::ColumnParallelLinear> up_proj_;
+    // B2.5（预注册 2026-12-10）：gate/up 合并单 GEMM（qwen3_next 同款
+    // GateUpParallelLinear；checkpoint 键名 gate_proj/up_proj 加载时合并，
+    // 权重树键名不变）。
+    std::shared_ptr<infinilm::layers::linear::GateUpParallelLinear> gate_up_proj_;
     std::shared_ptr<infinilm::layers::linear::RowParallelLinear> down_proj_;
 
     size_t hidden_size_{0};

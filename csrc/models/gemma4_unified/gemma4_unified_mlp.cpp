@@ -4,6 +4,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 
 #include "runtime/device.hpp"
 #include "runtime/runtime.hpp"
@@ -41,14 +42,16 @@ Gemma4GeGLUMLP::Gemma4GeGLUMLP(
                 "gemma4_unified MLP TP geometry is invalid (intermediate_size not divisible by tp_size)");
         }
 
-        gate_proj_ = this->bind_child(
-            "gate_proj",
-            std::make_shared<infinilm::layers::linear::ColumnParallelLinear>(
-                runtime, hidden_size_, intermediate_size_, false, dtype, tp_rank, tp_size));
-        up_proj_ = this->bind_child(
-            "up_proj",
-            std::make_shared<infinilm::layers::linear::ColumnParallelLinear>(
-                runtime, hidden_size_, intermediate_size_, false, dtype, tp_rank, tp_size));
+        // B2.5（预注册 2026-12-10）：P1-A 同款接线——checkpoint 原始键名
+        // gate_proj/up_proj 经 register_fn 挂到本节点（不新增前缀），加载时合并为
+        // 单 GEMM；权重树/键名校验与逐投影时完全一致。
+        auto register_fn = [this](const std::string &name, infinilm::weights::Weight weight) {
+            this->bind_weight(name, std::move(weight));
+        };
+        gate_up_proj_ = std::make_shared<infinilm::layers::linear::GateUpParallelLinear>(
+            runtime, hidden_size_, intermediate_size_, "gate_proj", "up_proj",
+            register_fn, model_config->get_quantization_method(),
+            /*bias=*/false, dtype, rank);
         down_proj_ = this->bind_child(
             "down_proj",
             std::make_shared<infinilm::layers::linear::RowParallelLinear>(
@@ -72,8 +75,11 @@ infinilm::runtime::Tensor Gemma4GeGLUMLP::forward(
     const infinilm::runtime::Tensor &hidden_states) const {
     runtime.assertOwnerThread();
     auto input = hidden_states; // 线性层 forward 取非 const 引用
-    auto gate = gate_proj_->forward(runtime, input);
-    auto up = up_proj_->forward(runtime, input);
+    // B2.5（预注册 2026-12-10）：单 GEMM 产出 [B,S,2*intermediate]，视图切分
+    // gate/up（Gelu/Mul 均支持非连续视图；数值=合并 GEMM 累加策略变化，走预注册披露）。
+    auto gate_up = gate_up_proj_->forward_split(runtime, input);
+    auto gate = std::get<0>(gate_up);
+    auto up = std::get<1>(gate_up);
 
     // gelu_pytorch_tanh：infini::ops::Gelu + approximation "tanh"（gpt2 同款用法）。
     auto act = infinilm::runtime::Tensor::empty(runtime, gate->shape(), gate->dtype());

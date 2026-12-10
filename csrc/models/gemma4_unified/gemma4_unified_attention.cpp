@@ -667,10 +667,10 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_decode_(
         std::optional<float>{0.0F}, std::optional<int>{}, std::optional<int>{}, out);
     INFINILM_TRACE_OP(Gemm, out); // [kvH, ng, Dv]
 
-    return out->view({1, num_heads, 1, value_head_dim})
-        ->permute({0, 2, 1, 3})
-        ->contiguous(runtime)
-        ->view({1, 1, num_heads * value_head_dim});
+    // B2.5（预注册 2026-12-10）：out 为 [kvH, ngroup, Dv] 行主序，平铺下标即
+    // head-major 的 [H*Dv]（h = g*ngroup + m）；permute 仅交换 size=1 维，纯整形。
+    // 直接视图返回，免一次连续化拷贝（等价性由 13 件套判分与 TRACE 复核）。
+    return out->view({1, 1, num_heads * value_head_dim});
 }
 
 // B2（预注册 2026-12-10）：decode 融合快速路径。
@@ -805,10 +805,10 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_decode_fused_(
         std::optional<float>{0.0F}, std::optional<int>{}, std::optional<int>{}, out);
     INFINILM_TRACE_OP(Gemm, out);
 
-    return out->view({1, num_heads, 1, value_head_dim})
-        ->permute({0, 2, 1, 3})
-        ->contiguous(runtime)
-        ->view({1, 1, num_heads * value_head_dim});
+    // B2.5（预注册 2026-12-10）：out 为 [kvH, ngroup, Dv] 行主序，平铺下标即
+    // head-major 的 [H*Dv]（h = g*ngroup + m）；permute 仅交换 size=1 维，纯整形。
+    // 直接视图返回，免一次连续化拷贝（等价性由 13 件套判分与 TRACE 复核）。
+    return out->view({1, 1, num_heads * value_head_dim});
 }
 
 } // namespace infinilm::models::gemma4_unified
