@@ -58,6 +58,18 @@ public:
     size_t head_dim() const { return head_dim_; }
     size_t rope_angles() const { return rope_angles_; }
 
+    // B2（预注册 2026-12-10）：打包角度表 [cos|sin]（[max_seq, head_dim]，行内
+    // 前半 cos / 后半 sin）的两个只读半拆分视图（[max_seq, head_dim/2]，行步长
+    // = head_dim），供 decode 融合算子 gemma_qkv_post 使用，语义与框架 RoPE 的
+    // packed 表拆分一致。
+    infinilm::runtime::Tensor cos_view() const {
+        return cos_sin_cache_->narrow({{1, 0, static_cast<int64_t>(head_dim_ / 2)}});
+    }
+    infinilm::runtime::Tensor sin_view() const {
+        return cos_sin_cache_->narrow({{1, static_cast<int64_t>(head_dim_ / 2),
+                                        static_cast<int64_t>(head_dim_ / 2)}});
+    }
+
 protected:
     infinilm::runtime::Tensor sin_cache_;
     infinilm::runtime::Tensor cos_cache_;

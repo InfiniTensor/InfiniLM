@@ -111,6 +111,17 @@ protected:
         const infinilm::runtime::Tensor &v_4d,
         infinilm::global_state::ForwardContext &forward_context) const;
 
+    // B2（预注册 2026-12-10）：decode 融合快速路径——q/k/v 三路 RMSNorm + q/k RoPE +
+    // KV cache 写入合并为单个 InfiniOps 算子 gemma_qkv_post。前置条件与
+    // forward_static_decode_ 相同；任一不满足返回空 Tensor（调用方回退逐算子路径）。
+    infinilm::runtime::Tensor forward_static_decode_fused_(
+        infinilm::runtime::Runtime &runtime,
+        const infinilm::runtime::Tensor &q,
+        const infinilm::runtime::Tensor &k,
+        const infinilm::runtime::Tensor &v,
+        const infinilm::runtime::Tensor &positions,
+        infinilm::global_state::ForwardContext &forward_context) const;
+
     // 全局层：分立 q/k 投影（无 v_proj，attention_k_eq_v）。
     std::shared_ptr<infinilm::layers::linear::ColumnParallelLinear> q_proj_;
     std::shared_ptr<infinilm::layers::linear::ColumnParallelLinear> k_proj_;

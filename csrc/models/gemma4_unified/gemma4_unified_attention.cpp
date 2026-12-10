@@ -11,6 +11,7 @@
 #include <vector>
 
 #include <base/gemm.h>
+#include <base/gemma_qkv_post.h>
 
 #include "runtime/custom_types.h"
 #include "runtime/device.hpp"
@@ -283,6 +284,27 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
         v = k;
     }
 
+    // B2（预注册 2026-12-10）：decode 融合快速路径——q/k/v 三路 norm、q/k RoPE 与
+    // KV cache 写入合并为单算子（数值语义与下方逐算子路径逐位对齐：fp32 归约、
+    // 回舍 bf16、GPT_NEOX 半拆分配对、模型 dtype 角度表）。前置条件不满足返回空
+    // 张量 → 回退原路径（含框架 AttentionLayer 回退）。
+    infinilm::runtime::Tensor pos_for_rope = positions;
+    const auto pos_shape = positions->shape();
+    if (pos_shape.size() == 2) {
+        pos_for_rope = positions->contiguous(runtime);
+    } else if (pos_shape.size() == 1) {
+        pos_for_rope = positions->contiguous(runtime)->view({1, pos_shape[0]});
+    } else {
+        throw std::runtime_error("gemma4_unified attention: unexpected position_ids shape");
+    }
+    if (seq_len == 1) {
+        auto fused_output = forward_static_decode_fused_(
+            runtime, q, k, v, pos_for_rope, forward_context);
+        if (fused_output) {
+            return o_proj_->forward(runtime, fused_output);
+        }
+    }
+
     auto q_normed = q_norm_->forward(runtime, q->view({batch * seq_len, num_attention_heads_, head_dim_}));
     auto k_normed = k_norm_->forward(runtime, k->view({batch * seq_len, num_key_value_heads_, head_dim_}));
     auto v_3d = v->view({batch * seq_len, num_key_value_heads_, head_dim_});
@@ -292,17 +314,6 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
     auto q_4d = q_normed->view({batch, seq_len, num_attention_heads_, head_dim_});
     auto k_4d = k_normed->view({batch, seq_len, num_key_value_heads_, head_dim_});
     auto v_4d = v_normed->view({batch, seq_len, num_key_value_heads_, head_dim_});
-
-    // 位置张量整理（与 qwen3 的 STATIC 路径一致）：[B,S] 直接使用；[S] 视为 [1,S]。
-    const auto pos_shape = positions->shape();
-    infinilm::runtime::Tensor pos_for_rope = positions;
-    if (pos_shape.size() == 2) {
-        pos_for_rope = positions->contiguous(runtime);
-    } else if (pos_shape.size() == 1) {
-        pos_for_rope = positions->contiguous(runtime)->view({1, pos_shape[0]});
-    } else {
-        throw std::runtime_error("gemma4_unified attention: unexpected position_ids shape");
-    }
 
     // 双制式 RoPE（就地）：滑窗=标准（θ=1e4 全维）；全局=proportional（θ=1e6，尾段恒等）。
     if (is_sliding_) {
@@ -655,6 +666,144 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_decode_(
         std::optional<Tensor>{}, std::optional<float>{1.0F},
         std::optional<float>{0.0F}, std::optional<int>{}, std::optional<int>{}, out);
     INFINILM_TRACE_OP(Gemm, out); // [kvH, ng, Dv]
+
+    return out->view({1, num_heads, 1, value_head_dim})
+        ->permute({0, 2, 1, 3})
+        ->contiguous(runtime)
+        ->view({1, 1, num_heads * value_head_dim});
+}
+
+// B2（预注册 2026-12-10）：decode 融合快速路径。
+// 数值语义与 forward() 中的逐算子路径（RmsNorm×3 → RotaryEmbedding×2 → KV Copy×2）
+// 逐位对齐（fp32 归约/回舍/半拆分 RoPE/模型 dtype 角度表），由 InfiniOps 算子
+// gemma_qkv_post 单 kernel 完成；q 输出天然连续（省去 Q 连续化 kernel）。
+// 前置条件：与 forward_static_decode_ 相同；不满足返回空 Tensor 由调用方回退。
+infinilm::runtime::Tensor Gemma4Attention::forward_static_decode_fused_(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &q,
+    const infinilm::runtime::Tensor &k,
+    const infinilm::runtime::Tensor &v,
+    const infinilm::runtime::Tensor &positions,
+    infinilm::global_state::ForwardContext &forward_context) const {
+    runtime.assertOwnerThread();
+    if (attention_backend_ != ::infinilm::backends::AttentionBackend::STATIC_ATTN) {
+        throw std::invalid_argument(
+            "gemma4_unified custom decode requires the STATIC attention backend");
+    }
+    if (runtime.isGraphRecording()) {
+        throw std::invalid_argument(
+            "gemma4_unified static decode with window truncation is not recording-qualified; "
+            "run this model with an eager Runtime");
+    }
+
+    const auto &attn_metadata = forward_context.attn_metadata;
+    if (!attn_metadata.first_past_sequence_length.has_value()
+        || !attn_metadata.first_total_sequence_length.has_value()) {
+        return infinilm::runtime::Tensor();
+    }
+    if (attn_metadata.static_decode_host.has_value()
+        && (!attn_metadata.static_decode_host->identity_rows
+            || !attn_metadata.static_decode_host->uniform_lengths)) {
+        return infinilm::runtime::Tensor();
+    }
+    if (layer_idx_ >= forward_context.kv_cache_vec.size()
+        || !forward_context.kv_cache_vec[layer_idx_]) {
+        return infinilm::runtime::Tensor();
+    }
+    auto kv_cache = forward_context.kv_cache_vec[layer_idx_];
+    if (kv_cache->ndim() != 5 || kv_cache->size(1) != 1 || kv_cache->dtype() != q->dtype()) {
+        return infinilm::runtime::Tensor();
+    }
+    const size_t past = *attn_metadata.first_past_sequence_length;
+    const size_t total = *attn_metadata.first_total_sequence_length;
+    if (total != past + 1) {
+        return infinilm::runtime::Tensor();
+    }
+    const size_t num_heads = num_attention_heads_;
+    const size_t head_dim_q = head_dim_;
+    const size_t kv_heads = num_key_value_heads_;
+    const size_t value_head_dim = head_dim_;
+    if (kv_heads == 0 || num_heads % kv_heads != 0) {
+        return infinilm::runtime::Tensor();
+    }
+
+    const auto device_type = runtime.device().type();
+    auto k_cache_layer = kv_cache->narrow({{0, 0, 1}})->squeeze(0); // [1, kvH, L, Dk]
+    auto v_cache_layer = kv_cache->narrow({{0, 1, 1}})->squeeze(0);
+    v_cache_layer = v_cache_layer->narrow({{3, 0, value_head_dim}});
+    if (k_cache_layer->size(0) != 1 || k_cache_layer->size(1) != kv_heads
+        || k_cache_layer->size(3) != head_dim_q || total > k_cache_layer->size(2)
+        || v_cache_layer->size(1) != kv_heads || v_cache_layer->size(3) != value_head_dim) {
+        return infinilm::runtime::Tensor();
+    }
+    if (attn_metadata.static_decode_recordable) {
+        *attn_metadata.static_decode_recordable = false;
+    }
+
+    // ---- 融合 post-op：q/k/v norm + q/k rope + KV 行写入（单 kernel） ----
+    auto q2d = q->view({num_heads, head_dim_q}); // [H, D]（qkv 投影输出的头部自然连续）
+    auto k2d = k->view({kv_heads, head_dim_q});  // [K, D]
+    auto v2d = v->view({kv_heads, value_head_dim});
+    auto q_out = Tensor::empty(runtime, {num_heads, head_dim_q}, q->dtype());
+    auto k_dst = k_cache_layer->narrow({{2, past, 1}}); // [1, K, 1, D]
+    auto v_dst = v_cache_layer->narrow({{2, past, 1}});
+    Tensor cos_t;
+    Tensor sin_t;
+    if (is_sliding_) {
+        cos_t = sliding_rope_->cos_cache();
+        sin_t = sliding_rope_->sin_cache();
+    } else {
+        cos_t = global_rope_->cos_view();
+        sin_t = global_rope_->sin_view();
+    }
+    infinilm::execution::submit<infini::ops::GemmaQkvPost>(
+        runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+        infini::ops::GemmaQkvPost::DefaultConfig(device_type),
+        q2d, k2d, v2d, q_norm_->weight(), k_norm_->weight(),
+        cos_t, sin_t, positions, k_dst, v_dst,
+        static_cast<float>(rms_norm_eps_), q_out);
+    INFINILM_TRACE_OP(GemmaQkvPost, q_out);
+
+    // ---- 以下与 forward_static_decode_ 的注意力 core 逐算子同构 ----
+    size_t window_begin = 0;
+    if (is_sliding_) {
+        if (sliding_window_ == 0) {
+            throw std::invalid_argument("gemma4_unified sliding layer requires sliding_window > 0");
+        }
+        if (total > sliding_window_) {
+            window_begin = total - sliding_window_;
+        }
+    }
+    const size_t kv_len = total - window_begin;
+    const size_t ngroup = num_heads / kv_heads;
+    auto Q = q_out->view({kv_heads, ngroup, head_dim_q});
+    auto K_win = k_cache_layer->narrow({{2, window_begin, kv_len}})->view({kv_heads, kv_len, head_dim_q});
+    auto V_win = v_cache_layer->narrow({{2, window_begin, kv_len}})->view({kv_heads, kv_len, value_head_dim});
+    auto K_transposed = K_win->permute({0, 2, 1}); // [kvH, D, kv_len]
+
+    auto attn_weight = Tensor::empty(runtime, {kv_heads, ngroup, kv_len}, q->dtype());
+    const auto selected = infini::ops::Gemm::DefaultConfig(device_type);
+    infini::ops::GemmConfig gemm_config{infini::ops::GemmConfig::Fp32Precision::DefaultFast};
+    gemm_config.set_implementation_index(selected.implementation_index());
+    infinilm::execution::submit<infini::ops::Gemm>(
+        runtime, infinilm::execution::RecordingPolicy::DeviceOnly, gemm_config,
+        Q, K_transposed,
+        std::optional<Tensor>{}, std::optional<float>{1.0F},
+        std::optional<float>{0.0F}, std::optional<int>{}, std::optional<int>{}, attn_weight);
+    INFINILM_TRACE_OP(Gemm, attn_weight);
+
+    infinilm::execution::submit<infini::ops::Softmax>(
+        runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+        infini::ops::Softmax::DefaultConfig(device_type), attn_weight, int64_t{-1},
+        std::optional<infini::ops::DataType>{}, attn_weight);
+
+    auto out = Tensor::empty(runtime, {kv_heads, ngroup, value_head_dim}, q->dtype());
+    infinilm::execution::submit<infini::ops::Gemm>(
+        runtime, infinilm::execution::RecordingPolicy::DeviceOnly, gemm_config,
+        attn_weight, V_win,
+        std::optional<Tensor>{}, std::optional<float>{1.0F},
+        std::optional<float>{0.0F}, std::optional<int>{}, std::optional<int>{}, out);
+    INFINILM_TRACE_OP(Gemm, out);
 
     return out->view({1, num_heads, 1, value_head_dim})
         ->permute({0, 2, 1, 3})
