@@ -61,7 +61,7 @@ runtime::Tensor CloverGatedDeltaNet::forward(const runtime::Tensor &hidden,
             runtime, execution::RecordingPolicy::HostOnly,
             infini::ops::CloverBlockConv1d::DefaultConfig(device),
             flat, context.conv_state_vec[layer_idx_], context.mamba_metadata.init_state_indices.value(),
-            conv_weight_, right_weight_.tensor(), context.diffusion_valid, context.diffusion_block_size, out);
+            conv_weight_, context.diffusion_valid, right_weight_.tensor(), context.diffusion_block_size, out);
         mixed = out->view(qkv->shape());
     } else {
         mixed = conv1d_->forward(qkv, context);
