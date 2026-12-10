@@ -19,9 +19,32 @@ def _load_audio_waveform(audio_item: Any, target_sr: int = 16000):
     if isinstance(audio_item, np.ndarray):
         return audio_item.astype(np.float32, copy=False)
     if isinstance(audio_item, str):
-        import soundfile as sf
+        try:
+            import soundfile as sf
 
-        data, sr = sf.read(audio_item, dtype="float32")
+            data, sr = sf.read(audio_item, dtype="float32")
+        except ImportError:
+            import wave
+
+            with wave.open(audio_item, "rb") as wf:
+                sr = wf.getframerate()
+                n_channels = wf.getnchannels()
+                sampwidth = wf.getsampwidth()
+                raw = wf.readframes(wf.getnframes())
+            if sampwidth == 2:
+                data = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+            elif sampwidth == 4:
+                data = (
+                    np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
+                )
+            elif sampwidth == 1:
+                data = (
+                    np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0
+                ) / 128.0
+            else:
+                raise ValueError(f"Unsupported WAV sample width: {sampwidth} bytes")
+            if n_channels > 1:
+                data = data.reshape(-1, n_channels)
         if data.ndim > 1:
             data = data.mean(axis=-1)
         if sr != target_sr:

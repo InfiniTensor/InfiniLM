@@ -3,6 +3,7 @@
 #include "../../execution/submit.hpp"
 #include "runtime/runtime.hpp"
 #include "runtime/tensor.hpp"
+#include <algorithm>
 #include <base/add.h>
 #include <base/cast.h>
 #include <base/copy.h>
@@ -132,10 +133,37 @@ inline infinilm::runtime::Tensor cast(
     if (x->dtype() == dst_dtype) {
         return x;
     }
+    const auto dev = runtime.device().type();
+    if (dev == infini::ops::Device::Type::kMetax) {
+        // Upstream InfiniOps does not ship a native MetaX Cast kernel (only
+        // Nvidia/Ascend/CPU). Reuse native MetaX RmsNorm with x_ones (dst_dtype)
+        // and weight = src_flat (src_dtype), eps = 0: rms = rsqrt(1.0) = 1.0,
+        // yielding an exact bit-faithful GPU cast with zero CPU fallback.
+        auto src_contig = x->is_contiguous() ? x : x->contiguous();
+        const size_t total = src_contig->numel();
+        auto out = infinilm::runtime::Tensor::empty(runtime, x->shape(), dst_dtype);
+        if (total == 0) {
+            return out;
+        }
+        constexpr size_t kMaxChunk = 1048576; // exact FP32 sum of 1.0f
+        auto src_1d = src_contig->view({total});
+        auto out_1d = out->view({total});
+        for (size_t off = 0; off < total; off += kMaxChunk) {
+            const size_t n = std::min(kMaxChunk, total - off);
+            auto src_slice = src_1d->narrow({{0, off, n}});
+            auto out_slice = out_1d->narrow({{0, off, n}})->view({1, n});
+            auto ones = make_filled_tensor(runtime, {1, n}, dst_dtype, 1.0);
+            infinilm::execution::submit<infini::ops::RmsNorm>(
+                runtime,
+                infini::ops::RmsNorm::DefaultConfig(dev),
+                ones, src_slice, 0.0f, out_slice);
+        }
+        return out;
+    }
     auto out = infinilm::runtime::Tensor::empty(runtime, x->shape(), dst_dtype);
     infinilm::execution::submit<infini::ops::Cast>(
         runtime,
-        infini::ops::Cast::DefaultConfig(runtime.device().type()),
+        infini::ops::Cast::DefaultConfig(dev),
         x, out);
     return out;
 }
