@@ -75,25 +75,19 @@ infinilm::runtime::Tensor Gemma4GeGLUMLP::forward(
     const infinilm::runtime::Tensor &hidden_states) const {
     runtime.assertOwnerThread();
     auto input = hidden_states; // 线性层 forward 取非 const 引用
-    // B2.5（预注册 2026-12-10）：单 GEMM 产出 [B,S,2*intermediate]，视图切分
-    // gate/up（Gelu/Mul 均支持非连续视图；数值=合并 GEMM 累加策略变化，走预注册披露）。
-    auto gate_up = gate_up_proj_->forward_split(runtime, input);
-    auto gate = std::get<0>(gate_up);
-    auto up = std::get<1>(gate_up);
+    // B2.6（预注册 2026-12-10）：合并 GEMM 的打包输出 [B,S,2*intermediate] 直接进入
+    // 融合激活 gelutanh_and_mul（vLLM GeluAndMul 对齐）——gelu(tanh) 回舍后再乘，
+    // 与 Gelu→Mul 两段发射逐位一致；每层省 1 次发射。
+    auto gate_up = gate_up_proj_->forward(runtime, input);
+    auto act_shape = gate_up->shape();
+    act_shape.back() /= 2;
+    auto act = infinilm::runtime::Tensor::empty(runtime, act_shape, gate_up->dtype());
+    infinilm::execution::submit<infini::ops::GelutanhAndMul>(
+        runtime, infini::ops::GelutanhAndMul::DefaultConfig(runtime.device().type()),
+        gate_up, act);
+    INFINILM_TRACE_OP(GelutanhAndMul, act);
 
-    // gelu_pytorch_tanh：infini::ops::Gelu + approximation "tanh"（gpt2 同款用法）。
-    auto act = infinilm::runtime::Tensor::empty(runtime, gate->shape(), gate->dtype());
-    infinilm::execution::submit<infini::ops::Gelu>(
-        runtime, infini::ops::Gelu::DefaultConfig(runtime.device().type()),
-        gate, std::string{"tanh"}, act);
-    INFINILM_TRACE_OP(Gelu, act);
-
-    auto prod = infinilm::runtime::Tensor::empty(runtime, gate->shape(), gate->dtype());
-    infinilm::execution::submit<infini::ops::Mul>(
-        runtime, infini::ops::Mul::DefaultConfig(runtime.device().type()), act, up, prod);
-    INFINILM_TRACE_OP(Mul, prod);
-
-    return down_proj_->forward(runtime, prod);
+    return down_proj_->forward(runtime, act);
 }
 
 } // namespace infinilm::models::gemma4_unified

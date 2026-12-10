@@ -132,23 +132,20 @@ infinilm::runtime::Tensor Gemma4DecoderLayer::forward(
     hidden = pre_feedforward_layernorm_->forward(runtime, hidden);
     hidden = mlp_->forward(runtime, hidden);
     hidden = post_feedforward_layernorm_->forward(runtime, hidden);
-    hidden = add_rt(runtime, residual, hidden); // residual + post_ff_ln(mlp)
-
-    // × layer_scalar：常量缩放张量按形状缓存（P1-C；值已在 finalize 钩子读回宿主）。
-    // decode 形状固定 → 只 Fill 一次，之后每 token 只发 Mul；prefill 形状变化时重建一次。
-    // Fill(double) 按 dtype 取整，复用常量张量与逐次 Fill 位级一致。
-    if (!layer_scalar_scale_ || layer_scalar_scale_->shape() != hidden->shape()
-        || layer_scalar_scale_->dtype() != hidden->dtype()) {
-        layer_scalar_scale_ = infinilm::runtime::Tensor::empty(runtime, hidden->shape(), hidden->dtype());
-        infinilm::execution::submit<infini::ops::Fill>(
-            runtime, infini::ops::Fill::DefaultConfig(runtime.device().type()),
-            layer_scalar_scale_, layer_scalar_value_, layer_scalar_scale_);
+    // B2.6（预注册 2026-12-10）：(residual + post_ff_ln(mlp)) × layer_scalar 合并为
+    // 单 kernel add_scale——先加、回舍模型 dtype、再乘（标量按模型 dtype 取整为宿主
+    // 常量，与原 Add→Mul(常量张量) 两次发射逐位一致）。每层省 1 次发射。
+    float layer_scalar_f = static_cast<float>(layer_scalar_value_);
+    if (hidden->dtype() == infinilm::runtime::DataType::kBFloat16) {
+        layer_scalar_f = ::utils::cast<float, bf16_t>(::utils::cast<bf16_t, float>(layer_scalar_f));
+    } else if (hidden->dtype() == infinilm::runtime::DataType::kFloat16) {
+        layer_scalar_f = ::utils::cast<float, fp16_t>(::utils::cast<fp16_t, float>(layer_scalar_f));
     }
     auto scaled = infinilm::runtime::Tensor::empty(runtime, hidden->shape(), hidden->dtype());
-    infinilm::execution::submit<infini::ops::Mul>(
-        runtime, infini::ops::Mul::DefaultConfig(runtime.device().type()),
-        hidden, layer_scalar_scale_, scaled);
-    INFINILM_TRACE_OP(Mul, scaled);
+    infinilm::execution::submit<infini::ops::AddScale>(
+        runtime, infini::ops::AddScale::DefaultConfig(runtime.device().type()),
+        residual, hidden, layer_scalar_f, scaled);
+    INFINILM_TRACE_OP(AddScale, scaled);
     return scaled;
 }
 
