@@ -25,14 +25,6 @@ namespace {
 using infinilm::runtime::Runtime;
 using infinilm::runtime::Tensor;
 
-Tensor add_rt(Runtime &runtime, const Tensor &a, const Tensor &b) {
-    auto out = Tensor::empty(runtime, a->shape(), a->dtype());
-    infinilm::execution::submit<infini::ops::Add>(
-        runtime, infini::ops::Add::DefaultConfig(runtime.device().type()), a, b, out);
-    INFINILM_TRACE_OP(Add, out);
-    return out;
-}
-
 } // namespace
 
 Gemma4DecoderLayer::Gemma4DecoderLayer(
@@ -125,16 +117,22 @@ infinilm::runtime::Tensor Gemma4DecoderLayer::forward(
     auto residual = hidden_states;
     auto hidden = input_layernorm_->forward(runtime, hidden_states);
     hidden = self_attn_->forward(positions, hidden, forward_context);
-    hidden = post_attention_layernorm_->forward(runtime, hidden);
-    hidden = add_rt(runtime, residual, hidden); // residual + post_attn_ln(attn)
 
-    residual = hidden;
-    hidden = pre_feedforward_layernorm_->forward(runtime, hidden);
-    hidden = mlp_->forward(runtime, hidden);
-    hidden = post_feedforward_layernorm_->forward(runtime, hidden);
-    // B2.6（预注册 2026-12-10）：(residual + post_ff_ln(mlp)) × layer_scalar 合并为
-    // 单 kernel add_scale——先加、回舍模型 dtype、再乘（标量按模型 dtype 取整为宿主
-    // 常量，与原 Add→Mul(常量张量) 两次发射逐位一致）。每层省 1 次发射。
+    // B2.7（预注册 2026-12-10）：post_attn_ln → 残差加 → pre_ff_ln 三合一，单 kernel
+    // 逐段回舍复刻（norm fp32 归约→回舍→fp32 加→回舍→norm），每层省 2 次发射。
+    auto fused_sum = infinilm::runtime::Tensor::empty(runtime, hidden->shape(), hidden->dtype());
+    auto fused_norm = infinilm::runtime::Tensor::empty(runtime, hidden->shape(), hidden->dtype());
+    infinilm::execution::submit<infini::ops::RmsNormAddRmsNorm>(
+        runtime, infini::ops::RmsNormAddRmsNorm::DefaultConfig(runtime.device().type()),
+        hidden, residual, post_attention_layernorm_->weight(),
+        pre_feedforward_layernorm_->weight(),
+        static_cast<float>(post_attention_layernorm_->eps()), fused_sum, fused_norm);
+    INFINILM_TRACE_OP(RmsNormAddRmsNorm, fused_norm);
+    residual = fused_sum;
+    hidden = mlp_->forward(runtime, fused_norm);
+
+    // B2.7（预注册 2026-12-10）：post_ff_ln → (残差加 + × layer_scalar) 三合一，单 kernel
+    // 逐段回舍复刻（标量为按模型 dtype 取整后的宿主常量），每层省 1 次发射。
     float layer_scalar_f = static_cast<float>(layer_scalar_value_);
     if (hidden->dtype() == infinilm::runtime::DataType::kBFloat16) {
         layer_scalar_f = ::utils::cast<float, bf16_t>(::utils::cast<bf16_t, float>(layer_scalar_f));
@@ -142,10 +140,11 @@ infinilm::runtime::Tensor Gemma4DecoderLayer::forward(
         layer_scalar_f = ::utils::cast<float, fp16_t>(::utils::cast<fp16_t, float>(layer_scalar_f));
     }
     auto scaled = infinilm::runtime::Tensor::empty(runtime, hidden->shape(), hidden->dtype());
-    infinilm::execution::submit<infini::ops::AddScale>(
-        runtime, infini::ops::AddScale::DefaultConfig(runtime.device().type()),
-        residual, hidden, layer_scalar_f, scaled);
-    INFINILM_TRACE_OP(AddScale, scaled);
+    infinilm::execution::submit<infini::ops::RmsNormAddScale>(
+        runtime, infini::ops::RmsNormAddScale::DefaultConfig(runtime.device().type()),
+        hidden, residual, post_feedforward_layernorm_->weight(),
+        static_cast<float>(post_feedforward_layernorm_->eps()), layer_scalar_f, scaled);
+    INFINILM_TRACE_OP(RmsNormAddScale, scaled);
     return scaled;
 }
 
