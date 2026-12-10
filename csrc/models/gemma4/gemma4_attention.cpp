@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <base/add.h>
 #include <base/copy.h>
+#include <base/embedding.h>
 #include <base/fill.h>
 #include <base/flash_attn_varlen_func.h>
 #include <base/flash_attn_with_kvcache.h>
@@ -52,6 +53,39 @@ size_t read_seq_len_meta(infinilm::runtime::Runtime &runtime,
         throw std::invalid_argument("Gemma4TextAttention: negative sequence length");
     }
     return static_cast<size_t>(value);
+}
+
+std::vector<int64_t> read_int_vec(infinilm::runtime::Runtime &runtime,
+                                  const infinilm::runtime::Tensor &tensor) {
+    const size_t n = tensor->numel();
+    std::vector<int64_t> out(n, 0);
+    if (n == 0) {
+        return out;
+    }
+    const auto dt = tensor->dtype();
+    const bool is_cpu = (tensor->device().type() == infinilm::runtime::Device::Type::kCpu);
+    if (dt == infinilm::runtime::DataType::kInt32) {
+        std::vector<int32_t> tmp(n, 0);
+        if (is_cpu) {
+            std::memcpy(tmp.data(), tensor->data(), n * sizeof(int32_t));
+        } else {
+            runtime.memcpyD2H(tmp.data(), tensor->data(), n * sizeof(int32_t));
+            runtime.syncStream();
+        }
+        for (size_t i = 0; i < n; ++i) {
+            out[i] = static_cast<int64_t>(tmp[i]);
+        }
+    } else if (dt == infinilm::runtime::DataType::kInt64) {
+        if (is_cpu) {
+            std::memcpy(out.data(), tensor->data(), n * sizeof(int64_t));
+        } else {
+            runtime.memcpyD2H(out.data(), tensor->data(), n * sizeof(int64_t));
+            runtime.syncStream();
+        }
+    } else {
+        throw std::invalid_argument("Gemma4TextAttention: expected int32 or int64 metadata tensor");
+    }
+    return out;
 }
 
 std::shared_ptr<infinilm::layers::linear::BaseLinear> make_kv_linear(
@@ -177,7 +211,7 @@ infinilm::runtime::Tensor Gemma4TextAttention::forward(
     if (attention_backend_ == backends::AttentionBackend::STATIC_ATTN) {
         return forward_static_(positions, hidden_states, forward_context, vision_spans);
     }
-    return forward_paged_(positions, hidden_states, forward_context);
+    return forward_paged_(positions, hidden_states, forward_context, vision_spans);
 }
 
 infinilm::runtime::Tensor Gemma4TextAttention::forward_static_(
@@ -388,15 +422,17 @@ infinilm::runtime::Tensor Gemma4TextAttention::forward_static_(
 infinilm::runtime::Tensor Gemma4TextAttention::forward_paged_(
     const infinilm::runtime::Tensor &positions,
     const infinilm::runtime::Tensor &hidden_states,
-    global_state::ForwardContext &forward_context) const {
+    global_state::ForwardContext &forward_context,
+    const Gemma4VisionSpans *vision_spans) const {
     auto &runtime = forward_context.require_runtime();
     auto hidden_mut = hidden_states;
     const size_t seq_len = hidden_states->size(1);
+    auto pos_1d = positions->contiguous(runtime)->view({positions->numel()});
 
     auto q = q_proj_->forward(runtime, hidden_mut);
     auto q_heads = q->view({seq_len, num_attention_heads_, head_dim_});
     q_heads = q_norm_->forward(runtime, q_heads);
-    q_heads = rope_->forward(runtime, q_heads, positions, true);
+    q_heads = rope_->forward(runtime, q_heads, pos_1d, true);
 
     const auto &attn_metadata = forward_context.attn_metadata;
     auto &kv_cache = forward_context.kv_cache_vec.at(kv_source_layer_idx_);
@@ -409,7 +445,7 @@ infinilm::runtime::Tensor Gemma4TextAttention::forward_paged_(
 
         auto k_heads = k_raw->view({seq_len, num_key_value_heads_, head_dim_});
         k_heads = k_norm_->forward(runtime, k_heads);
-        k_heads = rope_->forward(runtime, k_heads, positions, true);
+        k_heads = rope_->forward(runtime, k_heads, pos_1d, true);
 
         auto v_heads = v_raw->view({seq_len, num_key_value_heads_, head_dim_});
         v_heads = ops::rms_norm(runtime, v_heads, v_norm_ones_, rms_norm_eps_);
@@ -439,10 +475,183 @@ infinilm::runtime::Tensor Gemma4TextAttention::forward_paged_(
                                                : std::vector<int64_t>{-1, -1};
     const auto &total_seq_lens = attn_metadata.total_sequence_lengths.value();
     const auto &block_tables = attn_metadata.block_tables.value();
-    const bool is_prefill = (seq_len != total_seq_lens->size(0));
+    const size_t num_reqs = total_seq_lens->size(0);
+    const bool is_prefill = (seq_len != num_reqs);
     auto attn_out = infinilm::runtime::Tensor::empty(runtime, {seq_len, num_attention_heads_, head_dim_}, q_heads->dtype());
 
-    if (is_prefill) {
+    const bool has_bidir_vision = is_prefill && use_bidirectional_vision_attention_
+                               && vision_spans != nullptr && !vision_spans->empty();
+    // Native FlashAttention kernels cap head_dim at 256 (Gemma 4 global full-attention layers use 512)
+    // and do not support Gemma 4's intra-image bidirectional vision attention mask.
+    const bool use_native_paged_gather = (head_dim_ > 256) || has_bidir_vision;
+
+    if (use_native_paged_gather) {
+        const auto dev = runtime.device().type();
+        constexpr auto policy = infinilm::execution::RecordingPolicy::DeviceOnly;
+        const size_t num_blocks = k_cache_layer->size(0);
+        const size_t block_size = k_cache_layer->size(1);
+        const size_t block_stride = block_size * num_key_value_heads_ * head_dim_;
+        const size_t ngroup = num_attention_heads_ / num_key_value_heads_;
+
+        auto k_table = k_cache_layer->view({num_blocks, block_stride});
+        auto v_table = v_cache_layer->view({num_blocks, block_stride});
+        const auto emb_cfg = infini::ops::Embedding::DefaultConfig(dev);
+        const auto selected = infini::ops::Gemm::DefaultConfig(dev);
+        infini::ops::GemmConfig gemm_config{infini::ops::GemmConfig::Fp32Precision::DefaultFast};
+        gemm_config.set_implementation_index(selected.implementation_index());
+
+        const auto total_lens_host = read_int_vec(runtime, total_seq_lens);
+        std::vector<int64_t> offsets_host;
+        if (attn_metadata.input_offsets.has_value()) {
+            offsets_host = read_int_vec(runtime, attn_metadata.input_offsets.value());
+        } else {
+            offsets_host.resize(num_reqs + 1);
+            for (size_t r = 0; r <= num_reqs; ++r) {
+                offsets_host[r] = static_cast<int64_t>(r);
+            }
+        }
+
+        const double neg_inf = -std::numeric_limits<double>::infinity();
+        for (size_t r = 0; r < num_reqs; ++r) {
+            const size_t q_start = static_cast<size_t>(offsets_host[r]);
+            const size_t q_len = static_cast<size_t>(offsets_host[r + 1] - offsets_host[r]);
+            const size_t kv_len_full = static_cast<size_t>(total_lens_host[r]);
+            if (q_len == 0 || kv_len_full == 0) {
+                continue;
+            }
+            const size_t used_blocks = (kv_len_full + block_size - 1) / block_size;
+            auto req_blocks = block_tables->narrow({{0, r, 1}})->squeeze(0)->narrow({{0, 0, used_blocks}});
+
+            auto k_blocks = infinilm::runtime::Tensor::empty(runtime, {used_blocks, block_stride}, k_cache_layer->dtype());
+            auto v_blocks = infinilm::runtime::Tensor::empty(runtime, {used_blocks, block_stride}, v_cache_layer->dtype());
+            infinilm::execution::submit<infini::ops::Embedding>(runtime, emb_cfg, req_blocks, k_table, k_blocks);
+            infinilm::execution::submit<infini::ops::Embedding>(runtime, emb_cfg, req_blocks, v_table, v_blocks);
+
+            size_t kv_start = 0;
+            if (q_len == 1 && is_sliding_ && kv_len_full > sliding_window_) {
+                kv_start = kv_len_full - sliding_window_;
+            }
+            const size_t kv_len = kv_len_full - kv_start;
+
+            auto K = k_blocks->view({used_blocks * block_size, num_key_value_heads_, head_dim_})
+                         ->narrow({{0, kv_start, kv_len}})
+                         ->permute({1, 0, 2})
+                         ->contiguous(runtime);
+            auto V = v_blocks->view({used_blocks * block_size, num_key_value_heads_, head_dim_})
+                         ->narrow({{0, kv_start, kv_len}})
+                         ->permute({1, 0, 2})
+                         ->contiguous(runtime);
+            auto K_t = K->permute({0, 2, 1});
+
+            auto q_req = q_heads->narrow({{0, q_start, q_len}});
+            auto Q = (q_len == 1)
+                       ? q_req->view({num_key_value_heads_, ngroup, head_dim_})
+                       : q_req->permute({1, 0, 2})
+                             ->contiguous(runtime)
+                             ->view({num_key_value_heads_, ngroup * q_len, head_dim_});
+
+            auto attn_weight = infinilm::runtime::Tensor::empty(
+                runtime, {num_key_value_heads_, ngroup * q_len, kv_len}, Q->dtype());
+            infinilm::execution::submit<infini::ops::Gemm>(
+                runtime, policy, gemm_config, Q, K_t,
+                std::optional<infinilm::runtime::Tensor>{}, std::optional<float>{1.0F},
+                std::optional<float>{0.0F}, std::optional<int>{}, std::optional<int>{}, attn_weight);
+
+            auto attn_scores = attn_weight->view({num_attention_heads_, q_len, kv_len});
+            if (q_len > 1) {
+                const auto rows = static_cast<int64_t>(q_len);
+                const auto cols = static_cast<int64_t>(kv_len);
+                if (has_bidir_vision) {
+                    const int64_t past_len = cols - rows;
+                    std::vector<int32_t> block_id(kv_len, -1);
+                    for (size_t b = 0; b < vision_spans->size(); ++b) {
+                        const auto [span_s, span_l] = (*vision_spans)[b];
+                        if (span_s < q_start || span_s >= q_start + q_len) {
+                            continue;
+                        }
+                        const size_t k_s = static_cast<size_t>(past_len) + (span_s - q_start);
+                        const size_t k_e = std::min<size_t>(kv_len, k_s + span_l);
+                        for (size_t pos = k_s; pos < k_e; ++pos) {
+                            block_id[pos] = static_cast<int32_t>(b);
+                        }
+                    }
+                    const float neg_inf_f = -std::numeric_limits<float>::infinity();
+                    std::vector<float> mask_host(q_len * kv_len, neg_inf_f);
+                    for (size_t i = 0; i < q_len; ++i) {
+                        const int64_t q_pos = past_len + static_cast<int64_t>(i);
+                        const int32_t q_blk = (q_pos >= 0 && static_cast<size_t>(q_pos) < kv_len)
+                                                ? block_id[static_cast<size_t>(q_pos)]
+                                                : -1;
+                        for (size_t j = 0; j < kv_len; ++j) {
+                            const int64_t k_pos = static_cast<int64_t>(j);
+                            bool allowed = (k_pos <= q_pos) || (q_blk >= 0 && block_id[j] == q_blk);
+                            if (allowed && is_sliding_) {
+                                const int64_t diff = q_pos - k_pos;
+                                if (diff >= static_cast<int64_t>(sliding_window_)
+                                    || -diff >= static_cast<int64_t>(sliding_window_)) {
+                                    allowed = false;
+                                }
+                            }
+                            if (allowed) {
+                                mask_host[i * kv_len + j] = 0.0F;
+                            }
+                        }
+                    }
+                    const auto cpu = infinilm::runtime::Device(infinilm::runtime::Device::Type::kCpu, 0);
+                    auto mask_f32 = infinilm::runtime::Tensor::empty(runtime, {q_len, kv_len}, infinilm::runtime::DataType::kFloat32);
+                    mask_f32->copy_from(runtime, infinilm::runtime::Tensor::from_blob(
+                                                     mask_host.data(), {q_len, kv_len}, infinilm::runtime::DataType::kFloat32, cpu));
+                    auto mask_dev = (attn_scores->dtype() == infinilm::runtime::DataType::kFloat32)
+                                      ? mask_f32
+                                      : ops::cast(runtime, mask_f32, attn_scores->dtype());
+                    infinilm::execution::submit<infini::ops::Add>(
+                        runtime, policy, infini::ops::Add::DefaultConfig(dev), attn_scores, mask_dev, attn_scores);
+                } else {
+                    auto upper_mask = infinilm::runtime::Tensor::empty(runtime, {q_len, kv_len}, attn_scores->dtype());
+                    infinilm::execution::submit<infini::ops::Fill>(
+                        runtime, policy, infini::ops::Fill::DefaultConfig(dev), upper_mask, neg_inf, upper_mask);
+                    infinilm::execution::submit<infini::ops::Triu>(
+                        runtime, policy, infini::ops::Triu::DefaultConfig(dev), upper_mask, cols - rows + 1, upper_mask);
+                    infinilm::execution::submit<infini::ops::Tril>(
+                        runtime, policy, infini::ops::Tril::DefaultConfig(dev), attn_scores, cols - rows, attn_scores);
+                    infinilm::execution::submit<infini::ops::Add>(
+                        runtime, policy, infini::ops::Add::DefaultConfig(dev), attn_scores, upper_mask, attn_scores);
+                    if (is_sliding_ && kv_len > sliding_window_) {
+                        const int64_t lower_diag = cols - rows - static_cast<int64_t>(sliding_window_);
+                        auto lower_mask = infinilm::runtime::Tensor::empty(runtime, {q_len, kv_len}, attn_scores->dtype());
+                        infinilm::execution::submit<infini::ops::Fill>(
+                            runtime, policy, infini::ops::Fill::DefaultConfig(dev), lower_mask, neg_inf, lower_mask);
+                        infinilm::execution::submit<infini::ops::Tril>(
+                            runtime, policy, infini::ops::Tril::DefaultConfig(dev), lower_mask, lower_diag, lower_mask);
+                        infinilm::execution::submit<infini::ops::Triu>(
+                            runtime, policy, infini::ops::Triu::DefaultConfig(dev), attn_scores, lower_diag + 1, attn_scores);
+                        infinilm::execution::submit<infini::ops::Add>(
+                            runtime, policy, infini::ops::Add::DefaultConfig(dev), attn_scores, lower_mask, attn_scores);
+                    }
+                }
+            }
+
+            infinilm::execution::submit<infini::ops::Softmax>(
+                runtime, policy, infini::ops::Softmax::DefaultConfig(dev),
+                attn_scores, int64_t{-1}, std::optional<infini::ops::DataType>{}, attn_scores);
+
+            auto out = infinilm::runtime::Tensor::empty(
+                runtime, {num_key_value_heads_, ngroup * q_len, head_dim_}, attn_weight->dtype());
+            infinilm::execution::submit<infini::ops::Gemm>(
+                runtime, policy, gemm_config, attn_weight, V,
+                std::optional<infinilm::runtime::Tensor>{}, std::optional<float>{1.0F},
+                std::optional<float>{0.0F}, std::optional<int>{}, std::optional<int>{}, out);
+
+            auto req_out = (q_len == 1)
+                             ? out->view({1, num_attention_heads_, head_dim_})
+                             : out->view({num_attention_heads_, q_len, head_dim_})
+                                   ->permute({1, 0, 2})
+                                   ->contiguous(runtime);
+            auto dst_slice = attn_out->narrow({{0, q_start, q_len}});
+            infinilm::execution::submit<infini::ops::Copy>(
+                runtime, infini::ops::Copy::DefaultConfig(dev), req_out, false, dst_slice);
+        }
+    } else if (is_prefill) {
         const auto max_seqlen_k = block_tables->size(1) * k_cache_layer->size(1);
         infinilm::execution::submit<infini::ops::FlashAttnVarlenFunc>(
             runtime, infinilm::execution::RecordingPolicy::DeviceOnly,

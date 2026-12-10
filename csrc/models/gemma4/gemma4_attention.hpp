@@ -46,7 +46,8 @@ private:
 
     infinilm::runtime::Tensor forward_paged_(const infinilm::runtime::Tensor &positions,
                                              const infinilm::runtime::Tensor &hidden_states,
-                                             global_state::ForwardContext &forward_context) const;
+                                             global_state::ForwardContext &forward_context,
+                                             const Gemma4VisionSpans *vision_spans) const;
 
     infinilm::runtime::Device device_;
     infinilm::runtime::Runtime *construction_owner_{nullptr};
