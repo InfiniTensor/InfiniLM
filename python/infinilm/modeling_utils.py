@@ -439,6 +439,39 @@ def load_model_state_dict_by_file(
             for file_path in file_list:
                 shard_raw = raw_checkpoint
                 selection = {}
+                if is_gemma4 and shard_raw:
+                    with SafeTensorsMmap(file_path) as shard:
+                        moe_keys = [
+                            k
+                            for k in shard.tensors
+                            if k.endswith(".experts.gate_up_proj")
+                        ]
+                        other_keys = [
+                            k
+                            for k in shard.tensors
+                            if not k.endswith(".experts.gate_up_proj")
+                        ]
+                    if moe_keys:
+                        key_groups = ([other_keys] if other_keys else []) + [
+                            [k] for k in moe_keys
+                        ]
+                        base = os.path.basename(file_path)
+                        for idx, group in enumerate(key_groups):
+                            params = _load_checkpoint_shard(
+                                file_path, None, (), raw=shard_raw, keys=group
+                            )
+                            params = remapper(params, config=model.hf_config)
+                            try:
+                                label = (
+                                    base
+                                    if idx == 0 and other_keys
+                                    else f"{base} ({group[0]})"
+                                )
+                                yield label, params, False
+                            finally:
+                                params.clear()
+                                del params
+                        continue
                 if shard_raw and (
                     scale_emb != 1.0
                     or is_baichuan2
