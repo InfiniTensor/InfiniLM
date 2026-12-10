@@ -14,9 +14,18 @@ namespace infinilm::runtime {
 class Runtime;
 }
 
+namespace infini::ops {
+class Handle;
+}
+
 namespace infinilm::execution::graph {
 // Forward declarations
 class GraphManager;
+
+struct GraphReplayInputs {
+    const void *sequence_lengths = nullptr;
+    size_t sequence_length_count = 0;
+};
 
 class GraphTensor : public ::infinilm::runtime::Tensor {
 public:
@@ -80,7 +89,7 @@ public:
 
     void run() const;
     ExecutionReport execution_report() const;
-    void update_sequence_lengths(const int32_t *values, size_t count);
+    void update_replay_inputs(const GraphReplayInputs &replay_inputs);
 
 protected:
     void add_operator(std::shared_ptr<RecordedCall> op);
@@ -94,7 +103,7 @@ private:
     mutable bool replay_failed_ = false; // Partial replay cannot be safely retried.
     std::thread::id owner_thread_;
     ExecutionReport execution_report_;
-    const void *lengths_input_ = nullptr;
+    GraphReplayInputs replay_inputs_;
     std::vector<int64_t> sequence_lengths_;
     void retain_runtime(std::shared_ptr<::infinilm::runtime::Runtime> runtime,
                         std::shared_ptr<void> allocation_lease);

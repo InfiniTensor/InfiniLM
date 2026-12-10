@@ -2,7 +2,7 @@
 
 #include "runtime/runtime.hpp"
 #include "runtime/utils.hpp"
-#include <ascend_paged_attention_capture_handle.h>
+#include <graph_capture_handle.h>
 #include <infini/rt/device_guard.h>
 
 #ifdef USE_INFINIRT_GRAPH
@@ -105,7 +105,7 @@ GraphTensor::GraphTensor(::infinilm::runtime::Runtime &runtime, const ::infinilm
 
 #ifdef USE_INFINIRT_GRAPH
 struct Graph::DeviceGraph {
-    infini::ops::AscendPagedAttentionCaptureHandle::Updates updates;
+    infini::ops::GraphCaptureHandle::Updates updates;
     rt_runtime::Graph graph = nullptr;
     rt_runtime::GraphExec exec = nullptr;
     rt_runtime::Stream stream = nullptr;
@@ -210,12 +210,25 @@ void Graph::run() const {
     }
 }
 
-void Graph::update_sequence_lengths(const int32_t *values, size_t count) {
+void Graph::update_replay_inputs(const GraphReplayInputs &replay_inputs) {
     runtime_lease_->assertOwnerThread();
-    if (!values || count != sequence_lengths_.size()) {
+    if ((replay_inputs.sequence_lengths == nullptr)
+        != (replay_inputs.sequence_length_count == 0)) {
+        throw std::invalid_argument("Invalid graph replay inputs");
+    }
+    if (replay_inputs.sequence_lengths == nullptr) {
+        if (replay_inputs_.sequence_lengths != nullptr) {
+            throw std::invalid_argument("Graph replay inputs became static");
+        }
+        return;
+    }
+    if (replay_inputs.sequence_length_count != sequence_lengths_.size()) {
         throw std::invalid_argument("Invalid graph replay sequence lengths");
     }
-    std::copy_n(values, count, sequence_lengths_.begin());
+    std::copy_n(static_cast<const int32_t *>(replay_inputs.sequence_lengths),
+                replay_inputs.sequence_length_count,
+                sequence_lengths_.begin());
+    replay_inputs_ = replay_inputs;
 }
 
 Graph::ExecutionReport Graph::execution_report() const {
@@ -317,10 +330,12 @@ void Graph::instantiate() {
                                      + std::to_string(static_cast<int>(begin_status)) + ")");
         }
 
-        if (lengths_input_ != nullptr) {
+        if (replay_inputs_.sequence_lengths != nullptr) {
             for (const auto &op : segment->ops) {
-                infini::ops::AscendPagedAttentionCaptureHandle handle(
-                    lengths_input_, sequence_lengths_, segment->device_graph_->updates);
+                infini::ops::GraphCaptureHandle handle(
+                    replay_inputs_.sequence_lengths,
+                    sequence_lengths_,
+                    segment->device_graph_->updates);
                 op->capture(handle);
             }
         } else {

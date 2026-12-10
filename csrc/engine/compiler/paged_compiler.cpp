@@ -312,9 +312,10 @@ void PagedCompiler::compile() {
                 runtime_.syncStream();
                 GraphRecordingGuard recording{runtime_};
                 auto output = model_->forward(input, forward_context_);
-                auto graph = runtime_.device().type() == infinilm::runtime::Device::Type::kAscend
-                               ? recording.finish(input.total_sequence_lengths.value()->data(), b)
-                               : recording.finish();
+                infinilm::execution::graph::GraphReplayInputs replay_inputs;
+                replay_inputs.sequence_lengths = input.total_sequence_lengths.value()->data();
+                replay_inputs.sequence_length_count = b;
+                auto graph = recording.finish(replay_inputs);
                 barrier_->wait();
 
                 return make_compiled_result(
@@ -504,13 +505,15 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
     }
 
     auto graph = std::get<0>(selected_result->compiled);
-    if (graph && runtime_.device().type() == infinilm::runtime::Device::Type::kAscend) {
+    infinilm::execution::graph::GraphReplayInputs replay_inputs;
+    replay_inputs.sequence_lengths = input.total_sequence_lengths.value()->data();
+    replay_inputs.sequence_length_count = batch_size;
+    if (graph) {
         if (!is_cpu_contiguous_tensor(input.total_sequence_lengths,
                                       infinilm::runtime::DataType::kInt32, {batch_size})) {
             return {nullptr, nullptr};
         }
-        graph->update_sequence_lengths(
-            reinterpret_cast<const int32_t *>(input.total_sequence_lengths.value()->data()), batch_size);
+        graph->update_replay_inputs(replay_inputs);
     }
 
     graph_input.input_ids.value()->copy_from(runtime_, input.input_ids.value());

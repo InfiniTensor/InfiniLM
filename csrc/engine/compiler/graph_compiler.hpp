@@ -39,9 +39,25 @@ public:
     GraphRecordingGuard(GraphRecordingGuard &&) = delete;
     GraphRecordingGuard &operator=(GraphRecordingGuard &&) = delete;
 
-    std::shared_ptr<infinilm::execution::graph::Graph> finish(const void *lengths_input = nullptr, size_t batch = 0) {
+    std::shared_ptr<infinilm::execution::graph::Graph> finish() {
         try {
-            auto graph = runtime_.stopGraphRecording(lengths_input, batch);
+            auto graph = runtime_.stopGraphRecording();
+            active_ = false;
+            return graph;
+        } catch (...) {
+            auto error = std::current_exception();
+            if (active_) {
+                runtime_.cancelGraphRecording();
+                active_ = false;
+            }
+            std::rethrow_exception(error);
+        }
+    }
+
+    std::shared_ptr<infinilm::execution::graph::Graph> finish(
+        const infinilm::execution::graph::GraphReplayInputs &replay_inputs) {
+        try {
+            auto graph = runtime_.stopGraphRecording(replay_inputs);
             active_ = false;
             return graph;
         } catch (...) {
