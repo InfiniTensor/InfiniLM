@@ -52,8 +52,6 @@ runtime::Tensor CloverGatedDeltaNet::forward(const runtime::Tensor &hidden,
     const size_t tokens = hidden->size(0) * hidden->size(1);
     auto qkv = in_proj_qkv_->forward(runtime, input)->view({1, tokens, 2 * local_key_dim_ + local_value_dim_});
     auto z = in_proj_z_->forward(runtime, input);
-    auto a = in_proj_a_->forward(runtime, input)->view({1, tokens, local_num_value_heads_});
-    auto b = in_proj_b_->forward(runtime, input)->view({1, tokens, local_num_value_heads_});
     const auto device = runtime.device().type();
     runtime::Tensor mixed;
     if (context.diffusion_preview) {
@@ -71,21 +69,27 @@ runtime::Tensor CloverGatedDeltaNet::forward(const runtime::Tensor &hidden,
     auto q = mixed->narrow({{2, 0, local_key_dim_}})->as_strided({1, tokens, local_num_key_heads_, key_head_dim_}, {mixed->stride(0), mixed->stride(1), static_cast<runtime::Stride>(key_head_dim_), 1});
     auto k = mixed->narrow({{2, local_key_dim_, local_key_dim_}})->as_strided(q->shape(), q->strides());
     auto v = mixed->narrow({{2, 2 * local_key_dim_, local_value_dim_}})->as_strided({1, tokens, local_num_value_heads_, value_head_dim_}, {mixed->stride(0), mixed->stride(1), static_cast<runtime::Stride>(value_head_dim_), 1});
-    auto g = runtime::Tensor::empty(runtime, a->shape(), runtime::DataType::kFloat32);
-    auto beta = runtime::Tensor::empty(runtime, a->shape(), runtime::DataType::kFloat32);
-    execution::submit<infini::ops::FusedGatedDeltaNetGating>(
-        runtime, execution::RecordingPolicy::HostOnly,
-        infini::ops::FusedGatedDeltaNetGating::DefaultConfig(device),
-        A_log_.tensor(), a, b, dt_bias_.tensor(), 1.0f, 20.0f, g, beta);
     auto out = runtime::Tensor::empty(runtime, v->shape(), v->dtype());
     if (context.diffusion_preview) {
+        // The preview takes the clean state undecayed, so it needs neither the
+        // gating projections nor the decay and coefficient they produce.
         execution::submit<infini::ops::CloverLocalMemory>(
             runtime, execution::RecordingPolicy::HostOnly,
             infini::ops::CloverLocalMemory::DefaultConfig(device),
-            q, k, v, g, context.ssm_state_vec[layer_idx_], context.mamba_metadata.init_state_indices.value(),
+            q, k, v, context.ssm_state_vec[layer_idx_], context.mamba_metadata.init_state_indices.value(),
             context.diffusion_valid, logit_scale_.tensor(), history_bias_.tensor(), history_c_.tensor(),
             context.diffusion_block_size, out);
     } else {
+        // The recurrence decays the state: the gating projections turn `a` and
+        // `b` into the log decay and the delta-rule coefficient.
+        auto a = in_proj_a_->forward(runtime, input)->view({1, tokens, local_num_value_heads_});
+        auto b = in_proj_b_->forward(runtime, input)->view({1, tokens, local_num_value_heads_});
+        auto g = runtime::Tensor::empty(runtime, a->shape(), runtime::DataType::kFloat32);
+        auto beta = runtime::Tensor::empty(runtime, a->shape(), runtime::DataType::kFloat32);
+        execution::submit<infini::ops::FusedGatedDeltaNetGating>(
+            runtime, execution::RecordingPolicy::HostOnly,
+            infini::ops::FusedGatedDeltaNetGating::DefaultConfig(device),
+            A_log_.tensor(), a, b, dt_bias_.tensor(), 1.0f, 20.0f, g, beta);
         // Causal replay of the block: the packed form of the recurrence, which
         // reads the state slot of every request and writes its final slot.
         execution::submit<infini::ops::RecurrentGatedDeltaRule>(
@@ -94,7 +98,7 @@ runtime::Tensor CloverGatedDeltaNet::forward(const runtime::Tensor &hidden,
             q, k, v, g, beta, context.ssm_state_vec[layer_idx_],
             context.mamba_metadata.input_offsets.value(),
             context.mamba_metadata.init_state_indices.value(),
-            context.mamba_metadata.final_state_indices.value(), out, true);
+            context.mamba_metadata.final_state_indices.value(), true, out);
     }
     auto normalized = norm_->forward(runtime, out->view({tokens * local_num_value_heads_, value_head_dim_}));
     normalized = normalized->view(z->shape());

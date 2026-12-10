@@ -30,7 +30,7 @@ std::tuple<runtime::Tensor, runtime::Tensor> CloverSparseMoe::route(
     if (coreset_) {
         masked = runtime::Tensor::empty(runtime, logits->shape(), logits->dtype());
         execution::submit<infini::ops::CloverCoreset>(runtime, execution::RecordingPolicy::HostOnly,
-                                                      infini::ops::CloverCoreset::DefaultConfig(device), logits, context.diffusion_block_size, top_p_, masked);
+                                                      infini::ops::CloverCoreset::DefaultConfig(device), logits, context.diffusion_block_size, top_k_, top_p_, masked);
     }
     const auto active_top_k = context.diffusion_expert_budget ? size_t{4} : top_k_;
     auto weights = runtime::Tensor::empty(runtime, {hidden->size(0), active_top_k}, runtime::DataType::kFloat32);
