@@ -136,9 +136,17 @@ Runtime *ContextImpl::getCurrentRuntime() {
 
     spdlog::debug("current_runtime_ is null, performing lazy initialization");
     for (const auto device_type : kDefaultDevicePriority) {
-        if (getDeviceCount(device_type) != 0) {
-            current_runtime_ = resolveRuntime(Device{device_type, 0});
-            break;
+        // A backend may be compiled in but unavailable on this machine (no
+        // driver, no devices). A failed probe must not abort the fallback
+        // walk — skip it and try the next device in the priority list.
+        try {
+            if (getDeviceCount(device_type) != 0) {
+                current_runtime_ = resolveRuntime(Device{device_type, 0});
+                break;
+            }
+        } catch (const std::exception &e) {
+            spdlog::debug("lazy init: skipping device type {} : {}",
+                          static_cast<int>(device_type), e.what());
         }
     }
 

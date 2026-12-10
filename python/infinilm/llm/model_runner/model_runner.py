@@ -106,12 +106,14 @@ class ModelRunner:
                     config.pipeline_parallel_stage * config.tensor_parallel_size + i
                     for i in range(config.tensor_parallel_size)
                 ]
-                if config.device == "kunlun" and config.pipeline_parallel_size > 1
+                if infinicore.ccl_requires_full_peer_device_visibility()
+                and config.pipeline_parallel_size > 1
                 else None,
                 tp_size=(
                     config.tensor_parallel_size
                     if not (
-                        config.device == "kunlun" and config.pipeline_parallel_size > 1
+                        infinicore.ccl_requires_full_peer_device_visibility()
+                        and config.pipeline_parallel_size > 1
                     )
                     else None
                 ),
