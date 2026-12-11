@@ -50,6 +50,13 @@ class ExecutionPolicyTest(unittest.TestCase):
             attention,
         )
 
+    def test_moe_requires_eager_tickets(self):
+        with self.assertRaisesRegex(ValueError, "requires eager execution tickets"):
+            self.construct("qwen3_moe", graph=True)
+        with patch.dict(os.environ, INFINILM_V2_DISABLE_TICKETS="1"):
+            with self.assertRaisesRegex(ValueError, "requires eager execution tickets"):
+                self.construct("qwen3_moe")
+
     def test_no_unvalidated_model_even_in_reference_mode(self):
         for value in ("0", "1"):
             with (
@@ -57,9 +64,13 @@ class ExecutionPolicyTest(unittest.TestCase):
                 patch.dict(os.environ, INFINILM_V2_DISABLE_TICKETS=value),
             ):
                 with self.assertRaisesRegex(
-                    ValueError, "no optimized execution path for model_type=qwen3_moe"
+                    ValueError, "no optimized execution path for model_type=mistral"
                 ):
-                    self.construct("qwen3_moe")
+                    self.construct("mistral")
+
+    def test_moe_rejects_indivisible_tp_before_allocating_weights(self):
+        with self.assertRaisesRegex(ValueError, "cannot partition"):
+            self.construct("qwen3_moe", tp=3)
 
     def test_no_silent_synchronous_mode(self):
         with self.assertRaisesRegex(ValueError, "TP=1"):
