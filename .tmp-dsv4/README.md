@@ -70,13 +70,14 @@ Keep `ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7` (the script default) so TP
 stays on four cards. Exposing all 16 chips spreads the ranks over eight cards
 and changes batch-16 latency.
 
-Set `INFINILM_DSV4_MTP_TIMING=1` to log the per-phase step cost. On the eager
-910C stack the two target forwards dominate (about 160 ms each). The MTP draft
-runs inside the target submission (`fuse_mtp_draft`): it reuses that forward's
-metadata and shares the sampled tokens with all TP ranks through an all-gather,
-so the draft phase costs about 1 ms instead of a separate submission. With
-80-87% draft acceptance the chain yields about 2.8 tokens per step at roughly
-115 ms per token, close to the one-forward-per-token baseline.
+Set `INFINILM_DSV4_MTP_TIMING=1` to log the per-phase step cost. The MTP draft
+runs inside the target submission (`fuse_mtp_draft`) and the refresh runs
+inside the verify submission (`fuse_mtp_refresh`); both reuse that submission's
+metadata and share rank 0's sampled tokens with the other TP ranks through an
+all-gather. With 80-87% draft acceptance a 16x1024 decode step is about 300 ms
+for 2.87 tokens (about 105 ms per token), faster than the one-forward-per-token
+baseline at 110-113 ms. The 128-token case stays slower because the per-forward
+fixed overhead dominates at short sequence lengths.
 
 Benchmark one case with `vllm bench serve` against the OpenAI-compatible
 endpoint (random dataset, greedy sampling, `--ignore-eos`, one warmup):
