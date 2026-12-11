@@ -15,15 +15,30 @@ std::shared_ptr<config::ModelConfig> checked_config(
     bool graph, backends::AttentionBackend attention, const cache::PagedKVCacheConfig *cache_config) {
     auto cfg = config::ConfigFactory::createConfig(json);
     const auto type = cfg->get<std::string>("model_type");
-    if (type != "qwen3" && type != "llama" && type != "qwen2") {
+    const bool moe = type == "qwen3_moe";
+    if (!moe && type != "qwen3" && type != "llama" && type != "qwen2") {
         throw std::invalid_argument("V2 has no optimized execution path for model_type=" + type
-                                    + "; supported model types: llama, qwen2, qwen3");
+                                    + "; supported model types: llama, qwen2, qwen3, qwen3_moe");
     }
     const auto tp = dist.tp_device_ids.size();
     const bool supported_device = device == runtime::Device::Type::kNvidia || device == runtime::Device::Type::kHygon;
-    if (dist.pp_size != 1 || !(tp == 1 || (tp > 1 && type == "qwen2")) || !supported_device
+    if (moe) {
+        if (graph || !use_tickets()) {
+            throw std::invalid_argument("V2 Qwen3 MoE requires eager execution tickets");
+        }
+        if (dist.moe_ep_size != 1 || dist.moe_ep_backend != "disabled") {
+            throw std::invalid_argument("V2 Qwen3 MoE uses tensor-sharded experts; EP is not supported");
+        }
+        const auto heads = cfg->get<size_t>("num_attention_heads");
+        const auto kv = cfg->get<size_t>("num_key_value_heads");
+        if (!tp || !kv || heads % tp || cfg->get<size_t>("moe_intermediate_size") % tp
+            || (kv >= tp ? kv % tp : tp % kv)) {
+            throw std::invalid_argument("V2 Qwen3 MoE cannot partition the attention heads or expert intermediate dimension across TP");
+        }
+    }
+    if (dist.pp_size != 1 || !(tp == 1 || (tp > 1 && (type == "qwen2" || moe))) || !supported_device
         || attention == backends::AttentionBackend::STATIC_ATTN) {
-        throw std::invalid_argument("V2 optimized execution requires NVIDIA or Hygon, TP=1 (or tensor-parallel Qwen2), PP=1 and paged attention");
+        throw std::invalid_argument("V2 optimized execution requires NVIDIA or Hygon, TP=1 (or tensor-parallel Qwen2/Qwen3 MoE), PP=1 and paged attention");
     }
     if (device == runtime::Device::Type::kHygon
         && (attention == backends::AttentionBackend::FLASH_ATTN || attention == backends::AttentionBackend::PAGED_ATTN)
