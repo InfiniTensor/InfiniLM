@@ -183,7 +183,7 @@ infinilm::runtime::Tensor Qwen3NextCausalConv1D::forward(const infinilm::runtime
     auto conv_out = infinilm::runtime::Tensor::empty(runtime, qkv->shape(), qkv->dtype());
     const std::optional<infinilm::runtime::Tensor> no_conv_tensor;
     infinilm::execution::submit<infini::ops::CausalConv1d>(
-        runtime, infinilm::execution::RecordingPolicy::HostOnly,
+        runtime,
         infini::ops::CausalConv1d::DefaultConfig(runtime.device().type()),
         qkv, conv_weight, conv_state, no_conv_tensor,
         std::optional<infinilm::runtime::Tensor>{conv_offsets}, std::optional<infinilm::runtime::Tensor>{conv_initial},
@@ -396,7 +396,7 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
             }
         }
         infinilm::execution::submit<infini::ops::FusedGatedDeltaNetGating>(
-            runtime, infinilm::execution::RecordingPolicy::HostOnly,
+            runtime,
             infini::ops::FusedGatedDeltaNetGating::DefaultConfig(runtime.device().type()),
             gating_A_log, a_heads, b_heads, gating_dt_bias, 1.0f, 20.0f, g, beta);
         INFINILM_TRACE_OP(FusedGatedDeltaNetGating, g);
@@ -413,7 +413,7 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
             }
         }
         infinilm::execution::submit<infini::ops::RecurrentGatedDeltaRule>(
-            runtime, infinilm::execution::RecordingPolicy::HostOnly,
+            runtime,
             infini::ops::RecurrentGatedDeltaRule::DefaultConfig(runtime.device().type()),
             q_delta, k_delta, v_delta, g, beta, ssm_state,
             std::optional<infinilm::runtime::Tensor>{delta_initial_indices},
