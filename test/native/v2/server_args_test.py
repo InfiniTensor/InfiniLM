@@ -74,7 +74,16 @@ class ServerArgsTest(unittest.TestCase):
                 parse_args(["--model-path", "/model", *flags])
 
     def test_graph_coverage_independent_of_scheduler(self):
-        args = parse_args(["--model-path", "x", "--max-running-requests", "32", "--cuda-graph-max-bs", "4"])
+        args = parse_args(
+            [
+                "--model-path",
+                "x",
+                "--max-running-requests",
+                "32",
+                "--cuda-graph-max-bs",
+                "4",
+            ]
+        )
         self.assertEqual((args.max_batch_size, args.cuda_graph_max_bs), (32, 4))
         self.assertIsNone(parse_args(["--model-path", "x"]).cuda_graph_max_bs)
         with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
@@ -83,14 +92,28 @@ class ServerArgsTest(unittest.TestCase):
     def test_full_prefill_capture_policy(self):
         flags = "--model x --enable-graph --chunked-prefill-size 250 --prefill-cuda-graph-backend full".split()
         self.assertEqual(parse_args(flags).piecewise_cuda_graph_tokens, [16, 64, 250])
-        self.assertEqual(parse_args(flags + ["--prefill-cuda-graph-tokens", "50"]).piecewise_cuda_graph_tokens, [50])
+        self.assertEqual(
+            parse_args(
+                flags + ["--prefill-cuda-graph-tokens", "50"]
+            ).piecewise_cuda_graph_tokens,
+            [50],
+        )
         with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
             parse_args(flags + ["--attn", "paged-attn"])
 
     def test_no_dummy_graph(self):
         with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
             parse_args(["--model-path", "x", "--piecewise-cuda-graph-tokens", "16"])
-        args = parse_args(["--model-path", "x", "--enable-graph", "--chunked-prefill-size", "256", "--piecewise-cuda-graph-tokens"])
+        args = parse_args(
+            [
+                "--model-path",
+                "x",
+                "--enable-graph",
+                "--chunked-prefill-size",
+                "256",
+                "--piecewise-cuda-graph-tokens",
+            ]
+        )
         self.assertEqual(args.piecewise_cuda_graph_tokens, [256])
         with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
             parse_args(["--model-path", "/model", "--skip-load", "--enable-graph"])

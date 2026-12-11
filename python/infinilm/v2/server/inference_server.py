@@ -625,7 +625,11 @@ def parse_args(argv=None):
         default=1024,
         help="Pending output events per HTTP client before aborting a lagging consumer",
     )
-    parser.add_argument("--request-timeout", type=float, help="End-to-end request deadline in seconds (default: disabled)")
+    parser.add_argument(
+        "--request-timeout",
+        type=float,
+        help="End-to-end request deadline in seconds (default: disabled)",
+    )
     capacity = parser.add_mutually_exclusive_group()
     capacity.add_argument(
         "--max-total-tokens", type=int, help="KV capacity, rounded down to full pages"
@@ -703,13 +707,26 @@ def parse_args(argv=None):
     load.add_argument(
         "--skip-load", dest="load_format", action="store_const", const="dummy"
     )
-    parser.add_argument("--cuda-graph-max-bs", type=int, help="Maximum decode batch size to capture (default: infer from GPU capacity and TP).")
     parser.add_argument(
-        "--piecewise-cuda-graph-tokens", "--prefill-cuda-graph-tokens", type=int, nargs="*", metavar="N",
-        help="Capture prefill and mixed transformer bodies by packed token count (exact for piecewise; rounded up for full). "
-             "With no sizes, use the configured chunk/token budget. Requires --enable-graph.",
+        "--cuda-graph-max-bs",
+        type=int,
+        help="Maximum decode batch size to capture (default: infer from GPU capacity and TP).",
     )
-    parser.add_argument("--prefill-cuda-graph-backend", choices=("piecewise", "full"), default="piecewise", help="Full captures attention with padded rows and tokens; piecewise keeps attention eager.")
+    parser.add_argument(
+        "--piecewise-cuda-graph-tokens",
+        "--prefill-cuda-graph-tokens",
+        type=int,
+        nargs="*",
+        metavar="N",
+        help="Capture prefill and mixed transformer bodies by packed token count (exact for piecewise; rounded up for full). "
+        "With no sizes, use the configured chunk/token budget. Requires --enable-graph.",
+    )
+    parser.add_argument(
+        "--prefill-cuda-graph-backend",
+        choices=("piecewise", "full"),
+        default="piecewise",
+        help="Full captures attention with padded rows and tokens; piecewise keeps attention eager.",
+    )
     args = parser.parse_args(argv)
     if args.max_queued_requests is not None and args.max_queued_requests < 0:
         parser.error("--max-queued-requests must be nonnegative")
@@ -721,7 +738,10 @@ def parse_args(argv=None):
         parser.error("--request-timeout must be finite and positive")
     if args.prefill_cuda_graph_backend == "full" and args.attn != "flash-attn":
         parser.error("full prefill graphs require --attention-backend flash-attn")
-    if args.prefill_cuda_graph_backend == "full" and args.piecewise_cuda_graph_tokens is None:
+    if (
+        args.prefill_cuda_graph_backend == "full"
+        and args.piecewise_cuda_graph_tokens is None
+    ):
         args.piecewise_cuda_graph_tokens = []
     if args.cuda_graph_max_bs is not None and args.cuda_graph_max_bs < 1:
         parser.error("--cuda-graph-max-bs must be positive")
@@ -750,7 +770,10 @@ def parse_args(argv=None):
         if not args.enable_graph:
             parser.error("--piecewise-cuda-graph-tokens requires --enable-graph")
         if not args.piecewise_cuda_graph_tokens:
-            ceiling = min(args.chunked_prefill_size or args.max_num_batched_tokens, args.max_num_batched_tokens)
+            ceiling = min(
+                args.chunked_prefill_size or args.max_num_batched_tokens,
+                args.max_num_batched_tokens,
+            )
             # Keep exact piecewise behavior; full replay can round up to the next bucket.
             sizes = []
             if args.prefill_cuda_graph_backend == "full":
