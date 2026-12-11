@@ -1,5 +1,6 @@
 #include "qwen4_moe_decoder_layer.hpp"
 #include "../../execution/submit.hpp"
+#include "../../layers/linear/dense.hpp"
 #include <base/grouped_rms_norm.h>
 #include <base/hc_combine.h>
 #include <base/hc_block_gate.h>
@@ -133,6 +134,36 @@ void Qwen4MoeDecoderLayer::process_weights_after_loading(
     fold_weight_scale(runtime, input_mix_down_mlp_->weight(), scale);
     fold_weight_scale(runtime, block_inject_attn_->weight(), scale);
     fold_weight_scale(runtime, block_inject_mlp_->weight(), scale);
+    // `down` and `inject` read the same `normed`; one projection serves both.
+    hc_down_inject_attn_ = concat_packed_weights(
+        runtime, input_mix_down_attn_->weight(), block_inject_attn_->weight());
+    hc_down_inject_mlp_ = concat_packed_weights(
+        runtime, input_mix_down_mlp_->weight(), block_inject_mlp_->weight());
+}
+
+infinilm::runtime::Tensor Qwen4MoeDecoderLayer::concat_packed_weights(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &first,
+    const infinilm::runtime::Tensor &second) const {
+    // Children keep packed [in_features, out_features] weights after postload.
+    if (!first || !second || first->ndim() != 2 || second->ndim() != 2
+        || first->size(0) != hc_hidden_size_ || second->size(0) != hc_hidden_size_
+        || first->dtype() != second->dtype()) {
+        return {};
+    }
+    // Pad the merged output width to a multiple of 16 so cuBLAS keeps an
+    // aligned fast path; the pad columns are never read.
+    const size_t total = first->size(1) + second->size(1);
+    const size_t padded = (total + 15) / 16 * 16;
+    auto merged = infinilm::runtime::Tensor::empty(
+        runtime, {hc_hidden_size_, padded}, first->dtype());
+    infinilm::execution::submit<infini::ops::Fill>(
+        runtime, infini::ops::Fill::DefaultConfig(runtime.device().type()),
+        merged, 0.0, merged);
+    merged->narrow({{1, 0, first->size(1)}})->copy_from(runtime, first);
+    merged->narrow({{1, first->size(1), second->size(1)}})->copy_from(runtime, second);
+    runtime.syncStream();
+    return merged;
 }
 
 infinilm::runtime::Tensor Qwen4MoeDecoderLayer::concat_norm_weights(
@@ -200,12 +231,24 @@ Qwen4MoeDecoderLayer::hc_mix(
         hc_norm_eps_, hidden_size_);
 
     // 1/hc_count is folded into the projections, so no runtime scaling is needed.
-    auto down = (is_attn ? input_mix_down_attn_ : input_mix_down_mlp_)->forward(runtime, normed);
+    const auto &merged = is_attn ? hc_down_inject_attn_ : hc_down_inject_mlp_;
+    infinilm::runtime::Tensor down;
+    infinilm::runtime::Tensor inject_logits;
+    if (merged) {
+        // One Gemm produces [down | inject_logits] from the same `normed`.
+        auto both = infinilm::layers::linear::dense_projection(
+            runtime, normed, merged, std::nullopt, 1.0F, std::nullopt, true);
+        const size_t last = both->ndim() - 1;
+        down = both->narrow({{last, 0, hc_lowrank_}});
+        inject_logits = both->narrow({{last, hc_lowrank_, hc_count_}});
+    } else {
+        down = (is_attn ? input_mix_down_attn_ : input_mix_down_mlp_)->forward(runtime, normed);
+        inject_logits = (is_attn ? block_inject_attn_ : block_inject_mlp_)->forward(runtime, normed);
+    }
     auto act = infinilm::runtime::Tensor::empty(runtime, down->shape(), down->dtype());
     infinilm::execution::submit<Silu>(
         runtime, Silu::DefaultConfig(runtime.device().type()), down, act);
     auto up = (is_attn ? input_mix_up_attn_ : input_mix_up_mlp_)->forward(runtime, act);
-    auto inject_logits = (is_attn ? block_inject_attn_ : block_inject_mlp_)->forward(runtime, normed);
 
     auto mixed = infinilm::runtime::Tensor::empty(runtime, out_shape, hyper_input->dtype());
     auto inject = infinilm::runtime::Tensor::empty(runtime, inject_shape, hyper_input->dtype());

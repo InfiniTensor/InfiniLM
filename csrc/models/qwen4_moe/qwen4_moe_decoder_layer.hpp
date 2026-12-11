@@ -86,6 +86,12 @@ protected:
                                   infinilm::runtime::Tensor weight,
                                   double scale);
 
+    // [down | inject] packed weight; both projections read the same input.
+    infinilm::runtime::Tensor concat_packed_weights(
+        infinilm::runtime::Runtime &runtime,
+        const infinilm::runtime::Tensor &first,
+        const infinilm::runtime::Tensor &second) const;
+
     size_t layer_idx_;
     std::string layer_type_;
     size_t hidden_size_;
@@ -96,6 +102,8 @@ protected:
     double hc_norm_eps_{1e-6};
     infinilm::runtime::Tensor hc_norm_weight_attn_;
     infinilm::runtime::Tensor hc_norm_weight_mlp_;
+    infinilm::runtime::Tensor hc_down_inject_attn_;
+    infinilm::runtime::Tensor hc_down_inject_mlp_;
 
     // Per-layer hyper-connection weights
     std::array<std::shared_ptr<infinilm::layers::RMSNorm>, 4> hc_norm_attn_;
