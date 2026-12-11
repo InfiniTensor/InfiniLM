@@ -12,6 +12,7 @@
 
 #include <base/gemm.h>
 #include <base/gemma_qkv_post.h>
+#include <base/gemma_softmax_gemv.h>
 
 #include "runtime/custom_types.h"
 #include "runtime/device.hpp"
@@ -792,18 +793,39 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_decode_fused_(
         std::optional<float>{0.0F}, std::optional<int>{}, std::optional<int>{}, attn_weight);
     INFINILM_TRACE_OP(Gemm, attn_weight);
 
-    infinilm::execution::submit<infini::ops::Softmax>(
-        runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-        infini::ops::Softmax::DefaultConfig(device_type), attn_weight, int64_t{-1},
-        std::optional<infini::ops::DataType>{}, attn_weight);
-
+    // T2a（预注册 2026-12-11）：Softmax+GEMM2 合一（decode 2 发射 -> 1）。
+    // 数值语义与被替换的两发射逐边界对齐：e_j 回舍 T 后除法（同 Softmax 的
+    // kernel 边界），GEMV fp32 累加一次回舍（同第二个 GEMM）。几何前置不满足
+    // 时回退原两发射路径。
     auto out = Tensor::empty(runtime, {kv_heads, ngroup, value_head_dim}, q->dtype());
-    infinilm::execution::submit<infini::ops::Gemm>(
-        runtime, infinilm::execution::RecordingPolicy::DeviceOnly, gemm_config,
-        attn_weight, V_win,
-        std::optional<Tensor>{}, std::optional<float>{1.0F},
-        std::optional<float>{0.0F}, std::optional<int>{}, std::optional<int>{}, out);
-    INFINILM_TRACE_OP(Gemm, out);
+    const int64_t softmax_gemv_vec = is_sliding_ ? 1 : 2;
+    const auto softmax_gemv_dtype = q->dtype();
+    const bool softmax_gemv_ok = device_type != Device::Type::kCpu
+                              && (softmax_gemv_dtype == DataType::kBFloat16
+                                  || softmax_gemv_dtype == DataType::kFloat16
+                                  || softmax_gemv_dtype == DataType::kFloat32)
+                              && value_head_dim % static_cast<size_t>(softmax_gemv_vec) == 0
+                              && kv_len >= 1
+                              && kv_len <= infini::ops::GemmaSoftmaxGemv::kMaxKvLen;
+    if (softmax_gemv_ok) {
+        infinilm::execution::submit<infini::ops::GemmaSoftmaxGemv>(
+            runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+            infini::ops::GemmaSoftmaxGemv::DefaultConfig(device_type),
+            attn_weight->view({num_heads, kv_len}), V_win, softmax_gemv_vec,
+            out->view({num_heads, value_head_dim}));
+        INFINILM_TRACE_OP(GemmaSoftmaxGemv, out);
+    } else {
+        infinilm::execution::submit<infini::ops::Softmax>(
+            runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+            infini::ops::Softmax::DefaultConfig(device_type), attn_weight,
+            int64_t{-1}, std::optional<infini::ops::DataType>{}, attn_weight);
+        infinilm::execution::submit<infini::ops::Gemm>(
+            runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+            gemm_config, attn_weight, V_win, std::optional<Tensor>{},
+            std::optional<float>{1.0F}, std::optional<float>{0.0F},
+            std::optional<int>{}, std::optional<int>{}, out);
+        INFINILM_TRACE_OP(Gemm, out);
+    }
 
     // B2.5（预注册 2026-12-10）：out 为 [kvH, ngroup, Dv] 行主序，平铺下标即
     // head-major 的 [H*Dv]（h = g*ngroup + m）；permute 仅交换 size=1 维，纯整形。
