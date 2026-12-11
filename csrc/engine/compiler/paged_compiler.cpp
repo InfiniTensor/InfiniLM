@@ -209,11 +209,6 @@ void PagedCompiler::compile() {
             skip_unavailable_prepare("paged graph prepare cannot restore this model's state");
             return;
         }
-        // Rank-local violations must fail/abort the worker group, not return
-        // while peers enter capture barriers. The opt-in above is model-wide.
-        if (has_mamba_state) {
-            throw std::invalid_argument("KV-only prepare model owns recurrent state");
-        }
         const size_t position_id_axes = model_config == nullptr
                                           ? 1
                                           : model_config->get_or<size_t>("position_id_axes", 1);
@@ -228,6 +223,11 @@ void PagedCompiler::compile() {
         }
         auto write_views = paged_prepare_views(
             runtime_, forward_context, nblocks, paged_config->block_size(), max_batch_size, 1);
+        // Recurrent warmup requests all read/write the reserved last pool row;
+        // back it up together with the KV write region and restore afterwards.
+        auto recurrent_views = detail::recurrent_prepare_views(runtime_, forward_context);
+        write_views.insert(
+            write_views.end(), recurrent_views.begin(), recurrent_views.end());
         PrepareStateGuard prepare_state{runtime_, forward_context, std::move(write_views)};
         decltype(compiled_map_decode_) candidate_decode;
         decltype(compiled_short_decode_b1_) candidate_short_decode;
@@ -280,11 +280,53 @@ void PagedCompiler::compile() {
                 input.slot_mapping,
             };
             forward_context.attn_metadata.logical_kv_upper_bound = logical_bound;
-            forward_context.mamba_metadata = {
-                input.input_offsets,
-                std::nullopt,
-                std::nullopt,
-            };
+            if (has_mamba_state) {
+                // Isolated warmup row: last row of each recurrent state pool.
+                // Pools may differ in depth across layers; validate uniformity.
+                size_t pool_depth = 0;
+                bool first = true;
+                for (const auto *pools : {&forward_context.conv_state_vec,
+                                          &forward_context.ssm_state_vec}) {
+                    for (const auto &state : *pools) {
+                        if (!state) {
+                            continue;
+                        }
+                        if (first) {
+                            pool_depth = state->size(0);
+                            first = false;
+                        } else if (state->size(0) != pool_depth) {
+                            throw std::invalid_argument(
+                                "paged prepare requires uniform recurrent pool depth");
+                        }
+                    }
+                }
+                if (pool_depth == 0) {
+                    throw std::invalid_argument(
+                        "paged prepare requires a nonempty recurrent pool");
+                }
+                input.mamba_init_state_indices = infinilm::runtime::Tensor::empty(
+                    runtime_, {b}, infinilm::runtime::DataType::kInt32);
+                input.mamba_final_state_indices = infinilm::runtime::Tensor::empty(
+                    runtime_, {b}, infinilm::runtime::DataType::kInt32);
+                std::vector<int32_t> warmup_rows(b, static_cast<int32_t>(pool_depth - 1));
+                runtime_.memcpyH2D(
+                    input.mamba_init_state_indices.value()->data(),
+                    warmup_rows.data(), b * sizeof(int32_t), false);
+                runtime_.memcpyH2D(
+                    input.mamba_final_state_indices.value()->data(),
+                    warmup_rows.data(), b * sizeof(int32_t), false);
+                forward_context.mamba_metadata = {
+                    input.input_offsets,
+                    input.mamba_init_state_indices,
+                    input.mamba_final_state_indices,
+                };
+            } else {
+                forward_context.mamba_metadata = {
+                    input.input_offsets,
+                    std::nullopt,
+                    std::nullopt,
+                };
+            }
             return input;
         };
 
@@ -526,6 +568,14 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
             ->copy_from(runtime_, runtime_block_tables);
     }
     graph_input.slot_mapping.value()->copy_from(runtime_, input.slot_mapping.value());
+    if (graph_input.mamba_init_state_indices && input.mamba_init_state_indices) {
+        graph_input.mamba_init_state_indices.value()->copy_from(
+            runtime_, input.mamba_init_state_indices.value());
+    }
+    if (graph_input.mamba_final_state_indices && input.mamba_final_state_indices) {
+        graph_input.mamba_final_state_indices.value()->copy_from(
+            runtime_, input.mamba_final_state_indices.value());
+    }
 
     auto graph = std::get<0>(selected_result->compiled);
     const auto &compiled_output = std::get<1>(selected_result->compiled);

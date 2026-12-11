@@ -23,6 +23,10 @@ public:
         backends::AttentionBackend attention_backend,
         const layers::moe::EPConfig &ep_config);
 
+    // Paged graph prepare backs up and restores the KV write region and the
+    // isolated recurrent warmup row, so decode graphs may be captured.
+    static constexpr bool kv_only_prepare = true;
+
     /// Forward: input -> embeddings -> repeat -> layers -> mixer -> [B,S,H]
     infinilm::runtime::Tensor forward(
         const infinilm::InfinilmModel::Input &input,

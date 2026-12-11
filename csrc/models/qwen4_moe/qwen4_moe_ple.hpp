@@ -6,6 +6,7 @@
 #include "../../layers/normalization/rmsnorm.hpp"
 #include "../../weights/weights.hpp"
 #include "runtime/runtime.hpp"
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -44,19 +45,27 @@ public:
         const infinilm::runtime::Tensor &input_ids,
         infinilm::global_state::ForwardContext &forward_context);
 
+    // [batch, hc_hidden_size_, state_len] view of the capacity-sized pool.
+    infinilm::runtime::Tensor gpu_conv_state(
+        infinilm::runtime::Runtime &runtime, size_t batch,
+        infinilm::runtime::DataType dtype);
+
   public:
 
     void process_weights_after_loading(
         infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
 
-    void reset_state() {
+    // state_capacity is the cache's batch capacity. State buffers are sized
+    // for it once, so their addresses stay stable for every batch size a
+    // decode graph is captured with.
+    void reset_state(size_t state_capacity = 0) {
         ngram_history_.clear();
-        history_gpu_[0].reset();
-        history_gpu_[1].reset();
-        history_batch_ = 0;
+        history_gpu_.reset();
+        history_rows_ = 0;
         short_conv_state_.clear();
         short_conv_state_gpu_.reset();
-        short_conv_state_gpu_batch_ = 0;
+        short_conv_state_rows_ = 0;
+        state_capacity_ = state_capacity;
     }
 
 protected:
@@ -96,16 +105,18 @@ protected:
 
     std::shared_ptr<infinilm::runtime::Runtime> cpu_runtime_;
     infinilm::runtime::Tensor embedding_shard_ptrs_gpu_;
-    std::array<infinilm::runtime::Tensor, 2> history_gpu_{};
-    size_t history_index_{0};
-    size_t history_batch_{0};
+    // One row per batch slot. The n-gram update is in place, so a replayed
+    // decode graph always reads the history written by the previous step.
+    infinilm::runtime::Tensor history_gpu_;
+    size_t history_rows_{0};
+    size_t state_capacity_{0};
     infinilm::runtime::Tensor embedding_table_cpu_;
     infinilm::runtime::Tensor conv_weight_cpu_;
     infinilm::runtime::Tensor layer_multipliers_cpu_;
     infinilm::runtime::Tensor ngram_heads_vocab_sizes_cpu_;
     infinilm::runtime::Tensor ngram_heads_offsets_cpu_;
     infinilm::runtime::Tensor short_conv_state_gpu_;
-    size_t short_conv_state_gpu_batch_ = 0;
+    size_t short_conv_state_rows_ = 0;
 
     std::vector<std::vector<int64_t>> ngram_history_;
     std::vector<std::vector<std::uint16_t>> short_conv_state_;

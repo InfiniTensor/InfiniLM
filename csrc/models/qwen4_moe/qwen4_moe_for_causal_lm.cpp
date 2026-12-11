@@ -1,4 +1,5 @@
 #include "qwen4_moe_for_causal_lm.hpp"
+#include <cstdio>
 
 #include "../../execution/submit.hpp"
 #include "../models_registry.hpp"
@@ -15,6 +16,52 @@ namespace {
 
 bool qwen4_moe_debug_enabled() {
     return std::getenv("INFINILM_QWEN4_DEBUG") != nullptr;
+}
+
+// INFINILM_QWEN4_TRACE=1 prints one line per forward and rank: the raw decode
+// metadata plus a checksum of the hidden state after every layer. The line is
+// emitted with a single write so the two TP workers cannot interleave it.
+uint64_t qwen4_trace_bytes(const void *data, size_t bytes) {
+    const auto *p = static_cast<const unsigned char *>(data);
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < bytes; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+std::string qwen4_trace_tensor(const infinilm::runtime::Tensor &t,
+                               infinilm::runtime::Runtime &runtime) {
+    if (!t) {
+        return "-";
+    }
+    auto host = t->contiguous(runtime)->to(
+        runtime, infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
+    char buffer[32];
+    std::snprintf(buffer, sizeof(buffer), "%016llx",
+                  static_cast<unsigned long long>(qwen4_trace_bytes(host->data(), host->nbytes())));
+    return buffer;
+}
+
+std::string qwen4_trace_ints(const infinilm::runtime::Tensor &t,
+                             infinilm::runtime::Runtime &runtime, size_t limit = 8) {
+    if (!t) {
+        return "-";
+    }
+    auto host = t->contiguous(runtime)->to(
+        runtime, infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
+    const bool wide = host->dtype() == infinilm::runtime::DataType::kInt64;
+    const auto *base = static_cast<const void *>(host->data());
+    const auto *values32 = static_cast<const int32_t *>(base);
+    const auto *values64 = static_cast<const int64_t *>(base);
+    std::string out = "[";
+    const size_t count = std::min(host->numel(), limit);
+    for (size_t i = 0; i < count; ++i) {
+        if (i) out += ",";
+        out += std::to_string(wide ? values64[i] : values32[i]);
+    }
+    return out + (host->numel() > limit ? ",...]" : "]");
 }
 
     std::vector<int32_t> tensor_to_i32_vector(
@@ -217,6 +264,24 @@ infinilm::runtime::Tensor Qwen4MoeTextModel::forward(
     auto positions = input.position_ids.value();
     auto input_ids = input.input_ids.value();
 
+    static thread_local size_t trace_forward_count = 0;
+    const bool trace = std::getenv("INFINILM_QWEN4_TRACE") != nullptr && !runtime.isGraphRecording();
+    std::string trace_line;
+    if (trace) {
+        auto ints = [&](const std::optional<infinilm::runtime::Tensor> &t) {
+            return t ? qwen4_trace_ints(*t, runtime) : std::string("-");
+        };
+        trace_line = "[Qwen4Trace] rank=" + std::to_string(runtime.device().index())
+                   + " fwd=" + std::to_string(trace_forward_count)
+                   + " ids=" + ints(input_ids)
+                   + " pos=" + ints(positions)
+                   + " len=" + ints(input.total_sequence_lengths)
+                   + " bt=" + ints(input.block_tables)
+                   + " slot=" + ints(input.slot_mapping)
+                   + " mi=" + ints(input.mamba_init_state_indices)
+                   + " mf=" + ints(input.mamba_final_state_indices);
+    }
+
     // 1. Embed
     if (qwen4_moe_debug_enabled()) std::cerr << "[Qwen4Moe] forward: embedding start" << std::endl;
     auto embeddings = embed_tokens_->forward(runtime, input_ids);
@@ -261,8 +326,17 @@ infinilm::runtime::Tensor Qwen4MoeTextModel::forward(
             auto debug_slice3 = hyper_states->narrow({{0, 0, 1}, {1, 0, 1}, {2, 6144, 8}});
             if (qwen4_moe_debug_enabled()) std::cerr << "[Qwen4Moe][debug] layer " << li << " hidden first8: " << debug_slice << " stream3: " << debug_slice3 << std::endl;
         }
+        if (trace) {
+            trace_line += " L" + std::to_string(li) + "=" + qwen4_trace_tensor(hyper_states, runtime);
+        }
     }
     ++debug_forward_count;
+    ++trace_forward_count;
+    if (trace) {
+        trace_line.push_back('\n');
+        std::fwrite(trace_line.data(), 1, trace_line.size(), stderr);
+        std::fflush(stderr);
+    }
 
     if (block_output) {
         hyper_states = layers_.back()->hc_combine(
@@ -360,9 +434,17 @@ void Qwen4MoeTextModel::reset_cache(
     backends::AttentionBackend attention_backend,
     const engine::distributed::RankInfo &rank_info) {
     cache::validate_backend_cache_config(cache_config, attention_backend);
+    size_t state_capacity = 0;
+    if (cache_config != nullptr) {
+        if (const auto *paged = dynamic_cast<const cache::PagedKVCacheConfig *>(cache_config)) {
+            state_capacity = paged->max_batch_size();
+        } else if (const auto *fixed = dynamic_cast<const cache::StaticKVCacheConfig *>(cache_config)) {
+            state_capacity = static_cast<size_t>(fixed->max_batch_size());
+        }
+    }
     for (size_t i = 0; i < layers_.size(); ++i) {
         if (layers_[i]->ple()) {
-            layers_[i]->ple()->reset_state();
+            layers_[i]->ple()->reset_state(state_capacity);
         }
     }
 

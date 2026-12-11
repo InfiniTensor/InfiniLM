@@ -14,7 +14,52 @@ namespace infinilm::engine {
 
 namespace detail {
 
-inline void require_no_recurrent_prepare_state(const global_state::ForwardContext &context) {
+// A prepare may either have no recurrent state, or a uniform pool whose last
+// row is reserved as the isolated warmup row (all warmup requests read and
+// write it). The caller must back up and restore that row.
+inline void validate_recurrent_prepare_state(const global_state::ForwardContext &context) {
+    for (const auto &state : context.conv_state_vec) {
+        if (!state) {
+            continue;
+        }
+        if (state->ndim() != 3 || state->size(0) < 2) {
+            throw std::invalid_argument("prepare requires a recurrent conv pool with a spare row");
+        }
+    }
+    for (const auto &state : context.ssm_state_vec) {
+        if (!state) {
+            continue;
+        }
+        if (state->ndim() != 4 || state->size(0) < 2) {
+            throw std::invalid_argument("prepare requires a recurrent SSM pool with a spare row");
+        }
+    }
+}
+
+// The warmup row of every recurrent state pool: its last row.
+inline std::vector<infinilm::runtime::Tensor> recurrent_prepare_views(
+    infinilm::runtime::Runtime &runtime, const global_state::ForwardContext &context) {
+    runtime.assertOwnerThread();
+    std::vector<infinilm::runtime::Tensor> views;
+    for (const auto &state : context.conv_state_vec) {
+        if (state) {
+            views.push_back(state->narrow({{0, state->size(0) - 1, 1}}));
+        }
+    }
+    for (const auto &state : context.ssm_state_vec) {
+        if (state) {
+            views.push_back(state->narrow({{0, state->size(0) - 1, 1}}));
+        }
+    }
+    return views;
+}
+
+} // namespace detail
+
+// Return only the static warmup write locations, retaining their original storage.
+inline std::vector<infinilm::runtime::Tensor> static_prepare_views(
+    infinilm::runtime::Runtime &runtime, const global_state::ForwardContext &context) {
+    runtime.assertOwnerThread();
     for (const auto &state : context.conv_state_vec) {
         if (state) {
             throw std::invalid_argument("prepare cannot isolate convolution state");
@@ -25,15 +70,6 @@ inline void require_no_recurrent_prepare_state(const global_state::ForwardContex
             throw std::invalid_argument("prepare cannot isolate SSM state");
         }
     }
-}
-
-} // namespace detail
-
-// Return only the static warmup write locations, retaining their original storage.
-inline std::vector<infinilm::runtime::Tensor> static_prepare_views(
-    infinilm::runtime::Runtime &runtime, const global_state::ForwardContext &context) {
-    runtime.assertOwnerThread();
-    detail::require_no_recurrent_prepare_state(context);
     if (context.kv_cache_vec.empty()) {
         throw std::invalid_argument("static prepare requires ordinary nonempty KV caches");
     }
@@ -58,7 +94,7 @@ inline std::vector<infinilm::runtime::Tensor> paged_prepare_views(
     infinilm::runtime::Runtime &runtime, const global_state::ForwardContext &context,
     size_t num_blocks, size_t block_size, size_t prepare_blocks, size_t token_count) {
     runtime.assertOwnerThread();
-    detail::require_no_recurrent_prepare_state(context);
+    detail::validate_recurrent_prepare_state(context);
     if (num_blocks == 0 || block_size == 0 || prepare_blocks == 0 || token_count == 0
         || prepare_blocks > num_blocks || token_count > block_size) {
         throw std::invalid_argument("paged prepare write region is out of bounds");
