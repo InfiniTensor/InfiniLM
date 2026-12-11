@@ -54,7 +54,18 @@ public:
         infini::ops::Handle handle;
         call_(handle);
     }
-    void capture(infini::ops::Handle &handle) const { call_(handle); }
+    // Only a device-qualified call reaches capture. Ordinary calls keep their base handle.
+    void capture(std::shared_ptr<infini::ops::CaptureHandle::Updates> &updates) const {
+        if (!prepare_capture_) {
+            run();
+            return;
+        }
+        if (!updates) {
+            updates = std::make_shared<infini::ops::CaptureHandle::Updates>();
+        }
+        infini::ops::CaptureHandle handle{updates};
+        call_(handle);
+    }
     bool is_device_graph_capture_safe() const {
         return device_graph_capture_safe_;
     }

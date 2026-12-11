@@ -104,7 +104,7 @@ GraphTensor::GraphTensor(::infinilm::runtime::Runtime &runtime, const ::infinilm
 
 #ifdef USE_INFINIRT_GRAPH
 struct Graph::DeviceGraph {
-    std::shared_ptr<infini::ops::CaptureHandle::Updates> updates = std::make_shared<infini::ops::CaptureHandle::Updates>();
+    std::shared_ptr<infini::ops::CaptureHandle::Updates> updates;
     rt_runtime::Graph graph = nullptr;
     rt_runtime::GraphExec exec = nullptr;
     rt_runtime::Stream stream = nullptr;
@@ -133,8 +133,10 @@ struct Graph::DeviceGraph {
     void launch() {
         infini::rt::DeviceGuard guard{device_type, device_index};
         INFINILM_ASSERT(guard.active());
-        for (const auto &update : *updates) {
-            update();
+        if (updates) {
+            for (const auto &update : *updates) {
+                update();
+            }
         }
         INFINILM_CHECK_ERROR(rt_runtime::GraphLaunch(exec, stream));
     }
@@ -310,8 +312,7 @@ void Graph::instantiate(const infini::ops::HostInputLookup &host_input) {
         }
 
         for (const auto &op : segment->ops) {
-            infini::ops::CaptureHandle handle{segment->device_graph_->updates};
-            op->capture(handle);
+            op->capture(segment->device_graph_->updates);
         }
 
         auto end_status = capture_guard.end(&segment->device_graph_->graph);
