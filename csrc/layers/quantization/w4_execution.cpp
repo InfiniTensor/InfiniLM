@@ -5,6 +5,11 @@
 #include "w4_marlin_adapter.hpp"
 #include <stdexcept>
 
+#ifndef INFINILM_ENABLE_W4_MARLIN
+#define INFINILM_ENABLE_W4_MARLIN 1
+#endif
+
+#if INFINILM_ENABLE_W4_MARLIN
 namespace infinilm::quantization {
 using infinilm::runtime::Runtime;
 using infinilm::runtime::Tensor;
@@ -78,3 +83,29 @@ Tensor W4Execution::forward_allreduce(Runtime &runtime, const Tensor &input, boo
     }
 }
 } // namespace infinilm::quantization
+#else
+namespace infinilm::quantization {
+
+std::shared_ptr<const W4Execution> W4Execution::prepare(
+    infinilm::runtime::Runtime &, const ParamsMap &, const nlohmann::json &,
+    int, bool, std::optional<int64_t>) {
+    throw std::logic_error(
+        "W4 execution is disabled in this BF16-only InfiniLM build");
+}
+
+infinilm::runtime::Tensor W4Execution::forward(
+    infinilm::runtime::Runtime &, const infinilm::runtime::Tensor &, bool,
+    float) const {
+    throw std::logic_error(
+        "W4 execution is disabled in this BF16-only InfiniLM build");
+}
+
+infinilm::runtime::Tensor W4Execution::forward_allreduce(
+    infinilm::runtime::Runtime &, const infinilm::runtime::Tensor &, bool,
+    infinicclComm_t, float) const {
+    throw std::logic_error(
+        "W4 execution is disabled in this BF16-only InfiniLM build");
+}
+
+} // namespace infinilm::quantization
+#endif

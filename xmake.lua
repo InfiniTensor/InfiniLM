@@ -62,6 +62,16 @@ if cxx11_abi and cxx11_abi ~= "" then
     add_defines("_GLIBCXX_USE_CXX11_ABI=" .. cxx11_abi)
 end
 
+-- Qwen4 BF16 checkpoints do not require the optional W4/Marlin execution
+-- path. Keep W4 support enabled by default for quantized deployments, while
+-- allowing a BF16-only build to retain the public quantization ABI without
+-- linking a Marlin provider.
+local enable_w4_marlin = os.getenv("INFINILM_ENABLE_W4_MARLIN") or "1"
+if enable_w4_marlin ~= "0" and enable_w4_marlin ~= "1" then
+    raise("INFINILM_ENABLE_W4_MARLIN must be 0 or 1")
+end
+add_defines("INFINILM_ENABLE_W4_MARLIN=" .. enable_w4_marlin)
+
 -- Add spdlog from third_party directory
 add_includedirs("third_party/spdlog/include")
 add_includedirs("third_party/json/single_include/")
@@ -144,7 +154,7 @@ target("_infinilm")
     add_includedirs(INFINI_ROOT .. "/include")
     add_includedirs(INFINI_ROOT .. "/include/infiniccl")
 
-    add_files("csrc/**.cpp|runtime/**.cpp")
+    add_files("csrc/**.cpp|runtime/**.cpp|models/kimi_k3/**.cpp|models/kimi_k25/**.cpp|models/ernie4_5_vl/**.cpp|models/deepseek_v2/**.cpp|models/deepseek/**.cpp|models/zero21/**.cpp|models/minicpmv/**.cpp")
     add_files("csrc/**.cc|runtime/**.cc|execution/graph/graph.cc|execution/trace/op_trace.cc")
 
     set_installdir("python")

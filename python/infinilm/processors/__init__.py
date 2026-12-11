@@ -22,7 +22,10 @@ class AutoInfinilmProcessor:
                 raw_config = json.load(f)
 
         raw_model_type = str(raw_config.get("model_type", "")).lower()
-        if raw_model_type in {"qwen3_5", "qwen3_5_moe"}:
+        if raw_model_type == "qwen4_moe":
+            # Qwen4 uses the same tokenizer/processor structure as Qwen3.5.
+            model_type = "qwen3_5_moe"
+        elif raw_model_type in {"qwen3_5", "qwen3_5_moe"}:
             model_type = raw_model_type
         else:
             from transformers import AutoConfig

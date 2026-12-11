@@ -8,7 +8,8 @@
 #include "../../../utils.hpp"
 #include "runtime/runtime.hpp"
 #include <algorithm>
-#include <base/flash_attn_varlen_func.h>
+#include <base/paged_attention_infinilm.h>
+#include <base/paged_attention_prefill_infinilm.h>
 #include <base/reshape_and_cache_flash.h>
 #include <limits>
 
@@ -64,34 +65,28 @@ infinilm::runtime::Tensor PagedAttentionImpl::forward(const AttentionLayer &laye
             throw std::invalid_argument("Paged prefill maximum length exceeds int64");
         }
         const auto max_seqlen_k = block_width * page_size;
-        infinilm::execution::submit<infini::ops::FlashAttnVarlenFunc>(
+        (void)input_offsets;
+        (void)max_seqlen_k;
+        infinilm::execution::submit<infini::ops::PagedAttentionPrefillInfinilm>(
             runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
             infini::ops::Config::Automatic(),
-            query, k_total, v_total, input_offsets.value(), cu_seqlens.value(),
-            std::optional<infinilm::runtime::Tensor>{}, std::optional<infinilm::runtime::Tensor>{block_tables.value()},
-            static_cast<int64_t>(seq_len), static_cast<int64_t>(max_seqlen_k),
-            0.0, std::optional<double>{scale_}, true, layer.window_size(), 0.0, false, false,
-            attn_output, std::optional<infinilm::runtime::Tensor>{}, std::optional<infinilm::runtime::Tensor>{});
-        INFINILM_TRACE_OP(MultiheadAttentionVarlen, attn_output);
+            query, k_total, v_total, block_tables.value(),
+            total_sequence_lengths.value(), cu_seqlens.value(),
+            std::optional<infinilm::runtime::Tensor>{}, scale_, attn_output);
+        INFINILM_TRACE_OP(PagedAttentionPrefillInfinilm, attn_output);
     } else {
         ASSERT(query->ndim() == 3 && attn_output->shape() == query->shape());
         const auto kv_query = query->unsqueeze(1);
         const auto kv_output = attn_output->unsqueeze(1);
         const auto kv_window = layer.window_size();
-        const auto kv_bound = infinilm::layers::attention::detail::check_kvcache(
-            runtime, kv_output, kv_query, k_total, v_total, total_sequence_lengths.value(), block_tables.value(),
-            std::nullopt, attn_metadata.logical_kv_upper_bound);
-        infini::ops::FlashAttnWithKvcacheConfig kv_config(kv_bound);
-        kv_config.set_implementation_index(infini::ops::Config::kAutomaticImplementation);
+        (void)kv_window;
         const std::optional<infinilm::runtime::Tensor> kv_none;
-        infinilm::execution::submit<infini::ops::FlashAttnWithKvcache>(
-            runtime, infinilm::execution::RecordingPolicy::DeviceOnly, kv_config,
-            kv_query, k_total, v_total, kv_none, kv_none, kv_none, kv_none,
-            std::optional<infinilm::runtime::Tensor>{total_sequence_lengths.value()}, kv_none, kv_none,
-            std::optional<infinilm::runtime::Tensor>{block_tables.value()}, kv_none,
-            std::optional<double>{scale_}, true, kv_window, double{0.0}, true,
-            int64_t{0}, false, kv_output, kv_none);
-        INFINILM_TRACE_OP(MhaKVCache, kv_output);
+        infinilm::execution::submit<infini::ops::PagedAttentionInfinilm>(
+            runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+            infini::ops::Config::Automatic(),
+            kv_query, k_total, v_total, block_tables.value(),
+            total_sequence_lengths.value(), kv_none, scale_, kv_output);
+        INFINILM_TRACE_OP(PagedAttentionInfinilm, kv_output);
     }
     attn_output = attn_output->view({1, seq_len, num_heads_ * value_head_dim});
     return attn_output;

@@ -38,10 +38,27 @@ class Qwen35Processor(BasicLLMProcessor):
             )
             self.tokenizer = self.processor.tokenizer
         except Exception:
-            self.processor = None
-            self.tokenizer = AutoTokenizer.from_pretrained(
-                model_dir_path, trust_remote_code=True
-            )
+            # AutoProcessor may not recognize qwen3_5_moe model type.
+            # Fall back to Qwen3VL processor which shares the same structure.
+            try:
+                from transformers.models.qwen3_vl.processing_qwen3_vl import (
+                    Qwen3VLProcessor,
+                )
+                from transformers import AutoTokenizer as _AT
+
+                self.tokenizer = _AT.from_pretrained(
+                    model_dir_path, trust_remote_code=True
+                )
+                self.processor = Qwen3VLProcessor.from_pretrained(
+                    model_dir_path, trust_remote_code=True
+                )
+                if self.processor.tokenizer is None:
+                    self.processor.tokenizer = self.tokenizer
+            except Exception:
+                self.processor = None
+                self.tokenizer = AutoTokenizer.from_pretrained(
+                    model_dir_path, trust_remote_code=True
+                )
 
     @override
     def __call__(

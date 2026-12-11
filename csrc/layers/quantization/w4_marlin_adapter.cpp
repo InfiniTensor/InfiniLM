@@ -8,6 +8,11 @@
 #include <numeric>
 #include <stdexcept>
 
+#ifndef INFINILM_ENABLE_W4_MARLIN
+#define INFINILM_ENABLE_W4_MARLIN 1
+#endif
+
+#if INFINILM_ENABLE_W4_MARLIN
 namespace infinilm::quantization {
 using infinilm::runtime::DataType;
 using infinilm::runtime::Runtime;
@@ -234,3 +239,43 @@ PreparedW4 prepare_w4_marlin(Runtime &runtime, const ParamsMap &raw, const nlohm
     }
 }
 } // namespace infinilm::quantization
+#else
+namespace infinilm::quantization {
+
+PreparedW4 prepare_w4_marlin(
+    infinilm::runtime::Runtime &, const ParamsMap &, const nlohmann::json &,
+    int, bool, std::optional<int64_t>) {
+    throw std::logic_error(
+        "W4 Marlin preparation is disabled in this BF16-only InfiniLM build");
+}
+
+namespace w4_detail {
+
+Metadata validate_metadata(
+    infinilm::runtime::Runtime &, const ParamsMap &, const nlohmann::json &,
+    int, bool) {
+    throw std::logic_error(
+        "W4 Marlin validation is disabled in this BF16-only InfiniLM build");
+}
+
+void drain_or_terminate(infinilm::runtime::Runtime &runtime) noexcept {
+    try {
+        runtime.syncStream();
+    } catch (...) {
+        std::terminate();
+    }
+}
+
+infinilm::runtime::Tensor contiguous(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &source) {
+    runtime.assertOwnerThread();
+    if (!source || source->device() != runtime.device()) {
+        throw std::invalid_argument("W4 contiguous Runtime/device mismatch");
+    }
+    return source->contiguous(runtime);
+}
+
+} // namespace w4_detail
+} // namespace infinilm::quantization
+#endif

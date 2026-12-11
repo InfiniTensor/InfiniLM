@@ -31,6 +31,23 @@ void check_vision_runtime(infinilm::runtime::Runtime &runtime) {
     }
 }
 
+bool vision_debug_enabled() {
+    static const bool enabled = std::getenv("INFINILM_QWEN4_DEBUG") != nullptr;
+    return enabled;
+}
+
+void dump_stage(const char *name, const infinilm::runtime::Tensor &t) {
+    if (!vision_debug_enabled() || t->ndim() != 2 || t->size(1) < 8 || t->device().index() != 0) {
+        return;
+    }
+    std::cerr << "[QwenVision] " << name << " shape=" << t->size(0) << "x" << t->size(1) << " row0:";
+    std::cerr << t->narrow({{0, 0, 1}, {1, 0, 8}}) << std::endl;
+    if (t->size(0) > 1) {
+        std::cerr << "[QwenVision] " << name << " row" << (t->size(0) - 1) << ":";
+        std::cerr << t->narrow({{0, t->size(0) - 1, 1}, {1, 0, 8}}) << std::endl;
+    }
+}
+
 size_t get_size_or_first(const nlohmann::json &config, const char *key, size_t default_value) {
     if (!config.contains(key) || config.at(key).is_null()) {
         return default_value;
@@ -468,6 +485,7 @@ infinilm::runtime::Tensor Qwen35VisionModel::forward(infinilm::runtime::Runtime 
         throw std::invalid_argument("Qwen35VisionModel: invalid grid or patch count");
     }
     auto hidden_states = patch_embed_->forward(runtime, pixel_values);
+    dump_stage("patch_embed", hidden_states);
     auto pos_embeds = fast_pos_embed_interpolate(runtime, image_grid_thw);
     {
         auto ops_output = infinilm::runtime::Tensor::empty(runtime, hidden_states->shape(), hidden_states->dtype());
@@ -476,15 +494,21 @@ infinilm::runtime::Tensor Qwen35VisionModel::forward(infinilm::runtime::Runtime 
         INFINILM_TRACE_OP(Add, ops_output);
         hidden_states = std::move(ops_output);
     }
+    dump_stage("after_patch_pos", hidden_states);
 
     auto position_ids = build_rotary_position_ids(runtime, image_grid_thw);
     auto row_position_ids = position_ids->narrow({{0, 0, 1}})->view({position_ids->size(1)});
     auto col_position_ids = position_ids->narrow({{0, 1, 1}})->view({position_ids->size(1)});
 
-    for (const auto &block : blocks_) {
-        hidden_states = block->forward(runtime, hidden_states, row_position_ids, col_position_ids);
+    for (size_t block_idx = 0; block_idx < blocks_.size(); ++block_idx) {
+        hidden_states = blocks_[block_idx]->forward(runtime, hidden_states, row_position_ids, col_position_ids);
+        if (block_idx <= 1 || block_idx == 13 || block_idx + 1 == blocks_.size()) {
+            dump_stage(("block_" + std::to_string(block_idx)).c_str(), hidden_states);
+        }
     }
-    return merger_->forward(runtime, hidden_states);
+    auto merged = merger_->forward(runtime, hidden_states);
+    dump_stage("merged", merged);
+    return merged;
 }
 
 } // namespace infinilm::models::qwen3_5

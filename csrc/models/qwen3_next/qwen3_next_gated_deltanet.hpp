@@ -83,6 +83,8 @@ private:
     size_t value_head_dim_;
     size_t local_key_dim_;
     size_t local_value_dim_;
+    // Qwen4 uses sigmoid output gating; Qwen3-Next/Qwen3.5 default to SiLU.
+    bool output_gate_sigmoid_ = false;
 };
 
 } // namespace infinilm::models::qwen3_next

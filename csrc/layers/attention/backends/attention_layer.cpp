@@ -2,7 +2,7 @@
 #include "../../../execution/submit.hpp"
 #include "runtime/owner_drain_fail_stop.hpp"
 #include "runtime/utils.hpp"
-#include <base/flash_attn_varlen_func.h>
+#include <base/paged_attention_prefill_infinilm.h>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -122,20 +122,12 @@ void AttentionLayer::prefill_paged(
             cum_seqlens_k.size() * sizeof(int32_t),
             false);
 
-        const auto block_width = block_tables->shape().at(1);
-        const auto page_size = k_cache->shape().at(1);
-        INFINILM_ASSERT(page_size == 0
-                        || block_width <= static_cast<size_t>(std::numeric_limits<int>::max()) / page_size);
-        const auto max_seqlen_k = block_width * page_size;
-        INFINILM_ASSERT(q->size(0) <= static_cast<size_t>(std::numeric_limits<int>::max()));
-        infinilm::execution::submit<infini::ops::FlashAttnVarlenFunc>(
+        (void)cum_seqlens_k_tensor;
+        infinilm::execution::submit<infini::ops::PagedAttentionPrefillInfinilm>(
             runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-            infini::ops::Config::Automatic(), q, k_cache, v_cache, cu_q, cum_seqlens_k_tensor,
-            std::optional<Tensor>{}, std::optional<Tensor>{block_tables},
-            static_cast<int64_t>(q->size(0)), static_cast<int64_t>(max_seqlen_k),
-            0.0, std::optional<double>{scale}, true, std::vector<int64_t>{-1, -1}, 0.0, false, false,
-            out, std::optional<Tensor>{}, std::optional<Tensor>{});
-        INFINILM_TRACE_OP(MultiheadAttentionVarlen, out);
+            infini::ops::Config::Automatic(), q, k_cache, v_cache,
+            block_tables, kv_lens, cu_q, std::optional<Tensor>{}, scale, out);
+        INFINILM_TRACE_OP(PagedAttentionPrefillInfinilm, out);
     } catch (...) {
         try {
             runtime.syncStream();

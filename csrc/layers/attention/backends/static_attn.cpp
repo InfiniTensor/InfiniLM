@@ -6,7 +6,6 @@
 #include "attention_layer.hpp"
 #include "runtime/runtime.hpp"
 #include <algorithm>
-#include <base/flash_attn_varlen_func.h>
 #include <base/gemm.h>
 #include <base/reshape_and_cache_flash.h>
 #include <cstring>
@@ -174,6 +173,7 @@ infinilm::runtime::Tensor StaticAttentionImpl::forward(const AttentionLayer &lay
     k_total = k_total->narrow({{2, 0, total_seq_len}}); // [bs, n_kv_head, total_seq_len, head_dim]
     v_total = v_total->narrow({{2, 0, total_seq_len}}); // [bs, n_kv_head, total_seq_len, head_dim]
 
+#if 0
     if (varlen_candidate) {
         // Flat, nonpaged Varlen: complete prefixes remain stored; only visibility changes.
         // GPU temporaries use the Runtime's existing same-stream allocator contract.
@@ -230,6 +230,8 @@ infinilm::runtime::Tensor StaticAttentionImpl::forward(const AttentionLayer &lay
         }
     }
 
+#endif
+(void)varlen_candidate;
     // Compute attention.
     size_t ngroup = num_heads_ / num_kv_heads_;
     auto Q = q_reshaped->contiguous(runtime)->view({batch_size * num_kv_heads_, ngroup * seq_len, head_dim_});
@@ -320,6 +322,8 @@ bool StaticAttentionImpl::use_cache_decode_(
     const infinilm::runtime::Tensor &value, const infinilm::runtime::Tensor &kv_cache,
     const infinilm::global_state::AttentionMetadata &metadata,
     infinilm::runtime::Runtime &runtime, const std::vector<int64_t> &window_size) const {
+#if 0
+return false;
     if (!metadata.block_tables || !metadata.slot_mapping || !metadata.total_sequence_lengths) {
         return false;
     }
@@ -405,6 +409,7 @@ bool StaticAttentionImpl::use_cache_decode_(
                    }();
     decode_choice_ = std::move(choice);
     return decode_choice_->fused;
+#endif
 }
 
 infinilm::runtime::Tensor StaticAttentionImpl::forward_decode_(
@@ -414,6 +419,8 @@ infinilm::runtime::Tensor StaticAttentionImpl::forward_decode_(
     infinilm::runtime::Tensor &kv_cache,
     const infinilm::global_state::AttentionMetadata &attn_metadata,
     infinilm::runtime::Runtime &runtime, const std::vector<int64_t> &window_size) const {
+    throw std::logic_error("Static Attention fused decode is unavailable in this NVIDIA InfiniOps build");
+#if 0
     ASSERT_EQ(query->size(2), 1);
     ASSERT(attn_metadata.block_tables.has_value());
     ASSERT(attn_metadata.past_sequence_lengths.has_value());
@@ -468,6 +475,7 @@ infinilm::runtime::Tensor StaticAttentionImpl::forward_decode_(
     INFINILM_TRACE_OP(MhaKVCache, kv_output);
 
     return output->view({query->size(0), 1, num_heads_ * head_dim_});
+#endif
 }
 
 std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> StaticAttentionImpl::do_kv_cache_update(const AttentionLayer &layer,

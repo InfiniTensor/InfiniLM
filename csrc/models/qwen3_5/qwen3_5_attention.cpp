@@ -1,4 +1,5 @@
 #include "qwen3_5_attention.hpp"
+#include <cstdlib>
 #include "../../layers/attention/attention.hpp"
 #include "../../layers/normalization/rmsnorm.hpp"
 #include "../../layers/rotary_embedding/rotary_embedding.hpp"
@@ -220,6 +221,16 @@ infinilm::runtime::Tensor Qwen35Attention::forward_paged_(const infinilm::runtim
     k_reshaped = k_norm_->forward(runtime, k_reshaped);
 
     std::tie(q_reshaped, k_reshaped) = mrope_->forward(runtime, q_reshaped, k_reshaped, position_ids);
+
+    if (layer_idx_ == 0 && runtime.device().index() == 0
+        && std::getenv("INFINILM_QWEN4_DEBUG") != nullptr) {
+        auto q_flat = q_reshaped->view({seq_len, num_attention_heads_ * head_dim_});
+        auto k_flat = k_reshaped->view({seq_len, num_key_value_heads_ * head_dim_});
+        auto q_slice = q_flat->narrow({{0, 0, 1}, {1, 0, 8}});
+        auto k_slice = k_flat->narrow({{0, 0, 1}, {1, 0, 8}});
+        std::cerr << "[Qwen35Layer0] q first8: " << q_slice << std::endl;
+        std::cerr << "[Qwen35Layer0] k first8: " << k_slice << std::endl;
+    }
 
     auto attn_output = attn_->forward(q_reshaped, k_reshaped, v_reshaped, forward_context);
     infinilm::layers::attention::detail::apply_output_gate(runtime, attn_output, gate, true);

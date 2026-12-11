@@ -3,7 +3,6 @@
 #include "../linear/dense.hpp"
 #include "execution/submit.hpp"
 #include "runtime/runtime.hpp"
-#include <base/trans_matmul_weight_nz.h>
 #include <exception>
 #include <optional>
 #include <stdexcept>
@@ -159,25 +158,14 @@ std::shared_ptr<BaseQuantization> NoneQuantization::process_weights_after_loadin
             const size_t packed_n = pending->size(1);
             const bool pad_eligible = packed_n % 16 != 0 && split_dim < 0
                                    && params.find("bias") == params.end();
+            // This NVIDIA build does not export the Ascend NZ factories.
+            // Keep the normal packed-ND path available and fail explicitly
+            // if an Ascend NZ conversion is requested.
             if (runtime.device().type() == infinilm::runtime::Device::Type::kAscend
                 && dtype_eligible && output_eligible && pending->ndim() == 2
                 && packed_k % 16 == 0 && (packed_n % 16 == 0 || pad_eligible)) {
-                const infinilm::runtime::Tensor *conversion_source = &pending;
-                if (packed_n % 16 != 0) {
-                    const size_t padded_n = (packed_n + 15) / 16 * 16;
-                    padded = infinilm::runtime::Tensor::empty(runtime, {packed_k, padded_n}, dtype);
-                    padded->narrow({{1, 0, packed_n}})->copy_from(runtime, pending);
-                    conversion_source = &padded;
-                }
-                nz_weight = infinilm::runtime::Tensor::empty(
-                    runtime, (*conversion_source)->shape(), dtype);
-                infinilm::execution::submit<infini::ops::TransMatmulWeightNz>(
-                    runtime, infinilm::execution::RecordingPolicy::HostOnly,
-                    infini::ops::TransMatmulWeightNz::DefaultConfig(runtime.device().type()),
-                    *conversion_source, nz_weight);
-                weight_it->second = nz_weight;
-                erase_weight_layout(pending);
-                set_weight_layout(nz_weight, WeightLayout::AscendNz, packed_n);
+                throw std::runtime_error(
+                    "Ascend NZ weight conversion is unavailable in this NVIDIA InfiniOps build");
             }
         } catch (...) {
             const auto failure = std::current_exception();

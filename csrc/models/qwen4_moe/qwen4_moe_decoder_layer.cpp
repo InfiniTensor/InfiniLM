@@ -1,0 +1,374 @@
+#include "qwen4_moe_decoder_layer.hpp"
+#include "../../execution/submit.hpp"
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+
+namespace infinilm::models::qwen4_moe {
+
+namespace {
+
+bool qwen4_moe_debug_enabled() {
+    return std::getenv("INFINILM_QWEN4_DEBUG") != nullptr;
+}
+
+} // namespace
+
+
+using infini::ops::Add;
+using infini::ops::Mul;
+using infini::ops::Sigmoid;
+using infini::ops::Silu;
+
+Qwen4MoeDecoderLayer::Qwen4MoeDecoderLayer(
+    infinilm::runtime::Runtime &runtime,
+    std::shared_ptr<infinilm::config::ModelConfig> model_config,
+    size_t layer_idx,
+    const engine::distributed::RankInfo &rank_info,
+    backends::AttentionBackend attention_backend,
+    const layers::moe::EPConfig &ep_config)
+    : layer_idx_(layer_idx) {
+    runtime.assertOwnerThread();
+
+    const auto layer_types = model_config->get<std::vector<std::string>>("layer_types");
+    layer_type_ = layer_types.at(layer_idx);
+    if (layer_type_ != "linear_attention" && layer_type_ != "full_attention") {
+        throw std::invalid_argument("Qwen4MoeDecoderLayer: unsupported layer_type '" + layer_type_ + "'");
+    }
+
+    const auto &dtype = model_config->get_dtype();
+    hidden_size_ = model_config->get<size_t>("hidden_size");
+    hc_count_ = model_config->get_config_json().value("hc_count", 4);
+    hc_lowrank_ = model_config->get_config_json().value("hc_lowrank", 256);
+    hc_hidden_size_ = hc_count_ * hidden_size_;
+    const double rms_norm_eps = model_config->get<double>("rms_norm_eps");
+
+    for (size_t g = 0; g < hc_count_; ++g) {
+        hc_norm_attn_[g] = this->bind_child(
+            "attn_hyper_connection.hc_norm_" + std::to_string(g),
+            std::make_shared<infinilm::layers::RMSNorm>(
+                runtime, hidden_size_, rms_norm_eps, dtype));
+        hc_norm_mlp_[g] = this->bind_child(
+            "mlp_hyper_connection.hc_norm_" + std::to_string(g),
+            std::make_shared<infinilm::layers::RMSNorm>(
+                runtime, hidden_size_, rms_norm_eps, dtype));
+    }
+
+    input_mix_down_attn_ = this->bind_child(
+        "attn_hyper_connection.input_mix_weight_down",
+        std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
+            runtime, hc_hidden_size_, hc_lowrank_, false, dtype));
+    input_mix_up_attn_ = this->bind_child(
+        "attn_hyper_connection.input_mix_weight_up",
+        std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
+            runtime, hc_lowrank_, hc_hidden_size_, false, dtype));
+    block_inject_attn_ = this->bind_child(
+        "attn_hyper_connection.block_inject_weight",
+        std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
+            runtime, hc_hidden_size_, hc_count_, false, dtype));
+
+    input_mix_down_mlp_ = this->bind_child(
+        "mlp_hyper_connection.input_mix_weight_down",
+        std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
+            runtime, hc_hidden_size_, hc_lowrank_, false, dtype));
+    input_mix_up_mlp_ = this->bind_child(
+        "mlp_hyper_connection.input_mix_weight_up",
+        std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
+            runtime, hc_lowrank_, hc_hidden_size_, false, dtype));
+    block_inject_mlp_ = this->bind_child(
+        "mlp_hyper_connection.block_inject_weight",
+        std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
+            runtime, hc_hidden_size_, hc_count_, false, dtype));
+
+    if (layer_type_ == "linear_attention") {
+        linear_attn_ = this->bind_child(
+            "linear_attn",
+            std::make_shared<qwen3_next::Qwen3NextGatedDeltaNet>(
+                runtime, model_config, layer_idx, rank_info, attention_backend, ep_config));
+    } else {
+        self_attn_ = this->bind_child(
+            "self_attn",
+            std::make_shared<qwen3_5::Qwen35Attention>(
+                runtime, model_config, layer_idx, rank_info, attention_backend));
+    }
+
+    mlp_ = this->bind_child(
+        "mlp",
+        std::make_shared<qwen3_next::Qwen3NextSparseMoeBlock>(
+            runtime, model_config, layer_idx, rank_info, attention_backend, ep_config));
+
+    const auto &config_json = model_config->get_config_json();
+    if (config_json.contains("ple_layer_ids")) {
+        const auto ple_layer_ids = config_json.at("ple_layer_ids").get<std::vector<int>>();
+        if (std::find(ple_layer_ids.begin(), ple_layer_ids.end(),
+                      static_cast<int>(layer_idx + 1)) != ple_layer_ids.end()) {
+            ple_ = this->bind_child(
+                "ple",
+                std::make_shared<Qwen4MoePLELayer>(
+                    runtime, model_config, layer_idx, rank_info));
+        }
+    }
+}
+
+std::tuple<infinilm::runtime::Tensor,
+           infinilm::runtime::Tensor,
+           infinilm::runtime::Tensor>
+Qwen4MoeDecoderLayer::hc_mix(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &hyper_input,
+    bool is_attn) {
+    const auto &shape = hyper_input->shape();
+    const size_t leading = hyper_input->numel() / hc_hidden_size_;
+
+    auto input_view = hyper_input->view({leading, hc_count_, hidden_size_});
+    auto normed = infinilm::runtime::Tensor::empty(runtime, shape, hyper_input->dtype());
+    auto normed_2d = normed->view({leading, hc_hidden_size_});
+    for (size_t g = 0; g < hc_count_; ++g) {
+        auto in_g = input_view->narrow({{1, g, 1}})->view({leading, hidden_size_});
+        auto out_g = (is_attn ? hc_norm_attn_[g] : hc_norm_mlp_[g])->forward(runtime, in_g);
+        auto out_slice = normed_2d->narrow({{1, g * hidden_size_, hidden_size_}});
+        infinilm::execution::submit<infini::ops::Copy>(
+            runtime, infini::ops::Copy::DefaultConfig(runtime.device().type()),
+            out_g, false, out_slice);
+    }
+
+    if (layer_idx_ == 3 && is_attn && runtime.device().index() == 0) {
+        auto normed_slice = normed_2d->narrow({{0, 0, 1}, {1, 0, 8}});
+        if (qwen4_moe_debug_enabled()) std::cerr << "[Qwen4MoeLayer3] attn_normed first8: " << normed_slice << std::endl;
+    }
+
+    if (layer_idx_ == 3 && !is_attn && runtime.device().index() == 0) {
+        auto normed_slice = normed_2d->narrow({{0, 0, 1}, {1, 0, 8}});
+        if (qwen4_moe_debug_enabled()) std::cerr << "[Qwen4MoeLayer3] mlp_normed first8: " << normed_slice << std::endl;
+    }
+
+    auto down = (is_attn ? input_mix_down_attn_ : input_mix_down_mlp_)->forward(runtime, normed);
+    {
+        auto scaled = infinilm::runtime::Tensor::empty(runtime, down->shape(), down->dtype());
+        auto inv_hc = infinilm::runtime::Tensor::empty(runtime, down->shape(), down->dtype());
+        infinilm::execution::submit<infini::ops::Fill>(
+            runtime, infini::ops::Fill::DefaultConfig(runtime.device().type()),
+            inv_hc, 1.0 / static_cast<double>(hc_count_), inv_hc);
+        infinilm::execution::submit<Mul>(
+            runtime, Mul::DefaultConfig(runtime.device().type()),
+            down, inv_hc, scaled);
+        auto activated = infinilm::runtime::Tensor::empty(runtime, down->shape(), down->dtype());
+        infinilm::execution::submit<Silu>(
+            runtime, Silu::DefaultConfig(runtime.device().type()),
+            scaled, activated);
+        down = activated;
+    }
+
+    auto up = (is_attn ? input_mix_up_attn_ : input_mix_up_mlp_)->forward(runtime, down);
+    auto gate = infinilm::runtime::Tensor::empty(runtime, up->shape(), up->dtype());
+    infinilm::execution::submit<Sigmoid>(
+        runtime, Sigmoid::DefaultConfig(runtime.device().type()),
+        up, gate);
+
+    auto gate_view = gate->view({leading, hc_count_, hidden_size_});
+    auto normed_view = normed->view({leading, hc_count_, hidden_size_});
+    auto mixed = infinilm::runtime::Tensor::empty(
+        runtime, infinilm::runtime::Shape{leading, hidden_size_}, gate->dtype());
+    infinilm::execution::submit<infini::ops::Fill>(
+        runtime, infini::ops::Fill::DefaultConfig(runtime.device().type()),
+        mixed, 0.0, mixed);
+    for (size_t h = 0; h < hc_count_; ++h) {
+        auto g = gate_view->narrow({{1, h, 1}});
+        auto n = normed_view->narrow({{1, h, 1}});
+        auto prod = infinilm::runtime::Tensor::empty(runtime, g->shape(), g->dtype());
+        infinilm::execution::submit<Mul>(
+            runtime, Mul::DefaultConfig(runtime.device().type()),
+            g, n, prod);
+        auto prod_2d = prod->view({leading, hidden_size_});
+        infinilm::execution::submit<Add>(
+            runtime, Add::DefaultConfig(runtime.device().type()),
+            mixed, prod_2d, mixed);
+    }
+    {
+        auto inv_hc = infinilm::runtime::Tensor::empty(
+            runtime, mixed->shape(), mixed->dtype());
+        infinilm::execution::submit<infini::ops::Fill>(
+            runtime, infini::ops::Fill::DefaultConfig(runtime.device().type()),
+            inv_hc, 1.0 / static_cast<double>(hc_count_), inv_hc);
+        infinilm::execution::submit<Mul>(
+            runtime, Mul::DefaultConfig(runtime.device().type()),
+            mixed, inv_hc, mixed);
+    }
+
+    std::vector<size_t> out_shape(shape.begin(), shape.end() - 1);
+    out_shape.push_back(hidden_size_);
+    auto mixed_reshaped = mixed->view(out_shape);
+
+    auto inj = (is_attn ? block_inject_attn_ : block_inject_mlp_)->forward(runtime, normed);
+    auto inj_div = infinilm::runtime::Tensor::empty(runtime, inj->shape(), inj->dtype());
+    auto inj_inv_hc = infinilm::runtime::Tensor::empty(runtime, inj->shape(), inj->dtype());
+    infinilm::execution::submit<infini::ops::Fill>(
+        runtime, infini::ops::Fill::DefaultConfig(runtime.device().type()),
+        inj_inv_hc, 1.0 / static_cast<double>(hc_count_), inj_inv_hc);
+    infinilm::execution::submit<Mul>(
+        runtime, Mul::DefaultConfig(runtime.device().type()),
+        inj, inj_inv_hc, inj_div);
+    auto inj_sig = infinilm::runtime::Tensor::empty(runtime, inj->shape(), inj->dtype());
+    infinilm::execution::submit<Sigmoid>(
+        runtime, Sigmoid::DefaultConfig(runtime.device().type()),
+        inj_div, inj_sig);
+    auto inj_two = infinilm::runtime::Tensor::empty(runtime, inj_sig->shape(), inj_sig->dtype());
+    infinilm::execution::submit<infini::ops::Fill>(
+        runtime, infini::ops::Fill::DefaultConfig(runtime.device().type()),
+        inj_two, 2.0, inj_two);
+    auto inj_final = infinilm::runtime::Tensor::empty(runtime, inj_sig->shape(), inj_sig->dtype());
+    infinilm::execution::submit<Mul>(
+        runtime, Mul::DefaultConfig(runtime.device().type()),
+        inj_sig, inj_two, inj_final);
+
+    return std::make_tuple(mixed_reshaped, normed, inj_final);
+}
+
+infinilm::runtime::Tensor Qwen4MoeDecoderLayer::hc_combine(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &hyper_input,
+    const infinilm::runtime::Tensor &block_output,
+    const infinilm::runtime::Tensor &injection_weights) {
+    const auto &shape = hyper_input->shape();
+    const size_t leading = hyper_input->numel() / hc_hidden_size_;
+
+    auto hyper_3d = hyper_input->view({leading, hc_count_, hidden_size_});
+    auto block_3d = block_output->view({leading, 1, hidden_size_});
+    auto inj_3d = injection_weights->view({leading, hc_count_, 1});
+
+    auto scaled = infinilm::runtime::Tensor::empty(
+        runtime, infinilm::runtime::Shape{leading, hc_count_, hidden_size_},
+        block_output->dtype());
+    infinilm::execution::submit<infini::ops::Mul>(
+        runtime, infini::ops::Mul::DefaultConfig(runtime.device().type()),
+        block_3d, inj_3d, scaled);
+
+    auto out_3d = infinilm::runtime::Tensor::empty(
+        runtime, infinilm::runtime::Shape{leading, hc_count_, hidden_size_},
+        hyper_input->dtype());
+    infinilm::execution::submit<infini::ops::Add>(
+        runtime, infini::ops::Add::DefaultConfig(runtime.device().type()),
+        hyper_3d, scaled, out_3d);
+
+    if (layer_idx_ == 0 && runtime.device().index() == 0) {
+        auto block_slice = block_3d->narrow({{0, 0, 1}, {1, 0, 1}, {2, 0, 8}});
+        auto inj_slice = inj_3d->narrow({{0, 0, 1}, {1, 0, hc_count_}, {2, 0, 1}});
+        auto scaled_slice3 = scaled->narrow({{0, 0, 1}, {1, 3, 1}, {2, 0, 8}});
+        auto out_slice3 = out_3d->narrow({{0, 0, 1}, {1, 3, 1}, {2, 0, 8}});
+        if (qwen4_moe_debug_enabled()) std::cerr << "[Qwen4MoeLayer0-hc_combine] block first8: " << block_slice
+                  << " inj: " << inj_slice
+                  << " scaled3: " << scaled_slice3
+                  << " out3: " << out_slice3 << std::endl;
+    }
+
+    return out_3d->view(shape);
+}
+
+std::tuple<infinilm::runtime::Tensor,
+           infinilm::runtime::Tensor,
+           infinilm::runtime::Tensor>
+Qwen4MoeDecoderLayer::forward(
+    const infinilm::runtime::Tensor &positions,
+    const infinilm::runtime::Tensor &input_ids,
+    infinilm::runtime::Tensor &hyper_states,
+    const infinilm::runtime::Tensor &prev_block_output,
+    const infinilm::runtime::Tensor &prev_injection,
+    infinilm::global_state::ForwardContext &forward_context) {
+    auto &runtime = forward_context.require_runtime();
+    runtime.assertOwnerThread();
+
+    if (prev_block_output) {
+        hyper_states = hc_combine(
+            runtime, hyper_states, prev_block_output, prev_injection);
+    }
+
+    if (ple_) {
+        hyper_states = ple_->forward(
+            runtime, hyper_states, input_ids, forward_context);
+    }
+
+    infinilm::runtime::Tensor attn_block_input;
+    infinilm::runtime::Tensor attn_injection;
+    std::tie(attn_block_input, std::ignore, attn_injection) =
+        hc_mix(runtime, hyper_states, true);
+
+    if ((layer_idx_ == 0 || layer_idx_ == 3) && runtime.device().index() == 0) {
+        auto inj_slice = attn_injection->narrow({{0, 0, 1}, {1, 0, 1}, {2, 0, 4}});
+        if (qwen4_moe_debug_enabled()) std::cerr << "[Qwen4MoeLayer" << layer_idx_ << "] attn_injection: " << inj_slice << std::endl;
+        auto inject_weight = block_inject_attn_->weight();
+        auto inject_weight_slice = inject_weight->narrow({{0, 0, 1}, {1, 0, 8}});
+        if (qwen4_moe_debug_enabled()) std::cerr << "[Qwen4MoeLayer" << layer_idx_ << "] attn_inject_weight first8: " << inject_weight_slice << std::endl;
+    }
+
+    if (layer_idx_ == 0 && runtime.device().index() == 0) {
+        if (qwen4_moe_debug_enabled()) std::cerr << "[Qwen4MoeLayer0] attn_injection shape=";
+        for (auto d : attn_injection->shape()) if (qwen4_moe_debug_enabled()) std::cerr << d << ",";
+        if (qwen4_moe_debug_enabled()) std::cerr << " strides=";
+        for (auto d : attn_injection->strides()) if (qwen4_moe_debug_enabled()) std::cerr << d << ",";
+        if (qwen4_moe_debug_enabled()) std::cerr << std::endl;
+        if (qwen4_moe_debug_enabled()) std::cerr << "[Qwen4MoeLayer0] hyper_states shape=";
+        for (auto d : hyper_states->shape()) if (qwen4_moe_debug_enabled()) std::cerr << d << ",";
+        if (qwen4_moe_debug_enabled()) std::cerr << " strides=";
+        for (auto d : hyper_states->strides()) if (qwen4_moe_debug_enabled()) std::cerr << d << ",";
+        if (qwen4_moe_debug_enabled()) std::cerr << std::endl;
+    }
+
+    if ((layer_idx_ == 0 || layer_idx_ == 1 || layer_idx_ == 3) && runtime.device().index() == 0) {
+        if (qwen4_moe_debug_enabled()) std::cerr << "[Qwen4MoeLayer" << layer_idx_ << "] attn_block_input first8:";
+        auto debug_input = attn_block_input->view({attn_block_input->numel() / hidden_size_, hidden_size_});
+        auto debug_input_slice = debug_input->narrow({{0, 0, 1}, {1, 0, 8}});
+        if (qwen4_moe_debug_enabled()) std::cerr << debug_input_slice << std::endl;
+    }
+
+    infinilm::runtime::Tensor attn_out;
+    if (layer_type_ == "linear_attention") {
+        attn_out = linear_attn_->forward(attn_block_input, forward_context);
+    } else {
+        attn_out = self_attn_->forward(positions, attn_block_input, forward_context);
+    }
+
+    hyper_states = hc_combine(runtime, hyper_states, attn_out, attn_injection);
+
+    if (layer_idx_ == 0 && runtime.device().index() == 0) {
+        auto combined_slice3 = hyper_states->narrow({{0, 0, 1}, {1, 0, 1}, {2, 3 * hidden_size_, 8}});
+        if (qwen4_moe_debug_enabled()) std::cerr << "[Qwen4MoeLayer0] after_attention_combine stream3: " << combined_slice3 << std::endl;
+    }
+
+    if ((layer_idx_ == 0 || layer_idx_ == 1 || layer_idx_ == 3) && runtime.device().index() == 0) {
+        if (qwen4_moe_debug_enabled()) std::cerr << "[Qwen4MoeLayer" << layer_idx_ << "] attn_out first8:";
+        auto debug_attn = attn_out->view({attn_out->numel() / hidden_size_, hidden_size_});
+        auto debug_attn_slice = debug_attn->narrow({{0, 0, 1}, {1, 0, 8}});
+        if (qwen4_moe_debug_enabled()) std::cerr << debug_attn_slice << std::endl;
+    }
+
+
+    infinilm::runtime::Tensor mlp_block_input;
+    infinilm::runtime::Tensor mlp_injection;
+    std::tie(mlp_block_input, std::ignore, mlp_injection) =
+        hc_mix(runtime, hyper_states, false);
+
+    if (layer_idx_ == 0 && runtime.device().index() == 0) {
+        auto inj_slice = mlp_injection->narrow({{0, 0, 1}, {1, 0, 1}, {2, 0, 4}});
+        if (qwen4_moe_debug_enabled()) std::cerr << "[Qwen4MoeLayer0] mlp_injection: " << inj_slice << std::endl;
+    }
+
+    if (layer_idx_ == 1) {
+        if (qwen4_moe_debug_enabled()) std::cerr << "[Qwen4MoeLayer1] mlp_block_input first8:";
+        auto debug_mlp_input = mlp_block_input->view({mlp_block_input->numel() / hidden_size_, hidden_size_});
+        auto debug_mlp_input_slice = debug_mlp_input->narrow({{0, 0, 1}, {1, 0, 8}});
+        if (qwen4_moe_debug_enabled()) std::cerr << debug_mlp_input_slice << std::endl;
+    }
+
+    auto mlp_out = mlp_->forward(runtime, mlp_block_input);
+
+    if (layer_idx_ == 1) {
+        if (qwen4_moe_debug_enabled()) std::cerr << "[Qwen4MoeLayer1] mlp_out first8:";
+        auto debug_mlp_out = mlp_out->view({mlp_out->numel() / hidden_size_, hidden_size_});
+        auto debug_mlp_out_slice = debug_mlp_out->narrow({{0, 0, 1}, {1, 0, 8}});
+        if (qwen4_moe_debug_enabled()) std::cerr << debug_mlp_out_slice << std::endl;
+    }
+
+    return std::make_tuple(hyper_states, mlp_out, mlp_injection);
+}
+
+} // namespace infinilm::models::qwen4_moe
