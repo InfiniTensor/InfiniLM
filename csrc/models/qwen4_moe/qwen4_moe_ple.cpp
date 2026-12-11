@@ -294,20 +294,40 @@ infinilm::runtime::Tensor Qwen4MoePLELayer::forward(
     return forward_gpu(runtime, hidden_states, input_ids, forward_context);
 }
 
-infinilm::runtime::Tensor Qwen4MoePLELayer::gpu_conv_state(
-    infinilm::runtime::Runtime &runtime, size_t batch,
+void Qwen4MoePLELayer::ensure_state_pools(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::global_state::ForwardContext &forward_context,
     infinilm::runtime::DataType dtype) {
-    const size_t state_len = (conv_kernel_size_ - 1) * short_conv_dilation_;
-    const size_t state_rows = std::max(batch, state_capacity_);
-    if (!short_conv_state_gpu_ || short_conv_state_rows_ < state_rows) {
-        short_conv_state_gpu_ = infinilm::runtime::Tensor::empty(
-            runtime, infinilm::runtime::Shape{state_rows, hc_hidden_size_, state_len}, dtype);
-        infinilm::execution::submit<infini::ops::Fill>(
-            runtime, infini::ops::Fill::DefaultConfig(runtime.device().type()),
-            short_conv_state_gpu_, 0.0, short_conv_state_gpu_);
-        short_conv_state_rows_ = state_rows;
+    // Every recurrent pool of the cache has one depth; PLE shares it so the
+    // request's own state slot also selects its PLE rows.
+    size_t pool_depth = 0;
+    for (const auto &state : forward_context.conv_state_vec) {
+        if (state) {
+            pool_depth = state->size(0);
+            break;
+        }
     }
-    return short_conv_state_gpu_->narrow({{0, 0, batch}});
+    if (pool_depth == 0) {
+        throw std::invalid_argument("Qwen4MoePLELayer requires a recurrent state pool");
+    }
+    if (history_pool_ && conv_state_pool_ && pool_rows_ == pool_depth) {
+        return;
+    }
+    auto eos = std::make_shared<std::vector<int64_t>>(
+        pool_depth * (ngram_size_ - 1), static_cast<int64_t>(eos_token_id_));
+    auto host = infinilm::runtime::Tensor::from_blob(
+        eos->data(), {pool_depth, ngram_size_ - 1}, infinilm::runtime::DataType::kInt64,
+        infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu}, eos);
+    history_pool_ = infinilm::runtime::Tensor::empty(
+        runtime, {pool_depth, ngram_size_ - 1}, infinilm::runtime::DataType::kInt64);
+    history_pool_->copy_from(runtime, host);
+    const size_t state_len = (conv_kernel_size_ - 1) * short_conv_dilation_;
+    conv_state_pool_ = infinilm::runtime::Tensor::empty(
+        runtime, infinilm::runtime::Shape{pool_depth, hc_hidden_size_, state_len}, dtype);
+    infinilm::execution::submit<infini::ops::Fill>(
+        runtime, infini::ops::Fill::DefaultConfig(runtime.device().type()),
+        conv_state_pool_, 0.0, conv_state_pool_);
+    pool_rows_ = pool_depth;
 }
 
 infinilm::runtime::Tensor Qwen4MoePLELayer::forward_gpu(
@@ -316,7 +336,6 @@ infinilm::runtime::Tensor Qwen4MoePLELayer::forward_gpu(
     const infinilm::runtime::Tensor &input_ids,
     infinilm::global_state::ForwardContext &forward_context) {
     runtime.assertOwnerThread();
-    (void)forward_context;
     const auto hidden_shape = hidden_states->shape();
     const size_t batch = hidden_shape[0];
     const size_t sequence = hidden_shape[1];
@@ -325,26 +344,27 @@ infinilm::runtime::Tensor Qwen4MoePLELayer::forward_gpu(
                       runtime.device().index() == 0 && !runtime.isGraphRecording();
     const auto norm_config = infini::ops::GroupedRmsNorm::DefaultConfig(runtime.device().type());
 
-    auto ids = input_ids->view({tokens});
-    const size_t state_rows = std::max(batch, state_capacity_);
-    if (!history_gpu_ || history_rows_ < state_rows) {
-        auto eos = std::make_shared<std::vector<int64_t>>(
-            state_rows * (ngram_size_ - 1), static_cast<int64_t>(eos_token_id_));
-        auto host = infinilm::runtime::Tensor::from_blob(
-            eos->data(), {state_rows, ngram_size_ - 1}, infinilm::runtime::DataType::kInt64,
-            infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu}, eos);
-        history_gpu_ = infinilm::runtime::Tensor::empty(
-            runtime, {state_rows, ngram_size_ - 1}, infinilm::runtime::DataType::kInt64);
-        history_gpu_->copy_from(runtime, host);
-        history_rows_ = state_rows;
+    // PLE state belongs to the request: both pools are indexed by the
+    // request's recurrent state slot, so a new request starts from row 0.
+    const auto &state_indices = forward_context.mamba_metadata.init_state_indices;
+    const auto &final_indices = forward_context.mamba_metadata.final_state_indices;
+    if (!state_indices || !*state_indices || !final_indices || !*final_indices
+        || (*state_indices)->numel() != batch || (*final_indices)->numel() != batch
+        || (*state_indices)->device() != runtime.device()
+        || (*final_indices)->device() != runtime.device()) {
+        throw std::invalid_argument(
+            "Qwen4MoePLELayer requires per-request state indices on its device");
     }
-    auto history = history_gpu_->narrow({{0, 0, batch}});
+    ensure_state_pools(runtime, forward_context, hidden_states->dtype());
+
+    auto ids = input_ids->view({tokens});
 
     auto ngram_ids = infinilm::runtime::Tensor::empty(
         runtime, {tokens, ngram_heads_}, infinilm::runtime::DataType::kInt64);
     infinilm::execution::submit<infini::ops::PleNgramIds>(
         runtime, infini::ops::PleNgramIds::DefaultConfig(runtime.device().type()),
-        ids, history, layer_multipliers_.tensor(), ngram_heads_vocab_sizes_.tensor(),
+        ids, history_pool_, state_indices.value(), layer_multipliers_.tensor(),
+        ngram_heads_vocab_sizes_.tensor(),
         ngram_heads_offsets_.tensor(), ngram_ids, static_cast<int64_t>(sequence),
         static_cast<int64_t>(eos_token_id_), static_cast<int64_t>(ngram_size_),
         static_cast<int64_t>(heads_per_ngram_));
@@ -424,36 +444,23 @@ infinilm::runtime::Tensor Qwen4MoePLELayer::forward_gpu(
     infinilm::execution::submit<infini::ops::GroupedRmsNorm>(
         runtime, norm_config, gated, norm_conv_scale_, normed, rms_norm_eps_, hidden_size_);
 
-    auto conv_state = gpu_conv_state(runtime, batch, hidden_states->dtype());
-    auto conv_input = normed->view({batch, sequence, hc_hidden_size_})
-                          ->permute({0, 2, 1})
-                          ->contiguous(runtime);
-    const size_t state_len = (conv_kernel_size_ - 1) * short_conv_dilation_;
-    auto conv_window = infinilm::runtime::Tensor::empty(
-        runtime, infinilm::runtime::Shape{batch, hc_hidden_size_, state_len + sequence},
-        hidden_states->dtype());
-    infinilm::execution::submit<infini::ops::Cat>(
-        runtime, infini::ops::Cat::DefaultConfig(runtime.device().type()),
-        std::vector<infinilm::runtime::Tensor>{conv_state, conv_input},
-        2, conv_window);
+    // One kernel replaces the channel permutes, Cat, Convolution and the
+    // state tail copy; it reads and writes the pooled conv state itself.
+    auto conv_input = normed->view({batch, sequence, hc_hidden_size_});
     auto conv_output = infinilm::runtime::Tensor::empty(
-        runtime, infinilm::runtime::Shape{batch, hc_hidden_size_, sequence}, hidden_states->dtype());
-    const std::optional<infinilm::runtime::Tensor> no_bias;
-    infinilm::execution::submit<infini::ops::Convolution>(
-        runtime, infini::ops::Convolution::DefaultConfig(runtime.device().type()),
-        conv_window, conv1d_weight_.tensor(), no_bias,
-        std::vector<int64_t>{1}, std::vector<int64_t>{0},
-        std::vector<int64_t>{static_cast<int64_t>(short_conv_dilation_)}, false,
-        std::vector<int64_t>{0}, static_cast<int64_t>(hc_hidden_size_),
-        conv_output);
+        runtime, infinilm::runtime::Shape{batch, sequence, hc_hidden_size_},
+        hidden_states->dtype());
+    infinilm::execution::submit<infini::ops::PleShortConv>(
+        runtime, infini::ops::PleShortConv::DefaultConfig(runtime.device().type()),
+        conv_input, conv1d_weight_.tensor(), conv_state_pool_,
+        state_indices.value(), final_indices.value(), conv_output,
+        static_cast<int64_t>(short_conv_dilation_));
     auto conv_activated = infinilm::runtime::Tensor::empty(
         runtime, conv_output->shape(), hidden_states->dtype());
     infinilm::execution::submit<infini::ops::Silu>(
         runtime, infini::ops::Silu::DefaultConfig(runtime.device().type()),
         conv_output, conv_activated);
-    auto conv_flat = conv_activated->permute({0, 2, 1})
-                         ->contiguous(runtime)
-                         ->view({tokens, hc_hidden_size_});
+    auto conv_flat = conv_activated->view({tokens, hc_hidden_size_});
     auto ple_output = infinilm::runtime::Tensor::empty(
         runtime, infinilm::runtime::Shape{tokens, hc_hidden_size_}, hidden_states->dtype());
     infinilm::execution::submit<infini::ops::Add>(
@@ -465,12 +472,10 @@ infinilm::runtime::Tensor Qwen4MoePLELayer::forward_gpu(
         runtime, infini::ops::Add::DefaultConfig(runtime.device().type()),
         ple_output, hidden_flat_gpu, result_flat);
 
-    auto state_tail = conv_window->narrow({{2, sequence, state_len}});
-    conv_state->copy_from(runtime, state_tail);
-
     infinilm::execution::submit<infini::ops::PleHistoryUpdate>(
         runtime, infini::ops::PleHistoryUpdate::DefaultConfig(runtime.device().type()),
-        history, ids, history, static_cast<int64_t>(sequence));
+        history_pool_, ids, state_indices.value(), final_indices.value(),
+        static_cast<int64_t>(sequence));
 
     if (debug) ple_dump_first8("result", result_flat, runtime);
     return result_flat->view(hidden_shape);
@@ -713,11 +718,18 @@ infinilm::runtime::Tensor Qwen4MoePLELayer::forward_reference(
         gpu_debug("conv_grouped_rmsnorm");
         grouped_rms_norm(gated, norm_conv_scale_, normed);
 
-        auto conv_state = gpu_conv_state(runtime, batch, hidden_states->dtype());
+        // The host path owns the conv state. This GPU mirror starts from zero
+        // on every call and exists only for the stage-by-stage debug dumps.
+        const size_t state_len = (conv_kernel_size_ - 1) * short_conv_dilation_;
+        auto conv_state = infinilm::runtime::Tensor::empty(
+            runtime, infinilm::runtime::Shape{batch, hc_hidden_size_, state_len},
+            hidden_states->dtype());
+        infinilm::execution::submit<infini::ops::Fill>(
+            runtime, infini::ops::Fill::DefaultConfig(runtime.device().type()),
+            conv_state, 0.0, conv_state);
         auto conv_input = normed->view({batch, sequence, hc_hidden_size_})
                               ->permute({0, 2, 1})
                               ->contiguous(runtime);
-        const size_t state_len = (conv_kernel_size_ - 1) * short_conv_dilation_;
         auto conv_window = infinilm::runtime::Tensor::empty(
             runtime, infinilm::runtime::Shape{batch, hc_hidden_size_, state_len + sequence},
             hidden_states->dtype());
@@ -759,8 +771,6 @@ infinilm::runtime::Tensor Qwen4MoePLELayer::forward_reference(
             runtime, infini::ops::Add::DefaultConfig(runtime.device().type()),
             ple_output, hidden_flat_gpu, result_flat);
 
-        auto state_tail = conv_window->narrow({{2, sequence, state_len}});
-        conv_state->copy_from(runtime, state_tail);
         for (size_t request = 0; request < batch; ++request) {
             auto &history = ngram_history_[request];
             for (size_t column = 0; column < sequence; ++column) {

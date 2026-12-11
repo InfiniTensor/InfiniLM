@@ -254,6 +254,18 @@ void Qwen4MoeTextModel::replace_image_embeddings(
     }
 }
 
+std::vector<infinilm::runtime::Tensor> Qwen4MoeTextModel::graph_prepare_state_views(
+    size_t warmup_row) const {
+    std::vector<infinilm::runtime::Tensor> views;
+    for (const auto &layer : layers_) {
+        if (layer->ple()) {
+            auto layer_views = layer->ple()->graph_prepare_views(warmup_row);
+            views.insert(views.end(), layer_views.begin(), layer_views.end());
+        }
+    }
+    return views;
+}
+
 infinilm::runtime::Tensor Qwen4MoeTextModel::forward(
     const infinilm::InfinilmModel::Input &input,
     infinilm::global_state::ForwardContext &forward_context) {
@@ -434,17 +446,9 @@ void Qwen4MoeTextModel::reset_cache(
     backends::AttentionBackend attention_backend,
     const engine::distributed::RankInfo &rank_info) {
     cache::validate_backend_cache_config(cache_config, attention_backend);
-    size_t state_capacity = 0;
-    if (cache_config != nullptr) {
-        if (const auto *paged = dynamic_cast<const cache::PagedKVCacheConfig *>(cache_config)) {
-            state_capacity = paged->max_batch_size();
-        } else if (const auto *fixed = dynamic_cast<const cache::StaticKVCacheConfig *>(cache_config)) {
-            state_capacity = static_cast<size_t>(fixed->max_batch_size());
-        }
-    }
     for (size_t i = 0; i < layers_.size(); ++i) {
         if (layers_[i]->ple()) {
-            layers_[i]->ple()->reset_state(state_capacity);
+            layers_[i]->ple()->reset_state();
         }
     }
 
@@ -463,6 +467,15 @@ void Qwen4MoeTextModel::reset_cache(
     forward_context.kv_cache_vec = std::move(cache_vectors.kv_cache_tensors);
     forward_context.conv_state_vec = std::move(cache_vectors.conv_state_tensors);
     forward_context.ssm_state_vec = std::move(cache_vectors.ssm_state_tensors);
+    // PLE state shares the recurrent pool depth, so its pools must exist
+    // before a graph warmup can touch them.
+    for (size_t i = 0; i < layers_.size(); ++i) {
+        if (layers_[i]->ple()) {
+            layers_[i]->ple()->ensure_state_pools(
+                forward_context.require_runtime(), forward_context,
+                model_config_->get_dtype());
+        }
+    }
 }
 
 std::shared_ptr<infinilm::config::ModelConfig> create_qwen4_moe_model_config(

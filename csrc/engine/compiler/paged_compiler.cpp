@@ -228,6 +228,14 @@ void PagedCompiler::compile() {
         auto recurrent_views = detail::recurrent_prepare_views(runtime_, forward_context);
         write_views.insert(
             write_views.end(), recurrent_views.begin(), recurrent_views.end());
+        // Model-owned per-layer state reached through the same warmup row
+        // (for example the Qwen4 PLE pools) joins the backup set.
+        const size_t warmup_row = has_mamba_state
+                                      ? detail::recurrent_warmup_row(forward_context)
+                                      : 0;
+        auto model_views = model_->graph_prepare_state_views(warmup_row);
+        write_views.insert(
+            write_views.end(), model_views.begin(), model_views.end());
         PrepareStateGuard prepare_state{runtime_, forward_context, std::move(write_views)};
         decltype(compiled_map_decode_) candidate_decode;
         decltype(compiled_short_decode_b1_) candidate_short_decode;
@@ -283,27 +291,7 @@ void PagedCompiler::compile() {
             if (has_mamba_state) {
                 // Isolated warmup row: last row of each recurrent state pool.
                 // Pools may differ in depth across layers; validate uniformity.
-                size_t pool_depth = 0;
-                bool first = true;
-                for (const auto *pools : {&forward_context.conv_state_vec,
-                                          &forward_context.ssm_state_vec}) {
-                    for (const auto &state : *pools) {
-                        if (!state) {
-                            continue;
-                        }
-                        if (first) {
-                            pool_depth = state->size(0);
-                            first = false;
-                        } else if (state->size(0) != pool_depth) {
-                            throw std::invalid_argument(
-                                "paged prepare requires uniform recurrent pool depth");
-                        }
-                    }
-                }
-                if (pool_depth == 0) {
-                    throw std::invalid_argument(
-                        "paged prepare requires a nonempty recurrent pool");
-                }
+                const size_t pool_depth = warmup_row + 1;
                 input.mamba_init_state_indices = infinilm::runtime::Tensor::empty(
                     runtime_, {b}, infinilm::runtime::DataType::kInt32);
                 input.mamba_final_state_indices = infinilm::runtime::Tensor::empty(

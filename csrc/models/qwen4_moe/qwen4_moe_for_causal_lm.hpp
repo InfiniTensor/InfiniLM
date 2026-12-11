@@ -27,6 +27,8 @@ public:
     // isolated recurrent warmup row, so decode graphs may be captured.
     static constexpr bool kv_only_prepare = true;
 
+    std::vector<infinilm::runtime::Tensor> graph_prepare_state_views(size_t warmup_row) const;
+
     /// Forward: input -> embeddings -> repeat -> layers -> mixer -> [B,S,H]
     infinilm::runtime::Tensor forward(
         const infinilm::InfinilmModel::Input &input,
@@ -78,6 +80,11 @@ public:
         backends::AttentionBackend attention_backend,
         const layers::moe::EPConfig &ep_config)
         : Base(runtime, model_config, rank_info, attention_backend, ep_config) {}
+
+    std::vector<infinilm::runtime::Tensor> graph_prepare_state_views(
+        size_t warmup_row) const override {
+        return this->model().graph_prepare_state_views(warmup_row);
+    }
 
     void reset_cache(
         const cache::CacheConfig *cache_config,

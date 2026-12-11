@@ -45,27 +45,38 @@ public:
         const infinilm::runtime::Tensor &input_ids,
         infinilm::global_state::ForwardContext &forward_context);
 
-    // [batch, hc_hidden_size_, state_len] view of the capacity-sized pool.
-    infinilm::runtime::Tensor gpu_conv_state(
-        infinilm::runtime::Runtime &runtime, size_t batch,
-        infinilm::runtime::DataType dtype);
 
   public:
 
     void process_weights_after_loading(
         infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
 
-    // state_capacity is the cache's batch capacity. State buffers are sized
-    // for it once, so their addresses stay stable for every batch size a
-    // decode graph is captured with.
-    void reset_state(size_t state_capacity = 0) {
+    void reset_state() {
         ngram_history_.clear();
-        history_gpu_.reset();
-        history_rows_ = 0;
         short_conv_state_.clear();
-        short_conv_state_gpu_.reset();
-        short_conv_state_rows_ = 0;
-        state_capacity_ = state_capacity;
+        history_pool_.reset();
+        conv_state_pool_.reset();
+        pool_rows_ = 0;
+    }
+
+    // Per-request PLE state, indexed by the request's recurrent state slot.
+    // Called from reset_cache, once the cache's recurrent pools exist.
+    void ensure_state_pools(
+        infinilm::runtime::Runtime &runtime,
+        const infinilm::global_state::ForwardContext &forward_context,
+        infinilm::runtime::DataType dtype);
+
+    // Rows a decode warmup writes through this layer. The graph compiler
+    // backs them up and restores them after capture.
+    std::vector<infinilm::runtime::Tensor> graph_prepare_views(size_t warmup_row) const {
+        std::vector<infinilm::runtime::Tensor> views;
+        if (history_pool_ && warmup_row < history_pool_->size(0)) {
+            views.push_back(history_pool_->narrow({{0, warmup_row, 1}}));
+        }
+        if (conv_state_pool_ && warmup_row < conv_state_pool_->size(0)) {
+            views.push_back(conv_state_pool_->narrow({{0, warmup_row, 1}}));
+        }
+        return views;
     }
 
 protected:
@@ -105,18 +116,15 @@ protected:
 
     std::shared_ptr<infinilm::runtime::Runtime> cpu_runtime_;
     infinilm::runtime::Tensor embedding_shard_ptrs_gpu_;
-    // One row per batch slot. The n-gram update is in place, so a replayed
-    // decode graph always reads the history written by the previous step.
-    infinilm::runtime::Tensor history_gpu_;
-    size_t history_rows_{0};
-    size_t state_capacity_{0};
+    // Row 0 is the canonical fresh row: EOS-padded history, zero conv state.
+    infinilm::runtime::Tensor history_pool_;     // [rows, ngram_size_ - 1]
+    infinilm::runtime::Tensor conv_state_pool_;  // [rows, hc_hidden_size_, state_len]
+    size_t pool_rows_{0};
     infinilm::runtime::Tensor embedding_table_cpu_;
     infinilm::runtime::Tensor conv_weight_cpu_;
     infinilm::runtime::Tensor layer_multipliers_cpu_;
     infinilm::runtime::Tensor ngram_heads_vocab_sizes_cpu_;
     infinilm::runtime::Tensor ngram_heads_offsets_cpu_;
-    infinilm::runtime::Tensor short_conv_state_gpu_;
-    size_t short_conv_state_rows_ = 0;
 
     std::vector<std::vector<int64_t>> ngram_history_;
     std::vector<std::vector<std::uint16_t>> short_conv_state_;

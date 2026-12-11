@@ -36,6 +36,26 @@ inline void validate_recurrent_prepare_state(const global_state::ForwardContext 
     }
 }
 
+// The row every recurrent pool reserves for decode warmups: its last row.
+inline size_t recurrent_warmup_row(const global_state::ForwardContext &context) {
+    size_t depth = 0;
+    for (const auto *pools : {&context.conv_state_vec, &context.ssm_state_vec}) {
+        for (const auto &state : *pools) {
+            if (!state) {
+                continue;
+            }
+            // One index tensor drives every pool, so they must share a depth.
+            if (depth == 0) {
+                depth = state->size(0);
+            } else if (state->size(0) != depth) {
+                throw std::invalid_argument(
+                    "paged prepare requires uniform recurrent pool depth");
+            }
+        }
+    }
+    return depth == 0 ? 0 : depth - 1;
+}
+
 // The warmup row of every recurrent state pool: its last row.
 inline std::vector<infinilm::runtime::Tensor> recurrent_prepare_views(
     infinilm::runtime::Runtime &runtime, const global_state::ForwardContext &context) {
