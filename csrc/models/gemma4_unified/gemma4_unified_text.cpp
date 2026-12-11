@@ -209,12 +209,28 @@ infinilm::runtime::Tensor Gemma4TextModel::forward_embeds(
     }
 
     // 注意：inputs_embeds 必须已含 ×√hidden（embed_scaled 或 HF masked_scatter 之后的语义）。
+    // B2.8（预注册 2026-12-11）：层间链式——每层尾部 4 合 1（post_ff_ln → 加 →
+    // ×layer_scalar → 下一层 input_ln），下一层直接消费归一化输入；最后一层吸收 final
+    // norm。发射账：每层 `input_ln + RmsNormAddScale` 2 次 → 尾 4 合 1 的 1 次。
     auto hidden = inputs_embeds;
-    for (const auto &layer : layers_) {
-        hidden = layer->forward(position_ids, hidden, forward_context);
+    if (layers_.empty()) {
+        return norm_->forward(runtime, hidden);
     }
-    auto final_hidden = norm_->forward(runtime, hidden);
-    return final_hidden;
+    const auto first_next_weight = layers_.size() > 1 ? layers_[1]->input_norm_weight() : norm_->weight();
+    auto chained = layers_.front()->forward_first(
+        position_ids, hidden, first_next_weight, forward_context);
+    hidden = chained.first;
+    auto normed = chained.second;
+    for (size_t i = 1; i < layers_.size(); ++i) {
+        const auto next_weight = (i + 1 < layers_.size())
+                                   ? layers_[i + 1]->input_norm_weight()
+                                   : norm_->weight();
+        auto step = layers_[i]->forward_chained(
+            position_ids, normed, hidden, next_weight, forward_context);
+        hidden = step.first;
+        normed = step.second;
+    }
+    return normed;
 }
 
 } // namespace infinilm::models::gemma4_unified

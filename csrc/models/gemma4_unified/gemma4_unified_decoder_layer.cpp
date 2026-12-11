@@ -148,4 +148,86 @@ infinilm::runtime::Tensor Gemma4DecoderLayer::forward(
     return scaled;
 }
 
+// ===== B2.8（预注册 2026-12-11）：跨层 4 合 1 链式接口 =====
+infinilm::runtime::Tensor Gemma4DecoderLayer::input_norm_weight() const {
+    return input_layernorm_->weight();
+}
+
+float Gemma4DecoderLayer::rounded_layer_scalar(const infinilm::runtime::Tensor &like) const {
+    float value = static_cast<float>(layer_scalar_value_);
+    if (like->dtype() == infinilm::runtime::DataType::kBFloat16) {
+        value = ::utils::cast<float, bf16_t>(::utils::cast<bf16_t, float>(value));
+    } else if (like->dtype() == infinilm::runtime::DataType::kFloat16) {
+        value = ::utils::cast<float, fp16_t>(::utils::cast<fp16_t, float>(value));
+    }
+    return value;
+}
+
+std::pair<infinilm::runtime::Tensor, infinilm::runtime::Tensor>
+Gemma4DecoderLayer::run_core(infinilm::runtime::Runtime &runtime,
+                             const infinilm::runtime::Tensor &positions,
+                             const infinilm::runtime::Tensor &normed_input,
+                             const infinilm::runtime::Tensor &residual,
+                             infinilm::global_state::ForwardContext &forward_context) const {
+    auto hidden = self_attn_->forward(positions, normed_input, forward_context);
+
+    auto fused_sum = infinilm::runtime::Tensor::empty(runtime, hidden->shape(), hidden->dtype());
+    auto fused_norm = infinilm::runtime::Tensor::empty(runtime, hidden->shape(), hidden->dtype());
+    infinilm::execution::submit<infini::ops::RmsNormAddRmsNorm>(
+        runtime, infini::ops::RmsNormAddRmsNorm::DefaultConfig(runtime.device().type()),
+        hidden, residual, post_attention_layernorm_->weight(),
+        pre_feedforward_layernorm_->weight(),
+        static_cast<float>(post_attention_layernorm_->eps()), fused_sum, fused_norm);
+    INFINILM_TRACE_OP(RmsNormAddRmsNorm, fused_norm);
+
+    auto mlp_out = mlp_->forward(runtime, fused_norm);
+    return {fused_sum, mlp_out};
+}
+
+std::pair<infinilm::runtime::Tensor, infinilm::runtime::Tensor>
+Gemma4DecoderLayer::forward_tail_from_core(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &positions,
+    const infinilm::runtime::Tensor &normed_input,
+    const infinilm::runtime::Tensor &residual,
+    const infinilm::runtime::Tensor &next_input_norm_weight,
+    infinilm::global_state::ForwardContext &forward_context) const {
+    auto core = run_core(runtime, positions, normed_input, residual, forward_context);
+    const float scalar_f = rounded_layer_scalar(core.second);
+    auto scaled = infinilm::runtime::Tensor::empty(runtime, core.second->shape(), core.second->dtype());
+    auto next_normed = infinilm::runtime::Tensor::empty(runtime, core.second->shape(), core.second->dtype());
+    infinilm::execution::submit<infini::ops::RmsNormAddScaleRmsNorm>(
+        runtime, infini::ops::RmsNormAddScaleRmsNorm::DefaultConfig(runtime.device().type()),
+        core.second, core.first, post_feedforward_layernorm_->weight(),
+        next_input_norm_weight,
+        static_cast<float>(post_feedforward_layernorm_->eps()), scalar_f, scaled,
+        next_normed);
+    INFINILM_TRACE_OP(RmsNormAddScaleRmsNorm, next_normed);
+    return {scaled, next_normed};
+}
+
+std::pair<infinilm::runtime::Tensor, infinilm::runtime::Tensor>
+Gemma4DecoderLayer::forward_first(
+    const infinilm::runtime::Tensor &positions,
+    const infinilm::runtime::Tensor &hidden_states,
+    const infinilm::runtime::Tensor &next_input_norm_weight,
+    infinilm::global_state::ForwardContext &forward_context) const {
+    auto &runtime = forward_context.require_runtime();
+    auto normed = input_layernorm_->forward(runtime, hidden_states);
+    return forward_tail_from_core(runtime, positions, normed, hidden_states,
+                                  next_input_norm_weight, forward_context);
+}
+
+std::pair<infinilm::runtime::Tensor, infinilm::runtime::Tensor>
+Gemma4DecoderLayer::forward_chained(
+    const infinilm::runtime::Tensor &positions,
+    const infinilm::runtime::Tensor &normed_input,
+    const infinilm::runtime::Tensor &residual,
+    const infinilm::runtime::Tensor &next_input_norm_weight,
+    infinilm::global_state::ForwardContext &forward_context) const {
+    auto &runtime = forward_context.require_runtime();
+    return forward_tail_from_core(runtime, positions, normed_input, residual,
+                                  next_input_norm_weight, forward_context);
+}
+
 } // namespace infinilm::models::gemma4_unified
