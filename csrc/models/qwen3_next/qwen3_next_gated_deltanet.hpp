@@ -64,7 +64,17 @@ public:
     infinilm::runtime::Tensor forward(const infinilm::runtime::Tensor &hidden_states,
                                       const infinilm::global_state::ForwardContext &forward_context) const;
 
+    void process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
+
 private:
+    // Merged [hidden, qkv + z + a + b] projection; built from the four packed
+    // weights after loading so one Gemm replaces four per layer.
+    infinilm::runtime::Tensor in_proj_qkvzab_;
+    size_t in_proj_hidden_{0};
+    size_t in_proj_qkv_dim_{0};
+    size_t in_proj_z_dim_{0};
+    size_t in_proj_a_dim_{0};
+    size_t in_proj_b_dim_{0};
     std::shared_ptr<layers::linear::QKVParallelLinear> in_proj_qkv_;
     std::shared_ptr<layers::linear::ColumnParallelLinear> in_proj_z_;
     std::shared_ptr<layers::linear::ColumnParallelLinear> in_proj_a_;

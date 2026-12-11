@@ -1,4 +1,5 @@
 #include "qwen3_next_gated_deltanet.hpp"
+#include "../../layers/linear/dense.hpp"
 #include "../../layers/normalization/rmsnorm.hpp"
 #include "../../weights/weights.hpp"
 #include "execution/submit.hpp"
@@ -276,6 +277,36 @@ Qwen3NextGatedDeltaNet::Qwen3NextGatedDeltaNet(
     }
 }
 
+void Qwen3NextGatedDeltaNet::process_weights_after_loading(
+    infinilm::runtime::Runtime &runtime, bool /*pre_transpose*/) {
+    runtime.assertOwnerThread();
+    // Children own their packed [hidden, out_local] weights after postload.
+    // Concatenate along the output dimension; one Gemm then produces the same
+    // per-feature dot products as the four separate projections.
+    const auto qkv = in_proj_qkv_->weight();
+    const auto z = in_proj_z_->weight();
+    const auto a = in_proj_a_->weight();
+    const auto b = in_proj_b_->weight();
+    const bool packed = qkv->ndim() == 2 && qkv->size(0) == in_proj_qkv_->in_features();
+    if (!packed) {
+        in_proj_qkvzab_.reset();
+        return;
+    }
+    in_proj_hidden_ = qkv->size(0);
+    in_proj_qkv_dim_ = qkv->size(1);
+    in_proj_z_dim_ = z->size(1);
+    in_proj_a_dim_ = a->size(1);
+    in_proj_b_dim_ = b->size(1);
+    const size_t total = in_proj_qkv_dim_ + in_proj_z_dim_ + in_proj_a_dim_ + in_proj_b_dim_;
+    in_proj_qkvzab_ = infinilm::runtime::Tensor::empty(
+        runtime, {in_proj_hidden_, total}, qkv->dtype());
+    size_t offset = 0;
+    for (const auto &part : {qkv, z, a, b}) {
+        in_proj_qkvzab_->narrow({{1, offset, part->size(1)}})->copy_from(runtime, part);
+        offset += part->size(1);
+    }
+}
+
 infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
     const infinilm::runtime::Tensor &hidden_states,
     const infinilm::global_state::ForwardContext &forward_context) const {
@@ -293,10 +324,20 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
     size_t batch_size = shape[0];
     size_t seq_len = shape[1];
 
-    auto qkv = in_proj_qkv_->forward(runtime, hidden_states_mutable);
-    auto z = in_proj_z_->forward(runtime, hidden_states_mutable);
-    auto a = in_proj_a_->forward(runtime, hidden_states_mutable);
-    auto b = in_proj_b_->forward(runtime, hidden_states_mutable);
+    infinilm::runtime::Tensor qkv, z, a, b;
+    if (in_proj_qkvzab_) {
+        const auto merged = infinilm::layers::linear::dense_projection(
+            runtime, hidden_states, in_proj_qkvzab_, std::nullopt, 1.0F, std::nullopt, true);
+        qkv = merged->narrow({{2, 0, in_proj_qkv_dim_}});
+        z = merged->narrow({{2, in_proj_qkv_dim_, in_proj_z_dim_}});
+        a = merged->narrow({{2, in_proj_qkv_dim_ + in_proj_z_dim_, in_proj_a_dim_}});
+        b = merged->narrow({{2, in_proj_qkv_dim_ + in_proj_z_dim_ + in_proj_a_dim_, in_proj_b_dim_}});
+    } else {
+        qkv = in_proj_qkv_->forward(runtime, hidden_states_mutable);
+        z = in_proj_z_->forward(runtime, hidden_states_mutable);
+        a = in_proj_a_->forward(runtime, hidden_states_mutable);
+        b = in_proj_b_->forward(runtime, hidden_states_mutable);
+    }
 
     if (std::getenv("INFINILM_QWEN4_DEBUG") != nullptr && layer_idx_ == 0 && runtime.device().index() == 0) {
         auto qkv_flat = qkv->view({seq_len, qkv->size(2)});
