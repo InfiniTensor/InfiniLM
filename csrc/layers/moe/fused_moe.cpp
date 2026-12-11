@@ -13,7 +13,7 @@ namespace infinilm::layers::moe {
 
 FusedMoE::FusedMoE(infinilm::runtime::Runtime &runtime, std::shared_ptr<config::ModelConfig> model_config,
                    const engine::distributed::RankInfo &rank_info, const layers::moe::EPConfig &ep_config, size_t layer_id,
-                   size_t extra_local_experts) {
+                   size_t extra_local_experts, bool fused_decode) {
     runtime.assertOwnerThread();
     if (runtime.isGraphRecording()) {
         throw std::logic_error("FusedMoE construction requires eager Runtime");
@@ -69,7 +69,7 @@ FusedMoE::FusedMoE(infinilm::runtime::Runtime &runtime, std::shared_ptr<config::
             expert_placement.local_num_experts + extra_local_experts,
             hidden_size,
             intermediate_size_per_partition,
-            model_config->get_or<size_t>("moe_align_block_size", 16));
+            model_config->get_or<size_t>("moe_align_block_size", 16), fused_decode);
         runtime_borrowed_ = &runtime;
         dispatcher_->initialize(runtime, workspace_);
         if (runtime.device().type() != infinilm::runtime::Device::Type::kCpu) {

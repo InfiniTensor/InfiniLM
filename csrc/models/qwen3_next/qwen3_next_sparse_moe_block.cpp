@@ -114,7 +114,8 @@ Qwen3NextSparseMoeBlock::Qwen3NextSparseMoeBlock(
             local_experts_ = experts_->routed_experts();
         }
         fused_moe_ = std::make_shared<infinilm::layers::moe::FusedMoE>(
-            runtime, model_config, rank_info, ep_config, layer_idx, fuse_shared_expert_ ? 1 : 0);
+            runtime, model_config, rank_info, ep_config, layer_idx, fuse_shared_expert_ ? 1 : 0,
+            model_config->get_or<bool>("moe_fused_decode", false));
         this->bind_child("fused_moe", fused_moe_);
         if (!fuse_shared_expert_) {
             shared_expert_ = std::make_shared<Qwen3NextSharedExpert>(runtime, model_config, rank_info, attention_backend, ep_config);

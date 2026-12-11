@@ -494,6 +494,10 @@ std::shared_ptr<infinilm::config::ModelConfig> create_qwen4_moe_model_config(
     // The shared expert is an always-selected routed expert: one MoE and one
     // all-reduce per block instead of two.
     config_json["fuse_shared_expert_into_routed"] = true;
+    // Decode MoE runs as two fused kernels instead of alignment, grouped GEMMs
+    // and the shuffle (hidden 2048 and the local intermediate size are
+    // multiples of 256).
+    config_json["moe_fused_decode"] = true;
     // Ensure hyper-connection defaults
     if (!config_json.contains("hc_count")) {
         config_json["hc_count"] = 4;
