@@ -1,4 +1,9 @@
+import logging
+
 from ... import _core as infinicore
+
+
+logger = logging.getLogger(__name__)
 
 
 class DeepseekV4MtpRunner:
@@ -22,17 +27,17 @@ class DeepseekV4MtpRunner:
         requests = scheduler_output.scheduled_requests
         if not requests:
             return []
-        if len(requests) != 1:
-            raise ValueError("Deepseek V4 MTP currently requires max_batch_size=1")
 
         target_input = dict(model_input)
         target_input["sample_all_positions"] = scheduler_output.is_prefill
         target_output = self.target_model_engine.forward_raw(**target_input)
-        target_token_ids = target_output["output_ids"].to_numpy().tolist()
+        target_token_ids = (
+            target_output["output_ids"].to_numpy().reshape(-1).tolist()
+        )
         if not target_token_ids:
             return target_token_ids
 
-        input_offsets = model_input["input_offsets"].to_numpy().tolist()
+        input_offsets = model_input["input_offsets"].to_numpy().reshape(-1).tolist()
         target_tokens = [
             int(target_token_ids[int(input_offsets[index + 1]) - 1])
             if scheduler_output.is_prefill
@@ -66,29 +71,51 @@ class DeepseekV4MtpRunner:
         if not candidates:
             return outputs
 
-        mtp_input = self._build_mtp_input(
-            model_input, target_output["hidden_states"], target_tokens
-        )
-        mtp_output = self.target_model_engine.forward_raw(**mtp_input)
-        mtp_tokens = mtp_output["output_ids"].to_numpy().tolist()
-        if len(mtp_tokens) != len(requests):
-            raise RuntimeError("DeepSeek V4 MTP output count does not match batch")
-
-        verify_candidates = []
-        for candidate in candidates:
-            req_idx = candidate["req_idx"]
-            draft_tokens = [
-                candidate["target_token"],
-                int(mtp_tokens[req_idx]),
-            ]
-            verify_candidates.append({**candidate, "draft_tokens": draft_tokens})
-            self.mtp_total_count += 1
-
-        with cache_ops.verify_batch(verify_candidates) as reservation:
-            verify_input = self._build_paged_verify_batch_input(verify_candidates)
+        verify_candidates = None
+        with cache_ops.reserve_batch(candidates, [2] * len(candidates)) as reservation:
             reservation.mark_submitted()
+            mtp_input = self._build_mtp_input(
+                model_input, target_output["hidden_states"], target_tokens
+            )
+            mtp_output = self.target_model_engine.forward_raw(**mtp_input)
+            mtp_token_ids = (
+                mtp_output["output_ids"].to_numpy().reshape(-1).tolist()
+            )
+            mtp_offsets = mtp_input["input_offsets"].to_numpy().reshape(-1).tolist()
+            if len(mtp_token_ids) == len(requests):
+                mtp_tokens = [int(token) for token in mtp_token_ids]
+            elif len(mtp_token_ids) == int(mtp_offsets[-1]):
+                mtp_tokens = [
+                    int(mtp_token_ids[int(mtp_offsets[index + 1]) - 1])
+                    for index in range(len(requests))
+                ]
+            else:
+                raise RuntimeError(
+                    "DeepSeek V4 MTP output count does not match request or input count"
+                )
+
+            verify_candidates = []
+            for candidate in candidates:
+                req_idx = candidate["req_idx"]
+                draft_tokens = [
+                    candidate["target_token"],
+                    int(mtp_tokens[req_idx]),
+                ]
+                verify_candidates.append({**candidate, "draft_tokens": draft_tokens})
+                self.mtp_total_count += 1
+                if self.mtp_total_count % 5000 == 0:
+                    logger.info(
+                        "DSV4 MTP drafts=%d accepted=%d rate=%.3f",
+                        self.mtp_total_count,
+                        self.mtp_accept_count,
+                        self.mtp_accept_count / self.mtp_total_count,
+                    )
+
+            verify_input = self._build_paged_verify_batch_input(verify_candidates)
             verify_output = self.target_model_engine.forward_raw(**verify_input)
-            verify_token_ids = verify_output["output_ids"].to_numpy().tolist()
+            verify_token_ids = (
+                verify_output["output_ids"].to_numpy().reshape(-1).tolist()
+            )
             expected_count = sum(
                 len(row["draft_tokens"]) for row in verify_candidates
             )
@@ -101,7 +128,7 @@ class DeepseekV4MtpRunner:
                     "DeepSeek V4 MTP verification requires integer token IDs"
                 )
 
-            verify_offsets = verify_input["input_offsets"].to_numpy().tolist()
+            verify_offsets = verify_input["input_offsets"].to_numpy().reshape(-1).tolist()
             refresh_tokens = [
                 int(verify_token_ids[int(verify_offsets[index + 1]) - 1])
                 for index in range(len(verify_candidates))
@@ -152,10 +179,18 @@ class DeepseekV4MtpRunner:
         input_offsets = [0]
         cu_seqlens = [0]
         slot_mapping = []
-        block_tables = []
-        max_block_table_len = max(
-            len(candidate["block_table"]) for candidate in candidates
+        table_fields = (
+            "block_table",
+            "ratio4_block_table",
+            "ratio128_block_table",
+            "state4_block_table",
+            "state128_block_table",
         )
+        tables = {field: [] for field in table_fields}
+        max_table_lengths = {
+            field: max(len(candidate["cache_tables"][field]) for candidate in candidates)
+            for field in table_fields
+        }
 
         for candidate in candidates:
             base_len = candidate["base_len"]
@@ -167,10 +202,11 @@ class DeepseekV4MtpRunner:
             input_offsets.append(input_offsets[-1] + len(draft_tokens))
             cu_seqlens.append(cu_seqlens[-1] + base_len + len(draft_tokens))
             slot_mapping.extend(candidate["slot_mapping"])
-            block_tables.append(
-                candidate["block_table"]
-                + [-1] * (max_block_table_len - len(candidate["block_table"]))
-            )
+            for field in table_fields:
+                table = candidate["cache_tables"][field]
+                tables[field].append(
+                    table + [-1] * (max_table_lengths[field] - len(table))
+                )
 
         return {
             "input_ids": infinicore.from_list_host(
@@ -191,37 +227,57 @@ class DeepseekV4MtpRunner:
             "cu_seqlens": infinicore.from_list_host(
                 cu_seqlens, dtype=infinicore.int32
             ),
-            "block_tables": infinicore.from_list_host(
-                block_tables, dtype=infinicore.int32
-            ),
+            **{
+                f"{field}s": infinicore.from_list_host(
+                    tables[field], dtype=infinicore.int32
+                )
+                for field in table_fields
+            },
             "slot_mapping": infinicore.from_list_host(
                 slot_mapping, dtype=infinicore.int64
             ),
             "temperature": 1.0,
             "top_k": 1,
             "top_p": 1.0,
-            "sample_all_positions": True,
+            "sample_all_positions": any(
+                len(candidate["draft_tokens"]) != 1 for candidate in candidates
+            ),
         }
 
     def _build_mtp_input(self, base_input, target_hidden_states, next_tokens):
-        input_offsets = base_input["input_offsets"].to_numpy().tolist()
+        input_offsets = base_input["input_offsets"].to_numpy().reshape(-1).tolist()
         flat_tokens = base_input["input_ids"].to_numpy().reshape(-1).tolist()
         if len(next_tokens) != len(input_offsets) - 1:
             raise ValueError("DeepSeek V4 MTP next-token batch mismatch")
 
-        shifted_tokens = []
+        shifted_rows = []
         for index, next_token in enumerate(next_tokens):
             start = int(input_offsets[index])
             end = int(input_offsets[index + 1])
             if end <= start:
                 raise ValueError("DeepSeek V4 MTP requires non-empty query rows")
-            shifted_tokens.extend(int(token) for token in flat_tokens[start + 1 : end])
-            shifted_tokens.append(int(next_token))
+            shifted_rows.append(
+                [
+                    *(int(token) for token in flat_tokens[start + 1 : end]),
+                    int(next_token),
+                ]
+            )
 
         mtp_input = dict(base_input)
-        mtp_input["input_ids"] = infinicore.from_list_host(
-            [shifted_tokens], dtype=infinicore.int64
-        )
+        hidden_shape = tuple(target_hidden_states.shape)
+        if (
+            len(hidden_shape) == 3
+            and hidden_shape[0] == len(shifted_rows)
+            and hidden_shape[1] == 1
+        ):
+            mtp_input["input_ids"] = infinicore.from_list_host(
+                shifted_rows, dtype=infinicore.int64
+            )
+        else:
+            shifted_tokens = [token for row in shifted_rows for token in row]
+            mtp_input["input_ids"] = infinicore.from_list_host(
+                [shifted_tokens], dtype=infinicore.int64
+            )
         mtp_input["target_hidden_states"] = target_hidden_states
         mtp_input["temperature"] = 1.0
         mtp_input["top_k"] = 1

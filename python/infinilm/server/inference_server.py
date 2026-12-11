@@ -656,6 +656,17 @@ class InferenceServer:
             output_text = output_text.strip()
             finish_reason = self._convert_finish_reason(req.finish_reason)
 
+            if req.finish_reason == FinishReason.ERROR:
+                return JSONResponse(
+                    content={
+                        "error": {
+                            "message": "inference engine failed",
+                            "type": "engine_error",
+                        }
+                    },
+                    status_code=500,
+                )
+
             response = completion_json(
                 request_id,
                 content=output_text,

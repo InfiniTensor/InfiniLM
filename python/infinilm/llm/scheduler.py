@@ -24,7 +24,7 @@ class _SpeculativeCacheReservation:
 
     def __init__(self, ops):
         self.ops = ops
-        self.rows = []  # (request, base length, original table, provisional table, draft count)
+        self.rows = []  # (request, base length, original tables, provisional tables, count)
         self.submitted = False
         self.completed = False
 
@@ -59,25 +59,30 @@ class _SpeculativeCacheReservation:
         with ExitStack() as locks:
             for req, _, _, _, _ in self.rows:
                 locks.enter_context(req._terminal_lock)
-            for req, base, original, _, _ in self.rows:
-                if (
-                    self.ops._scheduler._active_requests.get(req.request_id) is not req
-                    or req.get_total_length() != base
-                    or tuple(req.block_table) != original
-                ):
-                    raise RuntimeError(
-                        "verification request changed before cache publication"
-                    )
+            for req, base, originals, _, _ in self.rows:
+                if self.ops._scheduler._active_requests.get(req.request_id) is not req:
+                    raise RuntimeError("verification request changed before cache publication")
+                if req.get_total_length() != base:
+                    raise RuntimeError("verification request length changed before cache publication")
+                for field_name, original in originals.items():
+                    if tuple(getattr(req, field_name)) != original:
+                        raise RuntimeError(
+                            "verification request cache table changed before publication"
+                        )
             lengths = [
                 base if req.is_aborted() else length
                 for (req, base, _, _, _), length in zip(self.rows, keep_lengths)
             ]
-            tables = self.ops._cache_manager.truncate_blocks_many(
-                [table for _, _, _, table, _ in self.rows], lengths
-            )
-            for (req, _, _, _, _), table in zip(self.rows, tables):
-                req.block_table = table
-                req.num_blocks = len(table)
+            tables_by_field = {}
+            for manager, field_name in self.ops._cache_groups():
+                tables_by_field[field_name] = manager.truncate_blocks_many(
+                    [tables[field_name] for _, _, _, tables, _ in self.rows],
+                    lengths,
+                )
+            for row_index, (req, _, _, _, _) in enumerate(self.rows):
+                for field_name, tables in tables_by_field.items():
+                    setattr(req, field_name, tables[row_index])
+                req.num_blocks = len(req.block_table)
                 req.slot_mapping = []
             self.ops._pending = None
 
@@ -94,63 +99,102 @@ class SpeculativeCacheOps:
         if self._pending is not None:
             raise RuntimeError("speculative verification still owns cache reservations")
 
+    def _cache_groups(self):
+        if getattr(self._scheduler, "enable_deepseek_v4_cache", False):
+            return self._scheduler._deepseek_v4_cache_groups()
+        return [(self._cache_manager, "block_table")]
+
     @contextmanager
-    def verify_batch(self, candidates):
+    def reserve_batch(self, candidates, counts):
         self._scheduler._ensure_scheduler_thread()
+        if len(candidates) != len(counts):
+            raise ValueError("one reservation count is required per candidate")
         requests = [candidate["req"] for candidate in candidates]
         if not requests:
-            raise ValueError("verification requires a non-empty batch")
+            raise ValueError("reservation requires a non-empty batch")
         if len({id(req) for req in requests}) != len(requests):
-            raise ValueError("verification batch repeats a request")
-        for candidate in candidates:
+            raise ValueError("reservation batch repeats a request")
+        groups = self._cache_groups()
+        for candidate, count in zip(candidates, counts):
+            if type(count) is not int or count <= 0:
+                raise ValueError("reservation counts must be positive integers")
             req = candidate["req"]
             if (
                 self._scheduler._active_requests.get(req.request_id) is not req
                 or req._paged_completion_state != "active"
                 or candidate["base_len"] != req.get_total_length()
             ):
-                raise RuntimeError(
-                    "verification requires current Scheduler request ownership"
+                raise RuntimeError("reservation requires current Scheduler request ownership")
+            for manager, field_name in groups:
+                manager._validate_truncate_blocks(
+                    getattr(req, field_name), candidate["base_len"]
                 )
-            self._cache_manager._validate_truncate_blocks(
-                req.block_table, candidate["base_len"]
-            )
+
         batch = _SpeculativeCacheReservation(self)
         self._pending = batch
         try:
-            for candidate in candidates:
+            for candidate, count in zip(candidates, counts):
                 req, base = candidate["req"], candidate["base_len"]
-                count = len(candidate["draft_tokens"])
-                original = tuple(req.block_table)
-                table, slots = self._cache_manager.append_slots(
-                    list(original), base + 1, count
-                )
-                batch.rows.append((req, base, original, tuple(table), count))
-                candidate["block_table"] = table
-                candidate["slot_mapping"] = slots
-            slots = [slot for row in candidates for slot in row["slot_mapping"]]
+                originals = {
+                    field_name: tuple(getattr(req, field_name))
+                    for _, field_name in groups
+                }
+                tables = {}
+                try:
+                    for manager, field_name in groups:
+                        table, slots = manager.append_slots(
+                            list(originals[field_name]), base + 1, count
+                        )
+                        tables[field_name] = table
+                        if field_name == "block_table":
+                            candidate["slot_mapping"] = slots
+                except BaseException:
+                    for manager, field_name in groups:
+                        table = tables.get(field_name)
+                        if table is None:
+                            continue
+                        original_size = len(originals[field_name])
+                        for block_id in table[original_size:]:
+                            manager._release_block(block_id)
+                        del table[original_size:]
+                    raise
+                candidate["cache_tables"] = tables
+                candidate["block_table"] = tables["block_table"]
+                batch.rows.append((req, base, originals, tables, count))
+
+            slots = [
+                slot
+                for candidate in candidates
+                for slot in candidate["slot_mapping"]
+            ]
             if len(slots) != len(set(slots)):
                 raise RuntimeError("verification batch overlaps writable cache slots")
             batch.rows = tuple(batch.rows)
             yield batch
             if self._pending is batch:
-                raise RuntimeError("verification batch exited without a commit")
+                raise RuntimeError("reservation exited without a commit")
         finally:
             if self._pending is batch:
                 if batch.submitted and not batch.completed:
-                    # Native failure is not proof of stream/collective quiescence.
-                    # Retain original and provisional pages and prevent reuse.
                     self._scheduler._completion_failed = True
                 else:
                     try:
-                        self._cache_manager.truncate_blocks_many(
-                            [table for _, _, _, table, _ in batch.rows],
-                            [base for _, base, _, _, _ in batch.rows],
-                        )
+                        lengths = [base for _, base, _, _, _ in batch.rows]
+                        for manager, field_name in groups:
+                            manager.truncate_blocks_many(
+                                [tables[field_name] for _, _, _, tables, _ in batch.rows],
+                                lengths,
+                            )
                     except BaseException:
                         self._scheduler._completion_failed = True
                         raise
                     self._pending = None
+
+    @contextmanager
+    def verify_batch(self, candidates):
+        counts = [len(candidate["draft_tokens"]) for candidate in candidates]
+        with self.reserve_batch(candidates, counts) as batch:
+            yield batch
 
 
 class SchedulerOutput:
@@ -1219,6 +1263,42 @@ class Scheduler:
             (self.state128_cache_manager, "state128_block_table"),
         ]
 
+    def _deepseek_v4_reserved_blocks(self, manager, field_name, request):
+        """Return future blocks needed by a full-sequence DSV4 cache table."""
+        max_tokens = request.sampling_params.max_tokens
+        if max_tokens is None:
+            # Unbounded generation has no budget; only let it consume a pool
+            # that is otherwise idle.
+            return manager.get_total_usable_blocks()
+        total_tokens = request.get_prompt_length() + int(max_tokens)
+        required_blocks = (
+            total_tokens + manager.block_size - 1
+        ) // manager.block_size
+        return max(required_blocks - len(getattr(request, field_name)), 0)
+
+    def _deepseek_v4_has_reserved_capacity(self, request):
+        """Check full prompt/output capacity for non-sliding DSV4 tables."""
+        for manager, field_name in (
+            (self.ratio4_cache_manager, "ratio4_block_table"),
+            (self.ratio128_cache_manager, "ratio128_block_table"),
+        ):
+            required = self._deepseek_v4_reserved_blocks(
+                manager, field_name, request
+            )
+            for live_request in self._active_requests.values():
+                if (
+                    live_request is request
+                    or live_request.is_finished()
+                    or not getattr(live_request, field_name)
+                ):
+                    continue
+                required += self._deepseek_v4_reserved_blocks(
+                    manager, field_name, live_request
+                )
+            if required > manager.get_total_usable_blocks():
+                return False
+        return True
+
     def can_accept_request(
         self,
         request: InferenceRequest,
@@ -1233,6 +1313,11 @@ class Scheduler:
             return False
 
         if self.enable_deepseek_v4_cache:
+            # Compressed ratio-4/ratio-128 KV keeps the whole sequence, so
+            # admission must reserve prompt+output blocks for every live
+            # request, not just the prompt blocks of this prefill.
+            if not self._deepseek_v4_has_reserved_capacity(request):
+                return False
             prompt_tokens = request.get_prompt_length()
             requirements = (
                 (prompt_tokens + 31) // 32,

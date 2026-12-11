@@ -1,7 +1,7 @@
 from collections.abc import Sequence
 from typing import List
 
-from .cache_manager import BlockManager
+from .cache_manager import EMPTY_BLOCK_HASH, BlockManager
 
 
 class SlidingWindowBlockManager:
@@ -90,6 +90,117 @@ class SlidingWindowBlockManager:
         table, slots = result
         block_table[:] = table
         return block_table, slots[0]
+
+    def append_slots(
+        self, block_table: List[int], start_num_tokens: int, num_slots: int
+    ) -> tuple[List[int], List[int]]:
+        if num_slots < 0:
+            raise ValueError("num_slots must be non-negative")
+        if num_slots == 0:
+            return block_table, []
+        if start_num_tokens <= 0:
+            raise ValueError("start_num_tokens must be greater than 0")
+
+        max_num_tokens = start_num_tokens + num_slots - 1
+        required_blocks = (max_num_tokens + self.block_size - 1) // self.block_size
+        original_size = len(block_table)
+        try:
+            while len(block_table) < required_blocks:
+                block_table.append(-1)
+            for block_idx in range(original_size, required_blocks):
+                if block_table[block_idx] < 0:
+                    block_table[block_idx] = self._allocate_block()
+
+            slots = []
+            for token_idx in range(start_num_tokens - 1, max_num_tokens):
+                block_idx, block_offset = divmod(token_idx, self.block_size)
+                slots.append(block_table[block_idx] * self.block_size + block_offset)
+        except BaseException:
+            for block_idx in range(original_size, len(block_table)):
+                block_id = block_table[block_idx]
+                if block_id >= 0:
+                    self._release_block(block_id)
+                    block_table[block_idx] = -1
+            raise
+        return block_table, slots
+
+    def _validate_truncate_blocks(self, block_table, keep_num_tokens):
+        if keep_num_tokens <= 0:
+            raise ValueError("keep_num_tokens must be greater than 0")
+        capacity = len(block_table) * self.block_size
+        if keep_num_tokens > capacity:
+            raise ValueError(
+                f"keep_num_tokens={keep_num_tokens} exceeds block table capacity={capacity}"
+            )
+
+        keep_blocks = (keep_num_tokens + self.block_size - 1) // self.block_size
+        discarded_block_ids = block_table[keep_blocks:]
+        for block_id in discarded_block_ids:
+            if block_id < 0:
+                continue
+            if not 0 <= block_id < self.num_blocks:
+                raise RuntimeError(f"invalid provisional block id {block_id}")
+            block = self.manager.blocks[block_id]
+            if block_id not in self.manager.used_block_ids or block.ref_count != 1:
+                raise RuntimeError(
+                    f"provisional block {block_id} must be privately owned"
+                )
+            if block.hash != EMPTY_BLOCK_HASH:
+                raise RuntimeError(
+                    f"provisional block {block_id} must not be published"
+                )
+
+        if keep_num_tokens % self.block_size != 0:
+            retained_block_id = block_table[keep_blocks - 1]
+            if retained_block_id < 0:
+                raise RuntimeError(
+                    "retained partial sliding-window block must be allocated"
+                )
+            if not 0 <= retained_block_id < self.num_blocks:
+                raise RuntimeError(f"invalid retained block id {retained_block_id}")
+            retained_block = self.manager.blocks[retained_block_id]
+            if (
+                retained_block_id not in self.manager.used_block_ids
+                or retained_block.ref_count != 1
+            ):
+                raise RuntimeError(
+                    f"retained partial block {retained_block_id} must be privately owned"
+                )
+            if retained_block.hash != EMPTY_BLOCK_HASH:
+                raise RuntimeError(
+                    f"retained partial block {retained_block_id} must not be published"
+                )
+
+        return list(block_table[:keep_blocks]), discarded_block_ids
+
+    def truncate_blocks_many(self, block_tables, keep_lengths):
+        if len(block_tables) != len(keep_lengths):
+            raise ValueError("one retained length is required per block table")
+        plans = [
+            self._validate_truncate_blocks(table, length)
+            for table, length in zip(block_tables, keep_lengths)
+        ]
+        discarded = [
+            block_id
+            for _, block_ids in plans
+            for block_id in block_ids
+            if block_id >= 0
+        ]
+        if len(discarded) != len(set(discarded)):
+            raise RuntimeError("verification reservations overlap discarded pages")
+        retained = {
+            block_id
+            for table, _ in plans
+            for block_id in table
+            if block_id >= 0
+        }
+        if retained.intersection(discarded):
+            raise RuntimeError(
+                "verification would release another row's retained page"
+            )
+        for block_id in discarded:
+            self._release_block(block_id)
+        return [table for table, _ in plans]
 
     def free_table(self, block_table: Sequence[int]) -> None:
         for block_id in block_table:

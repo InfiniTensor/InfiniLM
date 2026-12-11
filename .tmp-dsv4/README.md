@@ -51,3 +51,31 @@ The five saved cases are:
 ```
 
 For vLLM comparison, start `.tmp-dsv4/run_vllm_server.sh` on port 18082 and run `.tmp-dsv4/run_vllm_bench.sh`.
+
+## MTP serving
+
+`--num-draft-tokens=1` enables the checkpoint's one-step MTP layer. Each step
+runs target, draft, verify, and refresh forwards, and the runner logs the
+acceptance rate every 5000 drafts. `num_blocks=544` with the DeepSeek V4
+admission check supports 16 concurrent requests: the ratio-4 and ratio-128
+compressed caches keep the whole sequence, so a request is admitted only while
+the full prompt+output budget of all live requests fits.
+
+```bash
+INFINILM_LOG_PATH=.tmp-dsv4/inference_server_mtp.log \
+  bash .tmp-dsv4/run_mtp_blocks544_tmp.sh
+```
+
+Keep `ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7` (the script default) so TP
+stays on four cards. Exposing all 16 chips spreads the ranks over eight cards
+and changes batch-16 latency.
+
+Benchmark one case with `vllm bench serve` against the OpenAI-compatible
+endpoint (random dataset, greedy sampling, `--ignore-eos`, one warmup):
+
+```bash
+bash .tmp-dsv4/run_bench_serve_case.sh 16 1024 1024 18081 infinilm_mtp
+```
+
+For the no-MTP baseline, start `.tmp-dsv4/run_baseline_blocks544.sh`
+(`--num-draft-tokens=0`) and rerun the same five cases. For vLLM, start
