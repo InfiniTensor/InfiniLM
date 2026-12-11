@@ -1,6 +1,7 @@
 #pragma once
 
 #include <functional>
+#include <capture_handle.h>
 #include <memory>
 #include <string>
 #include <thread>
@@ -33,11 +34,38 @@ public:
     explicit RecordedCall(std::function<void()> call,
                           bool device_graph_capture_safe,
                           bool explicit_host_replay = true)
+        : RecordedCall([fn = std::move(call)](infini::ops::Handle &) { fn(); },
+                       device_graph_capture_safe, explicit_host_replay) {}
+    RecordedCall(std::function<void(infini::ops::Handle &)> call,
+                 bool device_graph_capture_safe, bool explicit_host_replay,
+                 std::function<bool(const infini::ops::HostInputLookup &)> prepare_capture = {})
         : call_(std::move(call)),
           device_graph_capture_safe_(device_graph_capture_safe),
-          explicit_host_replay_(explicit_host_replay) {}
+          explicit_host_replay_(explicit_host_replay),
+          prepare_capture_(std::move(prepare_capture)) {}
 
-    void run() const { call_(); }
+    void prepare_capture(const infini::ops::HostInputLookup &host_input) {
+        if (prepare_capture_) {
+            device_graph_capture_safe_ = prepare_capture_(host_input);
+        }
+    }
+
+    void run() const {
+        infini::ops::Handle handle;
+        call_(handle);
+    }
+    // Only a device-qualified call reaches capture. Ordinary calls keep their base handle.
+    void capture(std::shared_ptr<infini::ops::CaptureHandle::Updates> &updates) const {
+        if (!prepare_capture_) {
+            run();
+            return;
+        }
+        if (!updates) {
+            updates = std::make_shared<infini::ops::CaptureHandle::Updates>();
+        }
+        infini::ops::CaptureHandle handle{updates};
+        call_(handle);
+    }
     bool is_device_graph_capture_safe() const {
         return device_graph_capture_safe_;
     }
@@ -46,9 +74,10 @@ public:
     }
 
 private:
-    std::function<void()> call_;
+    std::function<void(infini::ops::Handle &)> call_;
     bool device_graph_capture_safe_;
     bool explicit_host_replay_;
+    std::function<bool(const infini::ops::HostInputLookup &)> prepare_capture_;
 };
 
 class Graph {
@@ -74,7 +103,7 @@ public:
 
 protected:
     void add_operator(std::shared_ptr<RecordedCall> op);
-    void instantiate();
+    void instantiate(const infini::ops::HostInputLookup &host_input);
     std::vector<std::shared_ptr<RecordedCall>> op_list_;
 
     friend class GraphManager;
