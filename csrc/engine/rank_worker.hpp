@@ -90,6 +90,9 @@ public:
         /// Run the checkpoint MTP layer on this forward's hidden states with the
         /// just-sampled tokens and return the greedy draft in Output::draft_ids.
         bool fuse_mtp_draft{false};
+        /// After sampling, write the MTP KV for this forward's positions by
+        /// running the MTP layer on the shifted sampled tokens.
+        bool fuse_mtp_refresh{false};
 
         float temperature{1};
 

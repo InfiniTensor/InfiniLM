@@ -9,6 +9,8 @@
 #include "nsa_run_failure.hpp"
 #include "request_sampling.hpp"
 #include "runtime/runtime.hpp"
+#include "../execution/submit.hpp"
+#include <infini/ops.h>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -1045,6 +1047,7 @@ void RankWorker::thread_loop() {
                                 infinilm::runtime::Tensor::empty(
                                     *runtime_, {0},
                                     infinilm::runtime::DataType::kInt64);
+                            infinilm::runtime::Tensor refresh_corrections;
                             // Random sampling (rank 0 only)
                             if (rank_info_.tp_rank == 0) {
                                 auto temperature{local_args.temperature};
@@ -1122,6 +1125,14 @@ void RankWorker::thread_loop() {
                                         rank_info_.world_comm);
                                 }
 
+                                if (local_args.fuse_mtp_refresh) {
+                                    const auto refresh_rows = static_cast<size_t>(
+                                        effective_args.input_offsets.value()->size(0) - 1);
+                                    refresh_corrections = output_ids->view(
+                                        {2 * refresh_rows})
+                                        ->as_strided({refresh_rows}, {2})
+                                        ->contiguous(*runtime_);
+                                }
                                 output_ids = output_ids->to(
                                     *runtime_,
                                     infinilm::runtime::Device{
@@ -1171,6 +1182,55 @@ void RankWorker::thread_loop() {
                                 mtp_args.sample_all_positions = false;
                                 mtp_draft_logits = model_->forward(
                                     mtp_args, forward_context_).logits;
+                            }
+
+                            // Fused MTP refresh: write the MTP KV entries for this
+                            // forward's positions from the shifted sampled tokens.
+                            if (local_args.fuse_mtp_refresh && hidden_states
+                                && local_args.sample_all_positions
+                                && eager_model_args.has_value()) {
+                                const auto refresh_rows = static_cast<size_t>(
+                                    effective_args.input_offsets.value()->size(0) - 1);
+                                auto corrections = infinilm::runtime::Tensor::empty(
+                                    *runtime_, {refresh_rows},
+                                    infinilm::runtime::DataType::kInt64);
+                                if (rank_info_.tp_rank == 0) {
+                                    corrections = refresh_corrections;
+                                }
+                                auto shared_corrections = infinilm::runtime::Tensor::empty(
+                                    *runtime_,
+                                    {rank_info_.tp_size * refresh_rows},
+                                    infinilm::runtime::DataType::kInt64);
+                                infinilm::engine::distributed::allgather_(
+                                    *runtime_, shared_corrections, corrections,
+                                    rank_info_.comm);
+                                auto drafts = eager_model_args->input_ids.value()
+                                    ->view({2 * refresh_rows})
+                                    ->as_strided({refresh_rows}, {2})
+                                    ->contiguous(*runtime_);
+                                auto refresh_tokens =
+                                    infinilm::runtime::Tensor::empty(
+                                        *runtime_, {2 * refresh_rows},
+                                        infinilm::runtime::DataType::kInt64);
+                                infinilm::execution::submit<infini::ops::Cat>(
+                                    *runtime_,
+                                    infini::ops::Cat::DefaultConfig(
+                                        runtime_->device().type()),
+                                    std::vector<infinilm::runtime::Tensor>{
+                                        drafts,
+                                        shared_corrections->narrow(
+                                            {{0, 0, refresh_rows}})},
+                                    static_cast<int64_t>(0),
+                                    refresh_tokens);
+                                auto refresh_args = *eager_model_args;
+                                refresh_args.input_ids = refresh_tokens
+                                    ->view({2, refresh_rows})
+                                    ->permute({1, 0})
+                                    ->contiguous(*runtime_)
+                                    ->view({1, 2 * refresh_rows});
+                                refresh_args.target_hidden_states = hidden_states;
+                                refresh_args.sample_all_positions = false;
+                                model_->forward(refresh_args, forward_context_);
                             }
 
                             if (rank_info_.tp_rank == 0) {

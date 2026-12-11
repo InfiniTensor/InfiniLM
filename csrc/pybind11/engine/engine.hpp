@@ -242,6 +242,7 @@ inline void bind_infer_engine(py::module &m) {
                     "sampling_rows",
                     "nsa_owner_snapshot",
                     "fuse_mtp_draft",
+                    "fuse_mtp_refresh",
                 };
 
                 for (auto &item : kwargs) {
@@ -273,6 +274,8 @@ inline void bind_infer_engine(py::module &m) {
                         }
                     } else if (key == "fuse_mtp_draft") {
                         input.fuse_mtp_draft = py::cast<bool>(item.second);
+                    } else if (key == "fuse_mtp_refresh") {
+                        input.fuse_mtp_refresh = py::cast<bool>(item.second);
                     }
                 }
 
@@ -322,6 +325,7 @@ inline void bind_infer_engine(py::module &m) {
         .def_readwrite("visual_token_ranges", &InferEngine::Input::visual_token_ranges)
         .def_readwrite("target_hidden_states", &InferEngine::Input::target_hidden_states)
         .def_readwrite("fuse_mtp_draft", &InferEngine::Input::fuse_mtp_draft)
+        .def_readwrite("fuse_mtp_refresh", &InferEngine::Input::fuse_mtp_refresh)
         .def_readwrite("sample_all_positions", &InferEngine::Input::sample_all_positions)
         .def_readwrite("temperature", &InferEngine::Input::temperature)
         .def_readwrite("top_k", &InferEngine::Input::top_k)

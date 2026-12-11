@@ -140,6 +140,9 @@ class DeepseekV4MtpRunner:
                     self._next_accept_log += 5000
 
             verify_input = self._build_paged_verify_batch_input(verify_candidates)
+            # The refresh runs inside the verify submission: the C++ side shifts
+            # the sampled tokens and writes the MTP KV for the verify positions.
+            verify_input["fuse_mtp_refresh"] = True
             verify_output = self.target_model_engine.forward_raw(**verify_input)
             verify_token_ids = (
                 verify_output["output_ids"].to_numpy().reshape(-1).tolist()
@@ -157,15 +160,6 @@ class DeepseekV4MtpRunner:
                 )
             t3 = time.perf_counter() if timing else 0.0
 
-            verify_offsets = verify_input["input_offsets"].to_numpy().reshape(-1).tolist()
-            refresh_tokens = [
-                int(verify_token_ids[int(verify_offsets[index + 1]) - 1])
-                for index in range(len(verify_candidates))
-            ]
-            refresh_input = self._build_mtp_input(
-                verify_input, verify_output["hidden_states"], refresh_tokens
-            )
-            self.target_model_engine.forward_raw(**refresh_input)
             t4 = time.perf_counter() if timing else 0.0
             reservation.mark_completed()
 
