@@ -1,4 +1,5 @@
 #include "qwen4_moe_ple.hpp"
+#include "../../engine/distributed/communication_group.hpp"
 #include <base/grouped_rms_norm.h>
 #include <base/ple_embedding_lookup.h>
 #include <base/ple_gate.h>
@@ -113,8 +114,23 @@ Qwen4MoePLELayer::Qwen4MoePLELayer(
         runtime, {ngram_heads_}, infinilm::runtime::DataType::kInt64);
     this->bind_weight("ple_embedding.ngram_heads_offsets", ngram_heads_offsets_);
 
+    // With tensor parallelism each rank keeps a contiguous range of whole
+    // shards. The 41 GB table is otherwise replicated on every rank, which
+    // leaves too little room for graphs and long prompts. The CPU reference
+    // path needs the whole table, so it keeps the table unsharded.
+    tp_size_ = static_cast<size_t>(rank_info.tp_size);
+    comm_ = rank_info.comm;
+    const bool shard_table = !ple_reference_enabled() && tp_size_ > 1
+                             && std::getenv("INFINILM_QWEN4_PLE_TABLE_UNSHARDED") == nullptr
+                             && split_ngram_parts_ % tp_size_ == 0 && comm_ != nullptr;
+    embedding_dtype_ = dtype;
+    shard_count_ = shard_table ? split_ngram_parts_ / tp_size_ : split_ngram_parts_;
+    shard_first_ = shard_table ? static_cast<size_t>(rank_info.tp_rank) * shard_count_ : 0;
     embedding_shards_.resize(split_ngram_parts_);
     for (size_t shard = 0; shard < split_ngram_parts_; ++shard) {
+        if (shard < shard_first_ || shard >= shard_first_ + shard_count_) {
+            continue;  // resident on another rank; the loader skips it here
+        }
         auto weight = infinilm::weights::Weight(
             runtime, {shard_rows_, ple_embed_dim_ / ngram_heads_}, dtype);
         embedding_shards_[shard] = this->bind_weight(
@@ -134,25 +150,30 @@ void Qwen4MoePLELayer::process_weights_after_loading(
     const bool reference = ple_reference_enabled_impl();
     // Keep the n-gram shards resident and gather rows through a device
     // pointer table. A consolidated GPU table would need another 41 GB.
-    std::vector<int64_t> pointers(split_ngram_parts_);
-    for (size_t shard = 0; shard < split_ngram_parts_; ++shard) {
-        pointers[shard] = reinterpret_cast<int64_t>(embedding_shards_[shard]->data());
+    std::vector<int64_t> pointers(shard_count_);
+    for (size_t shard = 0; shard < shard_count_; ++shard) {
+        pointers[shard] = reinterpret_cast<int64_t>(embedding_shards_[shard_first_ + shard]->data());
     }
     auto pointer_owner = std::make_shared<std::vector<int64_t>>(std::move(pointers));
     auto pointer_host = infinilm::runtime::Tensor::from_blob(
-        pointer_owner->data(), {split_ngram_parts_}, infinilm::runtime::DataType::kInt64,
+        pointer_owner->data(), {shard_count_}, infinilm::runtime::DataType::kInt64,
         infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu}, pointer_owner);
     embedding_shard_ptrs_gpu_ = infinilm::runtime::Tensor::empty(
-        runtime, {split_ngram_parts_}, infinilm::runtime::DataType::kInt64);
+        runtime, {shard_count_}, infinilm::runtime::DataType::kInt64);
     embedding_shard_ptrs_gpu_->copy_from(runtime, pointer_host);
     if (reference) {
         embedding_table_cpu_ = infinilm::runtime::Tensor::empty(
-            {total_rows, ple_embed_dim_ / ngram_heads_}, embedding_shards_[0]->dtype(),
+            {total_rows, ple_embed_dim_ / ngram_heads_}, embedding_dtype_,
             infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
         for (size_t shard = 0; shard < split_ngram_parts_; ++shard) {
             auto cpu_destination = embedding_table_cpu_->narrow(
                 {{0, shard * shard_rows_, shard_rows_}});
             cpu_destination->copy_from(runtime, embedding_shards_[shard]);
+        }
+        // The reference forward reads the host tables only; the 41 GB of
+        // device shards would leave no room for the rest of the model.
+        for (auto &shard : embedding_shards_) {
+            shard.reset();
         }
     }
 
@@ -208,7 +229,7 @@ void Qwen4MoePLELayer::process_weights_after_loading(
     auto make_grouped_scale = [&](const auto &weights) {
         auto scale_cpu = infinilm::runtime::Tensor::empty(
             *cpu_runtime_, infinilm::runtime::Shape{hc_hidden_size_},
-            embedding_shards_[0]->dtype());
+            embedding_dtype_);
         auto *scale_words = reinterpret_cast<std::uint16_t *>(scale_cpu->data());
         for (size_t g = 0; g < hc_count_; ++g) {
             const auto *weight_words = reinterpret_cast<const std::uint16_t *>(
@@ -231,7 +252,8 @@ void Qwen4MoePLELayer::process_weights_after_loading(
 
     auto make_gpu_grouped_scale = [&](const std::array<std::shared_ptr<infinilm::layers::RMSNorm>, 4> &norms) {
         auto scale_cpu = infinilm::runtime::Tensor::empty(
-            *cpu_runtime_, infinilm::runtime::Shape{hc_hidden_size_}, embedding_shards_[0]->dtype());
+            *cpu_runtime_, infinilm::runtime::Shape{hc_hidden_size_},
+            embedding_dtype_);
         auto *scale_words = reinterpret_cast<std::uint16_t *>(scale_cpu->data());
         for (size_t g = 0; g < hc_count_; ++g) {
             auto weight_host = norms[g]->weight()->to(
@@ -243,7 +265,8 @@ void Qwen4MoePLELayer::process_weights_after_loading(
             }
         }
         auto scale = infinilm::runtime::Tensor::empty(
-            runtime, infinilm::runtime::Shape{hc_hidden_size_}, embedding_shards_[0]->dtype());
+            runtime, infinilm::runtime::Shape{hc_hidden_size_},
+            embedding_dtype_);
         scale->copy_from(runtime, scale_cpu);
         return scale;
     };
@@ -373,7 +396,15 @@ infinilm::runtime::Tensor Qwen4MoePLELayer::forward_gpu(
         runtime, infinilm::runtime::Shape{tokens, ple_embed_dim_}, hidden_states->dtype());
     infinilm::execution::submit<infini::ops::PleEmbeddingLookup>(
         runtime, infini::ops::PleEmbeddingLookup::DefaultConfig(runtime.device().type()),
-        ngram_ids, embedding_shard_ptrs_gpu_, static_cast<int64_t>(shard_rows_), embeddings);
+        ngram_ids, embedding_shard_ptrs_gpu_, static_cast<int64_t>(shard_rows_),
+        static_cast<int64_t>(shard_first_), embeddings);
+    // Rows owned by other ranks were gathered as exact zeros, so the sum
+    // reproduces the unsharded lookup bit for bit. It has to complete before
+    // anything reads the embeddings.
+    if (tp_size_ > 1 && shard_count_ != split_ngram_parts_) {
+        infinilm::engine::distributed::allreduce_(
+            runtime, embeddings, embeddings, infinicclSum, comm_);
+    }
     if (debug) {
         auto host_ids = ngram_ids->to(
             runtime, infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});

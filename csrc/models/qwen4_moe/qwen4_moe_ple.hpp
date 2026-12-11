@@ -120,6 +120,14 @@ protected:
     infinilm::runtime::Tensor history_pool_;     // [rows, ngram_size_ - 1]
     infinilm::runtime::Tensor conv_state_pool_;  // [rows, hc_hidden_size_, state_len]
     size_t pool_rows_{0};
+    // The n-gram embedding table is sharded by whole checkpoint shards across
+    // tensor-parallel ranks; each rank looks up its resident shards and the
+    // partial vectors are summed with an all-reduce.
+    infinilm::runtime::DataType embedding_dtype_{infinilm::runtime::DataType::kBFloat16};
+    size_t tp_size_{1};
+    size_t shard_first_{0};
+    size_t shard_count_{0};
+    infinicclComm_t comm_{nullptr};
     infinilm::runtime::Tensor embedding_table_cpu_;
     infinilm::runtime::Tensor conv_weight_cpu_;
     infinilm::runtime::Tensor layer_multipliers_cpu_;
