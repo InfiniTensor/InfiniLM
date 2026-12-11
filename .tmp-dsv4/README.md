@@ -70,6 +70,12 @@ Keep `ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7` (the script default) so TP
 stays on four cards. Exposing all 16 chips spreads the ranks over eight cards
 and changes batch-16 latency.
 
+Set `INFINILM_DSV4_MTP_TIMING=1` to log the per-phase step cost. On the eager
+910C stack the two target forwards dominate (about 160 ms each) while the
+MTP-layer draft and refresh forwards cost about 16 ms each; with 80-87% draft
+acceptance the chain yields about 2.8 tokens per step, which is close to
+break-even with the one-forward-per-token baseline.
+
 Benchmark one case with `vllm bench serve` against the OpenAI-compatible
 endpoint (random dataset, greedy sampling, `--ignore-eos`, one warmup):
 
