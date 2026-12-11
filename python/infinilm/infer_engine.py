@@ -342,6 +342,7 @@ class InferEngine(_infinilm.InferEngine):
         visual_token_ranges=None,
         target_hidden_states=None,
         sample_all_positions=False,
+        fuse_mtp_draft=False,
         temperature=None,
         top_k=None,
         top_p=None,
@@ -411,6 +412,7 @@ class InferEngine(_infinilm.InferEngine):
             visual_token_ranges=visual_token_ranges,
             target_hidden_states=target_hidden_states,
             sample_all_positions=sample_all_positions,
+            fuse_mtp_draft=fuse_mtp_draft,
             temperature=temperature,
             top_k=top_k,
             top_p=top_p,
@@ -578,6 +580,7 @@ class InferEngine(_infinilm.InferEngine):
         visual_token_ranges=None,
         target_hidden_states=None,
         sample_all_positions=True,
+        fuse_mtp_draft=False,
         temperature=None,
         top_k=None,
         top_p=None,
@@ -605,6 +608,7 @@ class InferEngine(_infinilm.InferEngine):
                     visual_token_ranges=visual_token_ranges,
                     target_hidden_states=target_hidden_states,
                     sample_all_positions=sample_all_positions,
+                    fuse_mtp_draft=fuse_mtp_draft,
                     temperature=temperature,
                     top_k=top_k,
                     top_p=top_p,
@@ -615,6 +619,11 @@ class InferEngine(_infinilm.InferEngine):
                 "output_ids": infinicore.Tensor(output.output_ids),
                 "logits": infinicore.Tensor(output.logits),
                 "hidden_states": infinicore.Tensor(output.hidden_states),
+                "draft_ids": (
+                    infinicore.Tensor(output.draft_ids)
+                    if getattr(output, "draft_ids", None) is not None
+                    else None
+                ),
                 "execution_report": output.execution_report,
             }
         except BaseException as e:

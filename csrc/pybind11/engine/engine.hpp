@@ -241,6 +241,7 @@ inline void bind_infer_engine(py::module &m) {
                     "random_values",
                     "sampling_rows",
                     "nsa_owner_snapshot",
+                    "fuse_mtp_draft",
                 };
 
                 for (auto &item : kwargs) {
@@ -270,6 +271,8 @@ inline void bind_infer_engine(py::module &m) {
                         if (!item.second.is_none()) {
                             input.sampling_rows = py::cast<std::vector<std::tuple<float, float, int>>>(item.second);
                         }
+                    } else if (key == "fuse_mtp_draft") {
+                        input.fuse_mtp_draft = py::cast<bool>(item.second);
                     }
                 }
 
@@ -318,6 +321,7 @@ inline void bind_infer_engine(py::module &m) {
         .def_readwrite("image_req_ids", &InferEngine::Input::image_req_ids)
         .def_readwrite("visual_token_ranges", &InferEngine::Input::visual_token_ranges)
         .def_readwrite("target_hidden_states", &InferEngine::Input::target_hidden_states)
+        .def_readwrite("fuse_mtp_draft", &InferEngine::Input::fuse_mtp_draft)
         .def_readwrite("sample_all_positions", &InferEngine::Input::sample_all_positions)
         .def_readwrite("temperature", &InferEngine::Input::temperature)
         .def_readwrite("top_k", &InferEngine::Input::top_k)
@@ -329,6 +333,7 @@ inline void bind_infer_engine(py::module &m) {
         .def_readwrite("output_ids", &InferEngine::Output::output_ids, "Sampled token IDs")
         .def_readwrite("logits", &InferEngine::Output::logits, "Raw logits tensor")
         .def_readwrite("hidden_states", &InferEngine::Output::hidden_states, "Raw hidden states tensor")
+        .def_readwrite("draft_ids", &InferEngine::Output::draft_ids, "Fused MTP draft token IDs")
         .def_property_readonly("execution_report", [](const InferEngine::Output &output) {
             py::dict result;
             const auto *graph = output.graph_execution ? &*output.graph_execution : nullptr;

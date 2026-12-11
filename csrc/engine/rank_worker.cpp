@@ -933,14 +933,16 @@ void RankWorker::thread_loop() {
                                 }
                             }
                             // Fall back to eager mode
+                            std::optional<infinilm::InfinilmModel::Input> eager_model_args;
                             if (!logits) {
-                                auto model_args = effective_args.to_model_input(
+                                eager_model_args = effective_args.to_model_input(
                                     rank_info_.device,
                                     forward_context_,
                                     snapshot_v4_sequence_lengths
                                         || attention_backend_ == backends::AttentionBackend::STATIC_ATTN,
                                     false,
                                     logical_kv_upper_bound, nsa_proof);
+                                auto &model_args = *eager_model_args;
                                 if (attention_backend_ == backends::AttentionBackend::STATIC_ATTN
                                     && model_config_->get_kv_quant_scheme() == quantization::KVQuantAlgo::NONE
                                     && model_args.input_ids && model_args.input_ids.value()->ndim() == 2
@@ -1030,6 +1032,7 @@ void RankWorker::thread_loop() {
                                     output_ids,
                                     logits,
                                     hidden_states,
+                                    {},
                                     std::move(graph_execution),
                                     eager_reason};
                                 job_done_ = true;
@@ -1037,6 +1040,11 @@ void RankWorker::thread_loop() {
                                 continue;
                             }
 
+                            infinilm::runtime::Tensor output_ids;
+                            infinilm::runtime::Tensor draft_ids =
+                                infinilm::runtime::Tensor::empty(
+                                    *runtime_, {0},
+                                    infinilm::runtime::DataType::kInt64);
                             // Random sampling (rank 0 only)
                             if (rank_info_.tp_rank == 0) {
                                 auto temperature{local_args.temperature};
@@ -1055,7 +1063,7 @@ void RankWorker::thread_loop() {
                                 const size_t logits_positions = batch_size * total_len;
                                 const bool logits_are_last_token_only = !sample_all_positions && logits_positions == n_req;
                                 const size_t n_out = sample_all_positions ? static_cast<size_t>(input_offsets[n_req]) : n_req;
-                                auto output_ids{infinilm::runtime::Tensor::empty(*runtime_, {n_out}, infinilm::runtime::DataType::kInt64)};
+                                output_ids = infinilm::runtime::Tensor::empty(*runtime_, {n_out}, infinilm::runtime::DataType::kInt64);
 
                                 const bool parameter_greedy = local_args.sampling_rows.has_value()
                                                                 ? std::all_of(local_args.sampling_rows->begin(),
@@ -1118,6 +1126,10 @@ void RankWorker::thread_loop() {
                                     *runtime_,
                                     infinilm::runtime::Device{
                                         infinilm::runtime::Device::Type::kCpu});
+                                draft_ids = draft_ids->to(
+                                    *runtime_,
+                                    infinilm::runtime::Device{
+                                        infinilm::runtime::Device::Type::kCpu});
                                 runtime_->syncStream();
                                 if (nsa_pool_epoch_) {
                                     model_->finish_paged_owner(true);
@@ -1125,8 +1137,63 @@ void RankWorker::thread_loop() {
                                     nsa_drain_required_ = false;
                                 }
 
+                            }
+
+                            // Fused MTP draft: the layer contains TP collectives, so
+                            // every rank must run it. Rank 0 first shares its sampled
+                            // tokens through an all-gather.
+                            infinilm::runtime::Tensor mtp_draft_logits;
+                            if (local_args.fuse_mtp_draft && hidden_states
+                                && !local_args.sample_all_positions
+                                && eager_model_args.has_value()) {
+                                const auto draft_rows = static_cast<size_t>(
+                                    effective_args.input_offsets.value()->size(0) - 1);
+                                auto share_tokens = infinilm::runtime::Tensor::empty(
+                                    *runtime_, {draft_rows},
+                                    infinilm::runtime::DataType::kInt64);
+                                if (rank_info_.tp_rank == 0) {
+                                    runtime_->memcpyH2D(
+                                        share_tokens->data(), output_ids->data(),
+                                        draft_rows * sizeof(int64_t),
+                                        /*async=*/true);
+                                }
+                                auto gathered_tokens = infinilm::runtime::Tensor::empty(
+                                    *runtime_,
+                                    {rank_info_.tp_size * draft_rows},
+                                    infinilm::runtime::DataType::kInt64);
+                                infinilm::engine::distributed::allgather_(
+                                    *runtime_, gathered_tokens, share_tokens,
+                                    rank_info_.comm);
+                                auto mtp_args = *eager_model_args;
+                                mtp_args.input_ids = gathered_tokens->narrow(
+                                    {{0, 0, draft_rows}})->view({1, draft_rows});
+                                mtp_args.target_hidden_states = hidden_states;
+                                mtp_args.sample_all_positions = false;
+                                mtp_draft_logits = model_->forward(
+                                    mtp_args, forward_context_).logits;
+                            }
+
+                            if (rank_info_.tp_rank == 0) {
+                                if (mtp_draft_logits) {
+                                    const auto mtp_shape = mtp_draft_logits->shape();
+                                    const size_t mtp_vocab = mtp_shape.back();
+                                    const size_t mtp_rows =
+                                        mtp_draft_logits->numel() / mtp_vocab;
+                                    draft_ids = infinilm::runtime::Tensor::empty(
+                                        *runtime_, {mtp_rows},
+                                        infinilm::runtime::DataType::kInt64);
+                                    sample_request_token(
+                                        *runtime_, draft_ids,
+                                        mtp_draft_logits->view({mtp_rows, mtp_vocab}),
+                                        0.0f, 1.0f, 1, 1.0f);
+                                    draft_ids = draft_ids->to(
+                                        *runtime_,
+                                        infinilm::runtime::Device{
+                                            infinilm::runtime::Device::Type::kCpu});
+                                }
+                                runtime_->syncStream();
                                 auto out{Output{output_ids, logits, hidden_states,
-                                                std::move(graph_execution), eager_reason}};
+                                                draft_ids, std::move(graph_execution), eager_reason}};
 
                                 output_ = std::move(out);
                             }

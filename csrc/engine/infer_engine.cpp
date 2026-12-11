@@ -546,6 +546,7 @@ InferEngine::Output InferEngine::forward(const InferEngine::Input &input) {
     output.output_ids = completed_view(output.output_ids);
     output.logits = completed_view(output.logits);
     output.hidden_states = completed_view(output.hidden_states);
+    output.draft_ids = completed_view(output.draft_ids);
     return output;
 }
 

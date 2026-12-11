@@ -87,6 +87,9 @@ public:
         std::optional<infinilm::runtime::Tensor> target_hidden_states;
         /// Sample logits at every packed input position instead of one token per request.
         bool sample_all_positions{false};
+        /// Run the checkpoint MTP layer on this forward's hidden states with the
+        /// just-sampled tokens and return the greedy draft in Output::draft_ids.
+        bool fuse_mtp_draft{false};
 
         float temperature{1};
 
@@ -117,6 +120,7 @@ public:
         infinilm::runtime::Tensor output_ids;
         infinilm::runtime::Tensor logits;
         infinilm::runtime::Tensor hidden_states;
+        infinilm::runtime::Tensor draft_ids;
         // Present only after this forward actually submitted the selected plan.
         std::optional<infinilm::execution::graph::Graph::ExecutionReport> graph_execution;
         const char *eager_reason = "graphs_disabled";

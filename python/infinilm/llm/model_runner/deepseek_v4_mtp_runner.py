@@ -39,6 +39,9 @@ class DeepseekV4MtpRunner:
         t0 = time.perf_counter() if timing else 0.0
         target_input = dict(model_input)
         target_input["sample_all_positions"] = scheduler_output.is_prefill
+        # Decode rows carry one token each, so the MTP draft can share the
+        # target submission and its metadata instead of paying another forward.
+        target_input["fuse_mtp_draft"] = not scheduler_output.is_prefill
         target_output = self.target_model_engine.forward_raw(**target_input)
         target_token_ids = (
             target_output["output_ids"].to_numpy().reshape(-1).tolist()
@@ -84,26 +87,39 @@ class DeepseekV4MtpRunner:
         verify_candidates = None
         with cache_ops.reserve_batch(candidates, [2] * len(candidates)) as reservation:
             reservation.mark_submitted()
-            mtp_input = self._build_mtp_input(
-                model_input, target_output["hidden_states"], target_tokens
+            fused_drafts = target_output.get("draft_ids")
+            fused_tokens = (
+                fused_drafts.to_numpy().reshape(-1).tolist()
+                if fused_drafts is not None
+                else []
             )
-            mtp_output = self.target_model_engine.forward_raw(**mtp_input)
-            mtp_token_ids = (
-                mtp_output["output_ids"].to_numpy().reshape(-1).tolist()
-            )
-            mtp_offsets = mtp_input["input_offsets"].to_numpy().reshape(-1).tolist()
-            t2 = time.perf_counter() if timing else 0.0
-            if len(mtp_token_ids) == len(requests):
-                mtp_tokens = [int(token) for token in mtp_token_ids]
-            elif len(mtp_token_ids) == int(mtp_offsets[-1]):
-                mtp_tokens = [
-                    int(mtp_token_ids[int(mtp_offsets[index + 1]) - 1])
-                    for index in range(len(requests))
-                ]
+            if fused_tokens:
+                if len(fused_tokens) != len(requests):
+                    raise RuntimeError(
+                        "DeepSeek V4 MTP fused draft count does not match batch"
+                    )
+                mtp_tokens = [int(token) for token in fused_tokens]
             else:
-                raise RuntimeError(
-                    "DeepSeek V4 MTP output count does not match request or input count"
+                mtp_input = self._build_mtp_input(
+                    model_input, target_output["hidden_states"], target_tokens
                 )
+                mtp_output = self.target_model_engine.forward_raw(**mtp_input)
+                mtp_token_ids = (
+                    mtp_output["output_ids"].to_numpy().reshape(-1).tolist()
+                )
+                mtp_offsets = mtp_input["input_offsets"].to_numpy().reshape(-1).tolist()
+                if len(mtp_token_ids) == len(requests):
+                    mtp_tokens = [int(token) for token in mtp_token_ids]
+                elif len(mtp_token_ids) == int(mtp_offsets[-1]):
+                    mtp_tokens = [
+                        int(mtp_token_ids[int(mtp_offsets[index + 1]) - 1])
+                        for index in range(len(requests))
+                    ]
+                else:
+                    raise RuntimeError(
+                        "DeepSeek V4 MTP output count does not match request or input count"
+                    )
+            t2 = time.perf_counter() if timing else 0.0
 
             verify_candidates = []
             for candidate in candidates:
