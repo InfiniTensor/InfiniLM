@@ -50,6 +50,9 @@ public:
         const infinilm::runtime::Tensor &block_output,
         const infinilm::runtime::Tensor &injection_weights);
 
+    void process_weights_after_loading(
+        infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
+
     size_t layer_idx() const { return layer_idx_; }
     bool has_full_attention() const { return self_attn_ != nullptr; }
     bool has_linear_attention() const { return linear_attn_ != nullptr; }
@@ -67,12 +70,32 @@ protected:
            const infinilm::runtime::Tensor &hyper_input,
            bool is_attn);
 
+    /// Unfused hyper-connection mix, kept as the numerical reference.
+    std::tuple<infinilm::runtime::Tensor,
+               infinilm::runtime::Tensor,
+               infinilm::runtime::Tensor>
+    hc_mix_reference(infinilm::runtime::Runtime &runtime,
+                     const infinilm::runtime::Tensor &hyper_input,
+                     bool is_attn);
+
+    infinilm::runtime::Tensor concat_norm_weights(
+        infinilm::runtime::Runtime &runtime,
+        const std::array<std::shared_ptr<infinilm::layers::RMSNorm>, 4> &norms);
+
+    static void fold_weight_scale(infinilm::runtime::Runtime &runtime,
+                                  infinilm::runtime::Tensor weight,
+                                  double scale);
+
     size_t layer_idx_;
     std::string layer_type_;
     size_t hidden_size_;
     size_t hc_count_;
     size_t hc_hidden_size_;
     size_t hc_lowrank_;
+    bool folded_scales_{false};
+    double hc_norm_eps_{1e-6};
+    infinilm::runtime::Tensor hc_norm_weight_attn_;
+    infinilm::runtime::Tensor hc_norm_weight_mlp_;
 
     // Per-layer hyper-connection weights
     std::array<std::shared_ptr<infinilm::layers::RMSNorm>, 4> hc_norm_attn_;

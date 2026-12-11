@@ -1,5 +1,8 @@
 #include "qwen4_moe_decoder_layer.hpp"
 #include "../../execution/submit.hpp"
+#include <base/grouped_rms_norm.h>
+#include <base/hc_block_gate.h>
+#include <cstdlib>
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -110,6 +113,63 @@ Qwen4MoeDecoderLayer::Qwen4MoeDecoderLayer(
     }
 }
 
+void Qwen4MoeDecoderLayer::process_weights_after_loading(
+    infinilm::runtime::Runtime &runtime, bool pre_transpose) {
+    (void)pre_transpose;
+    runtime.assertOwnerThread();
+    // hc_mix folds 1/hc_count into these projections instead of scaling their
+    // outputs on every forward. Qwen4 uses hc_count=4, so the fold is exact in
+    // BF16; any other count keeps the runtime scaling in the reference path.
+    hc_norm_eps_ = hc_norm_attn_[0]->eps();
+    folded_scales_ = hc_count_ != 0 && (hc_count_ & (hc_count_ - 1)) == 0;
+    if (!folded_scales_) {
+        return;
+    }
+    const double scale = 1.0 / static_cast<double>(hc_count_);
+    hc_norm_weight_attn_ = concat_norm_weights(runtime, hc_norm_attn_);
+    hc_norm_weight_mlp_ = concat_norm_weights(runtime, hc_norm_mlp_);
+    fold_weight_scale(runtime, input_mix_down_attn_->weight(), scale);
+    fold_weight_scale(runtime, input_mix_down_mlp_->weight(), scale);
+    fold_weight_scale(runtime, block_inject_attn_->weight(), scale);
+    fold_weight_scale(runtime, block_inject_mlp_->weight(), scale);
+}
+
+infinilm::runtime::Tensor Qwen4MoeDecoderLayer::concat_norm_weights(
+    infinilm::runtime::Runtime &runtime,
+    const std::array<std::shared_ptr<infinilm::layers::RMSNorm>, 4> &norms) {
+    auto weight = infinilm::runtime::Tensor::empty(
+        runtime, infinilm::runtime::Shape{hc_count_ * hidden_size_}, norms[0]->weight()->dtype());
+    for (size_t g = 0; g < hc_count_; ++g) {
+        weight->narrow({{0, g * hidden_size_, hidden_size_}})->copy_from(runtime, norms[g]->weight());
+    }
+    return weight;
+}
+
+void Qwen4MoeDecoderLayer::fold_weight_scale(
+    infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor weight,
+    double scale) {
+    auto scaled = infinilm::runtime::Tensor::empty(runtime, weight->shape(), weight->dtype());
+    auto factor = infinilm::runtime::Tensor::empty(runtime, weight->shape(), weight->dtype());
+    infinilm::execution::submit<infini::ops::Fill>(
+        runtime, infini::ops::Fill::DefaultConfig(runtime.device().type()),
+        factor, scale, factor);
+    infinilm::execution::submit<Mul>(
+        runtime, Mul::DefaultConfig(runtime.device().type()), weight, factor, scaled);
+    weight->copy_from(runtime, scaled);
+    runtime.syncStream();
+}
+
+namespace {
+
+void dump_first8(const char *name, const infinilm::runtime::Tensor &t) {
+    const size_t last = t->size(t->ndim() - 1);
+    auto rows = t->view({t->numel() / last, last});
+    std::cerr << "[HcMixCheck] " << name << ": "
+              << rows->narrow({{0, 0, 1}, {1, 0, last < 8 ? last : 8}}) << std::endl;
+}
+
+} // namespace
+
 std::tuple<infinilm::runtime::Tensor,
            infinilm::runtime::Tensor,
            infinilm::runtime::Tensor>
@@ -117,8 +177,67 @@ Qwen4MoeDecoderLayer::hc_mix(
     infinilm::runtime::Runtime &runtime,
     const infinilm::runtime::Tensor &hyper_input,
     bool is_attn) {
+    static const bool use_reference = std::getenv("INFINILM_QWEN4_HC_REFERENCE") != nullptr;
+    if (use_reference || !folded_scales_) {
+        return hc_mix_reference(runtime, hyper_input, is_attn);
+    }
+
+    const auto &shape = hyper_input->shape();
+
+    // One fused kernel normalizes every HC group; the per-group weights were
+    // concatenated into a single [hc_count * H] tensor after loading.
+    // Keep the caller-facing shapes of the reference path: `normed` matches
+    // the hyper input and `inject` ends with hc_count.
+    std::vector<size_t> out_shape(shape.begin(), shape.end() - 1);
+    out_shape.push_back(hidden_size_);
+    std::vector<size_t> inject_shape(shape.begin(), shape.end() - 1);
+    inject_shape.push_back(hc_count_);
+    auto normed = infinilm::runtime::Tensor::empty(runtime, shape, hyper_input->dtype());
+    infinilm::execution::submit<infini::ops::GroupedRmsNorm>(
+        runtime, infini::ops::GroupedRmsNorm::DefaultConfig(runtime.device().type()),
+        hyper_input, is_attn ? hc_norm_weight_attn_ : hc_norm_weight_mlp_, normed,
+        hc_norm_eps_, hidden_size_);
+
+    // 1/hc_count is folded into the projections, so no runtime scaling is needed.
+    auto down = (is_attn ? input_mix_down_attn_ : input_mix_down_mlp_)->forward(runtime, normed);
+    auto act = infinilm::runtime::Tensor::empty(runtime, down->shape(), down->dtype());
+    infinilm::execution::submit<Silu>(
+        runtime, Silu::DefaultConfig(runtime.device().type()), down, act);
+    auto up = (is_attn ? input_mix_up_attn_ : input_mix_up_mlp_)->forward(runtime, act);
+    auto inject_logits = (is_attn ? block_inject_attn_ : block_inject_mlp_)->forward(runtime, normed);
+
+    auto mixed = infinilm::runtime::Tensor::empty(runtime, out_shape, hyper_input->dtype());
+    auto inject = infinilm::runtime::Tensor::empty(runtime, inject_shape, hyper_input->dtype());
+    infinilm::execution::submit<infini::ops::HcBlockGate>(
+        runtime, infini::ops::HcBlockGate::DefaultConfig(runtime.device().type()),
+        up, normed, inject_logits, mixed, inject, hidden_size_, hc_count_);
+    auto mixed_reshaped = mixed;
+
+    if (qwen4_moe_debug_enabled() && layer_idx_ == 3 && runtime.device().index() == 0) {
+        auto reference = hc_mix_reference(runtime, hyper_input, is_attn);
+        std::cerr << "[HcMixCheck] layer 3 " << (is_attn ? "attn" : "mlp") << std::endl;
+        dump_first8("  mixed ref   ", std::get<0>(reference));
+        dump_first8("  mixed fused ", mixed_reshaped);
+        dump_first8("  inject ref  ", std::get<2>(reference));
+        dump_first8("  inject fused", inject);
+    }
+    return std::make_tuple(mixed_reshaped, normed, inject);
+}
+
+std::tuple<infinilm::runtime::Tensor,
+           infinilm::runtime::Tensor,
+           infinilm::runtime::Tensor>
+Qwen4MoeDecoderLayer::hc_mix_reference(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &hyper_input,
+    bool is_attn) {
     const auto &shape = hyper_input->shape();
     const size_t leading = hyper_input->numel() / hc_hidden_size_;
+
+    // Weights are pre-scaled by 1/hc_count after loading; only apply the
+    // runtime scale when that fold is unavailable.
+    const double proj_scale =
+        folded_scales_ ? 1.0 : 1.0 / static_cast<double>(hc_count_);
 
     auto input_view = hyper_input->view({leading, hc_count_, hidden_size_});
     auto normed = infinilm::runtime::Tensor::empty(runtime, shape, hyper_input->dtype());
@@ -148,7 +267,7 @@ Qwen4MoeDecoderLayer::hc_mix(
         auto inv_hc = infinilm::runtime::Tensor::empty(runtime, down->shape(), down->dtype());
         infinilm::execution::submit<infini::ops::Fill>(
             runtime, infini::ops::Fill::DefaultConfig(runtime.device().type()),
-            inv_hc, 1.0 / static_cast<double>(hc_count_), inv_hc);
+            inv_hc, proj_scale, inv_hc);
         infinilm::execution::submit<Mul>(
             runtime, Mul::DefaultConfig(runtime.device().type()),
             down, inv_hc, scaled);
@@ -204,7 +323,7 @@ Qwen4MoeDecoderLayer::hc_mix(
     auto inj_inv_hc = infinilm::runtime::Tensor::empty(runtime, inj->shape(), inj->dtype());
     infinilm::execution::submit<infini::ops::Fill>(
         runtime, infini::ops::Fill::DefaultConfig(runtime.device().type()),
-        inj_inv_hc, 1.0 / static_cast<double>(hc_count_), inj_inv_hc);
+        inj_inv_hc, proj_scale, inj_inv_hc);
     infinilm::execution::submit<Mul>(
         runtime, Mul::DefaultConfig(runtime.device().type()),
         inj, inj_inv_hc, inj_div);
