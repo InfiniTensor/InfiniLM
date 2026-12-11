@@ -2,7 +2,6 @@
 
 #include "runtime/runtime.hpp"
 #include "runtime/utils.hpp"
-#include <ascend_paged_attention_capture_handle.h>
 #include <infini/rt/device_guard.h>
 
 #ifdef USE_INFINIRT_GRAPH
@@ -105,7 +104,7 @@ GraphTensor::GraphTensor(::infinilm::runtime::Runtime &runtime, const ::infinilm
 
 #ifdef USE_INFINIRT_GRAPH
 struct Graph::DeviceGraph {
-    infini::ops::AscendPagedAttentionCaptureHandle::Updates updates;
+    std::shared_ptr<infini::ops::CaptureHandle::Updates> updates = std::make_shared<infini::ops::CaptureHandle::Updates>();
     rt_runtime::Graph graph = nullptr;
     rt_runtime::GraphExec exec = nullptr;
     rt_runtime::Stream stream = nullptr;
@@ -134,6 +133,9 @@ struct Graph::DeviceGraph {
     void launch() {
         infini::rt::DeviceGuard guard{device_type, device_index};
         INFINILM_ASSERT(guard.active());
+        for (const auto &update : *updates) {
+            update();
+        }
         INFINILM_CHECK_ERROR(rt_runtime::GraphLaunch(exec, stream));
     }
 
@@ -155,9 +157,6 @@ Graph::Segment::~Segment() noexcept = default;
 void Graph::Segment::run() const {
 #ifdef USE_INFINIRT_GRAPH
     if (device_graph_ != nullptr && device_graph_->exec != nullptr) {
-        for (const auto &update : device_graph_->updates) {
-            update();
-        }
         device_graph_->launch();
         return;
     }
@@ -210,14 +209,6 @@ void Graph::run() const {
     }
 }
 
-void Graph::update_sequence_lengths(const int32_t *values, size_t count) {
-    runtime_lease_->assertOwnerThread();
-    if (!values || count != sequence_lengths_.size()) {
-        throw std::invalid_argument("Invalid graph replay sequence lengths");
-    }
-    std::copy_n(values, count, sequence_lengths_.begin());
-}
-
 Graph::ExecutionReport Graph::execution_report() const {
     return execution_report_;
 }
@@ -226,7 +217,7 @@ void Graph::add_operator(std::shared_ptr<RecordedCall> op) {
     op_list_.push_back(std::move(op));
 }
 
-void Graph::instantiate() {
+void Graph::instantiate(const infini::ops::HostInputLookup &host_input) {
     execution_report_ = {};
     execution_report_.operator_count = op_list_.size();
 #ifdef USE_INFINIRT_GRAPH
@@ -244,6 +235,7 @@ void Graph::instantiate() {
     }
 
     for (const auto &op : op_list_) {
+        op->prepare_capture(host_input);
         const bool capture_safe = op->is_device_graph_capture_safe();
         if (segments_.empty()
             || segments_.back()->capture_safe != capture_safe) {
@@ -317,14 +309,9 @@ void Graph::instantiate() {
                                      + std::to_string(static_cast<int>(begin_status)) + ")");
         }
 
-        if (lengths_input_ != nullptr) {
-            for (const auto &op : segment->ops) {
-                infini::ops::AscendPagedAttentionCaptureHandle handle(
-                    lengths_input_, sequence_lengths_, segment->device_graph_->updates);
-                op->capture(handle);
-            }
-        } else {
-            segment->run();
+        for (const auto &op : segment->ops) {
+            infini::ops::CaptureHandle handle{segment->device_graph_->updates};
+            op->capture(handle);
         }
 
         auto end_status = capture_guard.end(&segment->device_graph_->graph);

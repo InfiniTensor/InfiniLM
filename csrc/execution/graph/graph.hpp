@@ -1,7 +1,7 @@
 #pragma once
 
 #include <functional>
-#include <handle.h>
+#include <capture_handle.h>
 #include <memory>
 #include <string>
 #include <thread>
@@ -37,10 +37,18 @@ public:
         : RecordedCall([fn = std::move(call)](infini::ops::Handle &) { fn(); },
                        device_graph_capture_safe, explicit_host_replay) {}
     RecordedCall(std::function<void(infini::ops::Handle &)> call,
-                 bool device_graph_capture_safe, bool explicit_host_replay)
+                 bool device_graph_capture_safe, bool explicit_host_replay,
+                 std::function<bool(const infini::ops::HostInputLookup &)> prepare_capture = {})
         : call_(std::move(call)),
           device_graph_capture_safe_(device_graph_capture_safe),
-          explicit_host_replay_(explicit_host_replay) {}
+          explicit_host_replay_(explicit_host_replay),
+          prepare_capture_(std::move(prepare_capture)) {}
+
+    void prepare_capture(const infini::ops::HostInputLookup &host_input) {
+        if (prepare_capture_) {
+            device_graph_capture_safe_ = prepare_capture_(host_input);
+        }
+    }
 
     void run() const {
         infini::ops::Handle handle;
@@ -58,6 +66,7 @@ private:
     std::function<void(infini::ops::Handle &)> call_;
     bool device_graph_capture_safe_;
     bool explicit_host_replay_;
+    std::function<bool(const infini::ops::HostInputLookup &)> prepare_capture_;
 };
 
 class Graph {
@@ -80,11 +89,10 @@ public:
 
     void run() const;
     ExecutionReport execution_report() const;
-    void update_sequence_lengths(const int32_t *values, size_t count);
 
 protected:
     void add_operator(std::shared_ptr<RecordedCall> op);
-    void instantiate();
+    void instantiate(const infini::ops::HostInputLookup &host_input);
     std::vector<std::shared_ptr<RecordedCall>> op_list_;
 
     friend class GraphManager;
@@ -94,8 +102,6 @@ private:
     mutable bool replay_failed_ = false; // Partial replay cannot be safely retried.
     std::thread::id owner_thread_;
     ExecutionReport execution_report_;
-    const void *lengths_input_ = nullptr;
-    std::vector<int64_t> sequence_lengths_;
     void retain_runtime(std::shared_ptr<::infinilm::runtime::Runtime> runtime,
                         std::shared_ptr<void> allocation_lease);
 
