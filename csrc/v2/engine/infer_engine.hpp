@@ -35,7 +35,8 @@ public:
         bool use_mla,
         const std::string &weight_load_mode,
         bool pre_transpose,
-        std::size_t max_num_batched_tokens, bool prefix_cache, const std::string &policy, std::size_t chunk_size);
+        std::size_t max_num_batched_tokens, bool prefix_cache, const std::string &policy, std::size_t chunk_size,
+        std::optional<size_t> cuda_graph_max_bs = std::nullopt, std::vector<size_t> prefill_graph_tokens = {}, bool padded_full = false);
 
     ~NativeServingEngine();
 

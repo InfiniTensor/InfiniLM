@@ -27,6 +27,25 @@ class ServerArgsTest(unittest.TestCase):
         self.assertFalse(args.ignore_eos)
         self.assertFalse(args.skip_load)
         self.assertFalse(args.enable_graph)
+        self.assertIsNone(args.max_batch_size)
+
+    def test_request_capacity(self):
+        resolve = inference_server.resolve_max_running_requests
+        cfg = {"max_position_embeddings": 8192}
+        self.assertEqual(resolve(None, 147456, cfg), 4096)
+        self.assertEqual(resolve(None, 32768, cfg), 2048)
+        self.assertEqual(resolve(None, 49152, {"text_config": cfg}), 3072)
+        self.assertEqual(resolve(None, 511, cfg), 255)
+        self.assertEqual(resolve(32, 147456, {}), 32)
+        self.assertEqual(resolve(4096, 512, cfg), 256)
+        for requested, capacity, config in (
+            (None, 1, cfg),
+            (None, 512, {}),
+            (0, 512, cfg),
+        ):
+            with self.subTest(requested=requested, capacity=capacity, config=config):
+                with self.assertRaises(ValueError):
+                    resolve(requested, capacity, config)
 
     def test_aliases_feed_same_engine_settings(self):
         old = parse_args(
@@ -43,6 +62,7 @@ class ServerArgsTest(unittest.TestCase):
 
     def test_reject_invalid_capacity(self):
         for flags in (
+            ["--max-running-requests", "0"],
             ["--num-blocks", "1", "--max-total-tokens", "512"],
             ["--page-size", "256", "--max-total-tokens", "255"],
         ):
@@ -52,6 +72,51 @@ class ServerArgsTest(unittest.TestCase):
                 self.assertRaises(SystemExit),
             ):
                 parse_args(["--model-path", "/model", *flags])
+
+    def test_graph_coverage_independent_of_scheduler(self):
+        args = parse_args(
+            [
+                "--model-path",
+                "x",
+                "--max-running-requests",
+                "32",
+                "--cuda-graph-max-bs",
+                "4",
+            ]
+        )
+        self.assertEqual((args.max_batch_size, args.cuda_graph_max_bs), (32, 4))
+        self.assertIsNone(parse_args(["--model-path", "x"]).cuda_graph_max_bs)
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            parse_args(["--model-path", "x", "--cuda-graph-max-bs", "0"])
+
+    def test_full_prefill_capture_policy(self):
+        flags = "--model x --enable-graph --chunked-prefill-size 250 --prefill-cuda-graph-backend full".split()
+        self.assertEqual(parse_args(flags).piecewise_cuda_graph_tokens, [16, 64, 250])
+        self.assertEqual(
+            parse_args(
+                flags + ["--prefill-cuda-graph-tokens", "50"]
+            ).piecewise_cuda_graph_tokens,
+            [50],
+        )
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            parse_args(flags + ["--attn", "paged-attn"])
+
+    def test_no_dummy_graph(self):
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            parse_args(["--model-path", "x", "--piecewise-cuda-graph-tokens", "16"])
+        args = parse_args(
+            [
+                "--model-path",
+                "x",
+                "--enable-graph",
+                "--chunked-prefill-size",
+                "256",
+                "--piecewise-cuda-graph-tokens",
+            ]
+        )
+        self.assertEqual(args.piecewise_cuda_graph_tokens, [256])
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            parse_args(["--model-path", "/model", "--skip-load", "--enable-graph"])
 
     def test_disabled_chunking_reaches_native_as_zero(self):
         for value in ("-1", "0"):
@@ -71,6 +136,7 @@ class ServerArgsTest(unittest.TestCase):
         ):
             engine = factory.return_value
             engine.hf_config = {"vocab_size": 100}
+            engine.max_running_requests = 2
             engine.hf_generation_config = {"temperature": 0.7, "top_k": 20}
             engine.eos_token_ids = [2]
             server = NativeServer(args)

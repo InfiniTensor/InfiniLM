@@ -9,6 +9,7 @@
 #include "engine/nsa_run_failure.hpp"
 #include "engine/request_sampling.hpp"
 #include "execution_ticket.hpp"
+#include "graph/rank_graph_runner.hpp"
 #include "runtime/runtime.hpp"
 #include <algorithm>
 #include <cstring>
@@ -20,6 +21,40 @@ namespace infinilm::v2::engine {
 using namespace ::infinilm::engine;
 
 namespace {
+// Necessary, not sufficient: the dense paged KV tensors alone must fit on each
+// rank. Model weights, graph pools and execution workspaces need additional room.
+void check_dense_kv_capacity(const config::ModelConfig &model, const cache::PagedKVCacheConfig &pages,
+                             const distributed::RankInfo &rank) {
+    const auto heads = model.get<size_t>("num_key_value_heads");
+    const auto local_heads = std::max<size_t>(1, heads / static_cast<size_t>(rank.tp_size));
+    const auto layers = model.get<size_t>("num_hidden_layers");
+    size_t bytes = runtime::dsize(model.get_kv_cache_dtype());
+    for (size_t n : {size_t{2}, local_heads, layers, model.get_head_dim(), pages.block_size(), pages.num_blocks()}) {
+        if (n == 0 || bytes > std::numeric_limits<size_t>::max() / n) {
+            throw std::invalid_argument("invalid V2 dense KV pool dimensions");
+        }
+        bytes *= n;
+    }
+    size_t free{}, total{};
+    INFINILM_CHECK_ERROR(infini::rt::runtime::MemGetInfo(&free, &total));
+    if (bytes > free) {
+        throw std::invalid_argument("V2 dense KV pool alone needs " + std::to_string(bytes)
+                                    + " bytes on TP rank " + std::to_string(rank.tp_rank)
+                                    + "; only " + std::to_string(free) + " bytes free; reduce --max-total-tokens");
+    }
+}
+
+// The scheduler never allocates this private page referenced by padding queries.
+std::unique_ptr<cache::CacheConfig> physical_cache_config(const cache::CacheConfig &cfg, bool padded) {
+    if (!padded) {
+        return cfg.unique_copy();
+    }
+    const auto *p = dynamic_cast<const cache::PagedKVCacheConfig *>(&cfg);
+    if (!p || p->num_blocks() >= INT32_MAX) {
+        throw std::invalid_argument("padded graph requires a paged cache with room for a private page");
+    }
+    return std::make_unique<cache::PagedKVCacheConfig>(p->num_blocks() + 1, p->block_size(), p->max_batch_size());
+}
 infinilm::runtime::Tensor clone_nsa_cpu(const std::optional<infinilm::runtime::Tensor> &value,
                                         infinilm::runtime::DataType dtype, std::size_t rank) {
     if (!value || !value.value() || value.value()->device().type() != infinilm::runtime::Device::Type::kCpu
@@ -65,12 +100,14 @@ RankWorker::RankWorker(
     RankBarrier *barrier,
     bool enable_graph_compiling,
     backends::AttentionBackend attention_backend,
-    std::uint64_t nsa_pool_epoch)
+    std::uint64_t nsa_pool_epoch, std::optional<size_t> cuda_graph_max_bs, std::vector<size_t> prefill_graph_tokens, bool padded_full)
     : infinilm_config_(infinilm_config),
       model_config_(infinilm_config->model_config),
       rank_info_(rank_info),
       attention_backend_(attention_backend),
       enable_graph_compiling_(enable_graph_compiling),
+      cuda_graph_max_bs_(cuda_graph_max_bs),
+      prefill_graph_tokens_(std::move(prefill_graph_tokens)), padded_full_(padded_full),
       job_cmd_(Command::INIT),
       has_job_(false),
       job_done_(false),
@@ -78,8 +115,11 @@ RankWorker::RankWorker(
       init_done_(false),
       rng_(std::random_device{}()),
       barrier_(barrier) {
+    if (padded_full_ && (!enable_graph_compiling_ || attention_backend_ != backends::AttentionBackend::FLASH_ATTN)) {
+        throw std::invalid_argument("padded full prefill graphs require FlashAttention and CUDA graphs");
+    }
     if (cache_config != nullptr) {
-        pending_cache_config_ = cache_config->unique_copy();
+        pending_cache_config_ = physical_cache_config(*cache_config, padded_full_);
     }
     nsa_pool_epoch_ = nsa_pool_epoch;
     // start the thread
@@ -399,7 +439,7 @@ void RankWorker::reset_cache(const cache::CacheConfig *new_config, std::uint64_t
     }
     pending_nsa_pool_epoch_ = nsa_pool_epoch;
     // Store both the position and the new config
-    pending_cache_config_ = new_config->unique_copy();
+    pending_cache_config_ = physical_cache_config(*new_config, padded_full_);
     job_cmd_ = Command::RESET_CACHE;
     has_job_ = true;
     job_done_ = false;
@@ -553,6 +593,9 @@ void RankWorker::thread_loop() {
             // Initialize device & model outside of holding the main mutex to avoid blocking callers.
             runtime_ = infinilm::runtime::Runtime::create(rank_info_.device);
             runtime_->activate();
+            if (const auto *pages = dynamic_cast<const cache::PagedKVCacheConfig *>(pending_cache_config_.get())) {
+                check_dense_kv_capacity(*model_config_, *pages, rank_info_);
+            }
             forward_context_.runtime = runtime_.get();
             // Submission failure is terminal for this dedicated job-host process.
             // This also opts every worker into the existing strict failure-drain paths.
@@ -769,7 +812,18 @@ void RankWorker::thread_loop() {
                                 }
                             }
                             size_t logical_kv_upper_bound = 0;
-                            if (finite_paged_decode_profile_
+                            // Dispatch before eager table normalization: graph replay
+                            // packs its own fixed-width view directly from the ticket.
+                            if (graph_runner_ && local_args.v2_ticket && !local_args.sample_all_positions) {
+                                const auto &a = local_args;
+                                const RankTicket::Fields fields{&a.input_ids, &a.position_ids, &a.past_sequence_lengths, &a.total_sequence_lengths, &a.input_offsets, &a.cu_seqlens, &a.block_tables, &a.slot_mapping};
+                                execution::graph::Graph::ExecutionReport report;
+                                logits = graph_runner_->replay(*runtime_, a.v2_ticket->ranks.at(rank_info_.tp_rank), fields, previous_v2_ids, *a.v2_ticket, report);
+                                if (logits) {
+                                    graph_execution = std::move(report);
+                                }
+                            }
+                            if (!logits && finite_paged_decode_profile_
                                 && !local_args.sample_all_positions
                                 && effective_args.input_ids && *effective_args.input_ids
                                 && effective_args.input_ids.value()->ndim() == 2
@@ -840,29 +894,6 @@ void RankWorker::thread_loop() {
                                                      : rank_info_.pp_size != 1         ? "pipeline_graph_not_supported"
                                                      : local_args.sample_all_positions ? "all_positions_not_compiled"
                                                                                        : "no_matching_plan";
-                            // Packed all-position runs do not match the one-token-per-request
-                            // output shape captured by the compiled decode graphs.
-                            if (!local_args.sample_all_positions && enable_graph_compiling_ && rank_info_.pp_size == 1) {
-                                GraphCompiler::Compiled compiled{nullptr, nullptr};
-                                {
-                                    const auto lookup_input = effective_args.to_model_input(
-                                        infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu},
-                                        forward_context_,
-                                        false,
-                                        true,
-                                        logical_kv_upper_bound, nsa_proof);
-                                    if (compiler_) {
-                                        compiled = compiler_->get_compiled(lookup_input);
-                                    }
-                                }
-                                auto [graph, output] = std::move(compiled);
-                                if (graph != nullptr && output != nullptr) {
-                                    graph->run();
-                                    graph_execution = graph->execution_report();
-                                    logits = output->logits;
-                                    hidden_states = output->hidden_states;
-                                }
-                            }
                             // Fall back to eager mode
                             if (!logits) {
                                 auto model_args = effective_args.to_model_input(
@@ -1139,7 +1170,7 @@ void RankWorker::thread_loop() {
                         }
                         nsa_drain_required_ = true; // covers new allocation/initialization work
                     }
-                    compiler_.reset();
+                    graph_runner_.reset();
                     static_decode_metadata_.reset();
                     finite_paged_decode_profile_.reset();
                     model_->reset_cache(local_cache_config != nullptr ? local_cache_config.get() : nullptr,
@@ -1178,17 +1209,8 @@ void RankWorker::thread_loop() {
                         throw std::invalid_argument("NSA COMPILE rejected before compiler/cache touch");
                     }
                     if (enable_graph_compiling_ && rank_info_.pp_size == 1) {
-                        compiler_.reset();
-                        if (dynamic_cast<const cache::StaticKVCacheConfig *>(model_->get_cache_config())) {
-                            compiler_ = std::make_unique<StaticBatchingCompiler>(model_, barrier_, *runtime_, forward_context_);
-                        } else if (dynamic_cast<const cache::PagedKVCacheConfig *>(model_->get_cache_config())) {
-                            compiler_ = std::make_unique<PagedCompiler>(
-                                model_, barrier_, *runtime_, forward_context_,
-                                PagedGraphConfig{attention_backend_, rank_info_.tp_size, rank_info_.tp_rank, rank_info_.pp_size});
-                        }
-                        if (compiler_) {
-                            compiler_->compile();
-                        }
+                        graph_runner_.reset();
+                        graph_runner_ = std::make_unique<RankGraphRunner>(*model_, *runtime_, forward_context_, *barrier_, rank_info_.tp_size, cuda_graph_max_bs_, prefill_graph_tokens_, padded_full_);
                     }
                     {
                         std::lock_guard<std::mutex> lk(mutex_);
@@ -1213,7 +1235,7 @@ void RankWorker::thread_loop() {
             model_->invalidate_paged_owner();
         }
         if (drain_nsa_owner_noexcept()) {
-            compiler_.reset();
+            graph_runner_.reset();
         }
     } catch (...) {
         const auto error = std::current_exception();

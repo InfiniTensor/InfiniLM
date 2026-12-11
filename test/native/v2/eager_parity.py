@@ -12,7 +12,7 @@ from infinilm.modeling_utils import load_model_state_dict_by_file
 from infinilm.v2.server.inference_server import NativeModelEngine
 
 
-def run(model, chunk, prefix, tp, pressure=False):
+def run(model, chunk, prefix, tp, pressure=False, graph=False):
     args = SimpleNamespace(
         model=model,
         device="nvidia",
@@ -20,7 +20,8 @@ def run(model, chunk, prefix, tp, pressure=False):
         num_blocks=4 if pressure else 16,
         block_size=256,
         max_batch_size=4,
-        enable_graph=False,
+        enable_graph=graph,
+        cuda_graph_max_bs=None,
         attn="flash-attn",
         max_num_batched_tokens=2048,
         disable_prefix_caching=not prefix,
@@ -93,10 +94,13 @@ def run(model, chunk, prefix, tp, pressure=False):
                 after["lookahead_submitted_tokens"]
                 > before["lookahead_submitted_tokens"]
             )
-            assert (
-                after["ticket_resident_table_hits"]
-                > before["ticket_resident_table_hits"]
-            )
+            if graph:
+                assert after["graph_decode_steps"] > before["graph_decode_steps"]
+            else:
+                assert (
+                    after["ticket_resident_table_hits"]
+                    > before["ticket_resident_table_hits"]
+                )
         engine.submit("repeat", prompt + [103], 8, [], True)
         out, _ = drain(["repeat"])
         assert out["repeat"] == tokens["0"]
@@ -150,10 +154,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", required=True)
     parser.add_argument("--tp", type=int, default=1)
+    parser.add_argument("--graph", action="store_true")
     args = parser.parse_args()
     os.environ["INFINILM_V2_DISABLE_TICKETS"] = "1"
     reference = run(args.model, 0, False, args.tp)
     del os.environ["INFINILM_V2_DISABLE_TICKETS"]
-    assert reference == run(args.model, 256, True, args.tp)
-    assert reference == run(args.model, 256, False, args.tp, pressure=True)
+    assert reference == run(args.model, 256, True, args.tp, graph=args.graph)
+    assert reference == run(
+        args.model, 256, False, args.tp, pressure=True, graph=args.graph
+    )
     print("PASS: mixed requests, chunk parity, shared prefix, EOS, abort, reuse")

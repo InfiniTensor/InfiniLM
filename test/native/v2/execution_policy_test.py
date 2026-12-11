@@ -39,6 +39,7 @@ class ExecutionPolicyTest(unittest.TestCase):
             _core.device("cuda", 0)._underlying.type,
             PagedKVCacheConfig(1),
             graph,
+            "flash-attn",
         )
 
     def test_no_unvalidated_model_even_in_reference_mode(self):
@@ -53,12 +54,15 @@ class ExecutionPolicyTest(unittest.TestCase):
                     self.construct("qwen3_moe")
 
     def test_no_silent_synchronous_mode(self):
-        for options in ({"tp": 2}, {"graph": True}):
-            with (
-                self.subTest(options=options),
-                self.assertRaisesRegex(ValueError, "TP=1"),
-            ):
-                self.construct("llama", **options)
+        with self.assertRaisesRegex(ValueError, "TP=1"):
+            self.construct("llama", tp=2)
+
+    def test_graph_requires_tickets(self):
+        with patch.dict(os.environ, INFINILM_V2_DISABLE_TICKETS="1"):
+            for model, tp in (("llama", 1), ("qwen2", 2), ("qwen2", 8)):
+                with self.subTest(model=model, tp=tp):
+                    with self.assertRaisesRegex(ValueError, "execution tickets"):
+                        self.construct(model, tp=tp, graph=True)
 
 
 if __name__ == "__main__":

@@ -21,6 +21,9 @@ struct RankTicket {
     runtime::Shape resident_shape;
     size_t table_offset{}, upload_bytes{};
     bool reused_table{};
+    bool full_graph{};
+    bool piecewise_graph{};
+    bool padded_prefill_graph{};
     infini::rt::runtime::Event event{};
     runtime::Device device{runtime::Device::Type::kCpu};
     bool pending{};
@@ -46,11 +49,16 @@ struct RankTicket {
     }
 
     std::array<Tensor, 8> stage(runtime::Runtime &rt, const Fields &fields, const Tensor &previous,
-                                const std::vector<size_t> &source_rows, const Tensor &source_table) {
+                                const std::vector<size_t> &source_rows, const Tensor &source_table,
+                                const std::shared_ptr<runtime::Memory> &fixed_gpu = {}, size_t fixed_width = 0,
+                                size_t piecewise_rows = 0) {
         if (pending) {
             throw std::logic_error("reused a pending V2 ticket");
         }
         device = rt.device();
+        padded_prefill_graph = false;
+        piecewise_graph = fixed_gpu && piecewise_rows;
+        full_graph = fixed_gpu && !piecewise_graph;
         if (!event) {
             INFINILM_CHECK_ERROR(infini::rt::runtime::EventCreate(&event));
         }
@@ -69,10 +77,13 @@ struct RankTicket {
         // Compute the metadata offsets relative to the end of the ID array.
         // Keep the page table last so a hit still needs only one H2D.
         constexpr size_t table = 6;
-        for (auto i : {1, 2, 3, 4, 5, 7, 6}) {
+        // Slot mapping is consumed by captured KV writes. Put it before
+        // variable-length row metadata so its address depends only on tokens.
+        const std::array<int, 7> order = piecewise_rows ? std::array<int, 7>{1, 7, 2, 3, 4, 5, 6} : std::array<int, 7>{1, 2, 3, 4, 5, 7, 6};
+        for (auto i : order) {
             bytes = (bytes + 7) & ~size_t{7};
             offsets[i] = bytes;
-            bytes += fields[i]->value()->nbytes();
+            bytes += i == table && fixed_width ? fields[i]->value()->size(0) * fixed_width * sizeof(int32_t) : fields[i]->value()->nbytes();
         }
         bytes = (bytes + 7) & ~size_t{7};
         // Layout: decode IDs | prompt IDs | alignment | metadata.
@@ -82,29 +93,49 @@ struct RankTicket {
         if (!host || host->size() < total) {
             host = rt.allocatePinnedHostMemory(total);
         }
-        if (!gpu || gpu->size() < total) {
-            gpu = rt.allocateMemory(total);
+        if (fixed_gpu && fixed_gpu->size() < total) {
+            throw std::logic_error("graph input arena too small");
+        }
+        // One stable allocation and one packed upload. Only copy the live
+        // rows; reserve metadata space for the other rows at capture time.
+        const auto reserve = !fixed_gpu && piecewise_rows ? total + piecewise_rows * (fixed_width + 4) * sizeof(int32_t) + 32 : total;
+        if (!fixed_gpu && (!gpu || gpu->size() < reserve)) {
+            gpu = rt.allocateMemory(reserve);
             resident_table.reset();
         }
         const auto new_offset = id_bytes + offsets[table];
         const auto &src_table = fields[table]->value();
         // The finite paged decode path may repack the same snapshot into a
         // fresh, padded host table. Its effective width is part of the key.
-        reused_table = resident_table && resident_table->data() == source_table->data()
+        const auto &destination = fixed_gpu ? fixed_gpu : gpu;
+        reused_table = !fixed_gpu && resident_table && resident_table->data() == source_table->data()
                     && resident_shape == src_table->shape() && table_offset == new_offset;
         std::array<Tensor, 8> views;
         for (size_t i = 0; i < fields.size(); ++i) {
             const auto &src = fields[i]->value();
             const auto offset = i ? id_bytes + offsets[i] : 0;
             const auto prefix = i ? 0 : skip;
-            if (i != table || !reused_table) {
+            auto shape = src->shape();
+            if (i == table && fixed_width && src->size(1) != fixed_width) {
+                if (src->size(1) > fixed_width || src->dtype() != runtime::DataType::kInt32 || !src->is_contiguous()) {
+                    throw std::logic_error("incompatible graph page table");
+                }
+                auto *dst = host->data() + offset;
+                const auto stride = fixed_width * sizeof(int32_t);
+                const auto live = src->size(1) * sizeof(int32_t);
+                for (size_t row = 0; row < shape[0]; ++row) {
+                    std::memcpy(dst + row * stride, src->data() + row * live, live);
+                    std::memset(dst + row * stride + live, 0xff, stride - live);
+                }
+                shape[1] = fixed_width;
+            } else if (i != table || !reused_table) {
                 std::memcpy(host->data() + offset + prefix, src->data() + prefix, src->nbytes() - prefix);
             }
-            views[i] = Tensor::from_blob(gpu->data() + offset, src->shape(), src->dtype(), rt.device(), gpu);
+            views[i] = Tensor::from_blob(destination->data() + offset, shape, src->dtype(), rt.device(), destination);
         }
         upload_bytes = (reused_table ? new_offset : total) - skip;
-        rt.memcpyH2D(gpu->data() + skip, host->data() + skip, upload_bytes, true);
-        resident_table = source_table;
+        rt.memcpyH2D(destination->data() + skip, host->data() + skip, upload_bytes, true);
+        resident_table = fixed_gpu ? Tensor{} : source_table;
         resident_shape = src_table->shape();
         table_offset = new_offset;
         for (size_t i = 0; i < rows;) {
@@ -112,7 +143,7 @@ struct RankTicket {
             while (j < rows && source_rows[j] == source_rows[i] + j - i) {
                 ++j;
             }
-            rt.memcpyD2D(gpu->data() + i * sizeof(int64_t), previous->data() + source_rows[i] * sizeof(int64_t), (j - i) * sizeof(int64_t), true);
+            rt.memcpyD2D(destination->data() + i * sizeof(int64_t), previous->data() + source_rows[i] * sizeof(int64_t), (j - i) * sizeof(int64_t), true);
             i = j;
         }
         return views;

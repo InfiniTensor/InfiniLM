@@ -1,5 +1,54 @@
 # Native serving V2 architecture
 
+### CUDA graphs for chunked prefill and mixed batches
+
+Use `--enable-graph --piecewise-cuda-graph-tokens` to capture the configured
+chunk size (capped by the step token budget). Optionally supply exact **packed
+query-token counts**, for example `--piecewise-cuda-graph-tokens 16 256`.
+This is opt-in; it does not change scheduler capacity, force batch padding,
+or require a FlashInfer installation.
+
+- Full decode graphs use exact row counts. An exact full extend shape, when
+  configured with the developer override `INFINILM_V2_GRAPH_SHAPES`, takes
+  precedence. For example, `2:2,1:256` includes a full single-row chunk:
+  live positions, KV slots, offsets and page mappings are uploaded on replay.
+- A piecewise plan is keyed by tokens, not by request count or the split
+  between decode and prefill. KV append, projections, MLPs and norms run in
+  device graph segments. Between them, paged varlen attention reads the live
+  cumulative lengths, maxima and page table on the same worker stream.
+  The final hidden-state gather and vocabulary projection use live request
+  rows. No logits for unused prompt positions are materialized.
+- Piecewise replay uses exact token counts only. An unmatched batch or a table wider than the
+  captured arena runs eager. Tables cover at least 16 pages per row (or the
+  whole pool if smaller), or the number of pages needed by the capture chunk
+  if larger. Sampling and completion are outside the model graph.
+- Check `piecewise_prefill_steps` and `piecewise_mixed_steps` in engine stats.
+  `graph_extend_steps` includes both full and piecewise extend replays.
+  This does not implement PD transport or automatically enable full prefill
+  on a disaggregated worker.
+
+For opt-in **padded full prefill** on NVIDIA FlashAttention:
+```bash
+--enable-graph --prefill-cuda-graph-backend full --prefill-cuda-graph-tokens 16 64 256
+```
+Each bucket captures the entire dense transformer body, attention included, once at
+startup, largest prefill bucket first. A single capture accepts different live row
+counts and query splits. Without explicit sizes, the full policy uses 16, 64,
+256, ... below the configured chunk/token ceiling and includes the ceiling itself.
+Replay chooses the smallest bucket with enough tokens, rows and page-table width.
+One dummy row absorbs excess query tokens; unused rows have zero length. Dummy
+KV slots are -1 and their page tables refer to one extra private zero page per
+layer, not part of the scheduler's pool. Last-token projection and sampling use
+only live requests outside the graph. Pure decode is unchanged. A coverage miss
+runs eager; `padded_prefill_steps` and `padded_mixed_steps` count actual hits.
+Rounding changes GEMM dimensions: BF16 logits are not guaranteed bit-identical to
+unpadded eager. There is no guarantee that rounding saves time for a given workload.
+
+Run `bash test/native/v2/run_packed_graph_probe.sh --model /path/to/Qwen3-0.6B`
+in the built NVIDIA environment for the exact piecewise oracle; append `--full`
+to also exercise token padding, comparing logits and complete KV pools with a
+physically shape-matched eager reference.
+
 Status: eager single-stage text path implemented under `csrc/v2`; the
 legacy server is unchanged. Start V2 with
 `python -m infinilm.v2.server.inference_server --model-path MODEL`.
@@ -35,16 +84,59 @@ responses still use the tokenizer's usual one-shot decode.
 | `--load-format auto\|dummy` | `auto` | Load the checkpoint or skip weights for compute-only tests. Dummy outputs are not meaningful. |
 | `--attention-backend` | `flash-attn` | V2 paged backend names: `flash-attn`, `paged-attn`, `default`. |
 | `--page-size`, `--max-total-tokens` | 256 tokens/page, 128 pages | KV capacity rounds down to full pages. Alternatively set `--num-blocks`; cannot set both capacities. |
-| `--max-running-requests` | 32 | Cap on concurrent scheduled requests. V2 does not auto-size it or the KV pool from free memory. |
+| `--max-running-requests` | auto | Dense scheduler request slots, independent of graph coverage. For usable KV capacity T (after page rounding) and model context length L, auto uses `min(T // 2, clamp(T * 512 // L, 2048, 4096))`. An explicit cap uses `min(T // 2, cap)`. Actual concurrency can be lower under KV pressure. This does not resize the KV pool. |
 | `--schedule-policy`, `--disable-radix-cache` | `fcfs`, cache enabled | Choose `fcfs` or `lpm`; disabling the cache turns off prefix reuse. |
 | `--max-prefill-tokens` | 16384 | Prefill admission budget. Pure decode is not limited by this flag. In mixed batches each scheduled decode row uses one token of the budget. |
 | `--chunked-prefill-size` | 8192 | Per-request chunk limit (fixed A100-80GB reference default, not hardware auto-tuned). `-1` disables chunking; `0` is a legacy alias. |
-| `--disable-cuda-graph` | eager | Explicit eager mode; V2 rejects graph mode until it supports completion tickets. |
+| `--enable-graph`, `--disable-cuda-graph` | eager | Capture V2 full forward graphs after real weight loading. Supports NVIDIA TP1 and single-node tensor-parallel dense Qwen2 with execution tickets. |
 | `--sampling-defaults model\|openai` | `model` | For supported fields, read the checkpoint's generation defaults, or use temperature 1, top_p 1 and top_k -1 (unrestricted). |
 
 Previous V2 flag spellings remain aliases, including `--model`, `--tp`,
 `--block-size`, `--max-batch-size`, `--max-num-batched-tokens`,
 `--disable-prefix-caching`, `--attn`, and `--skip-load`.
+
+### CUDA graph coverage
+
+With graphs enabled, V2 captures **every exact decode row count** from
+`min(cuda_graph_max_bs, max_running_requests, num_blocks)` down to 1 during startup, following
+SGLang's no-padding policy. A server with capacity for 32 requests covers BS32
+through BS1 without a shape list. Smaller batches are not padded because
+changing physical batch size changed greedy output in a real-weight regression.
+No dummy rows write into KV or advance RNG at replay. Prefill and mixed batches
+remain eager by default; this policy is for ordinary one-token decode.
+
+Omit `--cuda-graph-max-bs` to use SGLang's total GPU memory heuristic, or pass
+a positive integer. For TP < 4 / TP >= 4 the caps are: <20 GiB: 8/8;
+20 to <35: 48/160; 35 to <60: 32/160; 60 to <160: 256/512; >=160: 512/512.
+With unequal GPUs the lowest rank cap wins. This is capture coverage, not an
+admission limit: a larger legal decode batch runs eager without being split.
+
+For experiments, `INFINILM_V2_GRAPH_SHAPES=4:4,1:16,2:16` selects physical
+`rows:query_tokens` descriptors instead. It covers decode batches of four, a
+single 16-token chunk, and two rows with 16 aggregate tokens (including mixed
+decode/prefill). To also cover decode batches of one and two, add `1:1,2:2`.
+Both full paths require the live page table to fit the
+captured width (at most 16 pages per row). Misses are eager, not new captures.
+Piecewise attention, speculative graphs, and pipeline-parallel capture are not enabled.
+For tensor-parallel Qwen2, all rank workers capture the same ordered shapes.
+Startup barriers separate eager warmup, capture and first replay so NCCL
+collectives match on every rank. There is no additional host barrier on replay:
+all ranks select from the same batch metadata. Sampling and the sampled-ID
+broadcast remain outside the forward graph.
+
+Each rank captures on its own worker after weights are finalized, with the
+actual KV backing and protected warmup slots. Replay uploads live metadata once
+and relays sampled IDs on device; completion and cancellation use normal V2
+tickets. Only all-device plans qualify. See `graph_decode_steps` and
+`graph_extend_steps` in `/health` for scheduler rounds that actually replayed.
+The latter includes mixed batches and is classified by scheduler purpose, not
+by the particular kernel used for a one-token chunk.
+
+Startup logs report cumulative free-device-memory deltas, including warmup.
+`INFINILM_V2_GRAPH_BUDGET_MIB` (optional; unset means no explicit budget) rejects startup when the observed
+increment exceeds budget **after a descriptor**. It is not a ceiling on transient
+peak allocation, nor a measure of host memory. Keep other processes off the GPU
+when comparing these numbers. More capture shapes can increase retained memory.
 
 For example, with an 8192-token budget and 16 decode rows, 8176 tokens
 remain for prefill. With chunking enabled, prefill fits that remainder.
@@ -249,19 +341,48 @@ not consumed until its prior result is ready. Keep independent request state
 out of the model-owner thread's blocking forward path. Backpressure must
 limit in-flight tickets and completion queue growth.
 
+## Admission and recovery
+
+The V2 HTTP server bounds outstanding requests, including clients still
+uploading their bodies. The limit is the resolved running slots plus
+`--max-queued-requests` (by default one extra slot per running slot). A full
+server returns 429 before tokenization. `--max-request-bytes` limits individual
+JSON bodies (default 8 MiB; 413 on overflow). A slow consumer with more than
+`--max-buffered-events` pending events (default 1024) is aborted individually.
+
+For a prompt of P tokens and a requested output of O tokens, admission requires
+P + O <= model context and P + O - 1 <= usable KV token capacity. The last
+sample is returned without another forward. This is a per-request feasibility
+check, not a reservation of every requested token. Under contention the scheduler
+can retract a request and recompute its KV; it does not offload pages to host.
+Before allocating a dense model, each rank also rejects a KV pool that by itself
+exceeds free device memory. This is not a bound on weights, graph or workspace
+allocations, fragmentation, or other processes' subsequent allocations.
+
+`--request-timeout` sets an optional wall-clock deadline in seconds (disabled
+by default). It covers body upload, waiting and generation. A timeout before
+response headers returns 504; a started stream emits an SSE error and `[DONE]`
+when the connection is writable. Disconnection aborts queued or running work;
+already-launched device work can finish before its pages become reusable.
+
+Live regression drivers in `test/native/v2/`: `serving_pressure.py` checks
+HTTP errors, cleanup and recovery, `pressure_token_oracle.py` compares raw
+tokens under actual retraction, and `long_prefix_oracle.py` compares cold,
+radix-hit and evicted states against optional external references.
+
 ## Delivery sequence and tests
 
 ### Implemented eager completion contract
 
 V2 enables completion tickets for eager NVIDIA Qwen2, Qwen3 and Llama with paged
-attention at TP1, and for dense Qwen2 at TP8. Each TP worker owns its ticket
+attention at TP1, and for dense Qwen2 with single-node TP. Each TP worker owns its ticket
 buffers and stream event. Rank zero samples once and broadcasts the IDs using
 the NCCL backend of InfiniCCL (`infinicclBcast` must be implemented). All ranks
 reuse their local IDs on the next decode; only rank zero returns them to the host.
 Completion waits for every rank before the batch can release its pages.
 Set `INFINILM_V2_DISABLE_TICKETS=1` before engine construction to
 explicitly compare the synchronous reference on these same supported configurations.
-Unsupported model types, non-NVIDIA devices, other parallel configurations, graph, or static attention
+Unsupported model types, non-NVIDIA devices, other parallel configurations, graphs without execution tickets, or static attention
 configurations raise a startup error; V2 does not silently use the reference path.
 The rank worker is the only producer of GPU work. It gathers CPU metadata into
 a pinned slot, uploads it once, relays matching rows from the last device ID

@@ -20,6 +20,9 @@ struct TimingSummary {
 };
 
 struct SchedulerMetrics {
+    std::uint64_t graph_decode_steps{}, graph_extend_steps{};
+    std::uint64_t piecewise_prefill_steps{}, piecewise_mixed_steps{};
+    std::uint64_t padded_prefill_steps{}, padded_mixed_steps{};
     TimingSummary admission_to_schedule;
     TimingSummary schedule_round;
     TimingSummary input_build;
