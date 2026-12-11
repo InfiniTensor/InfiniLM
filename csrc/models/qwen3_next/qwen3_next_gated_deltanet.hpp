@@ -67,10 +67,9 @@ public:
     void process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
 
 private:
-    // Merged [hidden, qkv + z + a + b] projection; built from the four packed
+    // Stacked [qkv + z + a + b, hidden] projection; built from the four native
     // weights after loading so one Gemm replaces four per layer.
     infinilm::runtime::Tensor in_proj_qkvzab_;
-    size_t in_proj_hidden_{0};
     size_t in_proj_qkv_dim_{0};
     size_t in_proj_z_dim_{0};
     size_t in_proj_a_dim_{0};

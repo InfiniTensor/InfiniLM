@@ -86,8 +86,8 @@ protected:
                                   infinilm::runtime::Tensor weight,
                                   double scale);
 
-    // [down | inject] packed weight; both projections read the same input.
-    infinilm::runtime::Tensor concat_packed_weights(
+    // Stacked [down; inject] weight; both projections read the same input.
+    infinilm::runtime::Tensor concat_projection_weights(
         infinilm::runtime::Runtime &runtime,
         const infinilm::runtime::Tensor &first,
         const infinilm::runtime::Tensor &second) const;

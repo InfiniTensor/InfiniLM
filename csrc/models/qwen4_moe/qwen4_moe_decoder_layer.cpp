@@ -11,6 +11,7 @@
 
 namespace infinilm::models::qwen4_moe {
 
+
 namespace {
 
 bool qwen4_moe_debug_enabled() {
@@ -135,33 +136,37 @@ void Qwen4MoeDecoderLayer::process_weights_after_loading(
     fold_weight_scale(runtime, block_inject_attn_->weight(), scale);
     fold_weight_scale(runtime, block_inject_mlp_->weight(), scale);
     // `down` and `inject` read the same `normed`; one projection serves both.
-    hc_down_inject_attn_ = concat_packed_weights(
+    hc_down_inject_attn_ = concat_projection_weights(
         runtime, input_mix_down_attn_->weight(), block_inject_attn_->weight());
-    hc_down_inject_mlp_ = concat_packed_weights(
+    hc_down_inject_mlp_ = concat_projection_weights(
         runtime, input_mix_down_mlp_->weight(), block_inject_mlp_->weight());
 }
 
-infinilm::runtime::Tensor Qwen4MoeDecoderLayer::concat_packed_weights(
+infinilm::runtime::Tensor Qwen4MoeDecoderLayer::concat_projection_weights(
     infinilm::runtime::Runtime &runtime,
     const infinilm::runtime::Tensor &first,
     const infinilm::runtime::Tensor &second) const {
-    // Children keep packed [in_features, out_features] weights after postload.
+    // Children keep their native [out, in] weights: `weight()` is the
+    // registered parameter, which is also what the projection reads. Both
+    // projections read the same `normed`, so stacked output rows give one
+    // projection for both. An unexpected layout is an error, not a fallback:
+    // silently skipping the merge once went unnoticed.
     if (!first || !second || first->ndim() != 2 || second->ndim() != 2
-        || first->size(0) != hc_hidden_size_ || second->size(0) != hc_hidden_size_
+        || first->size(1) != hc_hidden_size_ || second->size(1) != hc_hidden_size_
         || first->dtype() != second->dtype()) {
-        return {};
+        throw std::invalid_argument("Qwen4MoeDecoderLayer: unexpected hyper-connection weight layout");
     }
     // Pad the merged output width to a multiple of 16 so cuBLAS keeps an
-    // aligned fast path; the pad columns are never read.
-    const size_t total = first->size(1) + second->size(1);
+    // aligned fast path; the pad rows are never read.
+    const size_t total = first->size(0) + second->size(0);
     const size_t padded = (total + 15) / 16 * 16;
     auto merged = infinilm::runtime::Tensor::empty(
-        runtime, {hc_hidden_size_, padded}, first->dtype());
+        runtime, {padded, hc_hidden_size_}, first->dtype());
     infinilm::execution::submit<infini::ops::Fill>(
         runtime, infini::ops::Fill::DefaultConfig(runtime.device().type()),
         merged, 0.0, merged);
-    merged->narrow({{1, 0, first->size(1)}})->copy_from(runtime, first);
-    merged->narrow({{1, first->size(1), second->size(1)}})->copy_from(runtime, second);
+    merged->narrow({{0, 0, first->size(0)}})->copy_from(runtime, first);
+    merged->narrow({{0, first->size(0), second->size(0)}})->copy_from(runtime, second);
     runtime.syncStream();
     return merged;
 }
@@ -237,7 +242,10 @@ Qwen4MoeDecoderLayer::hc_mix(
     if (merged) {
         // One Gemm produces [down | inject_logits] from the same `normed`.
         auto both = infinilm::layers::linear::dense_projection(
-            runtime, normed, merged, std::nullopt, 1.0F, std::nullopt, true);
+            runtime, normed, merged, std::nullopt, 1.0F, std::nullopt, false);
+        if (!both) {
+            throw std::logic_error("Qwen4MoeDecoderLayer: merged hyper-connection projection returned no output");
+        }
         const size_t last = both->ndim() - 1;
         down = both->narrow({{last, 0, hc_lowrank_}});
         inject_logits = both->narrow({{last, hc_lowrank_, hc_count_}});
@@ -428,12 +436,12 @@ Qwen4MoeDecoderLayer::forward(
     std::tie(attn_block_input, std::ignore, attn_injection) =
         hc_mix(runtime, hyper_states, true);
 
-    if ((layer_idx_ == 0 || layer_idx_ == 3) && runtime.device().index() == 0) {
+    if (qwen4_moe_debug_enabled() && (layer_idx_ == 0 || layer_idx_ == 3)
+        && runtime.device().index() == 0) {
         auto inj_slice = attn_injection->narrow({{0, 0, 1}, {1, 0, 1}, {2, 0, 4}});
-        if (qwen4_moe_debug_enabled()) std::cerr << "[Qwen4MoeLayer" << layer_idx_ << "] attn_injection: " << inj_slice << std::endl;
-        auto inject_weight = block_inject_attn_->weight();
-        auto inject_weight_slice = inject_weight->narrow({{0, 0, 1}, {1, 0, 8}});
-        if (qwen4_moe_debug_enabled()) std::cerr << "[Qwen4MoeLayer" << layer_idx_ << "] attn_inject_weight first8: " << inject_weight_slice << std::endl;
+        std::cerr << "[Qwen4MoeLayer" << layer_idx_ << "] attn_injection: " << inj_slice << std::endl;
+        std::cerr << "[Qwen4MoeLayer" << layer_idx_ << "] attn_inject_weight first8: "
+                  << block_inject_attn_->weight()->narrow({{0, 0, 1}, {1, 0, 8}}) << std::endl;
     }
 
     if (layer_idx_ == 0 && runtime.device().index() == 0) {
@@ -465,9 +473,9 @@ Qwen4MoeDecoderLayer::forward(
 
     hyper_states = hc_combine(runtime, hyper_states, attn_out, attn_injection);
 
-    if (layer_idx_ == 0 && runtime.device().index() == 0) {
+    if (qwen4_moe_debug_enabled() && layer_idx_ == 0 && runtime.device().index() == 0) {
         auto combined_slice3 = hyper_states->narrow({{0, 0, 1}, {1, 0, 1}, {2, 3 * hidden_size_, 8}});
-        if (qwen4_moe_debug_enabled()) std::cerr << "[Qwen4MoeLayer0] after_attention_combine stream3: " << combined_slice3 << std::endl;
+        std::cerr << "[Qwen4MoeLayer0] after_attention_combine stream3: " << combined_slice3 << std::endl;
     }
 
     if ((layer_idx_ == 0 || layer_idx_ == 1 || layer_idx_ == 3) && runtime.device().index() == 0) {
@@ -483,9 +491,9 @@ Qwen4MoeDecoderLayer::forward(
     std::tie(mlp_block_input, std::ignore, mlp_injection) =
         hc_mix(runtime, hyper_states, false);
 
-    if (layer_idx_ == 0 && runtime.device().index() == 0) {
+    if (qwen4_moe_debug_enabled() && layer_idx_ == 0 && runtime.device().index() == 0) {
         auto inj_slice = mlp_injection->narrow({{0, 0, 1}, {1, 0, 1}, {2, 0, 4}});
-        if (qwen4_moe_debug_enabled()) std::cerr << "[Qwen4MoeLayer0] mlp_injection: " << inj_slice << std::endl;
+        std::cerr << "[Qwen4MoeLayer0] mlp_injection: " << inj_slice << std::endl;
     }
 
     if (layer_idx_ == 1) {

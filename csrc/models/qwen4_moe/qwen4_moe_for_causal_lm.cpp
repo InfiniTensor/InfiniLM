@@ -491,6 +491,9 @@ std::shared_ptr<infinilm::config::ModelConfig> create_qwen4_moe_model_config(
     if (!config_json.contains("norm_topk_prob")) {
         config_json["norm_topk_prob"] = true;
     }
+    // The shared expert is an always-selected routed expert: one MoE and one
+    // all-reduce per block instead of two.
+    config_json["fuse_shared_expert_into_routed"] = true;
     // Ensure hyper-connection defaults
     if (!config_json.contains("hc_count")) {
         config_json["hc_count"] = 4;

@@ -20,6 +20,7 @@
 
 namespace infinilm::models::qwen3_next {
 
+
 Qwen3NextCausalConv1D::Qwen3NextCausalConv1D(
     infinilm::runtime::Runtime &runtime,
     std::shared_ptr<infinilm::config::ModelConfig> model_config,
@@ -280,31 +281,33 @@ Qwen3NextGatedDeltaNet::Qwen3NextGatedDeltaNet(
 void Qwen3NextGatedDeltaNet::process_weights_after_loading(
     infinilm::runtime::Runtime &runtime, bool /*pre_transpose*/) {
     runtime.assertOwnerThread();
-    // Children own their packed [hidden, out_local] weights after postload.
-    // Concatenate along the output dimension; one Gemm then produces the same
-    // per-feature dot products as the four separate projections.
+    // Children keep their native [out_local, hidden] weights: `weight()` is
+    // the registered parameter, which is also what the projection reads.
+    // Stacking the output rows lets one Gemm produce the same per-feature dot
+    // products as the four separate projections.
     const auto qkv = in_proj_qkv_->weight();
     const auto z = in_proj_z_->weight();
     const auto a = in_proj_a_->weight();
     const auto b = in_proj_b_->weight();
-    const bool packed = qkv->ndim() == 2 && qkv->size(0) == in_proj_qkv_->in_features();
-    if (!packed) {
-        in_proj_qkvzab_.reset();
-        return;
+    const size_t hidden = in_proj_qkv_->in_features();
+    for (const auto &part : {qkv, z, a, b}) {
+        if (!part || part->ndim() != 2 || part->size(1) != hidden
+            || part->dtype() != qkv->dtype() || part->device() != runtime.device()) {
+            throw std::invalid_argument("Qwen3NextGatedDeltaNet: unexpected in-projection weight layout");
+        }
     }
-    in_proj_hidden_ = qkv->size(0);
-    in_proj_qkv_dim_ = qkv->size(1);
-    in_proj_z_dim_ = z->size(1);
-    in_proj_a_dim_ = a->size(1);
-    in_proj_b_dim_ = b->size(1);
+    in_proj_qkv_dim_ = qkv->size(0);
+    in_proj_z_dim_ = z->size(0);
+    in_proj_a_dim_ = a->size(0);
+    in_proj_b_dim_ = b->size(0);
     const size_t total = in_proj_qkv_dim_ + in_proj_z_dim_ + in_proj_a_dim_ + in_proj_b_dim_;
-    in_proj_qkvzab_ = infinilm::runtime::Tensor::empty(
-        runtime, {in_proj_hidden_, total}, qkv->dtype());
+    in_proj_qkvzab_ = infinilm::runtime::Tensor::empty(runtime, {total, hidden}, qkv->dtype());
     size_t offset = 0;
     for (const auto &part : {qkv, z, a, b}) {
-        in_proj_qkvzab_->narrow({{1, offset, part->size(1)}})->copy_from(runtime, part);
-        offset += part->size(1);
+        in_proj_qkvzab_->narrow({{0, offset, part->size(0)}})->copy_from(runtime, part);
+        offset += part->size(0);
     }
+    runtime.syncStream();
 }
 
 infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
@@ -327,11 +330,15 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
     infinilm::runtime::Tensor qkv, z, a, b;
     if (in_proj_qkvzab_) {
         const auto merged = infinilm::layers::linear::dense_projection(
-            runtime, hidden_states, in_proj_qkvzab_, std::nullopt, 1.0F, std::nullopt, true);
-        qkv = merged->narrow({{2, 0, in_proj_qkv_dim_}});
-        z = merged->narrow({{2, in_proj_qkv_dim_, in_proj_z_dim_}});
-        a = merged->narrow({{2, in_proj_qkv_dim_ + in_proj_z_dim_, in_proj_a_dim_}});
-        b = merged->narrow({{2, in_proj_qkv_dim_ + in_proj_z_dim_ + in_proj_a_dim_, in_proj_b_dim_}});
+            runtime, hidden_states, in_proj_qkvzab_, std::nullopt, 1.0F, std::nullopt, false);
+        if (!merged) {
+            throw std::logic_error("Qwen3NextGatedDeltaNet: merged in-projection returned no output");
+        }
+        const size_t last = merged->ndim() - 1;
+        qkv = merged->narrow({{last, 0, in_proj_qkv_dim_}});
+        z = merged->narrow({{last, in_proj_qkv_dim_, in_proj_z_dim_}});
+        a = merged->narrow({{last, in_proj_qkv_dim_ + in_proj_z_dim_, in_proj_a_dim_}});
+        b = merged->narrow({{last, in_proj_qkv_dim_ + in_proj_z_dim_ + in_proj_a_dim_, in_proj_b_dim_}});
     } else {
         qkv = in_proj_qkv_->forward(runtime, hidden_states_mutable);
         z = in_proj_z_->forward(runtime, hidden_states_mutable);
