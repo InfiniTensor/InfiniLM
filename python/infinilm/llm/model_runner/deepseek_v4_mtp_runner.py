@@ -1,4 +1,6 @@
 import logging
+import os
+import time
 
 from ... import _core as infinicore
 
@@ -18,6 +20,11 @@ class DeepseekV4MtpRunner:
         self.target_model_engine = target_model_engine
         self.mtp_accept_count = 0
         self.mtp_total_count = 0
+        self._next_accept_log = 5000
+        self._timing = os.environ.get("INFINILM_DSV4_MTP_TIMING") == "1"
+        self._timing_sums = [0.0] * 6
+        self._timing_steps = 0
+        logger.info("DSV4 MTP runner initialized timing=%s", self._timing)
 
     def forward(self, scheduler_output, model_input):
         cache_ops = getattr(scheduler_output, "speculative_cache_ops", None)
@@ -28,12 +35,15 @@ class DeepseekV4MtpRunner:
         if not requests:
             return []
 
+        timing = self._timing
+        t0 = time.perf_counter() if timing else 0.0
         target_input = dict(model_input)
         target_input["sample_all_positions"] = scheduler_output.is_prefill
         target_output = self.target_model_engine.forward_raw(**target_input)
         target_token_ids = (
             target_output["output_ids"].to_numpy().reshape(-1).tolist()
         )
+        t1 = time.perf_counter() if timing else 0.0
         if not target_token_ids:
             return target_token_ids
 
@@ -82,6 +92,7 @@ class DeepseekV4MtpRunner:
                 mtp_output["output_ids"].to_numpy().reshape(-1).tolist()
             )
             mtp_offsets = mtp_input["input_offsets"].to_numpy().reshape(-1).tolist()
+            t2 = time.perf_counter() if timing else 0.0
             if len(mtp_token_ids) == len(requests):
                 mtp_tokens = [int(token) for token in mtp_token_ids]
             elif len(mtp_token_ids) == int(mtp_offsets[-1]):
@@ -103,13 +114,14 @@ class DeepseekV4MtpRunner:
                 ]
                 verify_candidates.append({**candidate, "draft_tokens": draft_tokens})
                 self.mtp_total_count += 1
-                if self.mtp_total_count % 5000 == 0:
+                if self.mtp_total_count >= self._next_accept_log:
                     logger.info(
                         "DSV4 MTP drafts=%d accepted=%d rate=%.3f",
                         self.mtp_total_count,
                         self.mtp_accept_count,
                         self.mtp_accept_count / self.mtp_total_count,
                     )
+                    self._next_accept_log += 5000
 
             verify_input = self._build_paged_verify_batch_input(verify_candidates)
             verify_output = self.target_model_engine.forward_raw(**verify_input)
@@ -127,6 +139,7 @@ class DeepseekV4MtpRunner:
                 raise RuntimeError(
                     "DeepSeek V4 MTP verification requires integer token IDs"
                 )
+            t3 = time.perf_counter() if timing else 0.0
 
             verify_offsets = verify_input["input_offsets"].to_numpy().reshape(-1).tolist()
             refresh_tokens = [
@@ -137,6 +150,7 @@ class DeepseekV4MtpRunner:
                 verify_input, verify_output["hidden_states"], refresh_tokens
             )
             self.target_model_engine.forward_raw(**refresh_input)
+            t4 = time.perf_counter() if timing else 0.0
             reservation.mark_completed()
 
             keep_lengths = []
@@ -148,12 +162,13 @@ class DeepseekV4MtpRunner:
                 offset += len(draft_tokens)
 
                 accepted = 1
-                if draft_tokens[1] == segment[0]:
-                    accepted = 2
-                    correction = int(segment[1])
+                correction = int(segment[0])
+                for draft_index in range(1, len(draft_tokens)):
+                    if draft_tokens[draft_index] != segment[draft_index - 1]:
+                        break
+                    accepted = draft_index + 1
+                    correction = int(segment[draft_index])
                     self.mtp_accept_count += 1
-                else:
-                    correction = int(segment[0])
                 output_tokens = draft_tokens[:accepted] + [correction]
                 remaining = candidate["remaining"]
                 if remaining is not None:
@@ -169,6 +184,23 @@ class DeepseekV4MtpRunner:
 
             reservation.commit(keep_lengths)
 
+        if timing:
+            t5 = time.perf_counter()
+            sums = self._timing_sums
+            sums[0] += t1 - t0
+            sums[1] += t2 - t1
+            sums[2] += t3 - t2
+            sums[3] += t4 - t3
+            sums[4] += t5 - t4
+            sums[5] += t5 - t0
+            self._timing_steps += 1
+            if self._timing_steps % 200 == 0:
+                n = self._timing_steps
+                logger.info(
+                    "DSV4 MTP timing ms/step: target=%.1f draft=%.1f verify=%.1f "
+                    "refresh=%.1f post=%.1f total=%.1f",
+                    *(s * 1000 / n for s in sums),
+                )
         return outputs
 
     def _build_paged_verify_batch_input(self, candidates):
