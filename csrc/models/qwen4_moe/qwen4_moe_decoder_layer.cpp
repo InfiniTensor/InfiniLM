@@ -1,6 +1,7 @@
 #include "qwen4_moe_decoder_layer.hpp"
 #include "../../execution/submit.hpp"
 #include <base/grouped_rms_norm.h>
+#include <base/hc_combine.h>
 #include <base/hc_block_gate.h>
 #include <cstdlib>
 #include <algorithm>
@@ -348,39 +349,12 @@ infinilm::runtime::Tensor Qwen4MoeDecoderLayer::hc_combine(
     const infinilm::runtime::Tensor &hyper_input,
     const infinilm::runtime::Tensor &block_output,
     const infinilm::runtime::Tensor &injection_weights) {
-    const auto &shape = hyper_input->shape();
-    const size_t leading = hyper_input->numel() / hc_hidden_size_;
-
-    auto hyper_3d = hyper_input->view({leading, hc_count_, hidden_size_});
-    auto block_3d = block_output->view({leading, 1, hidden_size_});
-    auto inj_3d = injection_weights->view({leading, hc_count_, 1});
-
-    auto scaled = infinilm::runtime::Tensor::empty(
-        runtime, infinilm::runtime::Shape{leading, hc_count_, hidden_size_},
-        block_output->dtype());
-    infinilm::execution::submit<infini::ops::Mul>(
-        runtime, infini::ops::Mul::DefaultConfig(runtime.device().type()),
-        block_3d, inj_3d, scaled);
-
-    auto out_3d = infinilm::runtime::Tensor::empty(
-        runtime, infinilm::runtime::Shape{leading, hc_count_, hidden_size_},
-        hyper_input->dtype());
-    infinilm::execution::submit<infini::ops::Add>(
-        runtime, infini::ops::Add::DefaultConfig(runtime.device().type()),
-        hyper_3d, scaled, out_3d);
-
-    if (layer_idx_ == 0 && runtime.device().index() == 0) {
-        auto block_slice = block_3d->narrow({{0, 0, 1}, {1, 0, 1}, {2, 0, 8}});
-        auto inj_slice = inj_3d->narrow({{0, 0, 1}, {1, 0, hc_count_}, {2, 0, 1}});
-        auto scaled_slice3 = scaled->narrow({{0, 0, 1}, {1, 3, 1}, {2, 0, 8}});
-        auto out_slice3 = out_3d->narrow({{0, 0, 1}, {1, 3, 1}, {2, 0, 8}});
-        if (qwen4_moe_debug_enabled()) std::cerr << "[Qwen4MoeLayer0-hc_combine] block first8: " << block_slice
-                  << " inj: " << inj_slice
-                  << " scaled3: " << scaled_slice3
-                  << " out3: " << out_slice3 << std::endl;
-    }
-
-    return out_3d->view(shape);
+    // out[..., hc*H + j] = hyper_input[..., hc*H + j] + block_output[..., j] * injection_weights[..., hc]
+    auto out = infinilm::runtime::Tensor::empty(runtime, hyper_input->shape(), hyper_input->dtype());
+    infinilm::execution::submit<infini::ops::HcCombine>(
+        runtime, infini::ops::HcCombine::DefaultConfig(runtime.device().type()),
+        hyper_input, block_output, injection_weights, out, hidden_size_, hc_count_);
+    return out;
 }
 
 std::tuple<infinilm::runtime::Tensor,
