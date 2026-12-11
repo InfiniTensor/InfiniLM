@@ -27,11 +27,33 @@ public:
         const infinilm::runtime::Tensor &input_ids,
         infinilm::global_state::ForwardContext &forward_context);
 
+    // INFINILM_QWEN4_PLE_REFERENCE=1 selects the host n-gram path, which is
+    // kept as the numerical reference for the GPU path.
+    static bool ple_reference_enabled();
+
+  protected:
+    infinilm::runtime::Tensor forward_gpu(
+        infinilm::runtime::Runtime &runtime,
+        const infinilm::runtime::Tensor &hidden_states,
+        const infinilm::runtime::Tensor &input_ids,
+        infinilm::global_state::ForwardContext &forward_context);
+
+    infinilm::runtime::Tensor forward_reference(
+        infinilm::runtime::Runtime &runtime,
+        const infinilm::runtime::Tensor &hidden_states,
+        const infinilm::runtime::Tensor &input_ids,
+        infinilm::global_state::ForwardContext &forward_context);
+
+  public:
+
     void process_weights_after_loading(
         infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
 
     void reset_state() {
         ngram_history_.clear();
+        history_gpu_[0].reset();
+        history_gpu_[1].reset();
+        history_batch_ = 0;
         short_conv_state_.clear();
         short_conv_state_gpu_.reset();
         short_conv_state_gpu_batch_ = 0;
@@ -73,6 +95,10 @@ protected:
     std::vector<infinilm::runtime::Tensor> embedding_shards_;
 
     std::shared_ptr<infinilm::runtime::Runtime> cpu_runtime_;
+    infinilm::runtime::Tensor embedding_shard_ptrs_gpu_;
+    std::array<infinilm::runtime::Tensor, 2> history_gpu_{};
+    size_t history_index_{0};
+    size_t history_batch_{0};
     infinilm::runtime::Tensor embedding_table_cpu_;
     infinilm::runtime::Tensor conv_weight_cpu_;
     infinilm::runtime::Tensor layer_multipliers_cpu_;

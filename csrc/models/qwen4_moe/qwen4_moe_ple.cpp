@@ -1,4 +1,10 @@
 #include "qwen4_moe_ple.hpp"
+#include <base/grouped_rms_norm.h>
+#include <base/ple_embedding_lookup.h>
+#include <base/ple_gate.h>
+#include <base/ple_history_update.h>
+#include <base/ple_ngram_ids.h>
+#include <cstdlib>
 #include "../../execution/submit.hpp"
 #include <algorithm>
 #include <cmath>
@@ -40,6 +46,10 @@ float silu(float value) {
 
 
 namespace infinilm::models::qwen4_moe {
+
+namespace {
+bool ple_reference_enabled_impl();
+} // namespace
 
 Qwen4MoePLELayer::Qwen4MoePLELayer(
     infinilm::runtime::Runtime &runtime,
@@ -121,19 +131,32 @@ void Qwen4MoePLELayer::process_weights_after_loading(
         infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
 
     const size_t total_rows = shard_rows_ * split_ngram_parts_;
-    embedding_table_cpu_ = infinilm::runtime::Tensor::empty(
-        {total_rows, ple_embed_dim_ / ngram_heads_},
-        embedding_shards_[0]->dtype(),
-        infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
-
+    const bool reference = ple_reference_enabled_impl();
+    // Keep the n-gram shards resident and gather rows through a device
+    // pointer table. A consolidated GPU table would need another 41 GB.
+    std::vector<int64_t> pointers(split_ngram_parts_);
     for (size_t shard = 0; shard < split_ngram_parts_; ++shard) {
-        auto destination = embedding_table_cpu_->narrow(
-            {{0, shard * shard_rows_, shard_rows_}});
-        destination->copy_from(runtime, embedding_shards_[shard]);
-        local_weights_.erase(
-            "ple_embedding.ngram_embedding.shard_" + std::to_string(shard) + ".weight");
-        embedding_shards_[shard].reset();
+        pointers[shard] = reinterpret_cast<int64_t>(embedding_shards_[shard]->data());
     }
+    auto pointer_owner = std::make_shared<std::vector<int64_t>>(std::move(pointers));
+    auto pointer_host = infinilm::runtime::Tensor::from_blob(
+        pointer_owner->data(), {split_ngram_parts_}, infinilm::runtime::DataType::kInt64,
+        infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu}, pointer_owner);
+    embedding_shard_ptrs_gpu_ = infinilm::runtime::Tensor::empty(
+        runtime, {split_ngram_parts_}, infinilm::runtime::DataType::kInt64);
+    embedding_shard_ptrs_gpu_->copy_from(runtime, pointer_host);
+    if (reference) {
+        embedding_table_cpu_ = infinilm::runtime::Tensor::empty(
+            {total_rows, ple_embed_dim_ / ngram_heads_}, embedding_shards_[0]->dtype(),
+            infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
+        for (size_t shard = 0; shard < split_ngram_parts_; ++shard) {
+            auto cpu_destination = embedding_table_cpu_->narrow(
+                {{0, shard * shard_rows_, shard_rows_}});
+            cpu_destination->copy_from(runtime, embedding_shards_[shard]);
+        }
+    }
+
+    if (reference) {
 
     conv_weight_cpu_ = infinilm::runtime::Tensor::empty(
         conv1d_weight_->shape(), conv1d_weight_->dtype(),
@@ -185,7 +208,7 @@ void Qwen4MoePLELayer::process_weights_after_loading(
     auto make_grouped_scale = [&](const auto &weights) {
         auto scale_cpu = infinilm::runtime::Tensor::empty(
             *cpu_runtime_, infinilm::runtime::Shape{hc_hidden_size_},
-            embedding_table_cpu_->dtype());
+            embedding_shards_[0]->dtype());
         auto *scale_words = reinterpret_cast<std::uint16_t *>(scale_cpu->data());
         for (size_t g = 0; g < hc_count_; ++g) {
             const auto *weight_words = reinterpret_cast<const std::uint16_t *>(
@@ -204,10 +227,253 @@ void Qwen4MoePLELayer::process_weights_after_loading(
     norm_key_scale_ = make_grouped_scale(norm_key_weights_cpu_);
     norm_query_scale_ = make_grouped_scale(norm_query_weights_cpu_);
     norm_conv_scale_ = make_grouped_scale(norm_conv_weights_cpu_);
+    }  // reference-only host replicas
 
+    auto make_gpu_grouped_scale = [&](const std::array<std::shared_ptr<infinilm::layers::RMSNorm>, 4> &norms) {
+        auto scale_cpu = infinilm::runtime::Tensor::empty(
+            *cpu_runtime_, infinilm::runtime::Shape{hc_hidden_size_}, embedding_shards_[0]->dtype());
+        auto *scale_words = reinterpret_cast<std::uint16_t *>(scale_cpu->data());
+        for (size_t g = 0; g < hc_count_; ++g) {
+            auto weight_host = norms[g]->weight()->to(
+                runtime, infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
+            const auto *weight_words = reinterpret_cast<const std::uint16_t *>(weight_host->data());
+            for (size_t i = 0; i < hidden_size_; ++i) {
+                scale_words[g * hidden_size_ + i] =
+                    float_to_bf16(1.0f + bf16_to_float(weight_words[i]));
+            }
+        }
+        auto scale = infinilm::runtime::Tensor::empty(
+            runtime, infinilm::runtime::Shape{hc_hidden_size_}, embedding_shards_[0]->dtype());
+        scale->copy_from(runtime, scale_cpu);
+        return scale;
+    };
+    norm_key_scale_ = make_gpu_grouped_scale(norm_key_);
+    norm_query_scale_ = make_gpu_grouped_scale(norm_query_);
+    norm_conv_scale_ = make_gpu_grouped_scale(norm_conv_);
+}
+
+namespace {
+
+bool ple_reference_enabled_impl() {
+    static const bool enabled =
+        std::getenv("INFINILM_QWEN4_PLE_REFERENCE") != nullptr;
+    return enabled;
+}
+
+void ple_dump_first8(const char *name, const infinilm::runtime::Tensor &t,
+                     infinilm::runtime::Runtime &runtime) {
+    const size_t last = t->size(t->ndim() - 1);
+    auto rows = t->view({t->numel() / last, last});
+    auto slice = rows->narrow({{0, 0, 1}, {1, 0, last < 8 ? last : 8}});
+    auto host = slice->to(runtime, infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
+    const auto *words = reinterpret_cast<const std::uint16_t *>(host->data());
+    std::cerr << "[Qwen4MoePLE] " << name << " first8:";
+    for (size_t i = 0; i < 8 && i < last; ++i) std::cerr << ' ' << bf16_to_float(words[i]);
+    std::cerr << std::endl;
+}
+
+} // namespace
+
+bool Qwen4MoePLELayer::ple_reference_enabled() {
+    return ple_reference_enabled_impl();
 }
 
 infinilm::runtime::Tensor Qwen4MoePLELayer::forward(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &hidden_states,
+    const infinilm::runtime::Tensor &input_ids,
+    infinilm::global_state::ForwardContext &forward_context) {
+    runtime.assertOwnerThread();
+    (void)forward_context;
+    if (ple_reference_enabled_impl()) {
+        return forward_reference(runtime, hidden_states, input_ids, forward_context);
+    }
+    if (!embedding_shard_ptrs_gpu_) {
+        return hidden_states;
+    }
+    return forward_gpu(runtime, hidden_states, input_ids, forward_context);
+}
+
+infinilm::runtime::Tensor Qwen4MoePLELayer::forward_gpu(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &hidden_states,
+    const infinilm::runtime::Tensor &input_ids,
+    infinilm::global_state::ForwardContext &forward_context) {
+    runtime.assertOwnerThread();
+    (void)forward_context;
+    const auto hidden_shape = hidden_states->shape();
+    const size_t batch = hidden_shape[0];
+    const size_t sequence = hidden_shape[1];
+    const size_t tokens = batch * sequence;
+    const bool debug = std::getenv("INFINILM_QWEN4_DEBUG") != nullptr &&
+                      runtime.device().index() == 0;
+    const auto norm_config = infini::ops::GroupedRmsNorm::DefaultConfig(runtime.device().type());
+
+    auto ids = input_ids->view({tokens});
+    if (!history_gpu_[0] || !history_gpu_[1] || history_batch_ != batch) {
+        auto eos = std::make_shared<std::vector<int64_t>>(
+            batch * (ngram_size_ - 1), static_cast<int64_t>(eos_token_id_));
+        auto host = infinilm::runtime::Tensor::from_blob(
+            eos->data(), {batch, ngram_size_ - 1}, infinilm::runtime::DataType::kInt64,
+            infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu}, eos);
+        for (auto &history : history_gpu_) {
+            history = infinilm::runtime::Tensor::empty(
+                runtime, {batch, ngram_size_ - 1}, infinilm::runtime::DataType::kInt64);
+            history->copy_from(runtime, host);
+        }
+        history_index_ = 0;
+        history_batch_ = batch;
+    }
+    auto history_in = history_gpu_[history_index_];
+    auto history_out = history_gpu_[history_index_ ^ 1];
+
+    auto ngram_ids = infinilm::runtime::Tensor::empty(
+        runtime, {tokens, ngram_heads_}, infinilm::runtime::DataType::kInt64);
+    infinilm::execution::submit<infini::ops::PleNgramIds>(
+        runtime, infini::ops::PleNgramIds::DefaultConfig(runtime.device().type()),
+        ids, history_in, layer_multipliers_.tensor(), ngram_heads_vocab_sizes_.tensor(),
+        ngram_heads_offsets_.tensor(), ngram_ids, static_cast<int64_t>(sequence),
+        static_cast<int64_t>(eos_token_id_), static_cast<int64_t>(ngram_size_),
+        static_cast<int64_t>(heads_per_ngram_));
+
+    auto embeddings = infinilm::runtime::Tensor::empty(
+        runtime, infinilm::runtime::Shape{tokens, ple_embed_dim_}, hidden_states->dtype());
+    infinilm::execution::submit<infini::ops::PleEmbeddingLookup>(
+        runtime, infini::ops::PleEmbeddingLookup::DefaultConfig(runtime.device().type()),
+        ngram_ids, embedding_shard_ptrs_gpu_, static_cast<int64_t>(shard_rows_), embeddings);
+    if (debug) {
+        auto host_ids = ngram_ids->to(
+            runtime, infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
+        const auto *values = reinterpret_cast<const int64_t *>(host_ids->data());
+        std::cerr << "[Qwen4MoePLE] ngram_ids first16:";
+        for (size_t i = 0; i < 16 && i < ngram_ids->numel(); ++i) std::cerr << ' ' << values[i];
+        std::cerr << std::endl;
+        ple_dump_first8("embeddings", embeddings, runtime);
+    }
+
+    auto key = key_proj_->forward(runtime, embeddings)->view({tokens, hc_hidden_size_});
+    auto value = value_proj_->forward(runtime, embeddings)->view({tokens, hidden_size_});
+    auto hidden_flat_gpu = hidden_states->view({tokens, hc_hidden_size_});
+
+    auto key_norm = infinilm::runtime::Tensor::empty(
+        runtime, infinilm::runtime::Shape{tokens, hc_hidden_size_}, hidden_states->dtype());
+    auto query_norm = infinilm::runtime::Tensor::empty(
+        runtime, infinilm::runtime::Shape{tokens, hc_hidden_size_}, hidden_states->dtype());
+    infinilm::execution::submit<infini::ops::GroupedRmsNorm>(
+        runtime, norm_config, key, norm_key_scale_, key_norm, rms_norm_eps_, hidden_size_);
+    infinilm::execution::submit<infini::ops::GroupedRmsNorm>(
+        runtime, norm_config, hidden_flat_gpu, norm_query_scale_, query_norm, rms_norm_eps_, hidden_size_);
+
+    auto product = infinilm::runtime::Tensor::empty(
+        runtime, infinilm::runtime::Shape{tokens, hc_hidden_size_}, hidden_states->dtype());
+    infinilm::execution::submit<infini::ops::Mul>(
+        runtime, infini::ops::Mul::DefaultConfig(runtime.device().type()),
+        key_norm, query_norm, product);
+
+    // Sum(dim=1) is not exported for this 3-D BF16 shape in the reduced
+    // profile. The equivalent GPU reduction is a Matmul with a ones vector.
+    auto dot = infinilm::runtime::Tensor::empty(
+        runtime, infinilm::runtime::Shape{tokens, hc_count_, 1}, hidden_states->dtype());
+    auto product_2d = product->view({tokens * hc_count_, hidden_size_});
+    auto dot_2d = dot->view({tokens * hc_count_, 1});
+    auto sum_weights = infinilm::runtime::Tensor::empty(
+        runtime, infinilm::runtime::Shape{hidden_size_, 1}, hidden_states->dtype());
+    infinilm::execution::submit<infini::ops::Fill>(
+        runtime, infini::ops::Fill::DefaultConfig(runtime.device().type()),
+        sum_weights, 1.0, sum_weights);
+    infinilm::execution::submit<infini::ops::Matmul>(
+        runtime, infini::ops::Matmul::DefaultConfig(runtime.device().type()),
+        product_2d, sum_weights, dot_2d);
+
+    auto inv_sqrt_h = infinilm::runtime::Tensor::empty(
+        runtime, dot->shape(), hidden_states->dtype());
+    infinilm::execution::submit<infini::ops::Fill>(
+        runtime, infini::ops::Fill::DefaultConfig(runtime.device().type()),
+        inv_sqrt_h, 1.0 / std::sqrt(static_cast<double>(hidden_size_)), inv_sqrt_h);
+    auto d = infinilm::runtime::Tensor::empty(runtime, dot->shape(), hidden_states->dtype());
+    infinilm::execution::submit<infini::ops::Mul>(
+        runtime, infini::ops::Mul::DefaultConfig(runtime.device().type()),
+        dot, inv_sqrt_h, d);
+
+    auto gate = infinilm::runtime::Tensor::empty(runtime, d->shape(), hidden_states->dtype());
+    infinilm::execution::submit<infini::ops::PleGate>(
+        runtime, infini::ops::PleGate::DefaultConfig(runtime.device().type()), d, gate);
+    if (debug) ple_dump_first8("gate", gate, runtime);
+
+    auto gated_3d = infinilm::runtime::Tensor::empty(
+        runtime, infinilm::runtime::Shape{tokens, hc_count_, hidden_size_}, hidden_states->dtype());
+    infinilm::execution::submit<infini::ops::Mul>(
+        runtime, infini::ops::Mul::DefaultConfig(runtime.device().type()),
+        gate->view({tokens, hc_count_, 1}), value->view({tokens, 1, hidden_size_}), gated_3d);
+    auto gated = gated_3d->view({tokens, hc_hidden_size_});
+    auto normed = infinilm::runtime::Tensor::empty(
+        runtime, infinilm::runtime::Shape{tokens, hc_hidden_size_}, hidden_states->dtype());
+    infinilm::execution::submit<infini::ops::GroupedRmsNorm>(
+        runtime, norm_config, gated, norm_conv_scale_, normed, rms_norm_eps_, hidden_size_);
+
+    if (!short_conv_state_gpu_ || short_conv_state_gpu_batch_ != batch) {
+        short_conv_state_gpu_ = infinilm::runtime::Tensor::empty(
+            runtime, infinilm::runtime::Shape{batch, hc_hidden_size_,
+                      (conv_kernel_size_ - 1) * short_conv_dilation_},
+            hidden_states->dtype());
+        infinilm::execution::submit<infini::ops::Fill>(
+            runtime, infini::ops::Fill::DefaultConfig(runtime.device().type()),
+            short_conv_state_gpu_, 0.0, short_conv_state_gpu_);
+        short_conv_state_gpu_batch_ = batch;
+    }
+    auto conv_input = normed->view({batch, sequence, hc_hidden_size_})
+                          ->permute({0, 2, 1})
+                          ->contiguous(runtime);
+    const size_t state_len = (conv_kernel_size_ - 1) * short_conv_dilation_;
+    auto conv_window = infinilm::runtime::Tensor::empty(
+        runtime, infinilm::runtime::Shape{batch, hc_hidden_size_, state_len + sequence},
+        hidden_states->dtype());
+    infinilm::execution::submit<infini::ops::Cat>(
+        runtime, infini::ops::Cat::DefaultConfig(runtime.device().type()),
+        std::vector<infinilm::runtime::Tensor>{short_conv_state_gpu_, conv_input},
+        2, conv_window);
+    auto conv_output = infinilm::runtime::Tensor::empty(
+        runtime, infinilm::runtime::Shape{batch, hc_hidden_size_, sequence}, hidden_states->dtype());
+    const std::optional<infinilm::runtime::Tensor> no_bias;
+    infinilm::execution::submit<infini::ops::Convolution>(
+        runtime, infini::ops::Convolution::DefaultConfig(runtime.device().type()),
+        conv_window, conv1d_weight_.tensor(), no_bias,
+        std::vector<int64_t>{1}, std::vector<int64_t>{0},
+        std::vector<int64_t>{static_cast<int64_t>(short_conv_dilation_)}, false,
+        std::vector<int64_t>{0}, static_cast<int64_t>(hc_hidden_size_),
+        conv_output);
+    auto conv_activated = infinilm::runtime::Tensor::empty(
+        runtime, conv_output->shape(), hidden_states->dtype());
+    infinilm::execution::submit<infini::ops::Silu>(
+        runtime, infini::ops::Silu::DefaultConfig(runtime.device().type()),
+        conv_output, conv_activated);
+    auto conv_flat = conv_activated->permute({0, 2, 1})
+                         ->contiguous(runtime)
+                         ->view({tokens, hc_hidden_size_});
+    auto ple_output = infinilm::runtime::Tensor::empty(
+        runtime, infinilm::runtime::Shape{tokens, hc_hidden_size_}, hidden_states->dtype());
+    infinilm::execution::submit<infini::ops::Add>(
+        runtime, infini::ops::Add::DefaultConfig(runtime.device().type()),
+        gated, conv_flat, ple_output);
+    auto result_flat = infinilm::runtime::Tensor::empty(
+        runtime, infinilm::runtime::Shape{tokens, hc_hidden_size_}, hidden_states->dtype());
+    infinilm::execution::submit<infini::ops::Add>(
+        runtime, infini::ops::Add::DefaultConfig(runtime.device().type()),
+        ple_output, hidden_flat_gpu, result_flat);
+
+    auto state_tail = conv_window->narrow({{2, sequence, state_len}});
+    short_conv_state_gpu_->copy_from(runtime, state_tail);
+
+    infinilm::execution::submit<infini::ops::PleHistoryUpdate>(
+        runtime, infini::ops::PleHistoryUpdate::DefaultConfig(runtime.device().type()),
+        history_in, ids, history_out, static_cast<int64_t>(sequence));
+    history_index_ ^= 1;
+
+    if (debug) ple_dump_first8("result", result_flat, runtime);
+    return result_flat->view(hidden_shape);
+}
+
+infinilm::runtime::Tensor Qwen4MoePLELayer::forward_reference(
     infinilm::runtime::Runtime &runtime,
     const infinilm::runtime::Tensor &hidden_states,
     const infinilm::runtime::Tensor &input_ids,
@@ -422,6 +688,11 @@ infinilm::runtime::Tensor Qwen4MoePLELayer::forward(
             const float magnitude = std::sqrt(std::max(std::abs(d_value), 1e-6f));
             gate_words[i] = float_to_bf16(sigmoid(sign * magnitude));
         }
+        if (debug) {
+            std::cerr << "[Qwen4MoePLE] gate first8:";
+            for (size_t i = 0; i < 8 && i < d_cpu->numel(); ++i) std::cerr << ' ' << bf16_to_float(gate_words[i]);
+            std::cerr << std::endl;
+        }
         auto gate = infinilm::runtime::Tensor::empty(
             runtime, d->shape(), hidden_states->dtype());
         gate->copy_from(runtime, gate_cpu);
@@ -507,6 +778,7 @@ infinilm::runtime::Tensor Qwen4MoePLELayer::forward(
                     history.end() - static_cast<std::ptrdiff_t>(ngram_size_ - 1));
             }
         }
+        if (debug) ple_dump_first8("result", result_flat, runtime);
         return result_flat->view(hidden_shape);
     }
 
