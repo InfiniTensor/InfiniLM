@@ -1,5 +1,6 @@
 #include "infer_engine.hpp"
 #include "../../config/config_factory.hpp"
+#include <algorithm>
 #include <cstdlib>
 #include <string_view>
 
@@ -47,16 +48,16 @@ NativeServingEngine::NativeServingEngine(
     std::size_t max_num_batched_tokens, bool prefix_cache, const std::string &policy, std::size_t chunk_size,
     std::optional<size_t> cuda_graph_max_bs, std::vector<size_t> prefill_graph_tokens, bool padded_full)
     : InferEngine(
-        checked_config(config_str, distributed_config, device_type, enable_graph_compiling, attention_backend),
-        distributed_config,
-        device_type,
-        cache_config,
-        enable_graph_compiling,
-        attention_backend,
-        kv_cache_dtype,
-        use_mla,
-        weight_load_mode,
-        pre_transpose, cuda_graph_max_bs, std::move(prefill_graph_tokens), padded_full),
+          checked_config(config_str, distributed_config, device_type, enable_graph_compiling, attention_backend),
+          distributed_config,
+          device_type,
+          cache_config,
+          enable_graph_compiling,
+          attention_backend,
+          kv_cache_dtype,
+          use_mla,
+          weight_load_mode,
+          pre_transpose, cuda_graph_max_bs, std::move(prefill_graph_tokens), padded_full),
       scheduler_(cache_config ? cache_config->num_blocks() : 0, cache_config ? cache_config->block_size() : 0, cache_config ? cache_config->max_batch_size() : 0, max_num_batched_tokens, prefix_cache, policy, chunk_size),
       loop_(
           scheduler_, [this](const Input &input) { return forward(input); },
@@ -81,6 +82,14 @@ void NativeServingEngine::submit(
     float top_p,
     int top_k,
     double server_pre_submit_ms, std::string cache_salt) {
+    const auto context = model_config_->get<std::size_t>("max_position_embeddings");
+    if (prompt_token_ids.size() > context || max_new_tokens > context - prompt_token_ids.size()) {
+        throw std::invalid_argument("request maximum sequence length exceeds model context");
+    }
+    const auto vocab = model_config_->get<int64_t>("vocab_size");
+    if (std::any_of(prompt_token_ids.begin(), prompt_token_ids.end(), [vocab](int64_t id) { return id < 0 || id >= vocab; })) {
+        throw std::invalid_argument("prompt token ID outside model vocabulary");
+    }
     scheduler_.submit(std::move(request_id), std::move(prompt_token_ids), max_new_tokens, std::move(eos_token_ids), ignore_eos, temperature, top_p, top_k, server_pre_submit_ms, std::move(cache_salt));
 }
 
