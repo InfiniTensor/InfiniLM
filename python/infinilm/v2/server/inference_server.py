@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import json
 import logging
+import math
 import os
 import time
 import uuid
@@ -13,6 +14,8 @@ from functools import cached_property
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+from jinja2.exceptions import TemplateError
+from starlette.requests import ClientDisconnect
 from transformers import AutoTokenizer
 
 from infinilm import _core as infinicore
@@ -28,6 +31,29 @@ from infinilm.v2 import _native_v2
 from infinilm.v2.server.detokenizer import DecoderFactory
 
 logger = logging.getLogger("infinilm.server.native_v2")
+
+
+class RequestStream(StreamingResponse):
+    """Own submission cleanup even before the generator's first iteration."""
+
+    def __init__(self, content, cleanup):
+        super().__init__(content, media_type="text/event-stream")
+        self.cleanup = cleanup
+
+    async def __call__(self, scope, receive, send):
+        sender = asyncio.create_task(self.stream_response(send))
+        disconnected = asyncio.create_task(self.listen_for_disconnect(receive))
+        try:
+            await asyncio.wait(
+                (sender, disconnected), return_when=asyncio.FIRST_COMPLETED
+            )
+            if sender.done():
+                await sender
+        finally:
+            self.cleanup()
+            sender.cancel()
+            disconnected.cancel()
+            await asyncio.gather(sender, disconnected, return_exceptions=True)
 
 
 def resolve_max_running_requests(requested, token_capacity, model_config):
@@ -132,6 +158,15 @@ class NativeServer:
         self.engine = NativeModelEngine(args)
         config = self.engine.hf_config
         self.vocab_size = config.get("text_config", config)["vocab_size"]
+        self.context_limit = config.get("text_config", config).get(
+            "max_position_embeddings"
+        )
+        self.kv_capacity = args.num_blocks * args.block_size
+        running = self.engine.max_running_requests
+        self.max_outstanding = running + (
+            running if args.max_queued_requests is None else args.max_queued_requests
+        )
+        self.reading_requests = 0
         model_defaults = (
             self.engine.hf_generation_config
             if args.sampling_defaults == "model"
@@ -177,12 +212,19 @@ class NativeServer:
                 logger.exception("Native V2 executor stopped")
                 self.execution_failed = True
                 for queue in self.request_queues.values():
+                    if queue.full():
+                        queue.get_nowait()
                     queue.put_nowait(None)
                 return
             for event in events:
                 queue = self.request_queues.get(event["request_id"])
                 if queue is not None:
-                    queue.put_nowait(event)
+                    if queue.full():
+                        self.interrupt(
+                            event["request_id"], 503, "Response consumer fell behind"
+                        )
+                    else:
+                        queue.put_nowait(event)
 
     def tokenize(self, body):
         messages = body.get("messages")
@@ -215,13 +257,13 @@ class NativeServer:
                 return extra[name]
         return default
 
-    async def generate_events(self, request_id, queue, http_request):
+    async def generate_events(self, request_id, queue):
         finished = False
         try:
             while True:
-                if await http_request.is_disconnected():
-                    return
                 event = await queue.get()
+                if isinstance(event, HTTPException):
+                    raise event
                 if event is None:
                     raise HTTPException(503, "Native V2 executor stopped")
                 finished = event["finished"]
@@ -229,9 +271,40 @@ class NativeServer:
                 if finished:
                     return
         finally:
-            self.request_queues.pop(request_id, None)
-            if not finished and not self.execution_failed:
-                self.engine.abort(request_id)
+            self.release_request(request_id, abort=not finished)
+
+    def release_request(self, request_id, *, abort=True):
+        if (
+            self.request_queues.pop(request_id, None) is not None
+            and abort
+            and not self.execution_failed
+        ):
+            self.engine.abort(request_id)
+
+    def interrupt(self, request_id, status, reason):
+        queue = self.request_queues.get(request_id)
+        if queue is not None:
+            self.release_request(request_id)
+            while not queue.empty():
+                queue.get_nowait()
+            queue.put_nowait(HTTPException(status, reason))
+
+    async def read_body(self, request):
+        data = bytearray()
+        async for chunk in request.stream():
+            if len(data) + len(chunk) > self.args.max_request_bytes:
+                raise HTTPException(413, "Request body exceeds --max-request-bytes")
+            data.extend(chunk)
+        try:
+            body = json.loads(data)
+        except (ValueError, RecursionError) as exc:
+            raise HTTPException(400, "Invalid JSON request body") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(400, "Expected a JSON object")
+        for key in ("extra_body", "stream_options"):
+            if body.get(key) is not None and not isinstance(body[key], dict):
+                raise HTTPException(400, f"{key} must be an object")
+        return body
 
     def build_app(self):
         @asynccontextmanager
@@ -273,8 +346,28 @@ class NativeServer:
             if self.execution_failed:
                 raise HTTPException(503, "Native V2 executor stopped")
             admitted_at = time.perf_counter()
-            body = await http_request.json()
-            prompt_token_ids = self.tokenize(body)
+            if self.reading_requests + len(self.request_queues) >= self.max_outstanding:
+                raise HTTPException(429, "Request capacity reached; retry later")
+            deadline = self.args.request_timeout
+            self.reading_requests += 1
+            try:
+                body = await asyncio.wait_for(self.read_body(http_request), deadline)
+            except ClientDisconnect:
+                raise HTTPException(499, "Client disconnected") from None
+            except asyncio.TimeoutError:
+                raise HTTPException(504, "Request deadline exceeded") from None
+            finally:
+                self.reading_requests -= 1
+            if body.get("messages") is not None and (
+                not isinstance(body["messages"], list)
+                or not body["messages"]
+                or not all(isinstance(message, dict) for message in body["messages"])
+            ):
+                raise HTTPException(400, "messages must be a nonempty list of objects")
+            try:
+                prompt_token_ids = self.tokenize(body)
+            except (TemplateError, ValueError, TypeError, IndexError, KeyError) as exc:
+                raise HTTPException(400, "Cannot tokenize request") from exc
             max_tokens = self.option(
                 body,
                 ("max_completion_tokens", "max_tokens", "max_new_tokens"),
@@ -285,6 +378,19 @@ class NativeServer:
                     400, "max_completion_tokens must be a positive int32"
                 )
             ignore_eos = self.option(body, "ignore_eos", self.args.ignore_eos)
+            total = len(prompt_token_ids) + max_tokens
+            if not prompt_token_ids:
+                raise HTTPException(400, "Prompt must contain at least one token")
+            if self.context_limit and total > self.context_limit:
+                raise HTTPException(
+                    400,
+                    f"Requested sequence exceeds model context ({self.context_limit} tokens)",
+                )
+            # The last sampled token is returned, not forwarded into the KV cache.
+            if total - 1 > self.kv_capacity:
+                raise HTTPException(
+                    400, f"Request needs more than {self.kv_capacity} KV token slots"
+                )
             if not isinstance(ignore_eos, bool):
                 raise HTTPException(400, "ignore_eos must be a boolean")
             temperature = self.option(
@@ -298,7 +404,7 @@ class NativeServer:
                 raise HTTPException(400, "temperature must be finite and nonnegative")
             if not isinstance(top_p, (int, float)) or not 0 <= top_p <= 1:
                 raise HTTPException(400, "top_p must be between 0 and 1")
-            if type(top_k) is not int or (top_k != -1 and top_k < 1):
+            if type(top_k) is not int or (top_k != -1 and not 1 <= top_k <= 2**31 - 1):
                 raise HTTPException(400, "top_k must be -1 or positive")
             if top_k == -1:
                 top_k = self.vocab_size
@@ -316,7 +422,13 @@ class NativeServer:
                         400, "This device build has no stochastic sampling provider"
                     )
                 temperature = 0.0
-            stream = bool(body.get("stream", False))
+            stream = body.get("stream", False)
+            if not isinstance(stream, bool) or not isinstance(
+                body.get("cache_salt", ""), str
+            ):
+                raise HTTPException(
+                    400, "stream must be boolean and cache_salt must be a string"
+                )
             if stream:
                 try:
                     decoder = self.decoder_factory.start()
@@ -326,7 +438,11 @@ class NativeServer:
                 (body.get("stream_options") or {}).get("include_usage", False)
             )
             request_id = "chatcmpl-" + uuid.uuid4().hex
-            queue = asyncio.Queue()
+            queue = asyncio.Queue(maxsize=self.args.max_buffered_events)
+            if deadline is not None:
+                remaining = deadline - (time.perf_counter() - admitted_at)
+                if remaining <= 0:
+                    raise HTTPException(504, "Request deadline exceeded")
             self.request_queues[request_id] = queue
             try:
                 self.engine.submit(
@@ -341,14 +457,32 @@ class NativeServer:
                     (time.perf_counter() - admitted_at) * 1000.0,
                     body.get("cache_salt", ""),
                 )
+            except ValueError as exc:
+                self.request_queues.pop(request_id, None)
+                raise HTTPException(400, str(exc)) from exc
             except Exception:
                 self.request_queues.pop(request_id, None)
                 raise
 
+            timer = (
+                asyncio.get_running_loop().call_later(
+                    remaining,
+                    self.interrupt,
+                    request_id,
+                    504,
+                    "Request deadline exceeded",
+                )
+                if deadline is not None
+                else None
+            )
+
+            def cleanup():
+                if timer is not None:
+                    timer.cancel()
+                self.release_request(request_id)
+
             async def stream_response():
-                async for event in self.generate_events(
-                    request_id, queue, http_request
-                ):
+                async for event in self.generate_events(request_id, queue):
                     token_id = int(event["token_id"])
                     delta = decoder.step(token_id) if token_id >= 0 else ""
                     if event["finished"]:
@@ -386,16 +520,47 @@ class NativeServer:
                 yield "data: [DONE]\n\n"
 
             if stream:
-                return StreamingResponse(
-                    stream_response(), media_type="text/event-stream"
-                )
+
+                async def sse():
+                    try:
+                        async for chunk in stream_response():
+                            yield chunk
+                    except HTTPException as exc:
+                        # SSE headers may already be on the wire.
+                        yield (
+                            "data: "
+                            + json.dumps(
+                                {
+                                    "error": {
+                                        "code": exc.status_code,
+                                        "message": exc.detail,
+                                    }
+                                }
+                            )
+                            + "\n\n"
+                        )
+                        yield "data: [DONE]\n\n"
+
+                return RequestStream(sse(), cleanup)
+
+            async def watch_disconnect():
+                # The body has been consumed. No other non-streaming reader uses receive.
+                while (await http_request.receive())["type"] != "http.disconnect":
+                    pass
+                self.interrupt(request_id, 499, "Client disconnected")
 
             generated = []
             final_event = None
-            async for event in self.generate_events(request_id, queue, http_request):
-                if int(event["token_id"]) >= 0:
-                    generated.append(int(event["token_id"]))
-                final_event = event
+            watcher = asyncio.create_task(watch_disconnect())
+            try:
+                async for event in self.generate_events(request_id, queue):
+                    if int(event["token_id"]) >= 0:
+                        generated.append(int(event["token_id"]))
+                    final_event = event
+            finally:
+                watcher.cancel()
+                cleanup()
+                await asyncio.gather(watcher, return_exceptions=True)
             if final_event is None:
                 raise HTTPException(
                     500, "native scheduler returned no completion event"
@@ -443,6 +608,28 @@ def parse_args(argv=None):
     )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=30000)
+    parser.add_argument(
+        "--max-queued-requests",
+        type=int,
+        help="Additional HTTP admission slots (default: resolved running slots)",
+    )
+    parser.add_argument(
+        "--max-request-bytes",
+        type=int,
+        default=8 * 1024 * 1024,
+        help="Maximum JSON body size in bytes",
+    )
+    parser.add_argument(
+        "--max-buffered-events",
+        type=int,
+        default=1024,
+        help="Pending output events per HTTP client before aborting a lagging consumer",
+    )
+    parser.add_argument(
+        "--request-timeout",
+        type=float,
+        help="End-to-end request deadline in seconds (default: disabled)",
+    )
     capacity = parser.add_mutually_exclusive_group()
     capacity.add_argument(
         "--max-total-tokens", type=int, help="KV capacity, rounded down to full pages"
@@ -520,17 +707,41 @@ def parse_args(argv=None):
     load.add_argument(
         "--skip-load", dest="load_format", action="store_const", const="dummy"
     )
-    parser.add_argument("--cuda-graph-max-bs", type=int, help="Maximum decode batch size to capture (default: infer from GPU capacity and TP).")
     parser.add_argument(
-        "--piecewise-cuda-graph-tokens", "--prefill-cuda-graph-tokens", type=int, nargs="*", metavar="N",
-        help="Capture prefill and mixed transformer bodies by packed token count (exact for piecewise; rounded up for full). "
-             "With no sizes, use the configured chunk/token budget. Requires --enable-graph.",
+        "--cuda-graph-max-bs",
+        type=int,
+        help="Maximum decode batch size to capture (default: infer from GPU capacity and TP).",
     )
-    parser.add_argument("--prefill-cuda-graph-backend", choices=("piecewise", "full"), default="piecewise", help="Full captures attention with padded rows and tokens; piecewise keeps attention eager.")
+    parser.add_argument(
+        "--piecewise-cuda-graph-tokens",
+        "--prefill-cuda-graph-tokens",
+        type=int,
+        nargs="*",
+        metavar="N",
+        help="Capture prefill and mixed transformer bodies by packed token count (exact for piecewise; rounded up for full). "
+        "With no sizes, use the configured chunk/token budget. Requires --enable-graph.",
+    )
+    parser.add_argument(
+        "--prefill-cuda-graph-backend",
+        choices=("piecewise", "full"),
+        default="piecewise",
+        help="Full captures attention with padded rows and tokens; piecewise keeps attention eager.",
+    )
     args = parser.parse_args(argv)
+    if args.max_queued_requests is not None and args.max_queued_requests < 0:
+        parser.error("--max-queued-requests must be nonnegative")
+    if min(args.max_request_bytes, args.max_buffered_events) < 1:
+        parser.error("body and response buffer limits must be positive")
+    if args.request_timeout is not None and not (
+        math.isfinite(args.request_timeout) and args.request_timeout > 0
+    ):
+        parser.error("--request-timeout must be finite and positive")
     if args.prefill_cuda_graph_backend == "full" and args.attn != "flash-attn":
         parser.error("full prefill graphs require --attention-backend flash-attn")
-    if args.prefill_cuda_graph_backend == "full" and args.piecewise_cuda_graph_tokens is None:
+    if (
+        args.prefill_cuda_graph_backend == "full"
+        and args.piecewise_cuda_graph_tokens is None
+    ):
         args.piecewise_cuda_graph_tokens = []
     if args.cuda_graph_max_bs is not None and args.cuda_graph_max_bs < 1:
         parser.error("--cuda-graph-max-bs must be positive")
@@ -559,7 +770,10 @@ def parse_args(argv=None):
         if not args.enable_graph:
             parser.error("--piecewise-cuda-graph-tokens requires --enable-graph")
         if not args.piecewise_cuda_graph_tokens:
-            ceiling = min(args.chunked_prefill_size or args.max_num_batched_tokens, args.max_num_batched_tokens)
+            ceiling = min(
+                args.chunked_prefill_size or args.max_num_batched_tokens,
+                args.max_num_batched_tokens,
+            )
             # Keep exact piecewise behavior; full replay can round up to the next bucket.
             sizes = []
             if args.prefill_cuda_graph_backend == "full":
