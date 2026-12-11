@@ -350,8 +350,8 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
             infini::ops::RecurrentGatedDeltaRule::DefaultConfig(runtime.device().type()),
             q_delta, k_delta, v_delta, g, beta, ssm_state,
             std::optional<infinilm::runtime::Tensor>{delta_initial_indices},
-            std::optional<infinilm::runtime::Tensor>{delta_final_indices}, delta_out,
-            std::optional<infinilm::runtime::Tensor>{}, true);
+            std::optional<infinilm::runtime::Tensor>{delta_final_indices}, true, delta_out,
+            std::optional<infinilm::runtime::Tensor>{});
         INFINILM_TRACE_OP(RecurrentGatedDeltaRule, delta_out);
         delta_out = delta_out->as_strided(
             {seq_len, local_num_value_heads_, value_head_dim_},
