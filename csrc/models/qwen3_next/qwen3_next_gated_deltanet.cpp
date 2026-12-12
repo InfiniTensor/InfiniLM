@@ -191,10 +191,9 @@ infinilm::runtime::Tensor Qwen3NextCausalConv1D::forward(const infinilm::runtime
         std::optional<infinilm::runtime::Tensor>{conv_offsets}, std::optional<infinilm::runtime::Tensor>{conv_initial},
         std::optional<infinilm::runtime::Tensor>{conv_final}, conv_out, no_conv_tensor);
     INFINILM_TRACE_OP(CausalConv1d, conv_out);
-    auto conv_qkv = infinilm::runtime::Tensor::empty(runtime, conv_out->shape(), conv_out->dtype());
-    infinilm::execution::submit<infini::ops::Silu>(
-        runtime, infini::ops::Silu::DefaultConfig(runtime.device().type()), conv_out, conv_qkv);
-    return conv_qkv;
+    // The NVIDIA conv kernel applies the silu itself (same rounding as the
+    // separate SiluKernel), so no activation launch follows.
+    return conv_out;
 }
 
 Qwen3NextGatedDeltaNet::Qwen3NextGatedDeltaNet(

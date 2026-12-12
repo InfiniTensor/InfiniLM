@@ -318,10 +318,8 @@ infinilm::runtime::Tensor MambaMixer::forward(const infinilm::runtime::Tensor &h
             copy_state_row(runtime, conv_pool->narrow({{0, slot, 1}}), conv_state->narrow({{0, request, 1}}));
         });
     }
-    auto activated = infinilm::runtime::Tensor::empty(runtime, conv_out->shape(), conv_out->dtype());
-    infinilm::execution::submit<infini::ops::Silu>(
-        runtime, infini::ops::Silu::DefaultConfig(runtime.device().type()), conv_out, activated);
-    conv_out = activated;
+    // The NVIDIA conv kernel applies the silu itself with the same rounding
+    // as SiluKernel, so the separate activation launch is gone.
 
     auto ssm_params_in = conv_out;
     auto ssm_params = x_proj_->forward(runtime, ssm_params_in);
