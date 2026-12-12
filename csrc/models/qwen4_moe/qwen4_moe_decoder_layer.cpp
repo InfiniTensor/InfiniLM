@@ -5,6 +5,7 @@
 #include <base/hc_combine_grouped_rms_norm.h>
 #include <base/hc_combine.h>
 #include <base/hc_block_gate.h>
+#include <base/hc_up_gate.h>
 #include <cstdlib>
 #include <algorithm>
 #include <cmath>
@@ -283,16 +284,37 @@ Qwen4MoeDecoderLayer::hc_mix(
         down = (is_attn ? input_mix_down_attn_ : input_mix_down_mlp_)->forward(runtime, normed);
         inject_logits = (is_attn ? block_inject_attn_ : block_inject_mlp_)->forward(runtime, normed);
     }
-    auto act = infinilm::runtime::Tensor::empty(runtime, down->shape(), down->dtype());
-    infinilm::execution::submit<Silu>(
-        runtime, Silu::DefaultConfig(runtime.device().type()), down, act);
-    auto up = (is_attn ? input_mix_up_attn_ : input_mix_up_mlp_)->forward(runtime, act);
-
     auto mixed = infinilm::runtime::Tensor::empty(runtime, out_shape, hyper_input->dtype());
     auto inject = infinilm::runtime::Tensor::empty(runtime, inject_shape, hyper_input->dtype());
-    infinilm::execution::submit<infini::ops::HcBlockGate>(
-        runtime, infini::ops::HcBlockGate::DefaultConfig(runtime.device().type()),
-        up, normed, inject_logits, mixed, inject, hidden_size_, hc_count_);
+    // The silu, the up projection and the block gate read and write the same
+    // 8192 values, so one kernel can do all three. The silu rounding is the
+    // SiluKernel expression, so the activation is unchanged; only the dot
+    // order differs from cuBLAS.
+    static const char *up_gate_env = std::getenv("INFINILM_QWEN4_HC_UP_GATE");
+    static const bool use_up_gate = up_gate_env == nullptr || std::string(up_gate_env) != "0";
+    const auto &up_linear = is_attn ? input_mix_up_attn_ : input_mix_up_mlp_;
+    const auto &up_weight = up_linear->weight();
+    if (use_up_gate
+        && runtime.device().type() == infinilm::runtime::Device::Type::kNvidia
+        && down->stride(down->ndim() - 1) == 1
+        && inject_logits->stride(inject_logits->ndim() - 1) == 1
+        && normed->is_contiguous() && up_weight && up_weight->is_contiguous()
+        && down->dtype() == normed->dtype()
+        && down->dtype() == up_weight->dtype()
+        && down->size(down->ndim() - 1) == hc_lowrank_) {
+        infinilm::execution::submit<infini::ops::HcUpGate>(
+            runtime, infini::ops::HcUpGate::DefaultConfig(runtime.device().type()),
+            down, up_weight, normed, inject_logits, mixed, inject,
+            hidden_size_, hc_count_);
+    } else {
+        auto act = infinilm::runtime::Tensor::empty(runtime, down->shape(), down->dtype());
+        infinilm::execution::submit<Silu>(
+            runtime, Silu::DefaultConfig(runtime.device().type()), down, act);
+        auto up = up_linear->forward(runtime, act);
+        infinilm::execution::submit<infini::ops::HcBlockGate>(
+            runtime, infini::ops::HcBlockGate::DefaultConfig(runtime.device().type()),
+            up, normed, inject_logits, mixed, inject, hidden_size_, hc_count_);
+    }
     auto mixed_reshaped = mixed;
 
     if (qwen4_moe_debug_enabled() && layer_idx_ == 3 && runtime.device().index() == 0) {
