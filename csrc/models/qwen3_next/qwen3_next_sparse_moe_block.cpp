@@ -169,17 +169,35 @@ infinilm::runtime::Tensor Qwen3NextSparseMoeBlock::forward(infinilm::runtime::Ru
         infinilm::runtime::Tensor routing_weights;
         infinilm::runtime::Tensor selected_experts;
         infinilm::runtime::Tensor gate_logit;
+        infinilm::runtime::Tensor router_logits;
         if (merged_gate_weight_ && tokens == 1) {
             auto both = infinilm::layers::linear::dense_projection(
                 runtime, hidden_states_reshaped, merged_gate_weight_, std::nullopt, 1.0F, std::nullopt, false);
-            auto router_logits = both->narrow({{1, 0, local_experts_}});
+            router_logits = both->narrow({{1, 0, local_experts_}});
             gate_logit = both->narrow({{1, local_experts_, 1}});
-            std::tie(routing_weights, selected_experts) = gate_->route_logits(runtime, router_logits);
         } else {
-            std::tie(routing_weights, selected_experts) = gate_->forward(runtime, hidden_states_reshaped);
-            auto gate_input = hidden_states_reshaped;
-            gate_logit = shared_expert_gate_->forward(runtime, gate_input);
+            router_logits = infinilm::layers::linear::dense_projection(
+                runtime, hidden_states_reshaped, gate_->weight_tensor(), std::nullopt, 1.0F);
+            gate_logit = shared_expert_gate_->forward(runtime, hidden_states_reshaped);
         }
+        const bool shared_route_fused =
+            runtime.device().type() == infinilm::runtime::Device::Type::kNvidia
+            && gate_->can_route_shared()
+            && gate_logit->stride(gate_logit->ndim() - 1) == 1;
+        if (shared_route_fused) {
+            // The topk softmax also appends the always-selected shared expert,
+            // so there is no separate routing-table launch.
+            infinilm::runtime::Tensor token_expert_indices;
+            std::tie(routing_weights, selected_experts, token_expert_indices) =
+                gate_->route_logits_shared(
+                    runtime, router_logits, gate_logit,
+                    static_cast<int64_t>(local_experts_));
+            infinilm::layers::moe::TopKOutput topk_output{
+                routing_weights, selected_experts, token_expert_indices};
+            return fused_moe_->forward(runtime, hidden_states_reshaped, topk_output, experts_->moe_weights())
+                ->view(shape);
+        }
+        std::tie(routing_weights, selected_experts) = gate_->route_logits(runtime, router_logits);
         const size_t topk = routing_weights->size(1);
         auto fused_weights = infinilm::runtime::Tensor::empty(
             runtime, {tokens, topk + 1}, infinilm::runtime::DataType::kFloat32);

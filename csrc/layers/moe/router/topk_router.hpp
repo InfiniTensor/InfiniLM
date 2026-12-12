@@ -32,6 +32,20 @@ public:
         infinilm::runtime::Runtime &runtime,
         const infinilm::runtime::Tensor &router_logits) const;
 
+    // TopkSoftmax plus the always-selected shared expert as the last routing
+    // column, in one launch. Requires the warp-kernel shape family.
+    std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor,
+               infinilm::runtime::Tensor>
+    route_logits_shared(infinilm::runtime::Runtime &runtime,
+                        const infinilm::runtime::Tensor &router_logits,
+                        const infinilm::runtime::Tensor &shared_logit,
+                        int64_t shared_expert) const;
+    bool can_route_shared() const {
+        return router_backend_ == TopKRouterBackend::Softmax &&
+               !use_correction_bias_ && num_experts_per_tok_ <= 16 &&
+               num_experts_ <= 256;
+    }
+
 protected:
     infinilm::weights::Weight weight_;
     infinilm::weights::Weight e_score_correction_bias_;
