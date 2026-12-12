@@ -1,5 +1,6 @@
 #include "qwen3_next_sparse_moe_block.hpp"
 #include "../../layers/mlp/fused_activation.hpp"
+#include "../../layers/linear/dense.hpp"
 #include "../../weights/weights.hpp"
 #include "execution/submit.hpp"
 #include <base/moe_append_shared_route.h>
@@ -133,6 +134,29 @@ Qwen3NextSparseMoeBlock::Qwen3NextSparseMoeBlock(
     }
 }
 
+void Qwen3NextSparseMoeBlock::process_weights_after_loading(
+    infinilm::runtime::Runtime &runtime, bool pre_transpose) {
+    (void)pre_transpose;
+    if (!fuse_shared_expert_ || !gate_ || !shared_expert_gate_) {
+        return;
+    }
+    auto gw = gate_->weight_tensor();
+    auto sw = shared_expert_gate_->weight();
+    if (!gw || !sw || gw->ndim() != 2 || sw->ndim() != 2
+        || gw->size(1) != sw->size(1) || gw->dtype() != sw->dtype()) {
+        return;
+    }
+    const size_t total = gw->size(0) + sw->size(0);
+    const size_t padded = (total + 15) / 16 * 16;
+    auto merged = infinilm::runtime::Tensor::empty(runtime, {padded, gw->size(1)}, gw->dtype());
+    infinilm::execution::submit<infini::ops::Fill>(
+        runtime, infini::ops::Fill::DefaultConfig(runtime.device().type()), merged, 0.0, merged);
+    merged->narrow({{0, 0, gw->size(0)}})->copy_from(runtime, gw);
+    merged->narrow({{0, gw->size(0), sw->size(0)}})->copy_from(runtime, sw);
+    runtime.syncStream();
+    merged_gate_weight_ = merged;
+}
+
 infinilm::runtime::Tensor Qwen3NextSparseMoeBlock::forward(infinilm::runtime::Runtime &runtime,
                                                            const infinilm::runtime::Tensor &hidden_states) const {
     ASSERT(hidden_states->ndim() == 3);
@@ -140,30 +164,38 @@ infinilm::runtime::Tensor Qwen3NextSparseMoeBlock::forward(infinilm::runtime::Ru
     auto shape = hidden_states->shape();
     auto hidden_states_reshaped = hidden_states->view({shape[0] * shape[1], shape[2]});
 
-    auto [routing_weights, selected_experts] = gate_->forward(runtime, hidden_states_reshaped);
     if (fuse_shared_expert_) {
-        // sigmoid(gate(x)) is the routing weight of the shared expert. The
-        // gate itself is computed exactly as in the unfused path.
-        auto gate_input = hidden_states_reshaped;
-        const auto gate_logit = shared_expert_gate_->forward(runtime, gate_input);
-        auto shared_weight = infinilm::runtime::Tensor::empty(runtime, gate_logit->shape(), gate_logit->dtype());
-        infinilm::execution::submit<infini::ops::Sigmoid>(
-            runtime, infini::ops::Sigmoid::DefaultConfig(runtime.device().type()), gate_logit, shared_weight);
-        const size_t tokens = routing_weights->size(0);
+        const size_t tokens = hidden_states_reshaped->size(0);
+        infinilm::runtime::Tensor routing_weights;
+        infinilm::runtime::Tensor selected_experts;
+        infinilm::runtime::Tensor gate_logit;
+        if (merged_gate_weight_ && tokens == 1) {
+            auto both = infinilm::layers::linear::dense_projection(
+                runtime, hidden_states_reshaped, merged_gate_weight_, std::nullopt, 1.0F, std::nullopt, false);
+            auto router_logits = both->narrow({{1, 0, local_experts_}});
+            gate_logit = both->narrow({{1, local_experts_, 1}});
+            std::tie(routing_weights, selected_experts) = gate_->route_logits(runtime, router_logits);
+        } else {
+            std::tie(routing_weights, selected_experts) = gate_->forward(runtime, hidden_states_reshaped);
+            auto gate_input = hidden_states_reshaped;
+            gate_logit = shared_expert_gate_->forward(runtime, gate_input);
+        }
         const size_t topk = routing_weights->size(1);
         auto fused_weights = infinilm::runtime::Tensor::empty(
             runtime, {tokens, topk + 1}, infinilm::runtime::DataType::kFloat32);
         auto fused_ids = infinilm::runtime::Tensor::empty(
             runtime, {tokens, topk + 1}, selected_experts->dtype());
+        // Negative shared_expert tells MoeAppendSharedRoute to apply sigmoid inline.
         infinilm::execution::submit<infini::ops::MoeAppendSharedRoute>(
             runtime, infini::ops::MoeAppendSharedRoute::DefaultConfig(runtime.device().type()),
-            routing_weights, selected_experts, shared_weight, fused_weights, fused_ids,
-            static_cast<int64_t>(local_experts_));
+            routing_weights, selected_experts, gate_logit, fused_weights, fused_ids,
+            -(static_cast<int64_t>(local_experts_) + 1));
         infinilm::layers::moe::TopKOutput topk_output{
             fused_weights, fused_ids, infinilm::runtime::Tensor()};
         return fused_moe_->forward(runtime, hidden_states_reshaped, topk_output, experts_->moe_weights())
             ->view(shape);
     }
+    auto [routing_weights, selected_experts] = gate_->forward(runtime, hidden_states_reshaped);
     infinilm::layers::moe::TopKOutput topk_output{
         routing_weights,
         selected_experts,

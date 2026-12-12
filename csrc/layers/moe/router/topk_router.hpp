@@ -27,6 +27,11 @@ public:
     std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> forward(infinilm::runtime::Runtime &runtime,
                                                                              const infinilm::runtime::Tensor &hidden_states) const;
 
+    infinilm::runtime::Tensor weight_tensor() const { return weight_.tensor(); }
+    std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> route_logits(
+        infinilm::runtime::Runtime &runtime,
+        const infinilm::runtime::Tensor &router_logits) const;
+
 protected:
     infinilm::weights::Weight weight_;
     infinilm::weights::Weight e_score_correction_bias_;

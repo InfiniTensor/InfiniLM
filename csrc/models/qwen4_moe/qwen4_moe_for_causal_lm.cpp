@@ -498,6 +498,7 @@ std::shared_ptr<infinilm::config::ModelConfig> create_qwen4_moe_model_config(
     // and the shuffle (hidden 2048 and the local intermediate size are
     // multiples of 256).
     config_json["moe_fused_decode"] = true;
+    config_json["tp_parallel_lm_head"] = true;
     // Ensure hyper-connection defaults
     if (!config_json.contains("hc_count")) {
         config_json["hc_count"] = 4;

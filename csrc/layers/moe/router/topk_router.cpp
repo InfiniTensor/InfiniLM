@@ -114,9 +114,14 @@ TopKRouter::TopKRouter(infinilm::runtime::Runtime &runtime,
 std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> TopKRouter::forward(
     infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &hidden_states) const {
     ASSERT(hidden_states->ndim() == 2);
-
-    size_t ntoken = hidden_states->shape()[0];
     auto router_logits = infinilm::layers::linear::dense_projection(runtime, hidden_states, weight_.tensor(), std::nullopt, 1.0f);
+    return route_logits(runtime, router_logits);
+}
+
+std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> TopKRouter::route_logits(
+    infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &router_logits) const {
+    ASSERT(router_logits->ndim() == 2);
+    size_t ntoken = router_logits->shape()[0];
 
     auto router_scores = infinilm::runtime::Tensor::empty(runtime, {ntoken, num_experts_per_tok_}, infinilm::runtime::DataType::kFloat32);
     auto router_indices = infinilm::runtime::Tensor::empty(runtime, {ntoken, num_experts_per_tok_}, infinilm::runtime::DataType::kInt32);

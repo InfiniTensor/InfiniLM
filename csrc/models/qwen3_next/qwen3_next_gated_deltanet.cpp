@@ -1,6 +1,7 @@
 #include "qwen3_next_gated_deltanet.hpp"
 #include "../../layers/linear/dense.hpp"
 #include "../../layers/normalization/rmsnorm.hpp"
+#include <base/rms_norm_gate_mul.h>
 #include "../../weights/weights.hpp"
 #include "execution/submit.hpp"
 
@@ -518,26 +519,38 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
     auto delta_out_2d = delta_out->as_strided(
         {batch_size * seq_len * local_num_value_heads_, value_head_dim_},
         {delta_out->stride(1), delta_out->stride(2)});
-    auto v_norm_2d = norm_->forward(runtime, delta_out_2d);
-    auto v_norm = v_norm_2d->as_strided(
-        {batch_size, seq_len, local_value_dim_},
-        {static_cast<infinilm::runtime::Stride>(seq_len * local_value_dim_), static_cast<infinilm::runtime::Stride>(local_value_dim_), 1});
-    const auto ops_other = [&]() {
-        auto gated = infinilm::runtime::Tensor::empty(runtime, z->shape(), z->dtype());
+    infinilm::runtime::Tensor gated;
+    if (runtime.device().type() == infinilm::runtime::Device::Type::kNvidia
+        && z->is_contiguous() && z->numel() == delta_out_2d->numel()
+        && z->shape().back() == value_head_dim_) {
+        // Norm, output gate and product in one kernel; numerically the same
+        // per-head RMS norm followed by the activation and multiply. `z` is
+        // [.., heads, head_dim] contiguous, so its flat rows are head rows.
+        infinilm::runtime::Shape z_rows = delta_out_2d->shape();
+        gated = infinilm::runtime::Tensor::empty(runtime, z_rows, z->dtype());
+        infinilm::execution::submit<infini::ops::RmsNormGateMul>(
+            runtime, infini::ops::RmsNormGateMul::DefaultConfig(runtime.device().type()),
+            delta_out_2d, norm_->weight(), z->view(z_rows), static_cast<float>(norm_->eps()),
+            output_gate_sigmoid_, gated);
+    } else {
+        auto v_norm_2d = norm_->forward(runtime, delta_out_2d);
+        auto v_norm = v_norm_2d->as_strided(
+            {batch_size, seq_len, local_value_dim_},
+            {static_cast<infinilm::runtime::Stride>(seq_len * local_value_dim_), static_cast<infinilm::runtime::Stride>(local_value_dim_), 1});
+        auto activated = infinilm::runtime::Tensor::empty(runtime, z->shape(), z->dtype());
         if (output_gate_sigmoid_) {
             infinilm::execution::submit<infini::ops::Sigmoid>(
                 runtime, infini::ops::Sigmoid::DefaultConfig(runtime.device().type()),
-                z, gated);
+                z, activated);
         } else {
             infinilm::execution::submit<infini::ops::Silu>(
                 runtime, infini::ops::Silu::DefaultConfig(runtime.device().type()),
-                z, gated);
+                z, activated);
         }
-        return gated;
-    }();
-    auto gated = infinilm::runtime::Tensor::empty(runtime, v_norm->shape(), v_norm->dtype());
-    infinilm::execution::submit<infini::ops::Mul>(
-        runtime, infini::ops::Mul::DefaultConfig(runtime.device().type()), v_norm, ops_other, gated);
+        gated = infinilm::runtime::Tensor::empty(runtime, v_norm->shape(), v_norm->dtype());
+        infinilm::execution::submit<infini::ops::Mul>(
+            runtime, infini::ops::Mul::DefaultConfig(runtime.device().type()), v_norm, activated, gated);
+    }
     INFINILM_TRACE_OP(Mul, gated);
     if (std::getenv("INFINILM_QWEN4_DEBUG") != nullptr && layer_idx_ == 0 && runtime.device().index() == 0) {
         auto gated_flat = gated->view({seq_len, local_value_dim_});
