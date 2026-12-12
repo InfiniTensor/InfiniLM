@@ -22,13 +22,16 @@ namespace infinilm::models::gemma4_unified {
 
 namespace {
 
-// ---------- 宿主侧元数据读取（S5 音频占位符定位）----------
-// 仅用于读取索引/计数类元数据（token id、有效帧掩码），不涉及任何张量数值计算，
-// 不构成 operator-level CPU fallback。框架既有先例：
-//   * csrc/engine/infer_engine.cpp `max_length_from_offsets` / `first_sequence_length`：
-//     每个 prefill 在宿主读 offsets/lengths 的整数来算序列长度；
-//   * csrc/models/ernie4_5_vl/ernie4_5_model.cpp `apply_image_embeddings`：模型 forward 内把
-//     image_bound / input_offsets 拷回宿主扫描，并在模型内构造 visual_token_ranges。
+// ---------- host-side metadata reads (S5 audio placeholder location) ----------
+// Only index/count metadata is read (token ids, valid-frame masks); no tensor
+// numerics are computed here, so this does not constitute an operator-level
+// CPU fallback. Existing framework precedents:
+//   * csrc/engine/infer_engine.cpp `max_length_from_offsets` /
+//     `first_sequence_length`: every prefill reads integer offsets/lengths on
+//     the host to compute sequence lengths;
+//   * csrc/models/ernie4_5_vl/ernie4_5_model.cpp `apply_image_embeddings`:
+//     the model forward copies image_bound / input_offsets back to the host
+//     for scanning and builds visual_token_ranges inside the model.
 infinilm::runtime::Tensor to_host_contiguous(infinilm::runtime::Runtime &runtime,
                                              const infinilm::runtime::Tensor &tensor,
                                              const char *what) {
@@ -63,8 +66,9 @@ std::vector<int64_t> read_int64_metadata(infinilm::runtime::Runtime &runtime,
     return out;
 }
 
-// 统计有效帧数（input_features_mask 校验用）。pybind 侧无 BOOL dtype，
-// 约定 uint8/int8/int32/int64，值非 0 即有效（True）。
+// Count valid frames (used to validate input_features_mask). The pybind layer
+// has no BOOL dtype, so the convention is uint8/int8/int32/int64 with any
+// nonzero value meaning valid (True).
 size_t count_mask_true(infinilm::runtime::Runtime &runtime,
                        const infinilm::runtime::Tensor &tensor,
                        const char *what) {
@@ -97,11 +101,14 @@ size_t count_mask_true(infinilm::runtime::Runtime &runtime,
     return count;
 }
 
-// S5：音频占位符 run 定位。
-// 语义与 HF Gemma4UnifiedModel.get_placeholder_mask 同源：音频占位位置 = input_ids ==
-// audio_token_id，音频特征按序列顺序散射（HF masked_scatter）。这里在宿主侧扫描连续 run 的
-// [start, end) 边界，仅作设备端 narrow/copy_from 的循环控制（非张量计算）。
-// 多模态 prefill 为 batch=1（台账 L2），input_ids 按 [1, S] 行主序扫描。
+// S5: audio placeholder run location.
+// Semantics match HF Gemma4UnifiedModel.get_placeholder_mask: audio
+// placeholder positions are input_ids == audio_token_id, and the audio
+// features are scattered in sequence order (HF masked_scatter). The
+// contiguous [start, end) run boundaries are scanned on the host purely as
+// loop control for device-side narrow/copy_from (not tensor computation).
+// Multimodal prefill is batch=1 (ledger L2), and input_ids are scanned in
+// [1, S] row-major order.
 std::vector<std::pair<size_t, size_t>> find_audio_placeholder_runs(
     infinilm::runtime::Runtime &runtime,
     const infinilm::runtime::Tensor &input_ids,
@@ -140,9 +147,10 @@ Gemma4UnifiedModel::Gemma4UnifiedModel(
         if (!root.contains("text_config") || !root["text_config"].is_object()) {
             throw std::invalid_argument("gemma4_unified model requires a text_config object");
         }
-        // S5：音频占位符 token id（HF Gemma4UnifiedConfig.audio_token_id，v5.10.0 dataclass
-        // 默认 258881；config.json 未序列化该键或为 null 时按 HF 默认值执行——
-        // configuration_gemma4_unified.py: audio_token_id: int | None = 258_881）。
+        // S5: audio placeholder token id (HF Gemma4UnifiedConfig.audio_token_id,
+        // default 258881 in the v5.10.0 dataclass; when config.json does not
+        // serialize the key or it is null, the HF default applies -
+        // configuration_gemma4_unified.py: audio_token_id: int | None = 258_881).
         if (root.contains("audio_token_id") && !root["audio_token_id"].is_null()) {
             audio_token_id_ = root["audio_token_id"].get<int64_t>();
         }
@@ -157,11 +165,14 @@ Gemma4UnifiedModel::Gemma4UnifiedModel(
             "language_model",
             std::make_shared<Gemma4TextModel>(runtime, text_config, rank, attention_backend, ep_config));
 
-        // 多模态 embedder 只在第一 PP 阶段构造（与 embed_tokens 同侧）。
-        // checkpoint 的父名事实（E1 实测）：
-        //   model.vision_embedder.*（patch 塔）
-        //   model.embed_vision.embedding_projection.weight（投影，仅 vision）
-        //   model.embed_audio.embedding_projection.weight（投影，仅 audio；tiny 无 audio_config → 不绑定）
+        // Multimodal embedders are constructed only on PP stage 0 (the same
+        // side as embed_tokens). Checkpoint parent-name facts (measured in
+        // E1):
+        //   model.vision_embedder.* (patch tower)
+        //   model.embed_vision.embedding_projection.weight (projection,
+        //     vision only)
+        //   model.embed_audio.embedding_projection.weight (projection, audio
+        //     only; tiny has no audio_config, so it is not bound)
         if (rank.pp_stage == 0) {
             if (root.contains("vision_config") && root["vision_config"].is_object()) {
                 auto vision_config = std::make_shared<infinilm::config::ModelConfig>(root["vision_config"]);
@@ -178,7 +189,8 @@ Gemma4UnifiedModel::Gemma4UnifiedModel(
             }
             if (root.contains("audio_config") && root["audio_config"].is_object()) {
                 auto audio_config = std::make_shared<infinilm::config::ModelConfig>(root["audio_config"]);
-                // audio_config 里 output_proj_dims 是 HF 的属性（=audio_embed_dim），不一定序列化。
+                // In audio_config, output_proj_dims is an HF attribute
+                // (= audio_embed_dim) and is not necessarily serialized.
                 const size_t proj_in = audio_config->get_or<size_t>(
                     "output_proj_dims", audio_config->get<size_t>("audio_embed_dim"));
                 const double audio_norm_eps = audio_config->get<double>("rms_norm_eps");
@@ -203,11 +215,12 @@ infinilm::runtime::Tensor Gemma4UnifiedModel::forward(
     const bool has_vision = input.pixel_values.has_value() && !input.pixel_values->empty();
     const bool has_audio = input.input_features.has_value() && !input.input_features->empty();
     if (!has_vision && !has_audio) {
-        // 纯文本链路（S3 语义，未变）。
+        // Pure text path (S3 semantics, unchanged).
         return language_model_->forward(input, forward_context);
     }
     if (runtime.isGraphRecording()) {
-        // 与 minicpmv 等既有先例一致：动态多模态元数据不参与图记录。
+        // Same as the existing minicpmv precedent: dynamic multimodal
+        // metadata does not participate in graph recording.
         throw std::invalid_argument(
             "gemma4_unified multimodal forward is not recording-qualified; use an eager Runtime");
     }
@@ -215,7 +228,7 @@ infinilm::runtime::Tensor Gemma4UnifiedModel::forward(
         throw std::invalid_argument("gemma4_unified multimodal forward requires input_ids and position_ids");
     }
 
-    // ---- 输入契约预检：视觉（S4-2，逻辑未变）----
+    // ---- input contract pre-checks: vision (S4-2, logic unchanged) ----
     if (has_vision) {
         if (!vision_embedder_ || !embed_vision_) {
             throw std::logic_error(
@@ -235,10 +248,13 @@ infinilm::runtime::Tensor Gemma4UnifiedModel::forward(
         }
     }
 
-    // ---- 输入契约预检：音频（S5）----
-    // 约定（S5 施工方案 D-2/D-4）：每条 input_features 为**已按 mask 剥离**的有效帧 [rows, 640]
-    // （剔除 padding 帧属输入预处理；RMSNorm/Linear 逐帧运算，先剥离后投影与 HF 先投影后剥离
-    // 对有效帧逐位等价）。input_features_mask 可选，提供时校验有效帧数与行数一致。
+    // ---- input contract pre-checks: audio (S5) ----
+    // Contract (S5 design D-2/D-4): each input_features entry carries the
+    // valid frames [rows, 640] already stripped by the mask (removing padding
+    // frames is input preprocessing; RMSNorm/Linear operate per frame, so
+    // stripping before projection is bit-identical to the HF project-then-
+    // strip path for the valid frames). input_features_mask is optional; when
+    // provided, the valid-frame count is checked against the row count.
     if (has_audio) {
         if (!embed_audio_) {
             throw std::logic_error(
@@ -259,12 +275,15 @@ infinilm::runtime::Tensor Gemma4UnifiedModel::forward(
         }
     }
 
-    // ×√hidden 在散射之前完成（HF：ScaledEmbedding → masked_scatter，多模态特征本身不乘 embed_scale）。
+    // The sqrt(hidden) scale is applied before scattering (HF:
+    // ScaledEmbedding -> masked_scatter; the multimodal features themselves
+    // are not multiplied by embed_scale).
     auto hidden = language_model_->embed_scaled(input.input_ids.value(), runtime); // [1, S, H]
     const size_t seq_len = hidden->size(1);
     auto embeds_2d = hidden->squeeze(0); // [S, H]
 
-    // ---- 视觉特征散射（S4-2，逻辑未变；先图后音，与 HF merge 顺序一致）----
+    // ---- vision feature scatter (S4-2, logic unchanged; images before
+    // audio, matching the HF merge order) ----
     if (has_vision) {
         const auto &pixels = input.pixel_values.value();
         const auto &positions = input.image_position_ids.value();
@@ -287,17 +306,21 @@ infinilm::runtime::Tensor Gemma4UnifiedModel::forward(
                     "gemma4_unified vision features are shorter than the placeholder span "
                     "(check processor expansion / visual_token_ranges)");
             }
-            // HF masked_scatter 等价：把该图前 span 行特征写入 [start, end) 的占位 token 位
-            // （padding patch 行位于末尾，直接裁掉）。
+            // HF masked_scatter equivalent: write the first span rows of this
+            // image's features into the [start, end) placeholder slots (the
+            // padding patch rows sit at the tail and are simply cropped).
             auto destination = embeds_2d->narrow({{0, start, span}});
             destination->copy_from(runtime, projected->narrow({{0, 0, span}}));
         }
     }
 
-    // ---- 音频特征散射（S5）----
-    // 注意（防模板照抄型错误，S4-1 教训）：这里**不能**照视觉的"取前 span 行、余量静默裁掉"写法。
-    // 视觉的 padding patch 行在末尾、裁剪是语义的一部分；音频没有"尾部多余行"，
-    // 占位符跨度与特征行数必须严格相等（HF torch_compilable_check 等价）。
+    // ---- audio feature scatter (S5) ----
+    // Note (guard against template-copy mistakes, S4-1 lesson): this must NOT
+    // copy the vision style of "take the first span rows and silently crop
+    // the rest". Vision padding patches sit at the tail, so cropping is part
+    // of the semantics; audio has no "trailing extra rows", so the
+    // placeholder span and the feature row count must match exactly (the HF
+    // torch_compilable_check equivalent).
     if (has_audio) {
         if (input.input_ids.value()->numel() != seq_len) {
             throw std::invalid_argument(
@@ -341,8 +364,11 @@ infinilm::runtime::Tensor Gemma4UnifiedModel::forward(
             destination->copy_from(runtime, projected);
         }
     } else {
-        // 防"占位符无特征"的静默错配：多模态分支里 input_ids 出现音频占位符却没有
-        // input_features → 显式报错（HF 会把占位 id 换成 pad 嵌入而静默通过，我们不静默）。
+        // Guard against the silent mismatch of "placeholders without
+        // features": in the multimodal branch, input_ids containing audio
+        // placeholders while input_features is absent fails explicitly (HF
+        // silently substitutes pad embeddings for the placeholder ids; we do
+        // not stay silent).
         const std::vector<std::pair<size_t, size_t>> stray_runs = find_audio_placeholder_runs(runtime, input.input_ids.value(), audio_token_id_);
         if (!stray_runs.empty()) {
             throw std::invalid_argument(

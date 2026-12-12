@@ -23,41 +23,65 @@ namespace infinilm::models::gemma4_unified {
 class ProportionalRoPE;
 
 /**
- * @brief gemma4 自定义 Attention（S4：STATIC prefill 自定义加性 mask）。
+ * @brief gemma4 custom Attention (S4: STATIC prefill with a custom additive
+ *        mask).
  *
- * 按 layer_types[layer_idx] 解析两种层型（config-driven，tiny/12B 同一代码路径）：
- *   滑窗层 sliding_attention：head_dim=config.head_dim，KV 头=num_key_value_heads，
- *                             q/k/v 融合为单 GEMM（QKVParallelLinear，P1-A；训练权重仍按
- *                             checkpoint 原始键名 q_proj/k_proj/v_proj 注册，权重键不变）；
- *                             RoPE=标准（θ=1e4 全维，复用框架 RoPE）
- *   全局层 full_attention：   head_dim=config.global_head_dim，KV 头=num_global_key_value_heads，
- *                             无 v_proj（attention_k_eq_v：v = v_norm(k_proj(x))，v_norm 无权重）；
- *                             RoPE=proportional（θ=1e6，表驱动，ProportionalRoPE）
+ * Two layer types are resolved from layer_types[layer_idx] (config-driven;
+ * tiny and 12B share one code path):
+ *   sliding_attention layers: head_dim=config.head_dim, KV heads=
+ *                             num_key_value_heads, q/k/v fused into a single
+ *                             GEMM (QKVParallelLinear, P1-A; the training
+ *                             weights are still registered under the original
+ *                             checkpoint keys q_proj/k_proj/v_proj, so the
+ *                             weight keys are unchanged); RoPE=standard
+ *                             (theta=1e4, full width, framework RoPE reused)
+ *   full_attention layers:    head_dim=config.global_head_dim, KV heads=
+ *                             num_global_key_value_heads, no v_proj
+ *                             (attention_k_eq_v: v = v_norm(k_proj(x)) with a
+ *                             weight-free v_norm); RoPE=proportional
+ *                             (theta=1e6, table-driven, ProportionalRoPE)
  *
- * 数值语义（HF 对齐，逐条钉死）：
- *   scaling = 1.0（不是 1/√d）；q/k norm 可学习（RMSNorm）；softmax 由注意力实现内部做、fp32 累加
- *   （与框架 STATIC generic 路径同一算子链）。
+ * Numerics (aligned with HF, pinned point by point):
+ *   scaling = 1.0 (not 1/sqrt(d)); q/k norms are learnable (RMSNorm); softmax
+ *   is done inside the attention implementation with fp32 accumulation (the
+ *   same op chain as the framework STATIC generic path).
  *
- * S4 变化（R8 关闭 + 视觉双向 mask，对应施工图 DR-3）：
- *   seq_len > 1 的 prefill 改走模型内自定义实现（`forward_static_prefill_`）：
- *     - 与框架 StaticAttentionImpl 的 generic 路径逐算子同构（GEMM→加性 mask→Softmax→GEMM；
- *       未来可见性全由加性 -inf mask 决定——框架的 Tril(scores) 预清零已移除，防回退见 .cpp），
- *       文本数值与 S3 完全一致（判分语料上为同一算子序列）；
- *     - 加性 mask 在 device 端构造：因果（Fill+Triu）∪ 左滑窗（Fill+Tril，真滑窗，R8）
- *       ∪ 视觉块双向（按 forward_context.mm_metadata.visual_token_ranges 将块内 mask 置 0，
- *         device 端 Copy，全程不落 CPU——符合"禁 operator-level CPU fallback"）；
- *     - KV cache 更新（含逐层异构几何）在模型内完成，与框架 do_kv_cache_update 相同做法。
- *   seq_len == 1 的 decode 走模型内自定义路径（P1-D，`forward_static_decode_`）：
- *     - 与框架 StaticAttentionImpl 的 generic decode 逐算子同构（GEMM→Softmax→GEMM），
- *       total ≤ window 时与旧（框架）路径位级一致；
- *     - 滑窗层按 HF 语义把 KV 读取截断到最近 sliding_window 个 token
- *       （可见集 = [max(0, total-W), total)，与 prefill 的 Tril(d=past-W) 掩码公式一致），
- *       修复台账 L1（旧实现 decode 不截窗、总长>W 时语义偏差 + 多读 KV）；
- *     - batch=1 / 静态 cache 容量 1 / 元数据快照齐全等前置条件不满足时回退框架 AttentionLayer
- *       （行为与 P1-D 之前完全一致）。
+ * S4 changes (R8 closed + vision bidirectional mask, design doc DR-3):
+ *   Prefill with seq_len > 1 takes the in-model implementation
+ *   (`forward_static_prefill_`):
+ *     - Isomorphic op by op to the framework StaticAttentionImpl generic path
+ *       (GEMM -> additive mask -> Softmax -> GEMM; future visibility is fully
+ *       decided by the additive -inf mask - the framework's Tril(scores)
+ *       pre-zeroing has been removed, see .cpp for the regression guard);
+ *       text numerics are identical to S3 (same op sequence on the scoring
+ *       corpus);
+ *     - The additive mask is built on device: causal (Fill+Triu) union left
+ *       sliding window (Fill+Tril, true sliding window, R8) union vision
+ *       blocks bidirectional (the block sub-mask is zeroed per
+ *       forward_context.mm_metadata.visual_token_ranges via an on-device
+ *       Copy; nothing goes through the CPU, satisfying the ban on
+ *       operator-level CPU fallback);
+ *     - The KV cache update (including per-layer heterogeneous geometry) is
+ *       done inside the model, the same way as the framework
+ *       do_kv_cache_update.
+ *   Decode with seq_len == 1 takes the in-model custom path (P1-D,
+ *   `forward_static_decode_`):
+ *     - Isomorphic op by op to the framework StaticAttentionImpl generic
+ *       decode (GEMM -> Softmax -> GEMM); for total <= window it is
+ *       bit-identical to the old (framework) path;
+ *     - Sliding layers truncate the KV read to the most recent
+ *       sliding_window tokens per HF semantics (visible set =
+ *       [max(0, total-W), total), matching the prefill Tril(d=past-W) mask
+ *       formula), fixing ledger item L1 (the old decode did not truncate the
+ *       window and read extra KV when total > W);
+ *     - If preconditions (batch=1, static cache capacity 1, complete metadata
+ *       snapshot, ...) are not met, it falls back to the framework
+ *       AttentionLayer (behavior exactly as before P1-D).
  *
- * 限制（显式失败而非静默错配）：STATIC 后端、单请求（batch=1）prefill、KV cache 与模型同 dtype、
- * 视觉块 prefill 要求 past==0（提示词一次性 prefill）、图记录模式（isGraphRecording）下不可用。
+ * Limits (explicit failure instead of silent mismatch): STATIC backend only,
+ * single-request (batch=1) prefill, KV cache dtype equal to the model dtype,
+ * vision-block prefill requires past==0 (one-shot prompt prefill), and no
+ * graph recording (isGraphRecording).
  */
 class Gemma4Attention : public infinilm::weights::ModelWeights {
 public:
@@ -75,9 +99,12 @@ public:
         const infinilm::runtime::Tensor &hidden_states,
         infinilm::global_state::ForwardContext &forward_context) const;
 
-    // P1-A：QKV 融合投影不新增 checkpoint 前缀（拆分权重 q_proj/k_proj/v_proj 经 register_fn
-    // 直接注册到本节点），但它必须参加 process_weights_after_loading 遍历（pre_transpose/量化
-    // 重排后重建拆分视图）。机制与主线 qwen3_attention.hpp 的 loading_children 覆写一致。
+    // P1-A: the fused QKV projection adds no checkpoint prefix (the split
+    // weights q_proj/k_proj/v_proj are registered directly on this node via
+    // register_fn), but it must participate in the
+    // process_weights_after_loading traversal (to rebuild the split views
+    // after pre_transpose/quantization reordering). The mechanism matches the
+    // loading_children override in the mainline qwen3_attention.hpp.
     std::vector<std::shared_ptr<infinilm::weights::ModelWeights>> loading_children() const override {
         auto result = infinilm::weights::ModelWeights::loading_children();
         if (qkv_proj_) {
@@ -93,8 +120,10 @@ public:
     size_t num_key_value_heads() const { return num_key_value_heads_; }
 
 protected:
-    // S4：STATIC 后端的自定义 prefill（因果 + 真滑窗 + 视觉块双向 mask，device 端构造）。
-    // q/k/v 输入均为未经 AttentionLayer 的 [1, seq, heads, head_dim] 张量（RoPE 后）。
+    // S4: custom prefill for the STATIC backend (causal + true sliding
+    // window + vision block bidirectional mask, built on device).
+    // q/k/v inputs are [1, seq, heads, head_dim] tensors after RoPE, not yet
+    // passed through AttentionLayer.
     infinilm::runtime::Tensor forward_static_prefill_(
         infinilm::runtime::Runtime &runtime,
         const infinilm::runtime::Tensor &q_4d,
@@ -102,8 +131,9 @@ protected:
         const infinilm::runtime::Tensor &v_4d,
         infinilm::global_state::ForwardContext &forward_context) const;
 
-    // P1-D：STATIC 后端的自定义 decode（滑窗层窗口截断；q/k/v 为 RoPE 后的
-    // [1, 1, heads, head_dim] 张量）。前置条件不满足时回退框架 AttentionLayer。
+    // P1-D: custom decode for the STATIC backend (window truncation on
+    // sliding layers; q/k/v are [1, 1, heads, head_dim] tensors after RoPE).
+    // Falls back to the framework AttentionLayer when preconditions fail.
     infinilm::runtime::Tensor forward_static_decode_(
         infinilm::runtime::Runtime &runtime,
         const infinilm::runtime::Tensor &q_4d,
@@ -111,9 +141,11 @@ protected:
         const infinilm::runtime::Tensor &v_4d,
         infinilm::global_state::ForwardContext &forward_context) const;
 
-    // B2（预注册 2026-12-10）：decode 融合快速路径——q/k/v 三路 RMSNorm + q/k RoPE +
-    // KV cache 写入合并为单个 InfiniOps 算子 gemma_qkv_post。前置条件与
-    // forward_static_decode_ 相同；任一不满足返回空 Tensor（调用方回退逐算子路径）。
+    // B2 (pre-registered 2026-12-10): fused decode fast path - three RMSNorms
+    // on q/k/v + q/k RoPE + KV cache writes are merged into the single
+    // InfiniOps op gemma_qkv_post. Preconditions are the same as
+    // forward_static_decode_; if any is unmet, an empty Tensor is returned
+    // (the caller falls back to the per-op path).
     infinilm::runtime::Tensor forward_static_decode_fused_(
         infinilm::runtime::Runtime &runtime,
         const infinilm::runtime::Tensor &q,
@@ -122,11 +154,14 @@ protected:
         const infinilm::runtime::Tensor &positions,
         infinilm::global_state::ForwardContext &forward_context) const;
 
-    // 全局层：分立 q/k 投影（无 v_proj，attention_k_eq_v）。
+    // Global layers: separate q/k projections (no v_proj,
+    // attention_k_eq_v).
     std::shared_ptr<infinilm::layers::linear::ColumnParallelLinear> q_proj_;
     std::shared_ptr<infinilm::layers::linear::ColumnParallelLinear> k_proj_;
-    // 滑窗层：q/k/v 融合单 GEMM（P1-A）。权重以 q_proj.weight / k_proj.weight / v_proj.weight
-    // 三组键名注册；本对象本身不占 checkpoint 前缀，经 loading_children() 参加加载后处理。
+    // Sliding layers: q/k/v fused into a single GEMM (P1-A). Weights are
+    // registered under the three key groups q_proj.weight / k_proj.weight /
+    // v_proj.weight; this object itself occupies no checkpoint prefix and
+    // participates in post-load processing through loading_children().
     std::shared_ptr<infinilm::layers::linear::QKVParallelLinear> qkv_proj_;
     std::shared_ptr<infinilm::layers::linear::RowParallelLinear> o_proj_;
     std::shared_ptr<infinilm::layers::RMSNorm> q_norm_;
@@ -135,7 +170,9 @@ protected:
     std::shared_ptr<infinilm::layers::attention::AttentionLayer> attn_;
     std::shared_ptr<infinilm::layers::RoPE> sliding_rope_;
     std::shared_ptr<ProportionalRoPE> global_rope_;
-    infinilm::runtime::Tensor v_norm_ones_; // 全层无权重 v_norm 的全 1 权重（不参与 state_dict）
+    // All-ones weight of the all-layer weight-free v_norm (not part of
+    // state_dict).
+    infinilm::runtime::Tensor v_norm_ones_;
 
     size_t layer_idx_{0};
     size_t head_dim_{0};

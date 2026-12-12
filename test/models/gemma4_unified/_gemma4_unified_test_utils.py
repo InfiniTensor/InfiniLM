@@ -1,17 +1,22 @@
 # -*- coding: utf-8 -*-
-"""gemma4_unified 模型级测试的共享工具（官方最低测试集 §16.3 五件套配套）。
+"""Shared helpers for the gemma4_unified model-level tests (companion to the
+official minimum test set, section 16.3).
 
-模型路径等经环境变量注入（官方不要求上传模型权重）：
+Model paths etc. are injected via environment variables (the official
+requirements do not ask for uploaded weights):
 
-  GEMMA4_UNIFIED_MODEL_DIR          模型目录（config.json + *.safetensors）。
-                                    未设置/不存在时测试 pytest.skip。
-  GEMMA4_UNIFIED_TEST_DEVICE        设备类型，默认 "metax"（C550/C500）；
-                                    CUDA 机器可设 "cuda"。
-  GEMMA4_UNIFIED_TEST_DTYPE         权重 dtype，默认 "bfloat16"。
-  GEMMA4_UNIFIED_TEST_MAX_CACHE_LEN static KV cache 最大长度，默认 4096。
+  GEMMA4_UNIFIED_MODEL_DIR          model directory (config.json +
+                                    *.safetensors). When unset or missing the
+                                    tests call pytest.skip.
+  GEMMA4_UNIFIED_TEST_DEVICE        device type, default "metax" (C550/C500);
+                                    CUDA machines may set "cuda".
+  GEMMA4_UNIFIED_TEST_DTYPE         weight dtype, default "bfloat16".
+  GEMMA4_UNIFIED_TEST_MAX_CACHE_LEN static KV-cache max length, default 4096.
 
-测试目标模型 = 官方 google/gemma-4-12B-it（权重由评测环境提供）。
-随机初始化的 tiny 开发模型不满足文本内容断言（对应用例内部 skip 并说明）。
+The target model is the official google/gemma-4-12B-it (weights provided by
+the evaluation environment). A randomly initialized tiny development model
+does not satisfy the text content assertions (the affected tests skip with an
+explanation).
 """
 
 import base64
@@ -33,19 +38,25 @@ DEFAULT_DEVICE = "metax"
 DEFAULT_DTYPE = "bfloat16"
 DEFAULT_MAX_CACHE_LEN = 4096
 
-# 官方 12B 文本骨干 hidden（用于区分"官方 12B"与"随机 tiny 开发模型"的断言档位）
+# Official 12B text-backbone hidden size (selects the assertion tier for the
+# official 12B vs a random tiny development model).
 TEXT_HIDDEN_12B = 3840
 
 
 def model_dir_or_skip() -> str:
-    """模型目录（环境变量注入）；缺失时 skip 全部测试（官方不要求上传权重）。"""
+    """Model directory (injected via environment variable); skips everything
+    when missing (the official requirements do not ask for uploaded
+    weights)."""
     path = os.environ.get(MODEL_DIR_ENV, "")
     if not path:
-        pytest.skip(f"未设置 {MODEL_DIR_ENV}（指向 gemma4_unified 模型目录）；缺省跳过")
+        pytest.skip(
+            f"{MODEL_DIR_ENV} is unset (point it at a gemma4_unified "
+            f"model directory); skipping by default"
+        )
     if not os.path.isdir(path):
-        pytest.skip(f"{MODEL_DIR_ENV}={path!r} 不是目录")
+        pytest.skip(f"{MODEL_DIR_ENV}={path!r} is not a directory")
     if not os.path.isfile(os.path.join(path, "config.json")):
-        pytest.skip(f"{path} 缺少 config.json")
+        pytest.skip(f"{path} is missing config.json")
     return path
 
 
@@ -56,7 +67,9 @@ def read_json(model_dir: str, name: str) -> dict:
 
 def text_config_of(config: dict) -> dict:
     text = config.get("text_config")
-    assert isinstance(text, dict), "gemma4_unified config 缺少 text_config 对象"
+    assert isinstance(text, dict), (
+        "gemma4_unified config is missing the text_config object"
+    )
     return text
 
 
@@ -67,10 +80,12 @@ def has_checkpoint_weights(model_dir: str) -> bool:
 
 
 def read_safetensors_header_keys(model_dir: str) -> dict:
-    """直接解析 safetensors 文件头，返回 {key: {"dtype":..., "shape": [...]}}。
+    """Parse safetensors headers directly and return
+    {key: {"dtype": ..., "shape": [...]}}.
 
-    不依赖 torch；单文件与分片 index 两种布局均支持。
-    无权重文件时 skip（官方不要求上传权重）。
+    Does not depend on torch; both single-file and sharded-index layouts are
+    supported. Skips when no weight files exist (the official requirements do
+    not ask for uploaded weights).
     """
     single = os.path.join(model_dir, "model.safetensors")
     index = os.path.join(model_dir, "model.safetensors.index.json")
@@ -83,7 +98,10 @@ def read_safetensors_header_keys(model_dir: str) -> dict:
             {os.path.join(model_dir, p) for p in set(mapping["weight_map"].values())}
         )
     else:
-        pytest.skip(f"{model_dir} 下没有 safetensors 权重（官方不要求上传权重）；跳过")
+        pytest.skip(
+            f"no safetensors weights under {model_dir} (the official "
+            f"requirements do not ask for uploaded weights); skipping"
+        )
 
     tensors = {}
     for path in files:
@@ -100,7 +118,8 @@ def read_safetensors_header_keys(model_dir: str) -> dict:
 
 
 def greedy_params(max_tokens: int, ignore_eos: bool = False):
-    """官方贪心口径（temperature=0 命中引擎 greedy 快路径；top_k=1）。"""
+    """Official greedy setup (temperature=0 hits the engine greedy fast path;
+    top_k=1)."""
     from infinilm import SamplingParams
 
     return SamplingParams(
@@ -117,7 +136,8 @@ def text_messages(text: str):
 
 
 def make_test_image_bytes() -> bytes:
-    """确定性合成测试图（几何图形；不依赖外部素材文件）。"""
+    """Deterministic synthetic test image (geometric shapes; no external
+    assets)."""
     from PIL import Image, ImageDraw
 
     width, height = 128, 128
@@ -147,7 +167,8 @@ def make_test_wav_bytes(
     frequency: float = 440.0,
     amplitude: float = 0.3,
 ) -> bytes:
-    """确定性合成测试音频（440 Hz 正弦，16 kHz 单声道 16-bit PCM WAV）。"""
+    """Deterministic synthetic test audio (440 Hz sine, 16 kHz mono 16-bit PCM
+    WAV)."""
     sample_count = int(round(seconds * sample_rate))
     frames = bytearray()
     for index in range(sample_count):
@@ -173,7 +194,8 @@ def wav_data_uri(wav_bytes: bytes) -> str:
 
 
 def audio_token_frames(seconds: float) -> int:
-    """音频占位 token 数（HF：samples_per_token=640，帧数=ceil(n/640)）。"""
+    """Audio placeholder token count (HF: samples_per_token=640, frames =
+    ceil(n/640))."""
     samples = int(round(seconds * AUDIO_SAMPLE_RATE))
     return int(math.ceil(samples / AUDIO_SAMPLES_PER_TOKEN))
 
@@ -183,19 +205,24 @@ def count_token(token_ids, token_id: int) -> int:
 
 
 def assert_runs_on_device(state):
-    """无 operator-level CPU fallback 的日志/设备断言（官方 §16.3）。
+    """Log/device assertions for the no-operator-level-CPU-fallback check
+    (official section 16.3).
 
-    1) 引擎初始化日志报告 "on device <device>"（llm.py: LLMEngine initialized ...）；
-    2) ModelRunner 绑定到的设备对象确为目标设备（非 CPU）；
-    返回 InferEngine（供 test_checkpoint 的权重驻留断言使用）。
+    1) The engine init log reports "on device <device>" (llm.py: LLMEngine
+       initialized ...);
+    2) The device object bound by the ModelRunner is exactly the target device
+       (not CPU);
+    Returns the InferEngine (used by the weight-residency assertions in
+    test_checkpoint).
     """
     llm = state.llm
     runner_device = str(llm.engine.model_runner.device)
     assert runner_device.startswith(state.device), (
-        f"ModelRunner 设备 = {runner_device!r}，期望 {state.device!r}"
+        f"ModelRunner device = {runner_device!r}, expected {state.device!r}"
     )
     joined = "\n".join(state.log_messages)
     assert f"on device {state.device}" in joined, (
-        "引擎初始化日志未报告目标设备（关键路径未绑定到目标设备？）"
+        "the engine init log does not report the target device "
+        "(was the critical path not bound to the target device?)"
     )
     return llm.engine.model_runner.model_engine

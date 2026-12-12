@@ -22,7 +22,8 @@ using infinilm::runtime::Device;
 using infinilm::runtime::Runtime;
 using infinilm::runtime::Tensor;
 
-// 无权重 RMSNorm（HF with_scale=False）：RmsNorm op + 全 1 权重（内部常量，不 bind）。
+// Weight-free RMSNorm (HF with_scale=False): RmsNorm op with an all-ones
+// weight (an internal constant, not bound).
 Tensor make_ones_1d(Runtime &runtime, size_t width, const DataType &dtype) {
     auto device_tensor = Tensor::empty(runtime, {width}, dtype);
     const auto cpu_device = Device(Device::Type::kCpu, 0);
@@ -92,13 +93,13 @@ infinilm::runtime::Tensor Gemma4EmbeddingProjection::forward(
         throw std::invalid_argument(
             "gemma4_unified embedding projection expects [*, in_dim] with the last dim == in_dim");
     }
-    // 无权重 RMSNorm（eps=多模态配置的 rms_norm_eps）。
+    // Weight-free RMSNorm (eps = the multimodal config's rms_norm_eps).
     auto normed = Tensor::empty(runtime, x->shape(), x->dtype());
     infinilm::execution::submit<infini::ops::RmsNorm>(
         runtime, infini::ops::RmsNorm::DefaultConfig(runtime.device().type()),
         x, pre_norm_ones_, static_cast<float>(rms_norm_eps_), normed);
     INFINILM_TRACE_OP(RMSNorm, normed);
-    auto linear_input = normed; // 线性层 forward 取非 const 引用
+    auto linear_input = normed; // linear forward takes a non-const ref
     return embedding_projection_->forward(runtime, linear_input);
 }
 

@@ -9,14 +9,18 @@
 namespace infinilm::models::gemma4_unified {
 
 /**
- * @brief gemma4 多模态嵌入投影（checkpoint 前缀 model.embed_vision / model.embed_audio）。
+ * @brief gemma4 multimodal embedding projection (checkpoint prefixes
+ *        model.embed_vision / model.embed_audio).
  *
- * HF Gemma4UnifiedMultimodalEmbedder：**无权重 RMSNorm（with_scale=False，eps=多模态配置的
- * rms_norm_eps）→ Linear 投影（无 bias）**。
- * checkpoint 仅存线性权重 `embedding_projection.weight`；RMSNorm 无参数（内部全 1 常量，不 bind）。
+ * HF Gemma4UnifiedMultimodalEmbedder: weight-free RMSNorm (with_scale=False,
+ * eps = the multimodal config's rms_norm_eps) followed by a Linear projection
+ * without bias.
+ * The checkpoint only stores the linear weight `embedding_projection.weight`;
+ * the RMSNorm has no parameters (an internal all-ones constant, not bound).
  *
- * S4-2 起提供 forward；视觉（vision_config.rms_norm_eps）与音频（audio_config.rms_norm_eps）
- * 各实例化一份、eps 分别传入。
+ * forward has been provided since S4-2; the vision
+ * (vision_config.rms_norm_eps) and audio (audio_config.rms_norm_eps) variants
+ * are instantiated separately with their own eps.
  */
 class Gemma4EmbeddingProjection : public infinilm::weights::ModelWeights {
 public:
@@ -26,7 +30,7 @@ public:
                               double rms_norm_eps,
                               const infinilm::runtime::DataType &dtype);
 
-    // x [*, in_dim] → 无权重 RMSNorm → Linear → [*, out_dim]
+    // x [*, in_dim] -> weight-free RMSNorm -> Linear -> [*, out_dim]
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
                                       const infinilm::runtime::Tensor &x) const;
 
@@ -35,7 +39,8 @@ public:
 
 protected:
     std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> embedding_projection_;
-    infinilm::runtime::Tensor pre_norm_ones_; // 无权重 RMSNorm 的全 1 权重（不参与 state_dict）
+    // All-ones weight of the weight-free RMSNorm (not part of state_dict).
+    infinilm::runtime::Tensor pre_norm_ones_;
 
     size_t in_dim_{0};
     size_t out_dim_{0};

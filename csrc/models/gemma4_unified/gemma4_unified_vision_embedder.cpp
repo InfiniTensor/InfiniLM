@@ -14,8 +14,9 @@
 namespace infinilm::models::gemma4_unified {
 
 namespace {
-// HF 的 patch_ln1/patch_ln2/pos_norm 是裸 torch.nn.LayerNorm —— 默认 eps=1e-5
-// （vision_config.rms_norm_eps 只用于多模态投影前的无权重 RMSNorm）。
+// The HF patch_ln1/patch_ln2/pos_norm are bare torch.nn.LayerNorm modules with
+// the default eps=1e-5 (vision_config.rms_norm_eps only serves the weight-free
+// RMSNorm before the multimodal projection).
 constexpr double kTorchLayerNormEps = 1e-5;
 } // namespace
 
@@ -23,7 +24,8 @@ Gemma4VisionPatchTower::Gemma4VisionPatchTower(
     infinilm::runtime::Runtime &runtime,
     std::shared_ptr<infinilm::config::ModelConfig> vision_config,
     const engine::distributed::RankInfo &rank) {
-    (void)rank; // patch 塔为 replicated 模块（无 TP 切分；与 siglip_vision 等先例一致）
+    (void)rank; // the patch tower is a replicated module (no TP split; same
+                // as the siglip_vision precedent)
     runtime.assertOwnerThread();
     if (runtime.isGraphRecording()) {
         throw std::logic_error("Gemma4VisionPatchTower construction requires eager Runtime");
@@ -35,7 +37,8 @@ Gemma4VisionPatchTower::Gemma4VisionPatchTower(
         const size_t pooling_kernel_size = vision_config->get_or<size_t>("pooling_kernel_size", 3);
         mm_embed_dim_ = vision_config->get<size_t>("mm_embed_dim");
         mm_posemb_size_ = vision_config->get<size_t>("mm_posemb_size");
-        // HF：model_patch_size 是 patch_size*pooling_kernel_size 的派生属性（默认 48）。
+        // HF: model_patch_size is derived as
+        // patch_size*pooling_kernel_size (default 48).
         const size_t model_patch_size = patch_size * pooling_kernel_size;
         patch_dim_ = model_patch_size * model_patch_size * 3;
 
@@ -50,7 +53,8 @@ Gemma4VisionPatchTower::Gemma4VisionPatchTower(
             "patch_ln2",
             std::make_shared<infinilm::layers::LayerNorm>(runtime, mm_embed_dim_, kTorchLayerNormEps, dtype));
 
-        // checkpoint 原始键名为裸 "pos_embedding"（[mm_posemb_size, 2, mm_embed_dim]）。
+        // The original checkpoint key is the bare "pos_embedding"
+        // ([mm_posemb_size, 2, mm_embed_dim]).
         pos_embedding_ = this->bind_weight(
             "pos_embedding",
             infinilm::weights::Weight(runtime, {mm_posemb_size_, 2, mm_embed_dim_}, dtype));
@@ -78,7 +82,8 @@ infinilm::runtime::Tensor Gemma4VisionPatchTower::forward(
     const infinilm::runtime::Tensor &image_position_ids) const {
     runtime.assertOwnerThread();
     if (runtime.isGraphRecording()) {
-        // 与 minicpmv 等既有先例一致：动态多模态元数据不参与图记录。
+        // Same as the existing minicpmv precedent: dynamic multimodal
+        // metadata does not participate in graph recording.
         throw std::invalid_argument(
             "gemma4_unified vision forward is not recording-qualified; use an eager Runtime");
     }
@@ -99,8 +104,10 @@ infinilm::runtime::Tensor Gemma4VisionPatchTower::forward(
     }
     const auto device_type = runtime.device().type();
 
-    // 因子化 2D 位置：HF pos_embs = pos_embedding[x][0] + pos_embedding[y][1]。
-    // clamp/valid 乘法由处理器完成（-1 padding 行位于末尾，最终按 span 裁剪丢弃）。
+    // Factorized 2D positions: HF pos_embs =
+    // pos_embedding[x][0] + pos_embedding[y][1]. The clamp and valid multiply
+    // are done by the processor (-1 padding rows sit at the tail and are
+    // cropped away by the span).
     auto pos_weight = pos_embedding_->view({mm_posemb_size_, 2 * mm_embed_dim_});
     auto x_ids = image_position_ids->narrow({{1, 0, 1}})->contiguous(runtime)->view({n});
     auto y_ids = image_position_ids->narrow({{1, 1, 1}})->contiguous(runtime)->view({n});
@@ -125,9 +132,10 @@ infinilm::runtime::Tensor Gemma4VisionPatchTower::forward(
         runtime, infini::ops::Add::DefaultConfig(device_type), x_parts, y_parts, pos);
     INFINILM_TRACE_OP(Add, pos);
 
-    // patch 塔：LN1 → Dense(+bias) → LN2 → +pos → pos_norm（LN；eps=1e-5）。
+    // Patch tower: LN1 -> Dense(+bias) -> LN2 -> +pos -> pos_norm
+    // (LN with eps=1e-5).
     auto hidden = patch_ln1_->forward(runtime, pixel_values);
-    auto dense_input = hidden; // 线性层 forward 取非 const 引用
+    auto dense_input = hidden; // linear forward takes a non-const ref
     auto embedded = patch_dense_->forward(runtime, dense_input);
     auto normed = patch_ln2_->forward(runtime, embedded);
     auto with_pos = infinilm::runtime::Tensor::empty(runtime, {n, mm_embed_dim_}, dtype_);

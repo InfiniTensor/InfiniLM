@@ -24,8 +24,9 @@ using infinilm::runtime::Device;
 using infinilm::runtime::Runtime;
 using infinilm::runtime::Tensor;
 
-// 与框架 RoPE 相同的设备判定：这些设备上使用打包表 + RotaryEmbedding；
-// 其余（CPU）用分表 + SeparateTableRope。
+// Same device selection as the framework RoPE: these devices use the packed
+// table + RotaryEmbedding; everything else (CPU) uses separate tables +
+// SeparateTableRope.
 bool prefers_packed_table(const Device &device) {
     switch (device.type()) {
     case Device::Type::kNvidia:
@@ -41,8 +42,9 @@ bool prefers_packed_table(const Device &device) {
     }
 }
 
-// 把宿主 fp32 表按目标 dtype 上传（与框架 RoPE 的上传方式一致：
-// F32 直传；BF16/F16 逐元素 round-to-nearest-even 转换后上传）。
+// Upload a host fp32 table converted to the target dtype (same approach as
+// the framework RoPE: F32 is uploaded directly; BF16/F16 are converted
+// element-wise with round-to-nearest-even before upload).
 template <typename Upload>
 void upload_typed(std::vector<float> &data, const DataType &dtype, Upload &&upload) {
     if (dtype == DataType::kFloat32) {
@@ -100,8 +102,9 @@ ProportionalRoPE::ProportionalRoPE(infinilm::runtime::Runtime &runtime,
     std::vector<float> sin_data(max_seq_len_ * cache_dim);
     std::vector<float> cos_data(max_seq_len_ * cache_dim);
 
-    // 与 HF proportional 公式一致（E2 已实测）：分母是 head_dim 而不是 rotary_dim；
-    // i >= rope_angles 的频率为 0（cos=1, sin=0 → 该配对维恒等）。
+    // Matches the HF proportional formula (verified in E2): the denominator
+    // is head_dim rather than rotary_dim; frequencies with i >= rope_angles
+    // are 0 (cos=1, sin=0, so those paired dimensions are identity).
     std::vector<float> inv_freq(cache_dim);
     for (size_t i = 0; i < cache_dim; ++i) {
         if (i < rope_angles_) {
@@ -120,7 +123,8 @@ ProportionalRoPE::ProportionalRoPE(infinilm::runtime::Runtime &runtime,
 
     try {
         if (prefers_packed_table(device_)) {
-            // 打包布局与框架一致：每行 [cos 半 | sin 半]，形状 [max_seq, head_dim]。
+            // Packed layout matches the framework: each row is
+            // [cos half | sin half], shape [max_seq, head_dim].
             std::vector<float> combined(max_seq_len_ * head_dim_);
             for (size_t pos = 0; pos < max_seq_len_; ++pos) {
                 std::copy_n(cos_data.begin() + static_cast<long>(pos * cache_dim), cache_dim,
@@ -173,8 +177,9 @@ infinilm::runtime::Tensor ProportionalRoPE::forward(infinilm::runtime::Runtime &
         y->copy_from(runtime, x);
     }
     if (cos_sin_cache_) {
-        // GPU 系：打包表 + RotaryEmbedding（与框架 RoPE 在 metax 上的路径完全一致；
-        // GPT_NEOX=true 表示半拆分配对，与 HF apply_rotary_pos_emb 语义一致）。
+        // GPU family: packed table + RotaryEmbedding (identical to the
+        // framework RoPE path on metax; GPT_NEOX=true selects half-split
+        // pairing, matching HF apply_rotary_pos_emb).
         infinilm::execution::submit<infini::ops::RotaryEmbedding>(
             runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
             infini::ops::RotaryEmbedding::DefaultConfig(runtime.device().type()),
@@ -185,8 +190,9 @@ infinilm::runtime::Tensor ProportionalRoPE::forward(infinilm::runtime::Runtime &
         INFINILM_TRACE_OP(RotaryEmbedding, y);
         return y;
     }
-    // CPU：分表 + SeparateTableRope（该 op 的 CUDA 实现 NVIDIA-gated，metax 不可用，
-    // 因此 GPU 系绝不走这里）。
+    // CPU: separate tables + SeparateTableRope (the CUDA implementation of
+    // that op is NVIDIA-gated and unavailable on metax, so GPU devices never
+    // take this path).
     infinilm::execution::submit<infini::ops::SeparateTableRope>(
         runtime, infinilm::execution::RecordingPolicy::HostOnly,
         infini::ops::SeparateTableRope::DefaultConfig(runtime.device().type()),

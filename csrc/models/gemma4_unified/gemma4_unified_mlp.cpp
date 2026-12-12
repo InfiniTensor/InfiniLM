@@ -24,7 +24,7 @@ Gemma4GeGLUMLP::Gemma4GeGLUMLP(
     const layers::moe::EPConfig &ep_config) {
     (void)layer_idx;
     (void)attention_backend;
-    (void)ep_config; // 无 MoE
+    (void)ep_config; // no MoE
     models::validate_runtime_construction(model_config, runtime, rank);
     try {
         const auto &dtype{model_config->get_dtype()};
@@ -42,9 +42,11 @@ Gemma4GeGLUMLP::Gemma4GeGLUMLP(
                 "gemma4_unified MLP TP geometry is invalid (intermediate_size not divisible by tp_size)");
         }
 
-        // B2.5（预注册 2026-12-10）：P1-A 同款接线——checkpoint 原始键名
-        // gate_proj/up_proj 经 register_fn 挂到本节点（不新增前缀），加载时合并为
-        // 单 GEMM；权重树/键名校验与逐投影时完全一致。
+        // B2.5 (pre-registered 2026-12-10): same wiring as P1-A - the
+        // original checkpoint keys gate_proj/up_proj are bound to this node
+        // through register_fn (no new prefix) and merged into a single GEMM at
+        // load time; the weight tree and key checks are identical to the
+        // per-projection layout.
         auto register_fn = [this](const std::string &name, infinilm::weights::Weight weight) {
             this->bind_weight(name, std::move(weight));
         };
@@ -74,10 +76,12 @@ infinilm::runtime::Tensor Gemma4GeGLUMLP::forward(
     infinilm::runtime::Runtime &runtime,
     const infinilm::runtime::Tensor &hidden_states) const {
     runtime.assertOwnerThread();
-    auto input = hidden_states; // 线性层 forward 取非 const 引用
-    // B2.6（预注册 2026-12-10）：合并 GEMM 的打包输出 [B,S,2*intermediate] 直接进入
-    // 融合激活 gelutanh_and_mul（vLLM GeluAndMul 对齐）——gelu(tanh) 回舍后再乘，
-    // 与 Gelu→Mul 两段发射逐位一致；每层省 1 次发射。
+    auto input = hidden_states; // linear forward takes a non-const ref
+    // B2.6 (pre-registered 2026-12-10): the packed output of the merged GEMM
+    // [B,S,2*intermediate] feeds the fused activation gelutanh_and_mul
+    // (aligned with vLLM GeluAndMul) - gelu(tanh) is rounded back before the
+    // multiply, bit-identical to the two-launch Gelu->Mul sequence, saving one
+    // launch per layer.
     auto gate_up = gate_up_proj_->forward(runtime, input);
     auto act_shape = gate_up->shape();
     act_shape.back() /= 2;

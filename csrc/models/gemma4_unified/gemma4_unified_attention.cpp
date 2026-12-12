@@ -36,8 +36,9 @@ using infinilm::runtime::Device;
 using infinilm::runtime::Runtime;
 using infinilm::runtime::Tensor;
 
-// 无权重 RMSNorm（HF with_scale=False）：复用 RmsNorm op + 全 1 权重。
-// 权重张量为内部常量（不 bind、不参与 state_dict/加载校验）。
+// Weight-free RMSNorm (HF with_scale=False): reuses the RmsNorm op with an
+// all-ones weight. The weight tensor is an internal constant (not bound and
+// not part of state_dict/load validation).
 Tensor make_ones_1d(Runtime &runtime, size_t width, const DataType &dtype) {
     auto device_tensor = Tensor::empty(runtime, {width}, dtype);
     const auto cpu_device = Device(Device::Type::kCpu, 0);
@@ -78,9 +79,12 @@ Tensor scale_free_rmsnorm(Runtime &runtime, const Tensor &x, const Tensor &ones,
     return y;
 }
 
-// 把加性 mask 的 [start, start+span) 方块整块置 0（视觉块内双向可见）。
-// device 端构造：Fill(0) 小常量块 → Copy 到 mask 子视图（与框架 KV cache 子视图 Copy 相同做法）。
-// 视觉块 prefill 只允许 past==0（提示词一次性 prefill），故查询行下标与键列下标同为 [start, end)。
+// Zero the whole [start, start+span) square of the additive mask (bidirectional
+// visibility inside the vision block).
+// Built on device: Fill(0) into a small constant block -> Copy into the mask
+// sub-view (the same approach as the framework KV-cache sub-view Copy).
+// Vision-block prefill only allows past==0 (one-shot prompt prefill), so the
+// query-row and key-column indices coincide as [start, end).
 void zero_vision_block(Runtime &runtime, const Tensor &mask, size_t start, size_t span) {
     if (span == 0) {
         return;
@@ -106,7 +110,7 @@ Gemma4Attention::Gemma4Attention(
     std::shared_ptr<infinilm::layers::RoPE> sliding_rope,
     std::shared_ptr<ProportionalRoPE> global_rope)
     : layer_idx_(layer_idx), attention_backend_(attention_backend) {
-    (void)ep_config; // 无 MoE
+    (void)ep_config; // no MoE
     models::validate_runtime_construction(model_config, runtime, rank);
     if (attention_backend != ::infinilm::backends::AttentionBackend::STATIC_ATTN) {
         throw std::invalid_argument(
@@ -135,9 +139,12 @@ Gemma4Attention::Gemma4Attention(
                 "gemma4_unified unsupported layer type: " + layer_type);
         }
 
-        // 层型驱动的维度解析（config-driven，tiny 与 12B 共用同一路径）：
-        //   sliding：head_dim + num_key_value_heads + qkv 融合投影（P1-A）+ 标准 RoPE
-        //   full：   global_head_dim + num_global_key_value_heads，无 v_proj（attention_k_eq_v）
+        // Layer-type-driven dimension resolution (config-driven; tiny and 12B
+        // share the same path):
+        //   sliding: head_dim + num_key_value_heads + fused qkv projection
+        //            (P1-A) + standard RoPE
+        //   full:    global_head_dim + num_global_key_value_heads, no v_proj
+        //            (attention_k_eq_v)
         head_dim_ = is_sliding_
                       ? model_config->get<size_t>("head_dim")
                       : model_config->get_or<size_t>("global_head_dim", model_config->get<size_t>("head_dim"));
@@ -151,16 +158,20 @@ Gemma4Attention::Gemma4Attention(
         }
         const bool attention_bias = model_config->get_or<bool>("attention_bias", false);
         if (attention_bias) {
-            // checkpoint（tiny 实测）没有 q/k/v/o bias；12B 预期相同。若未来出现带 bias 的
-            // gemma4 变体，这里显式失败而不是静默少加载。
+            // The checkpoint (measured on tiny) has no q/k/v/o bias; 12B is
+            // expected to be the same. If a bias-carrying gemma4 variant ever
+            // appears, this fails explicitly instead of silently skipping
+            // weights.
             throw std::invalid_argument(
                 "gemma4_unified checkpoints carry no attention bias; attention_bias=true is unsupported");
         }
         const size_t tp_rank = static_cast<size_t>(rank.tp_rank);
         const size_t tp_size = static_cast<size_t>(rank.tp_size);
         if (tp_size > 1) {
-            // 全局层 KV=1 头的复制语义需要 QKVParallelLinear 式的加载期分片（DR-9 加固项）；
-            // 当前显式拒绝而不是静默错配。
+            // The KV=1 head replication semantics of global layers would need
+            // QKVParallelLinear-style load-time sharding (hardening item DR-9);
+            // this is currently rejected explicitly instead of silently
+            // mismatching.
             throw std::invalid_argument(
                 "gemma4_unified attention currently supports TP=1 only "
                 "(tensor-parallel hardening is tracked as DR-9 in the design doc)");
@@ -186,9 +197,12 @@ Gemma4Attention::Gemma4Attention(
         }
 
         if (is_sliding_) {
-            // P1-A：滑窗层 q/k/v 融合为一个 GEMM（QKVParallelLinear，主线 qwen3 同款机制）。
-            // 融合权重按 checkpoint 原始键名 q_proj/k_proj/v_proj 拆分为视图注册（register_fn
-            // 直接挂到本节点，不新增 "qkv_proj." 前缀）→ 权重树/键名校验与逐投影时完全一致。
+            // P1-A: sliding layers fuse q/k/v into one GEMM
+            // (QKVParallelLinear, the same mechanism as mainline qwen3).
+            // The fused weight is registered as split views under the original
+            // checkpoint keys q_proj/k_proj/v_proj (register_fn binds directly
+            // on this node, no new "qkv_proj." prefix), so the weight tree and
+            // key checks are identical to the per-projection layout.
             auto register_fn = [this](const std::string &name, infinilm::weights::Weight weight) {
                 this->bind_weight(name, std::move(weight));
             };
@@ -197,7 +211,8 @@ Gemma4Attention::Gemma4Attention(
                 "q_proj", "k_proj", "v_proj", register_fn,
                 model_config->get_quantization_method(), /*bias=*/false, dtype, rank);
         } else {
-            // 全局层无 v_proj（attention_k_eq_v），保持分立投影（仅 8 层，融合收益小）。
+            // Global layers have no v_proj (attention_k_eq_v) and keep
+            // separate projections (only 8 layers, small fusion benefit).
             q_proj_ = this->bind_child(
                 "q_proj",
                 std::make_shared<infinilm::layers::linear::ColumnParallelLinear>(
@@ -219,21 +234,26 @@ Gemma4Attention::Gemma4Attention(
             "k_norm",
             std::make_shared<infinilm::layers::RMSNorm>(runtime, head_dim_, rms_norm_eps_, dtype));
 
-        // HF 事实（v5.10.0 源码 433-445 行）：非 kv-shared 层**无论滑窗/全局**
-        // 都对 value 做无权重 RMSNorm（v_norm with_scale=False）；全 1 权重为
-        // 内部常量（不 bind、不参与 state_dict）。全局层 attention_k_eq_v 时
-        // v 直接复用 k_proj 输出（K=V 语义）。
+        // HF fact (v5.10.0 source lines 433-445): non-kv-shared layers,
+        // whether sliding or global, apply a weight-free RMSNorm to the value
+        // (v_norm with_scale=False); the all-ones weight is an internal
+        // constant (not bound, not part of state_dict). For global layers with
+        // attention_k_eq_v, v directly reuses the k_proj output (K=V
+        // semantics).
         if (!is_sliding_ && !model_config->get_or<bool>("attention_k_eq_v", false)) {
             throw std::invalid_argument(
                 "gemma4_unified full_attention layers require attention_k_eq_v=true "
-                "(checkpoint 全层无 v_proj 即依赖该语义)");
+                "(the checkpoint has no v_proj on any layer, so it depends on "
+                "this semantic)");
         }
         v_norm_ones_ = make_ones_1d(runtime, head_dim_, dtype);
 
-        // S4：S3 时代为过判分把窗口暂关（window={-1,-1}）；现在滑窗层由模型内
-        // forward_static_prefill_ 的加性 mask 实现（Fill+Tril 左窗，R8 关闭）。
-        // 框架 AttentionLayer 只承担 decode（seq==1）与 KV cache 生命周期；
-        // decode 的窗口限制见头文件"已知限制"。
+        // S4: in the S3 era the window was temporarily disabled to pass
+        // scoring (window={-1,-1}); sliding layers now implement the window
+        // through the additive mask of forward_static_prefill_ (Fill+Tril left
+        // window, R8 closed). The framework AttentionLayer only carries the
+        // decode (seq==1) fallback and the KV-cache lifecycle; decode window
+        // limits are documented under "limits" in the header.
         const std::vector<int64_t> window = std::vector<int64_t>{-1, -1};
         attn_ = std::make_shared<infinilm::layers::attention::AttentionLayer>(
             num_attention_heads_, head_dim_, /*scale=*/1.0f, num_key_value_heads_, layer_idx_,
@@ -261,7 +281,7 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
     if (!attn_) {
         throw std::logic_error("gemma4_unified attention forward requires construction");
     }
-    auto hidden = hidden_states;        // 线性层 forward 取非 const 引用
+    auto hidden = hidden_states;        // linear forward takes a non-const ref
     const auto shape = hidden->shape(); // [batch, seq, hidden]
     if (shape.size() != 3) {
         throw std::invalid_argument("gemma4_unified attention expects hidden [batch, seq, hidden]");
@@ -273,7 +293,8 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
     infinilm::runtime::Tensor k;
     infinilm::runtime::Tensor v;
     if (is_sliding_) {
-        // P1-A：一次 GEMM 产出 q/k/v 的打包输出，跟随三个 narrow 视图（零拷贝；与 qwen3 相同）。
+        // P1-A: one GEMM produces the packed q/k/v output, followed by three
+        // narrow views (zero copy; same as qwen3).
         const auto qkv_split = qkv_proj_->forward_split(runtime, hidden);
         q = std::get<0>(qkv_split); // [B, S, num_heads*head_dim]
         k = std::get<1>(qkv_split); // [B, S, kv*head_dim]
@@ -281,14 +302,17 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
     } else {
         q = q_proj_->forward(runtime, hidden); // [B, S, num_heads*head_dim]
         k = k_proj_->forward(runtime, hidden); // [B, S, kv*head_dim]
-        // attention_k_eq_v：v 与 k 来自同一次 k_proj 输出（随后仅做无权重 v_norm，不旋转）。
+        // attention_k_eq_v: v comes from the same k_proj output as k
+        // (afterwards only the weight-free v_norm is applied; no rotation).
         v = k;
     }
 
-    // B2（预注册 2026-12-10）：decode 融合快速路径——q/k/v 三路 norm、q/k RoPE 与
-    // KV cache 写入合并为单算子（数值语义与下方逐算子路径逐位对齐：fp32 归约、
-    // 回舍 bf16、GPT_NEOX 半拆分配对、模型 dtype 角度表）。前置条件不满足返回空
-    // 张量 → 回退原路径（含框架 AttentionLayer 回退）。
+    // B2 (pre-registered 2026-12-10): fused decode fast path - the three
+    // q/k/v norms, q/k RoPE and the KV-cache writes are merged into a single
+    // op (numerics bit-aligned with the per-op path below: fp32 reductions,
+    // bf16 round-back, GPT_NEOX half-split pairing, model-dtype angle
+    // tables). Unmet preconditions return an empty tensor -> the original
+    // path (including the framework AttentionLayer fallback).
     infinilm::runtime::Tensor pos_for_rope = positions;
     const auto pos_shape = positions->shape();
     if (pos_shape.size() == 2) {
@@ -309,14 +333,16 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
     auto q_normed = q_norm_->forward(runtime, q->view({batch * seq_len, num_attention_heads_, head_dim_}));
     auto k_normed = k_norm_->forward(runtime, k->view({batch * seq_len, num_key_value_heads_, head_dim_}));
     auto v_3d = v->view({batch * seq_len, num_key_value_heads_, head_dim_});
-    // v_norm 适用于所有层（滑窗层 = v_proj 输出；全局层 = k_proj 输出，K=V）；无权重、不旋转。
+    // v_norm applies to all layers (sliding layers: the v_proj output;
+    // global layers: the k_proj output, K=V); weight-free and not rotated.
     auto v_normed = scale_free_rmsnorm(runtime, v_3d, v_norm_ones_, static_cast<float>(rms_norm_eps_));
 
     auto q_4d = q_normed->view({batch, seq_len, num_attention_heads_, head_dim_});
     auto k_4d = k_normed->view({batch, seq_len, num_key_value_heads_, head_dim_});
     auto v_4d = v_normed->view({batch, seq_len, num_key_value_heads_, head_dim_});
 
-    // 双制式 RoPE（就地）：滑窗=标准（θ=1e4 全维）；全局=proportional（θ=1e6，尾段恒等）。
+    // Dual-variant RoPE (in place): sliding=standard (theta=1e4 full width);
+    // global=proportional (theta=1e6, identity tail).
     if (is_sliding_) {
         sliding_rope_->forward(runtime, q_4d, pos_for_rope, true);
         sliding_rope_->forward(runtime, k_4d, pos_for_rope, true);
@@ -327,11 +353,14 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
 
     infinilm::runtime::Tensor attn_output;
     if (seq_len == 1) {
-        // decode：P1-D 自定义路径（滑窗层 KV 截断到最近 window 个 token；与框架 generic
-        // decode 逐算子同构，前置条件不满足时回退框架 AttentionLayer）。
+        // decode: the P1-D custom path (sliding layers truncate the KV read
+        // to the latest window tokens; isomorphic to the framework generic
+        // decode op by op, falling back to the framework AttentionLayer when
+        // preconditions fail).
         attn_output = forward_static_decode_(runtime, q_4d, k_4d, v_4d, forward_context);
     } else {
-        // prefill：模型内自定义实现（因果 + 真滑窗 + 视觉块双向 mask，device 端构造）。
+        // prefill: the in-model implementation (causal + true sliding window
+        // + vision-block bidirectional mask, built on device).
         attn_output = forward_static_prefill_(runtime, q_4d, k_4d, v_4d, forward_context);
     }
     return o_proj_->forward(runtime, attn_output);
@@ -349,7 +378,8 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_prefill_(
             "gemma4_unified custom prefill requires the STATIC attention backend");
     }
     if (runtime.isGraphRecording()) {
-        // 与 minicpmv 等既有先例一致：动态多模态/掩码元数据不参与图记录。
+        // Same as the existing minicpmv precedent: dynamic multimodal/mask
+        // metadata does not participate in graph recording.
         throw std::invalid_argument(
             "gemma4_unified static prefill with additive mask is not recording-qualified; "
             "run this model with an eager Runtime");
@@ -367,8 +397,9 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_prefill_(
     const size_t kv_heads = k_4d->size(2);
     const size_t value_head_dim = v_4d->size(3);
 
-    // past/total/physical_row：优先用 rank_worker 预校验的 static_prefill_host 描述，
-    // 否则退回 infer_engine 快照的 first_past/first_total（batch=1 时 physical_row=0）。
+    // past/total/physical_row: prefer the static_prefill_host description
+    // pre-validated by rank_worker, otherwise fall back to the first_past/
+    // first_total snapshot from infer_engine (physical_row=0 when batch=1).
     const auto &attn_metadata = forward_context.attn_metadata;
     size_t past = 0;
     size_t total = 0;
@@ -417,7 +448,8 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_prefill_(
         throw std::invalid_argument("gemma4_unified custom prefill exceeds the cache length");
     }
 
-    // KV cache 写入（与框架 StaticAttentionImpl::do_kv_cache_update 相同做法）。
+    // KV cache write (the same approach as framework
+    // StaticAttentionImpl::do_kv_cache_update).
     auto k_permuted = k_4d->permute({0, 2, 1, 3}); // [1, kvH, S, D]
     auto v_permuted = v_4d->permute({0, 2, 1, 3});
     auto k_update = k_cache_layer->narrow({{2, past, seq_len}});
@@ -427,7 +459,8 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_prefill_(
     infinilm::execution::submit<infini::ops::Copy>(
         runtime, infini::ops::Copy::DefaultConfig(device_type), v_permuted, false, v_update);
 
-    // 注意力计算：与框架 StaticAttentionImpl 的 generic 路径逐算子同构。
+    // Attention computation: isomorphic op by op to the framework
+    // StaticAttentionImpl generic path.
     const size_t ngroup = num_heads / kv_heads;
     auto Q = q_4d->permute({0, 2, 1, 3})->contiguous(runtime)->view({kv_heads, ngroup * seq_len, head_dim_q});
     auto k_total = k_cache_layer->narrow({{2, 0, total}}); // [1, kvH, total, D]
@@ -448,12 +481,18 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_prefill_(
     INFINILM_TRACE_OP(Gemm, attn_weight);
 
     auto attn_scores = attn_weight->view({num_heads, seq_len, total});
-    // 注意（2026-12-03 实测教训）：此处**不能**像框架 generic 路径那样先 Tril(scores) 清零"未来"位置。
-    // 纯因果时该步无害（未来反正被 -inf 掩掉），但视觉块内"未来"位置必须保留**真实分数**参与
-    // 双向注意力；先清零会把 0 分喂进 softmax（块内填充值相同时数值不可见，S4-1 的 block 测试
-    // 因此未暴露）。因果/窗口的可见性完全由下方的 -inf 加性 mask 决定，无需预先清零。
+    // Note (measured lesson, 2026-12-03): this must NOT pre-zero "future"
+    // positions with Tril(scores) like the framework generic path does.
+    // Under pure causality that step is harmless (the future is masked by
+    // -inf anyway), but inside vision blocks the "future" positions must keep
+    // their real scores for bidirectional attention; pre-zeroing would feed
+    // 0 scores into the softmax (invisible when block fill values coincide,
+    // which is why the S4-1 block test did not catch it). Causality/window
+    // visibility is fully decided by the -inf additive mask below; no
+    // pre-zeroing is needed.
 
-    // 加性 mask：Fill(-inf) → Triu(因果) [→ Tril(左窗)] → 视觉块置 0 → 加到 scores。
+    // Additive mask: Fill(-inf) -> Triu(causal) [-> Tril(left window)] ->
+    // zero vision blocks -> add to scores.
     auto mask = Tensor::empty(runtime, {seq_len, total}, attn_scores->dtype());
     infinilm::execution::submit<infini::ops::Fill>(
         runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
@@ -467,8 +506,9 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_prefill_(
         if (sliding_window_ == 0) {
             throw std::invalid_argument("gemma4_unified sliding layer requires sliding_window > 0");
         }
-        // HF sliding_window_overlay：可见 ⇔ kv_idx > q_idx - sliding_window。
-        // 掩掉 j - i <= past - window 的位置（Tril 保留 j - i <= d）。
+        // HF sliding_window_overlay: visible iff kv_idx > q_idx -
+        // sliding_window. Mask the positions with j - i <= past - window
+        // (Tril keeps j - i <= d).
         auto lower = Tensor::empty(runtime, {seq_len, total}, attn_scores->dtype());
         infinilm::execution::submit<infini::ops::Fill>(
             runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
@@ -484,8 +524,10 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_prefill_(
     }
     const auto &visual_ranges = forward_context.mm_metadata.visual_token_ranges;
     if (visual_ranges.has_value() && !visual_ranges->empty()) {
-        // 视觉块双向 mask（HF blockwise_overlay 等价构造）：块内对全部置 0（双向可见），
-        // 并覆盖滑窗（HF 中块内注意力优先于窗口）。要求 past==0（提示词一次性 prefill）。
+        // Vision-block bidirectional mask (the HF blockwise_overlay
+        // equivalent): zero the whole block (bidirectional visibility); it
+        // overrides the sliding window (block attention takes precedence over
+        // the window in HF). Requires past==0 (one-shot prompt prefill).
         if (past != 0) {
             throw std::invalid_argument(
                 "gemma4_unified vision prefill requires an empty KV cache (past == 0)");
@@ -514,11 +556,15 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_prefill_(
         infini::ops::Softmax::DefaultConfig(device_type), attn_scores, int64_t{-1},
         std::optional<infini::ops::DataType>{}, attn_scores);
 
-    // 注意（2026-12-03 实测教训）：第二个 GEMM 的 A 必须传 **attn_weight**（[kvH, ng*S, total]），
-    // 不能传 attn_scores 视图（[H, S, total]）——两者虽是同一块内存，但批量 GEMM 按形状解释
-    // 批次维度：传视图时 kv 组 1 的行会读到错位 5 行的注意力权重（kv 组 0 恰好不受影响），
-    // 表现为"一半头正确、一半头错位"，S3 文本判分整体翻车。本行与框架 StaticAttentionImpl
-    // generic 路径逐字一致，请勿"化简"。
+    // Note (measured lesson, 2026-12-03): the second GEMM must receive
+    // **attn_weight** ([kvH, ng*S, total]) as A, not the attn_scores view
+    // ([H, S, total]) - both alias the same memory, but a batched GEMM
+    // interprets the batch dimension from the shape: with the view, rows of
+    // kv group 1 read attention weights shifted by 5 rows (group 0 happens to
+    // be unaffected), showing up as "half the heads correct, half
+    // misaligned" and flipping the whole S3 text scoring. This line is
+    // verbatim-identical to the framework StaticAttentionImpl generic path;
+    // do not "simplify" it.
     auto out = Tensor::empty(runtime, {kv_heads, ngroup * seq_len, value_head_dim}, q_4d->dtype());
     infinilm::execution::submit<infini::ops::Gemm>(
         runtime, infinilm::execution::RecordingPolicy::DeviceOnly, gemm_config,
@@ -545,13 +591,15 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_decode_(
             "gemma4_unified custom decode requires the STATIC attention backend");
     }
     if (runtime.isGraphRecording()) {
-        // 与 prefill 同款防御：窗口起点来自宿主长度元数据，不可图记录。
+        // Same defense as prefill: the window start comes from host length
+        // metadata, so this is not graph-recordable.
         throw std::invalid_argument(
             "gemma4_unified static decode with window truncation is not recording-qualified; "
             "run this model with an eager Runtime");
     }
 
-    // 前置条件不满足 → 回退框架 AttentionLayer（行为与 P1-D 之前完全一致）。
+    // Unmet preconditions -> fall back to the framework AttentionLayer
+    // (behavior exactly as before P1-D).
     auto framework_decode = [&]() {
         auto q_mut = q_4d;
         auto k_mut = k_4d;
@@ -578,7 +626,8 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_decode_(
         return framework_decode();
     }
     auto kv_cache = forward_context.kv_cache_vec[layer_idx_];
-    // 自定义路径要求单行物理 cache（服务端既定配置 static_cache_capacity=1）。
+    // The custom path requires a single-row physical cache (the fixed server
+    // configuration static_cache_capacity=1).
     if (kv_cache->ndim() != 5 || kv_cache->size(1) != 1 || kv_cache->dtype() != q_4d->dtype()) {
         return framework_decode();
     }
@@ -605,12 +654,14 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_decode_(
         return framework_decode();
     }
 
-    // 图编译器探测位：与框架 generic decode 一致，报告本路径不可图记录。
+    // Graph-compiler probe bit: same as the framework generic decode, this
+    // path reports itself as not graph-recordable.
     if (attn_metadata.static_decode_recordable) {
         *attn_metadata.static_decode_recordable = false;
     }
 
-    // KV cache 写入：与框架 do_kv_cache_update 相同做法（batch=1、物理行 0）。
+    // KV cache write: same approach as framework do_kv_cache_update
+    // (batch=1, physical row 0).
     auto k_permuted = k_4d->permute({0, 2, 1, 3}); // [1, kvH, 1, D]
     auto v_permuted = v_4d->permute({0, 2, 1, 3});
     auto k_update = k_cache_layer->narrow({{2, past, 1}});
@@ -620,9 +671,11 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_decode_(
     infinilm::execution::submit<infini::ops::Copy>(
         runtime, infini::ops::Copy::DefaultConfig(device_type), v_permuted, false, v_update);
 
-    // 可见范围：HF sliding_window_overlay 语义（可见 ⇔ kv_idx > q_idx - window）；
-    // decode 的 query 位置为 past，故可见集 = [max(0, total - W), total)。
-    // 全局层不截断。该公式与 prefill 的 Tril(d = past - W) 掩码公式一致（已数值验证）。
+    // Visible range: HF sliding_window_overlay semantics (visible iff
+    // kv_idx > q_idx - window); the decode query position is past, so the
+    // visible set is [max(0, total - W), total). Global layers do not
+    // truncate. This formula matches the prefill Tril(d = past - W) mask
+    // formula (verified numerically).
     size_t window_begin = 0;
     if (is_sliding_) {
         if (sliding_window_ == 0) {
@@ -634,8 +687,9 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_decode_(
     }
     const size_t kv_len = total - window_begin;
 
-    // 注意力计算：与框架 StaticAttentionImpl 的 generic decode 逐算子同构
-    // （total <= window 时与旧框架路径输出位级一致）。
+    // Attention computation: isomorphic op by op to the framework
+    // StaticAttentionImpl generic decode (bit-identical to the old framework
+    // path when total <= window).
     const size_t ngroup = num_heads / kv_heads;
     auto Q = q_4d->permute({0, 2, 1, 3})->contiguous(runtime)->view({kv_heads, ngroup, head_dim_q});
     auto K_win = k_cache_layer->narrow({{2, window_begin, kv_len}})->view({kv_heads, kv_len, head_dim_q});
@@ -658,8 +712,9 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_decode_(
         infini::ops::Softmax::DefaultConfig(device_type), attn_weight, int64_t{-1},
         std::optional<infini::ops::DataType>{}, attn_weight);
 
-    // 教训同 prefill：第二个 GEMM 的 A 必须是 attn_weight 本体（batched GEMM 按形状解释批次维），
-    // 不能换成等价内存的其他视图。
+    // Same lesson as prefill: the second GEMM's A must be the attn_weight
+    // object itself (batched GEMM interprets the batch dimension from the
+    // shape); never substitute an equivalent-memory view.
     auto out = Tensor::empty(runtime, {kv_heads, ngroup, value_head_dim}, q_4d->dtype());
     infinilm::execution::submit<infini::ops::Gemm>(
         runtime, infinilm::execution::RecordingPolicy::DeviceOnly, gemm_config,
@@ -668,17 +723,21 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_decode_(
         std::optional<float>{0.0F}, std::optional<int>{}, std::optional<int>{}, out);
     INFINILM_TRACE_OP(Gemm, out); // [kvH, ng, Dv]
 
-    // B2.5（预注册 2026-12-10）：out 为 [kvH, ngroup, Dv] 行主序，平铺下标即
-    // head-major 的 [H*Dv]（h = g*ngroup + m）；permute 仅交换 size=1 维，纯整形。
-    // 直接视图返回，免一次连续化拷贝（等价性由 13 件套判分与 TRACE 复核）。
+    // B2.5 (pre-registered 2026-12-10): out is [kvH, ngroup, Dv] row-major;
+    // flattened it is exactly head-major [H*Dv] (h = g*ngroup + m); the
+    // permute only swaps size-1 dims, i.e. pure reshaping. Returning the view
+    // directly avoids one contiguous copy (equivalence re-checked by the
+    // 13-test suite and TRACE).
     return out->view({1, 1, num_heads * value_head_dim});
 }
 
-// B2（预注册 2026-12-10）：decode 融合快速路径。
-// 数值语义与 forward() 中的逐算子路径（RmsNorm×3 → RotaryEmbedding×2 → KV Copy×2）
-// 逐位对齐（fp32 归约/回舍/半拆分 RoPE/模型 dtype 角度表），由 InfiniOps 算子
-// gemma_qkv_post 单 kernel 完成；q 输出天然连续（省去 Q 连续化 kernel）。
-// 前置条件：与 forward_static_decode_ 相同；不满足返回空 Tensor 由调用方回退。
+// B2 (pre-registered 2026-12-10): fused decode fast path.
+// Numerics are bit-aligned with the per-op path in forward() (RmsNorm x3 ->
+// RotaryEmbedding x2 -> KV Copy x2; fp32 reductions/round-back/half-split
+// RoPE/model-dtype angle tables), done by the single-kernel InfiniOps op
+// gemma_qkv_post; the q output is naturally contiguous (the Q contiguous
+// kernel is saved). Preconditions: same as forward_static_decode_; when
+// unmet, an empty Tensor is returned and the caller falls back.
 infinilm::runtime::Tensor Gemma4Attention::forward_static_decode_fused_(
     infinilm::runtime::Runtime &runtime,
     const infinilm::runtime::Tensor &q,
@@ -741,8 +800,9 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_decode_fused_(
         *attn_metadata.static_decode_recordable = false;
     }
 
-    // ---- 融合 post-op：q/k/v norm + q/k rope + KV 行写入（单 kernel） ----
-    auto q2d = q->view({num_heads, head_dim_q}); // [H, D]（qkv 投影输出的头部自然连续）
+    // ---- fused post-op: q/k/v norm + q/k rope + KV row writes (one kernel) ----
+    auto q2d = q->view({num_heads, head_dim_q}); // [H, D] (heads are naturally
+                                                 // contiguous in the qkv output)
     auto k2d = k->view({kv_heads, head_dim_q});  // [K, D]
     auto v2d = v->view({kv_heads, value_head_dim});
     auto q_out = Tensor::empty(runtime, {num_heads, head_dim_q}, q->dtype());
@@ -765,7 +825,8 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_decode_fused_(
         static_cast<float>(rms_norm_eps_), q_out);
     INFINILM_TRACE_OP(GemmaQkvPost, q_out);
 
-    // ---- 以下与 forward_static_decode_ 的注意力 core 逐算子同构 ----
+    // ---- below: isomorphic op by op to the attention core of
+    // forward_static_decode_ ----
     size_t window_begin = 0;
     if (is_sliding_) {
         if (sliding_window_ == 0) {
@@ -793,10 +854,12 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_decode_fused_(
         std::optional<float>{0.0F}, std::optional<int>{}, std::optional<int>{}, attn_weight);
     INFINILM_TRACE_OP(Gemm, attn_weight);
 
-    // T2a（预注册 2026-12-11）：Softmax+GEMM2 合一（decode 2 发射 -> 1）。
-    // 数值语义与被替换的两发射逐边界对齐：e_j 回舍 T 后除法（同 Softmax 的
-    // kernel 边界），GEMV fp32 累加一次回舍（同第二个 GEMM）。几何前置不满足
-    // 时回退原两发射路径。
+    // T2a (pre-registered 2026-12-11): Softmax+GEMM2 fused (decode 2 launches
+    // -> 1). Numerics align boundary by boundary with the replaced two-launch
+    // sequence: e_j is rounded to T before the division (the Softmax kernel
+    // boundary), and the GEMV accumulates in fp32 with one round-back (the
+    // second GEMM). Falls back to the original two launches when geometry
+    // preconditions fail.
     auto out = Tensor::empty(runtime, {kv_heads, ngroup, value_head_dim}, q->dtype());
     const int64_t softmax_gemv_vec = is_sliding_ ? 1 : 2;
     const auto softmax_gemv_dtype = q->dtype();
@@ -827,9 +890,11 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_decode_fused_(
         INFINILM_TRACE_OP(Gemm, out);
     }
 
-    // B2.5（预注册 2026-12-10）：out 为 [kvH, ngroup, Dv] 行主序，平铺下标即
-    // head-major 的 [H*Dv]（h = g*ngroup + m）；permute 仅交换 size=1 维，纯整形。
-    // 直接视图返回，免一次连续化拷贝（等价性由 13 件套判分与 TRACE 复核）。
+    // B2.5 (pre-registered 2026-12-10): out is [kvH, ngroup, Dv] row-major;
+    // flattened it is exactly head-major [H*Dv] (h = g*ngroup + m); the
+    // permute only swaps size-1 dims, i.e. pure reshaping. Returning the view
+    // directly avoids one contiguous copy (equivalence re-checked by the
+    // 13-test suite and TRACE).
     return out->view({1, 1, num_heads * value_head_dim});
 }
 

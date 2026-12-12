@@ -17,17 +17,28 @@ class Gemma4VisionPatchTower;
 class Gemma4EmbeddingProjection;
 
 /**
- * @brief gemma4_unified 的 "model" 子树（checkpoint 键名前缀 model.）。
+ * @brief The "model" subtree of gemma4_unified (checkpoint key prefix
+ *        "model.").
  *
- * 绑定关系（DR-1：按 checkpoint 原始键名，不改名）：
- *   model.language_model.*                 文本主干（embed_tokens/layers.N/norm）
- *   model.vision_embedder.*                视觉 patch 塔（patch_ln1/patch_dense/patch_ln2/pos_embedding/pos_norm）
- *   model.embed_vision.embedding_projection.weight  视觉投影（RMSNorm(no scale，无权重)→Linear，无 bias）
- *   model.embed_audio.embedding_projection.weight   音频投影（同上；仅当根 config 含 audio_config 对象）
+ * Bindings (DR-1: original checkpoint keys, no renaming):
+ *   model.language_model.*                 text backbone
+ *                                          (embed_tokens/layers.N/norm)
+ *   model.vision_embedder.*                vision patch tower
+ *                                          (patch_ln1/patch_dense/patch_ln2/
+ *                                          pos_embedding/pos_norm)
+ *   model.embed_vision.embedding_projection.weight  vision projection
+ *                                          (weight-free RMSNorm(no scale) ->
+ *                                          Linear, no bias)
+ *   model.embed_audio.embedding_projection.weight   audio projection
+ *                                          (same as above; bound only when
+ *                                          the root config contains an
+ *                                          audio_config object)
  *
- * 版本：S3=文本链路；S4-2=视觉散射（visual_token_ranges / image_position_ids）；
- *       S5=音频散射——音频占位符（audio_token_id）位置由模型内扫描 input_ids 求得，
- *       语义与 HF Gemma4UnifiedModel.get_placeholder_mask 同源（先例与合规说明见 .cpp 注释）。
+ * Versions: S3=text path; S4-2=vision scatter (visual_token_ranges /
+ * image_position_ids); S5=audio scatter - audio placeholder (audio_token_id)
+ * positions are found by scanning input_ids inside the model, the same
+ * semantics as HF Gemma4UnifiedModel.get_placeholder_mask (precedent and
+ * compliance notes in the .cpp comments).
  */
 class Gemma4UnifiedModel : public infinilm::weights::ModelWeights {
 public:
@@ -45,8 +56,9 @@ protected:
     std::shared_ptr<Gemma4VisionPatchTower> vision_embedder_;
     std::shared_ptr<Gemma4EmbeddingProjection> embed_vision_;
     std::shared_ptr<Gemma4EmbeddingProjection> embed_audio_;
-    // S5：音频占位符 token id（HF Gemma4UnifiedConfig.audio_token_id，v5.10.0 dataclass 默认 258881；
-    // config.json 未序列化该键时按 HF 默认值执行）。
+    // S5: audio placeholder token id (HF Gemma4UnifiedConfig.audio_token_id,
+    // default 258881 in the v5.10.0 dataclass; when config.json does not
+    // serialize the key, the HF default applies).
     int64_t audio_token_id_{258881};
 };
 

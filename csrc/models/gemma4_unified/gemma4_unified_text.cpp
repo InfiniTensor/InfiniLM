@@ -44,7 +44,8 @@ Gemma4TextModel::Gemma4TextModel(
         const double rms_norm_eps = model_config->get<double>("rms_norm_eps");
         pp_size_ = rank.pp_size;
 
-        // 目标模型形态校验（tiny/12B 实测一致；其它变体显式失败而不是静默错配）。
+        // Target-model shape checks (verified on tiny/12B; other variants
+        // fail explicitly instead of silently mismatching).
         if (model_config->get_or<size_t>("num_kv_shared_layers", 0) != 0) {
             throw std::invalid_argument(
                 "gemma4_unified kv-shared layers (num_kv_shared_layers > 0) are not supported");
@@ -63,10 +64,12 @@ Gemma4TextModel::Gemma4TextModel(
                 "gemma4_unified use_bidirectional_attention must be \"vision\", got " + bidirectional);
         }
 
-        // HF：EmbeddedScaledWordEmbedding，embed_scale = sqrt(hidden)（按权重 dtype 取整后相乘）。
+        // HF: EmbeddedScaledWordEmbedding with embed_scale = sqrt(hidden)
+        // (rounded to the weight dtype before the multiply).
         embed_scale_ = std::sqrt(static_cast<double>(hidden_size_));
 
-        // 双制式 RoPE 参数（HF v5.10.0 序列化：rope_parameters.{sliding_attention, full_attention}）。
+        // Dual-variant RoPE parameters (HF v5.10.0 serialization:
+        // rope_parameters.{sliding_attention, full_attention}).
         const auto &json = model_config->get_config_json();
         nlohmann::json sliding_entry;
         nlohmann::json full_entry;
@@ -91,7 +94,8 @@ Gemma4TextModel::Gemma4TextModel(
         if (full_entry.contains("partial_rotary_factor") && !full_entry["partial_rotary_factor"].is_null()) {
             partial_rotary_factor = full_entry["partial_rotary_factor"].get<double>();
         }
-        // 层型与 rope_type 必须匹配（unknown type 显式失败，避免静默错配）。
+        // Layer type and rope_type must match (unknown types fail explicitly
+        // to avoid silent mismatches).
         if (sliding_entry.contains("rope_type") && !sliding_entry["rope_type"].is_null()
             && sliding_entry["rope_type"].get<std::string>() != "default") {
             throw std::invalid_argument(
@@ -113,16 +117,19 @@ Gemma4TextModel::Gemma4TextModel(
             throw std::invalid_argument("gemma4_unified rope parameters are invalid");
         }
 
-        // 滑窗层：标准 RoPE（θ=1e4，全维；GPT_NEOX 配对与框架其它模型一致）。
+        // Sliding layers: standard RoPE (theta=1e4, full width; GPT_NEOX
+        // pairing consistent with the other framework models).
         sliding_rope_ = std::make_shared<infinilm::layers::RoPE>(
             runtime, head_dim, head_dim, max_pos, theta_sliding,
             infinilm::layers::RoPE::Algo::GPT_NEOX, dtype, runtime.device());
-        // 全局层：proportional RoPE（θ=1e6，partial=0.25，表驱动）。
+        // Global layers: proportional RoPE (theta=1e6, partial=0.25,
+        // table-driven).
         const size_t rope_angles = static_cast<size_t>(partial_rotary_factor * static_cast<double>(global_head_dim)) / 2;
         global_rope_ = std::make_shared<ProportionalRoPE>(
             runtime, global_head_dim, max_pos, theta_full, rope_angles, dtype);
 
-        // PP 模型分片：层区间按比例切分（与框架 TextModel 一致）。
+        // PP sharding: the layer range is split proportionally (same as the
+        // framework TextModel).
         const auto [local_layer_begin, local_layer_end] = parallel::Topology(static_cast<size_t>(rank.tp_size), rank.pp_size, rank.pp_stage)
                                                               .layer_range(num_hidden_layers_);
 
@@ -170,9 +177,10 @@ infinilm::runtime::Tensor Gemma4TextModel::embed_scaled(
             "gemma4_unified text embedding requires embed_tokens (PP stage 0 / PP=1)");
     }
     auto embeds = embed_tokens_->forward(runtime, input_ids);
-    // ×√hidden：常量缩放张量按形状缓存（P1-C）。decode 形状固定 → 只 Fill 一次；
-    // Fill(double) 按 dtype 取整，与 HF embed_scale.to(dtype) 一致；复用常量张量与
-    // 逐次 Fill 位级一致。
+    // x sqrt(hidden): the constant scale tensor is cached per shape (P1-C).
+    // Decode shapes are fixed, so Fill runs once; Fill(double) rounds to the
+    // dtype exactly like HF embed_scale.to(dtype), and reusing the constant
+    // tensor is bit-identical to filling every time.
     if (!embed_scale_tensor_ || embed_scale_tensor_->shape() != embeds->shape()
         || embed_scale_tensor_->dtype() != embeds->dtype()) {
         embed_scale_tensor_ = infinilm::runtime::Tensor::empty(runtime, embeds->shape(), embeds->dtype());
@@ -208,10 +216,13 @@ infinilm::runtime::Tensor Gemma4TextModel::forward_embeds(
             "(pipeline hardening is tracked in the design doc DR-9)");
     }
 
-    // 注意：inputs_embeds 必须已含 ×√hidden（embed_scaled 或 HF masked_scatter 之后的语义）。
-    // B2.8（预注册 2026-12-11）：层间链式——每层尾部 4 合 1（post_ff_ln → 加 →
-    // ×layer_scalar → 下一层 input_ln），下一层直接消费归一化输入；最后一层吸收 final
-    // norm。发射账：每层 `input_ln + RmsNormAddScale` 2 次 → 尾 4 合 1 的 1 次。
+    // Note: inputs_embeds must already include the sqrt(hidden) scale (the
+    // semantics after embed_scaled or HF masked_scatter).
+    // B2.8 (pre-registered 2026-12-11): cross-layer chaining - each layer tail
+    // fuses four ops (post_ff_ln -> add -> x layer_scalar -> next input_ln)
+    // and the next layer consumes the normalized input directly; the last
+    // layer absorbs the final norm. Launch accounting: per layer, from
+    // `input_ln + RmsNormAddScale` (2 launches) to one fused tail launch.
     auto hidden = inputs_embeds;
     if (layers_.empty()) {
         return norm_->forward(runtime, hidden);

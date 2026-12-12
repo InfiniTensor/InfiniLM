@@ -1,14 +1,19 @@
 # -*- coding: utf-8 -*-
-"""gemma4_unified 模型级测试夹具（官方最低测试集 §16.3）。
+"""gemma4_unified model-level test fixtures (official minimum test set,
+section 16.3).
 
-设计要点：
-- 整个 pytest 会话只构建一个 LLM 引擎（12B 权重 ~24GB；避免同进程多引擎的
-  显存分配器风险，metax 平台已有实测教训）；
-- 引擎选型 = 官方验收同款：static KV cache（本模型不支持 paged 调度、batch=1）。
-- 模型路径经 GEMMA4_UNIFIED_MODEL_DIR 注入；未提供时全部用例 skip
-  （官方不要求上传模型权重）。
+Design notes:
+- The whole pytest session builds exactly one LLM engine (12B weights are
+  ~24GB; this avoids same-process multi-engine memory-allocator risks, a
+  measured lesson on the metax platform);
+- Engine configuration = the official acceptance setup: static KV cache (this
+  model does not support paged scheduling or batch>1).
+- The model path is injected via GEMMA4_UNIFIED_MODEL_DIR; when absent all
+  tests are skipped (the official requirements do not ask for uploaded
+  weights).
 
-环境变量清单见 _gemma4_unified_test_utils.py 文件头。
+See the _gemma4_unified_test_utils.py file header for the environment
+variables.
 """
 
 import logging
@@ -20,7 +25,8 @@ import pytest
 
 
 class _CollectHandler(logging.Handler):
-    """收集 infinilm 日志（用于"无 CPU fallback"的设备/日志断言）。"""
+    """Collect infinilm logs (used by the no-CPU-fallback device/log
+    assertions)."""
 
     def __init__(self):
         super().__init__()
@@ -29,7 +35,8 @@ class _CollectHandler(logging.Handler):
     def emit(self, record):
         try:
             self.messages.append(record.getMessage())
-        except Exception:  # noqa: BLE001  日志格式化失败的记录不影响测试
+        except Exception:  # noqa: BLE001  a record with broken formatting
+            # must not fail the test
             pass
 
 
@@ -45,18 +52,21 @@ def expected_device():
 
 @pytest.fixture(scope="session")
 def gemma4_engine(model_dir, expected_device):
-    """会话级引擎：官方 12B（或任何 gemma4_unified 权重目录）。
+    """Session-scoped engine: the official 12B (or any gemma4_unified weight
+    directory).
 
-    返回 state（SimpleNamespace）：
-      llm           LLM 实例
-      log_messages  引擎初始化期间的 infinilm 日志文本
-      device        期望设备（字符串，如 "metax"）
-      dtype         权重 dtype（字符串）
-      model_dir     模型目录
+    Returns a state (SimpleNamespace):
+      llm           the LLM instance
+      log_messages  infinilm log text captured during engine init
+      device        expected device (string, e.g. "metax")
+      dtype         weight dtype (string)
+      model_dir     model directory
     """
     if not utils.has_checkpoint_weights(model_dir):
         pytest.skip(
-            f"{model_dir} 下没有 safetensors 权重（官方不要求上传权重）；跳过引擎用例"
+            f"no safetensors weights under {model_dir} (the official "
+            f"requirements do not ask for uploaded weights); skipping "
+            f"engine tests"
         )
 
     from infinilm.llm.llm import LLM

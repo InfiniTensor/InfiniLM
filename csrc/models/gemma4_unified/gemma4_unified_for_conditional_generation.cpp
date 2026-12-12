@@ -1,15 +1,22 @@
 /**
- * gemma4_unified（复合多模态，encoder-free）— S3 文本数值打通实现。
+ * gemma4_unified (composite multimodal, encoder-free) - S3 text numerics
+ * bring-up implementation.
  *
- * 依据：
- *  - 设计文档《工作笔记/gemma4_unified骨架设计与实施计划_v1.md》
- *  - 参考范式：csrc/models/qwen3_vl（复合顶层）、text_causal_lm.hpp（logits 收集/softcap 位置）
- *  - 权重键名与形状事实：/data/experiments/out/tiny/e1_report.{md,json}（E1 实测）
+ * References:
+ *  - Design doc: the gemma4_unified skeleton design and implementation plan v1
+ *    (team working notes);
+ *  - Reference patterns: csrc/models/qwen3_vl (composite top level) and
+ *    text_causal_lm.hpp (logits collection / softcap placement);
+ *  - Weight-key and shape facts: /data/experiments/out/tiny/e1_report.{md,json}
+ *    (measured in E1).
  *
- * S3 数值语义（HF v5.10.0 对齐）：
- *  - forward：model（文本）→ lm_head；packed prefill 时按 TextCausalLM 相同做法取末 token；
- *  - softcap：logits = cap·tanh(logits/cap)，tanh 使用本队为 InfiniOps 补充的 metax Tanh 算子（R9，对齐 torch.tanh）；
- *  - reset_cache：逐层异构 KV（滑窗/全局两种几何），仅 STATIC backend。
+ * S3 numeric semantics (aligned with HF v5.10.0):
+ *  - forward: model (text) -> lm_head; packed prefill gathers the last token
+ *    the same way as TextCausalLM;
+ *  - softcap: logits = cap*tanh(logits/cap), with tanh from the metax Tanh op
+ *    this team added to InfiniOps (R9, aligned with torch.tanh);
+ *  - reset_cache: per-layer heterogeneous KV (sliding/global geometries),
+ *    STATIC backend only.
  */
 #include "gemma4_unified_for_conditional_generation.hpp"
 
@@ -36,9 +43,10 @@ namespace {
 using infinilm::runtime::Runtime;
 using infinilm::runtime::Tensor;
 
-// HF 复合 config 的子配置（text/vision/audio）可能不携带 dtype，
-// 或携带 null（tiny 的 vision_config 即 "dtype": null）——均视为缺失，
-// 用根级 dtype 下沉（框架 ModelConfig::get_dtype 要求非空字符串）。
+// HF composite-config sub-configs (text/vision/audio) may omit dtype or carry
+// null (tiny's vision_config has "dtype": null) - both are treated as absent
+// and filled from the root dtype (the framework ModelConfig::get_dtype
+// requires a non-empty string).
 void inherit_dtype_from_root(nlohmann::json &sub, const nlohmann::json &root) {
     if (sub.is_null() || !sub.is_object()) {
         return;
@@ -53,7 +61,8 @@ void inherit_dtype_from_root(nlohmann::json &sub, const nlohmann::json &root) {
     }
 }
 
-// 读取 text_config 里某一层的网络几何（与 Gemma4Attention 构造解析保持同一规则）。
+// Read the per-layer geometry from text_config (the same rules as the
+// Gemma4Attention constructor).
 struct LayerGeometry {
     size_t head_dim;
     size_t num_kv_heads;
@@ -88,15 +97,20 @@ std::shared_ptr<infinilm::config::ModelConfig> create_gemma4_unified_text_model_
 
     auto &json = model_config->get_config_json();
 
-    // head_dim：HF gemma4 配置通常自带；缺失时按 hidden/heads 推导（与 HF 约定一致）。
+    // head_dim: usually present in the HF gemma4 config; when absent it is
+    // derived as hidden/heads (matching the HF convention).
     if (!json.contains("head_dim")) {
         json["head_dim"] = model_config->get<size_t>("hidden_size") / model_config->get<size_t>("num_attention_heads");
     }
 
-    // 框架通用校验（validate_dense_construction_metadata）要求顶层 rope_theta。
-    // gemma4 的 rope 参数是嵌套结构（rope_parameters.{sliding_attention,full_attention}），
-    // 这里顶层化滑窗层默认值（θ=1e4，标准 rope）；全局层的 proportional 参数
-    // 由模型内自定义 RoPE 直接读取 rope_parameters，不经过框架默认路径。
+    // The framework's generic validation
+    // (validate_dense_construction_metadata) requires a top-level rope_theta.
+    // gemma4's rope parameters are nested
+    // (rope_parameters.{sliding_attention,full_attention}); the sliding-layer
+    // default (theta=1e4, standard rope) is promoted to the top level here.
+    // The global-layer proportional parameters are read from rope_parameters
+    // directly by the in-model custom RoPE, bypassing the framework default
+    // path.
     if (!json.contains("rope_theta")) {
         double theta = 10000.0;
         if (json.contains("rope_parameters") && json["rope_parameters"].is_object()) {
@@ -109,7 +123,8 @@ std::shared_ptr<infinilm::config::ModelConfig> create_gemma4_unified_text_model_
         json["rope_theta"] = theta;
     }
 
-    // attention_k_eq_v 场景下全局层 KV 头数单独配置；缺失时退化为 num_key_value_heads。
+    // With attention_k_eq_v, the global-layer KV head count is configured
+    // separately; when absent it falls back to num_key_value_heads.
     if (!json.contains("num_global_key_value_heads")) {
         json["num_global_key_value_heads"] = model_config->get<size_t>("num_key_value_heads");
     }
@@ -134,15 +149,21 @@ std::shared_ptr<infinilm::config::ModelConfig> create_gemma4_unified_model_confi
         throw std::invalid_argument("gemma4_unified requires a text_config object");
     }
 
-    // dtype 解析顺序（对 HF 各版本保存出的 config 形态都成立）：
-    //   1) text_config 自带非空 dtype 则保留，否则用根级 dtype 下沉；
-    //   2) 根级 torch_dtype 缺失/null 时按 dtype → text_config.dtype 依次回落；
-    //   3) vision/audio 的 dtype 以最终根级值为准下沉（tiny 的 vision_config 是 "dtype": null）。
-    // 注：框架 ModelConfig::get_dtype 优先读 "dtype" 键——若该键为 null 会直接报类型错误，
-    // 所以在最终化之前把根级的 null dtype 清掉，保证 torch_dtype 回落路径可用。
+    // dtype resolution order (holds for config shapes written by all HF
+    // versions):
+    //   1) keep a non-empty text_config dtype, otherwise inherit the root
+    //      dtype;
+    //   2) when the root torch_dtype is missing/null, fall back to dtype then
+    //      text_config.dtype in order;
+    //   3) propagate the final root value into vision/audio dtype (tiny has
+    //      "dtype": null in vision_config).
+    // Note: the framework ModelConfig::get_dtype reads the "dtype" key first -
+    // a null value there is a type error, so the root null dtype is erased
+    // before finalization to keep the torch_dtype fallback path usable.
     inherit_dtype_from_root(root["text_config"], root);
 
-    // 子文本配置走与独立文本模型一致的规范化/校验。
+    // The text sub-config goes through the same normalization/validation as
+    // the standalone text model.
     auto text_config = std::make_shared<infinilm::config::ModelConfig>(root["text_config"]);
     create_gemma4_unified_text_model_config(text_config);
     root["text_config"] = text_config->get_config_json();
@@ -185,8 +206,9 @@ Gemma4UnifiedForConditionalGeneration::Gemma4UnifiedForConditionalGeneration(
         const size_t vocab_size = text.at("vocab_size").get<size_t>();
         const auto &dtype{model_config->get_dtype()};
 
-        // 最终 softcap（HF final_logit_softcapping；gemma4 为 30）。
-        // 与 HF 一致的语义：字段缺失/null → 不做 softcap（softcap_<=0 表示关闭）。
+        // Final softcap (HF final_logit_softcapping; 30 for gemma4).
+        // HF-consistent semantics: a missing/null field disables the softcap
+        // (softcap_<=0 means disabled).
         softcap_ = 0.0;
         if (text.contains("final_logit_softcapping") && !text["final_logit_softcapping"].is_null()) {
             softcap_ = text["final_logit_softcapping"].get<double>();
@@ -196,19 +218,26 @@ Gemma4UnifiedForConditionalGeneration::Gemma4UnifiedForConditionalGeneration(
             }
         }
 
-        // S3 权重树：model.* 整个子树 + lm_head（tied；checkpoint 无该张量，
-        // python 加载器在 tie_word_embeddings 时用 embed_tokens 填充——
-        // 依赖 modeling_utils.py 的 tie 键名特例，见操作卡 Step 2）。
+        // S3 weight tree: the whole model.* subtree plus lm_head (tied; the
+        // checkpoint has no such tensor and the python loader fills it from
+        // embed_tokens when tie_word_embeddings is set - relying on the tie
+        // key special case in modeling_utils.py, see operation card Step 2).
         //
-        // softcap 精度说明（2026-12-02 bf16 判分实测）：
-        // gemma4 恒有 final softcap（30·tanh(x/30)）。早期 C550 无 tanh 单算子时只能用
-        // σ 组合式（2cap·σ(2x/cap)−cap），该组合式在 bf16 下存在灾难性抵消
-        // （σ≈0.5 处 bf16 步长 2^-9，乘 2cap=60 后成 ~0.117 台阶，logits 被打平）。
-        // 最终修复：为 InfiniOps 补充 metax Tanh 内核（R9；内部 fp32 计算、按 dtype 输出），
-        // forward 末尾按 logits/cap → Tanh → ×cap 算子链执行（见 forward 内注释）。
-        // （注：lm_head 的 bf16×bf16→f32 混精 GEMM 不被 mcblas 支持——实测报错
-        //  "combination of the parameters Atype, Btype and Ctype is not supported"，
-        //  故不用 prepare_lm_head_output_dtype 路线，lm_head 保持模型 dtype。）
+        // Softcap precision note (bf16 scoring measurement, 2026-12-02):
+        // gemma4 always applies the final softcap (30*tanh(x/30)). In the
+        // early C550 days, without a single tanh op, only the sigmoid
+        // composition (2cap*sigmoid(2x/cap)-cap) was available, and it
+        // suffers catastrophic cancellation in bf16 (at sigmoid ~0.5 the bf16
+        // step is 2^-9, which times 2cap=60 becomes an ~0.117 staircase that
+        // flattens the logits). Final fix: add a metax Tanh kernel to
+        // InfiniOps (R9; fp32 internal math, output cast to the dtype), and
+        // run the chain logits/cap -> Tanh -> x cap at the end of forward
+        // (see the comments inside forward).
+        // (Note: the mixed-precision bf16 x bf16 -> f32 GEMM for lm_head is
+        // not supported by mcblas - the measured error is "combination of the
+        // parameters Atype, Btype and Ctype is not supported" - so the
+        // prepare_lm_head_output_dtype route is not used and lm_head stays in
+        // the model dtype.)
         model_ = this->bind_child(
             "model",
             std::make_shared<Gemma4UnifiedModel>(runtime, model_config, rank, attention_backend, ep_config));
@@ -217,13 +246,15 @@ Gemma4UnifiedForConditionalGeneration::Gemma4UnifiedForConditionalGeneration(
             std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
                 runtime, hidden_size, vocab_size, false, dtype));
 
-        // packed prefill 末 token gather 用的 int32 位移常量（-1），与 TextCausalLM 相同做法。
+        // int32 shift constant (-1) for the packed-prefill last-token
+        // gather, the same approach as TextCausalLM.
         int32_t shift_value = -1;
         auto shift_host = Tensor::from_blob(&shift_value, {1}, infinilm::runtime::DataType::kInt32,
                                             infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
         last_token_shift_ = Tensor::empty(runtime, {1}, infinilm::runtime::DataType::kInt32);
         last_token_shift_->copy_from(runtime, shift_host);
-        // H2D 拷贝在设备异步完成；宿主 shift_value 离开作用域前必须完成传输。
+        // The H2D copy completes asynchronously on the device; the transfer
+        // must finish before the host shift_value goes out of scope.
         if (runtime.device().type() != infinilm::runtime::Device::Type::kCpu) {
             runtime.syncStream();
         }
@@ -244,7 +275,8 @@ InfinilmModel::Output Gemma4UnifiedForConditionalGeneration::forward(
     }
     auto hidden_states = model_->forward(input, forward_context);
 
-    // packed prefill 末 token gather（与 TextCausalLM 一致；decode 步 seq=1 不 gather）。
+    // Packed-prefill last-token gather (same as TextCausalLM; the decode step
+    // with seq=1 does not gather).
     auto lm_head_input = hidden_states;
     if (!input.sample_all_positions && input.input_offsets.has_value()) {
         const size_t num_requests = input.input_offsets.value()->numel() - 1;
@@ -274,19 +306,24 @@ InfinilmModel::Output Gemma4UnifiedForConditionalGeneration::forward(
     auto logits = lm_head_->forward(runtime, lm_head_input);
 
     if (softcap_ <= 0.0) {
-        // HF final_logit_softcapping=None：不做 softcap（S3 token 判分的单调等价性验证用）。
+        // HF final_logit_softcapping=None: no softcap (used for the monotone
+        // equivalence check in S3 token scoring).
         return {logits, hidden_states};
     }
 
-    // 最终 softcap：cap·tanh(x/cap)，与 HF 的算子链（logits/cap → tanh → ×cap）逐算子对应。
-    // Tanh 使用本队为 InfiniOps 补充的 metax 内核（R9 修复；对齐 torch.tanh 语义：
-    // 内部 fp32 计算、按张量 dtype 输出）。此前的 σ 组合式在 bf16 下有 ~0.117 台阶的
-    // 量化问题（R9 历史见施工图 §12.16），已被本算子链取代。
+    // Final softcap: cap*tanh(x/cap), matching the HF op chain
+    // (logits/cap -> tanh -> x cap) op by op. Tanh uses the metax kernel this
+    // team added to InfiniOps (the R9 fix; aligned with torch.tanh semantics:
+    // fp32 internal math, output cast to the tensor dtype). The earlier
+    // sigmoid composition had an ~0.117 bf16 staircase (R9 history in design
+    // doc section 12.16) and has been replaced by this op chain.
     const auto device_type = runtime.device().type();
     const auto fill_config = infini::ops::Fill::DefaultConfig(device_type);
     const auto mul_config = infini::ops::Mul::DefaultConfig(device_type);
-    // P1-C：两个 softcap 缩放常量按形状缓存。decode（含 gather 后的 prefill 末 token 路径）
-    // 形状固定 [1, num_requests, vocab] → 只 Fill 一次，之后每步只发 Mul；数值位级不变。
+    // P1-C: the two softcap constant scales are cached per shape. Decode
+    // (including the post-gather prefill last-token path) has the fixed shape
+    // [1, num_requests, vocab], so Fill runs once and every later step issues
+    // only Mul; numerics stay bit-identical.
     if (!softcap_scale_inv_ || softcap_scale_inv_->shape() != logits->shape()
         || softcap_scale_inv_->dtype() != logits->dtype()) {
         softcap_scale_inv_ = Tensor::empty(runtime, logits->shape(), logits->dtype());
@@ -348,8 +385,9 @@ void Gemma4UnifiedForConditionalGeneration::reset_cache(
     const size_t max_position_embeddings = text_config->get<size_t>("max_position_embeddings");
     const auto kv_dtype = model_config_->get_kv_cache_dtype();
 
-    // 逐层异构 KV：滑窗层 (head_dim, num_key_value_heads)；
-    //              全局层 (global_head_dim, num_global_key_value_heads)。
+    // Per-layer heterogeneous KV: sliding layers (head_dim,
+    // num_key_value_heads); global layers (global_head_dim,
+    // num_global_key_value_heads).
     const auto [local_layer_begin, local_layer_end] = parallel::Topology(static_cast<size_t>(rank.tp_size), rank.pp_size, rank.pp_stage)
                                                           .layer_range(num_hidden_layers);
     auto &kv_cache_vec = forward_context.kv_cache_vec;
@@ -380,7 +418,8 @@ INFINILM_REGISTER_EXPLICIT_CAUSAL_LM_MODEL(
     infinilm::models::gemma4_unified::Gemma4UnifiedForConditionalGeneration,
     infinilm::models::gemma4_unified::create_gemma4_unified_model_config);
 
-// 子配置（text）的 config-only 处理器（与 qwen3_vl 的 qwen3_vl_text 模式一致）。
+// Config-only handler for the text sub-config (same pattern as qwen3_vl's
+// qwen3_vl_text).
 const bool g_gemma4_unified_text_config = [] {
     infinilm::models::register_model_config(
         "gemma4_unified_text",

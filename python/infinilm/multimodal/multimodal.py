@@ -10,14 +10,18 @@ from typing import List, Union
 
 from PIL import Image
 
-# 音频解码（S4-3c 官方评测包对标）：
-#   1) 16 kHz 单声道 16-bit PCM WAV —— stdlib 精确快路径（与既有判分口径逐位一致）；
-#   2) 其他格式/采样率（24 kHz WAV、MP3、立体声……）—— ffmpeg 解码为 16 kHz 单声道
-#      float32（与 HF audio_utils 的参考路径一致；系统 ffmpeg 缺失或不可运行时
-#      回退到 pip 安装的 imageio-ffmpeg 自带静态二进制，运行前用 -version 探活）；
-#   3) 无 ffmpeg 的 WAV —— stdlib 通用路径（任意位宽/声道，线性重采样到 16 kHz）。
-# 官方评测包音频：assets/audio/bajie.wav(24 kHz mono 16-bit) 与
-# Trump_WEF_2018_10s.mp3(44.1 kHz stereo)，均经第 2 条路径。
+# Audio decoding (benchmarked against the S4-3c official evaluation package):
+#   1) 16 kHz mono 16-bit PCM WAV - the exact stdlib fast path (bit-identical
+#      to the existing scoring convention);
+#   2) other formats/sample rates (24 kHz WAV, MP3, stereo, ...) - ffmpeg
+#      decodes to 16 kHz mono float32 (matching the HF audio_utils reference
+#      path; when the system ffmpeg is missing or broken, fall back to the
+#      static binary bundled with the pip-installed imageio-ffmpeg, probed
+#      with `-version` before use);
+#   3) WAV without ffmpeg - the general stdlib path (any width/channels,
+#      linearly resampled to 16 kHz).
+# Official evaluation-package audio: assets/audio/bajie.wav (24 kHz mono
+# 16-bit) and Trump_WEF_2018_10s.mp3 (44.1 kHz stereo); both take path 2.
 
 
 def _load_image(image_url):
@@ -39,7 +43,7 @@ def _load_image(image_url):
 
 
 def _decode_wav_bytes(data: bytes):
-    """16 kHz 单声道 16-bit PCM WAV → float32 波形（[-1,1]）——精确快路径。"""
+    """16 kHz mono 16-bit PCM WAV -> float32 waveform ([-1,1]); the exact fast path."""
     import numpy as np
 
     with wave.open(io.BytesIO(data), "rb") as wav:
@@ -54,11 +58,13 @@ def _decode_wav_bytes(data: bytes):
 
 
 def _ffmpeg_exe():
-    """返回一个"能真正运行"的 ffmpeg 路径；缺失或损坏（如缺共享库）均跳过。
+    """Return an ffmpeg path that actually runs; missing or broken candidates
+    (e.g. missing shared libraries) are skipped.
 
-    顺序：系统 PATH 上的 ffmpeg → imageio-ffmpeg 自带静态二进制。
-    用 `-version` 探活，因为"存在"≠"可用"（C500 实测：/usr/bin/ffmpeg
-    缺 libxcb-shm.so.0，动态加载即失败）。
+    Order: ffmpeg on the system PATH, then the static binary bundled with
+    imageio-ffmpeg. The `-version` probe is required because "present" is not
+    "usable" (measured on C500: /usr/bin/ffmpeg lacks libxcb-shm.so.0 and
+    fails to load).
     """
     candidates = []
     exe = shutil.which("ffmpeg")
@@ -68,14 +74,14 @@ def _ffmpeg_exe():
         import imageio_ffmpeg
 
         candidates.append(imageio_ffmpeg.get_ffmpeg_exe())
-    except Exception:  # noqa: BLE001  imageio-ffmpeg 可选依赖
+    except Exception:  # noqa: BLE001  imageio-ffmpeg is an optional dependency
         pass
     for candidate in candidates:
         try:
             probe = subprocess.run(
                 [candidate, "-version"], capture_output=True, timeout=10
             )
-        except Exception:  # noqa: BLE001  存在但不可运行
+        except Exception:  # noqa: BLE001  present but not runnable
             continue
         if probe.returncode == 0:
             return candidate
@@ -98,7 +104,7 @@ def _ffmpeg_to_waveform(exe, input_args, input_data=None):
     ]
     try:
         proc = subprocess.run(cmd, input=input_data, capture_output=True, timeout=120)
-    except Exception:  # noqa: BLE001  解码失败统一走回退
+    except Exception:  # noqa: BLE001  decode failures uniformly take the fallback
         return None
     if proc.returncode != 0 or not proc.stdout:
         return None
@@ -106,7 +112,8 @@ def _ffmpeg_to_waveform(exe, input_args, input_data=None):
 
 
 def _ffmpeg_decode_bytes(data: bytes):
-    """任意音频字节 → ffmpeg → 16 kHz 单声道 float32；不可用/失败返回 None。"""
+    """Any audio bytes -> ffmpeg -> 16 kHz mono float32; None when unavailable
+    or failed."""
     exe = _ffmpeg_exe()
     if exe is None:
         return None
@@ -114,7 +121,8 @@ def _ffmpeg_decode_bytes(data: bytes):
 
 
 def _ffmpeg_decode_path(path: str):
-    """本地音频文件路径 → ffmpeg → 16 kHz 单声道 float32；不可用/失败返回 None。"""
+    """Local audio file path -> ffmpeg -> 16 kHz mono float32; None when
+    unavailable or failed."""
     exe = _ffmpeg_exe()
     if exe is None:
         return None
@@ -122,7 +130,8 @@ def _ffmpeg_decode_path(path: str):
 
 
 def _decode_wav_general(data: bytes):
-    """WAV 通用回退：任意位宽/声道/采样率 → 16 kHz 单声道 float32（线性重采样）。"""
+    """General WAV fallback: any sample width/channels/rate -> 16 kHz mono
+    float32 (linear resampling)."""
     import numpy as np
 
     with wave.open(io.BytesIO(data), "rb") as wav:
@@ -151,7 +160,7 @@ def _decode_wav_general(data: bytes):
 def _decode_audio_bytes(data: bytes):
     try:
         return _decode_wav_bytes(data)
-    except Exception:  # noqa: BLE001  非 16k 单声道 WAV，走通用路径
+    except Exception:  # noqa: BLE001  not a 16k mono WAV; take the general path
         pass
     waveform = _ffmpeg_decode_bytes(data)
     if waveform is not None:
@@ -175,10 +184,12 @@ def _decode_audio_file(path: str):
 
 
 def _load_audio(audio_url):
-    """音频输入：预解码数组（float32/16 kHz 单声道）/ data:audio URI / 本地音频路径。
+    """Audio input: a predecoded array (float32 / 16 kHz mono), a data:audio
+    URI, or a local audio path.
 
-    本地路径与 data URI 均支持 WAV（任意采样率/声道）与 MP3 等格式（经 ffmpeg；
-    无 ffmpeg 时 WAV 走 stdlib 通用回退）。输出统一为 16 kHz 单声道 float32。
+    Both local paths and data URIs support WAV (any sample rate/channels) and
+    formats such as MP3 (via ffmpeg; WAV falls back to the general stdlib path
+    when ffmpeg is absent). The output is always 16 kHz mono float32.
     """
     import numpy as np
 

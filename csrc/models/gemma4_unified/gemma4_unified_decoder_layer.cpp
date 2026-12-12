@@ -56,7 +56,8 @@ Gemma4DecoderLayer::Gemma4DecoderLayer(
             "post_feedforward_layernorm",
             std::make_shared<infinilm::layers::RMSNorm>(runtime, hidden_size, rms_norm_eps, dtype));
 
-        // checkpoint 原始键名为裸 "layer_scalar"（[1] 标量）。
+        // The original checkpoint key is the bare "layer_scalar"
+        // ([1] scalar).
         layer_scalar_ = this->bind_weight(
             "layer_scalar", infinilm::weights::Weight(runtime, {1}, dtype));
 
@@ -85,11 +86,13 @@ Gemma4DecoderLayer::Gemma4DecoderLayer(
 void Gemma4DecoderLayer::process_weights_after_loading(
     infinilm::runtime::Runtime &runtime, bool pre_transpose) {
     runtime.assertOwnerThread();
-    (void)pre_transpose; // 标量权重不受 pre_transpose 重排影响
+    (void)pre_transpose; // the scalar weight is unaffected by pre_transpose
+                         // reordering
     if (!layer_scalar_) {
         throw std::logic_error("gemma4_unified layer_scalar is not bound");
     }
-    // [1] 标量权重读回宿主一次（权重预处理，非运行时张量计算路径）。
+    // The [1] scalar weight is read back to the host once (weight
+    // preprocessing, not a runtime tensor compute path).
     const auto dtype = layer_scalar_->dtype();
     if (dtype == infinilm::runtime::DataType::kFloat32) {
         float value = 1.0f;
@@ -118,8 +121,10 @@ infinilm::runtime::Tensor Gemma4DecoderLayer::forward(
     auto hidden = input_layernorm_->forward(runtime, hidden_states);
     hidden = self_attn_->forward(positions, hidden, forward_context);
 
-    // B2.7（预注册 2026-12-10）：post_attn_ln → 残差加 → pre_ff_ln 三合一，单 kernel
-    // 逐段回舍复刻（norm fp32 归约→回舍→fp32 加→回舍→norm），每层省 2 次发射。
+    // B2.7 (pre-registered 2026-12-10): post_attn_ln -> residual add ->
+    // pre_ff_ln fused into one kernel, replicating each stage's rounding
+    // (norm fp32 reduction -> round -> fp32 add -> round -> norm), saving two
+    // launches per layer.
     auto fused_sum = infinilm::runtime::Tensor::empty(runtime, hidden->shape(), hidden->dtype());
     auto fused_norm = infinilm::runtime::Tensor::empty(runtime, hidden->shape(), hidden->dtype());
     infinilm::execution::submit<infini::ops::RmsNormAddRmsNorm>(
@@ -131,8 +136,10 @@ infinilm::runtime::Tensor Gemma4DecoderLayer::forward(
     residual = fused_sum;
     hidden = mlp_->forward(runtime, fused_norm);
 
-    // B2.7（预注册 2026-12-10）：post_ff_ln → (残差加 + × layer_scalar) 三合一，单 kernel
-    // 逐段回舍复刻（标量为按模型 dtype 取整后的宿主常量），每层省 1 次发射。
+    // B2.7 (pre-registered 2026-12-10): post_ff_ln -> (residual add +
+    // x layer_scalar) fused into one kernel, replicating each stage's
+    // rounding (the scalar is a host constant rounded to the model dtype),
+    // saving one launch per layer.
     float layer_scalar_f = static_cast<float>(layer_scalar_value_);
     if (hidden->dtype() == infinilm::runtime::DataType::kBFloat16) {
         layer_scalar_f = ::utils::cast<float, bf16_t>(::utils::cast<bf16_t, float>(layer_scalar_f));
@@ -148,7 +155,8 @@ infinilm::runtime::Tensor Gemma4DecoderLayer::forward(
     return scaled;
 }
 
-// ===== B2.8（预注册 2026-12-11）：跨层 4 合 1 链式接口 =====
+// ===== B2.8 (pre-registered 2026-12-11): cross-layer 4-into-1 chained
+// interface =====
 infinilm::runtime::Tensor Gemma4DecoderLayer::input_norm_weight() const {
     return input_layernorm_->weight();
 }

@@ -1,15 +1,21 @@
 # -*- coding: utf-8 -*-
-"""gemma4_unified 图文推理测试（官方 §13.3 / §16.3：image + text 必测）。
+"""gemma4_unified image-text inference tests (official sections 13.3 / 16.3:
+image + text is mandatory).
 
-- 确定性合成图（PIL 绘制，不依赖外部素材文件）经 data URI → processor → 引擎；
-- 贪心解码、固定输出长度（ignore_eos=True, max_tokens=8）：验证图像块展开、
-  视觉塔/投影/散射与解码循环端到端工作；
-- prompt 中必须出现图像占位 token（图像通路生效的结构性证据）；
-- 无 operator-level CPU fallback：设备/日志断言（§16.3）。
+- A deterministic synthetic image (drawn with PIL; no external assets) goes
+  through a data URI -> processor -> engine;
+- Greedy decoding with a fixed output length (ignore_eos=True, max_tokens=8)
+  verifies image-block expansion, the vision tower/projection/scatter and the
+  decode loop end to end;
+- The prompt must contain image placeholder tokens (structural evidence that
+  the image path is active);
+- No operator-level CPU fallback: device/log assertions (section 16.3).
 
-说明：合成图的"内容级"输出在 12B 上属分布外输入（台账 L14：实现方差放大），
-内容级正确性证据以验收记录（官方评测包 image 0 failed + 白盒注入 bit-exact）为准，
-本测试只做结构/链路级断言，不做内容断言。
+Note: the "content-level" output for synthetic images is out-of-distribution
+on the 12B (ledger L14: amplified implementation variance); content-level
+correctness evidence lives in the acceptance records (official evaluation
+package image 0 failed + white-box bit-exact injection). This test only makes
+structural/plumbing-level assertions, not content assertions.
 """
 
 import _gemma4_unified_test_utils as utils
@@ -23,7 +29,7 @@ def test_image_chat_generates(gemma4_engine):
 
     llm = gemma4_engine.llm
     image_token_id = getattr(llm.engine.processor, "image_token_id", None)
-    assert image_token_id is not None, "processor 未提供 image_token_id"
+    assert image_token_id is not None, "the processor did not provide image_token_id"
 
     png = utils.make_test_image_bytes()
     messages = [
@@ -49,18 +55,18 @@ def test_image_chat_generates(gemma4_engine):
     assert result.finished
     assert result.finish_reason is not None
     assert result.finish_reason.value == "length", (
-        f"ignore_eos 固定长度解码应在 max_tokens 停止，实际 "
+        f"fixed-length decoding with ignore_eos should stop at max_tokens, got "
         f"finish_reason={result.finish_reason.value!r}"
     )
     generated_ids = list(result.outputs[0].token_ids)
     assert len(generated_ids) == MAX_NEW_TOKENS, (
-        f"生成 token 数 {len(generated_ids)} != {MAX_NEW_TOKENS}"
+        f"generated token count {len(generated_ids)} != {MAX_NEW_TOKENS}"
     )
 
     prompt_token_ids = list(result.prompt_token_ids)
     span = utils.count_token(prompt_token_ids, image_token_id)
     assert span > 0, (
-        "prompt 中未出现图像占位 token —— 图像通路未生效"
-        f"（前 32 个 token：{prompt_token_ids[:32]}）"
+        "no image placeholder tokens in the prompt - the image path is not active"
+        f"(first 32 tokens: {prompt_token_ids[:32]})"
     )
     assert isinstance(result.outputs[0].text, str)

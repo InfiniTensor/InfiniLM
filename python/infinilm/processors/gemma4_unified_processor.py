@@ -1,26 +1,40 @@
-"""gemma4_unified 的 InfiniLM 处理器（S4-3）。
+"""InfiniLM processor for gemma4_unified (S4-3).
 
-职责（与 main 主线先例 ernie4_5_vl_processor / minicpmv_processor 同构）：
-  1) ``__call__``：把已渲染 prompt（含 <|image|>/<|audio|> 占位符）+ 媒体列表交给 HF
-     AutoProcessor（Gemma4UnifiedProcessor），完成占位符展开（boi+image×n+eoi /
-     boa+audio×n+eoa）、pixel_values / image_position_ids 生成、音频 640 采样/帧特征提取；
-     并做严格一致性校验（防处理器/模板错配导致的静默截断）；
-  2) ``build_model_inputs``：静态 KV cache 调度下，把 processed_inputs 转成引擎 mm kwargs
-     ``pixel_values`` / ``image_position_ids`` / ``visual_token_ranges`` /
-     ``input_features`` / ``input_features_mask``（契约与 S4-2 / S5 冒烟、M12B 验收一致）：
-       - pixel_values：每图 [P, 6912]（P = num_soft_tokens 上限，含尾部 padding 行，
-         padding 行位置为 (-1,-1)）；dtype = config 声明 dtype（与引擎权重一致）；
-       - image_position_ids：每图 [P, 2] int64，padding 行 clamp 到 0（引擎侧约定）；
-       - visual_token_ranges：image_token 连续 run 的 [start, end) 平坦列表；
-       - input_features：每条音频 [rows, 640] **已按 mask 剥离的有效帧**（S5 方案 D-2）；
-       - input_features_mask：每条音频完整 mask [T] int32（引擎侧行数校验用）；
-  3) ``apply_chat_template``：messages（image_url / audio_url 内容项）→ HF 主模板渲染；
-  4) ``get_mm_token_index_list``：image/audio 占位 run ↔ 媒体 identifier 映射。
+Responsibilities (isomorphic to the mainline precedents
+ernie4_5_vl_processor / minicpmv_processor):
+  1) ``__call__``: hand the rendered prompt (with <|image|>/<|audio|>
+     placeholders) plus media lists to the HF AutoProcessor
+     (Gemma4UnifiedProcessor) to expand placeholders (boi+image*n+eoi /
+     boa+audio*n+eoa), produce pixel_values / image_position_ids and extract
+     640-samples-per-frame audio features; then run strict consistency checks
+     (guarding against silent truncation from processor/template mismatch);
+  2) ``build_model_inputs``: under static KV-cache scheduling, convert
+     processed_inputs into the engine mm kwargs ``pixel_values`` /
+     ``image_position_ids`` / ``visual_token_ranges`` / ``input_features`` /
+     ``input_features_mask`` (contract identical to the S4-2 / S5 smoke tests
+     and M12B acceptance):
+       - pixel_values: per image [P, 6912] (P = num_soft_tokens upper bound,
+         including tail padding rows whose positions are (-1,-1)); dtype =
+         the dtype declared by the config (matching the engine weights);
+       - image_position_ids: per image [P, 2] int64, padding rows clamped to 0
+         (engine-side convention);
+       - visual_token_ranges: flat [start, end) list of image_token runs;
+       - input_features: per audio [rows, 640] of valid frames already
+         stripped by the mask (S5 design D-2);
+       - input_features_mask: per audio the full mask [T] int32 (used by the
+         engine for the row-count check);
+  3) ``apply_chat_template``: messages (image_url / audio_url content items)
+     -> HF main-template rendering;
+  4) ``get_mm_token_index_list``: image/audio placeholder runs <-> media
+     identifier mapping.
 
-依据：transformers v5.10.0 ``processing_gemma4_unified.py``（replace_image_token /
-replace_audio_token / mm_token_type_ids）、E3 实测（占位展开与 mm 类型）、S4-2/S5 冒烟与
-M12B 12B 验收（引擎侧契约）。已知限制：video 不支持（台账 L7）；仅静态 KV cache 调度
-（paged 未实现，台账 L2；build_model_inputs 对 SchedulerOutput 显式报错）。
+References: transformers v5.10.0 ``processing_gemma4_unified.py``
+(replace_image_token / replace_audio_token / mm_token_type_ids), E3
+measurements (placeholder expansion and mm types), S4-2/S5 smoke tests and
+M12B 12B acceptance (engine-side contract). Known limits: video is not
+supported (ledger L7); static KV-cache scheduling only (paged is not
+implemented, ledger L2; build_model_inputs raises explicitly for
+SchedulerOutput).
 """
 
 import torch
@@ -33,7 +47,7 @@ from .basic_llm_processor import BasicLLMProcessor
 
 
 def _find_runs(token_ids, target_id):
-    """返回 token_ids 中 target_id 连续 run 的 [start, end) 列表。"""
+    """Return the [start, end) list of contiguous runs of target_id."""
     runs = []
     start = None
     for index, token_id in enumerate(token_ids):
@@ -68,7 +82,9 @@ class Gemma4UnifiedProcessor(BasicLLMProcessor):
         self.image_token_id = token_id("image_token_id")
         self.audio_token_id = token_id("audio_token_id")
         if self.image_token_id is None:
-            raise ValueError("gemma4_unified tokenizer/config 缺少 image_token_id")
+            raise ValueError(
+                "gemma4_unified tokenizer/config is missing image_token_id"
+            )
 
         dtype_name = getattr(self.config, "dtype", None) or getattr(
             self.config, "torch_dtype", None
@@ -79,7 +95,7 @@ class Gemma4UnifiedProcessor(BasicLLMProcessor):
             else torch.float32
         )
 
-    # ------------------------------------------------------------------ 模板
+    # ------------------------------------------------------------------ template
 
     @override
     def apply_chat_template(
@@ -109,13 +125,13 @@ class Gemma4UnifiedProcessor(BasicLLMProcessor):
                     has_media = True
                 else:
                     raise NotImplementedError(
-                        f"gemma4_unified chat template 不支持的内容类型: {item_type!r}"
+                        f"gemma4_unified chat template does not support content type: {item_type!r}"
                     )
             normalized.append({"role": message.get("role", "user"), "content": items})
         if tokenize and has_media:
             raise NotImplementedError(
-                "gemma4_unified: 带媒体的 apply_chat_template 仅支持 tokenize=False"
-                "（Placeholder 展开由 processor.__call__ 完成）"
+                "gemma4_unified: apply_chat_template with media only supports tokenize=False"
+                " (placeholder expansion is done by processor.__call__)"
             )
         return self.processor.apply_chat_template(
             conversation=normalized,
@@ -124,7 +140,7 @@ class Gemma4UnifiedProcessor(BasicLLMProcessor):
             **kwargs,
         )
 
-    # ------------------------------------------------------------------ 预处理
+    # ------------------------------------------------------------------ preprocessing
 
     @override
     def __call__(
@@ -138,7 +154,7 @@ class Gemma4UnifiedProcessor(BasicLLMProcessor):
     ) -> dict:
         if videos:
             raise NotImplementedError(
-                "gemma4_unified: video 输入未支持（已知限制台账 L7）"
+                "gemma4_unified: video input is not supported (known-limits ledger L7)"
             )
         if not images and not audios:
             return self.tokenizer(
@@ -148,7 +164,9 @@ class Gemma4UnifiedProcessor(BasicLLMProcessor):
                 **kwargs,
             )
         if return_tensors not in (None, "pt"):
-            raise ValueError("gemma4_unified 多模态输入仅支持 return_tensors='pt'")
+            raise ValueError(
+                "gemma4_unified multimodal input only supports return_tensors='pt'"
+            )
 
         comp = self.processor(
             text=[prompt],
@@ -161,14 +179,15 @@ class Gemma4UnifiedProcessor(BasicLLMProcessor):
         return comp
 
     def _validate_and_annotate(self, comp) -> None:
-        """严格校验占位 run / 特征 / mask 三者一致，并写入派生键。"""
+        """Strictly validate placeholder runs / features / masks against
+        each other, then write the derived keys."""
         input_ids = comp["input_ids"]
         ids = input_ids[0].tolist() if input_ids.ndim == 2 else input_ids.tolist()
         token_types = comp.get("mm_token_type_ids")
         if token_types is None:
             raise RuntimeError(
-                "gemma4_unified: HF processor 未返回 mm_token_type_ids"
-                "（检查 text_kwargs 的 return_mm_token_type_ids）"
+                "gemma4_unified: HF processor did not return mm_token_type_ids"
+                " (check return_mm_token_type_ids in text_kwargs)"
             )
         token_types = (
             token_types[0].tolist() if token_types.ndim == 2 else token_types.tolist()
@@ -186,27 +205,28 @@ class Gemma4UnifiedProcessor(BasicLLMProcessor):
         num_images = 0 if pixel_values is None else int(pixel_values.shape[0])
         if len(image_runs) != num_images:
             raise RuntimeError(
-                f"gemma4_unified: 图像占位 run 数（{len(image_runs)}）与图像数"
-                f"（{num_images}）不一致（检查 prompt 占位符与 images 参数）"
+                f"gemma4_unified: image placeholder run count ({len(image_runs)}) does not"
+                f" match the image count ({num_images}) (check prompt placeholders"
+                f" and the images argument)"
             )
         num_soft = comp.get("num_soft_tokens_per_image")
         for index, (start, end) in enumerate(image_runs):
             if num_soft is not None and int(num_soft[index]) != end - start:
                 raise RuntimeError(
-                    f"gemma4_unified: 第 {index} 张图占位跨度 {end - start} != "
+                    f"gemma4_unified: placeholder span {end - start} of image {index} != "
                     f"num_soft_tokens {int(num_soft[index])}"
                 )
             if any(token_types[pos] != 1 for pos in range(start, end)):
                 raise RuntimeError(
-                    f"gemma4_unified: 图像占位 run [{start},{end}) 的 "
-                    "mm_token_type_ids 存在非 1 值"
+                    f"gemma4_unified: mm_token_type_ids of image placeholder run "
+                    f"[{start},{end}) contains non-1 values"
                 )
             if position_ids is not None:
                 valid_rows = int((position_ids[index] != -1).all(dim=-1).sum().item())
                 if valid_rows != end - start:
                     raise RuntimeError(
-                        f"gemma4_unified: 第 {index} 张图有效位置行数 {valid_rows} "
-                        f"!= 占位跨度 {end - start}"
+                        f"gemma4_unified: valid position rows {valid_rows} of image {index} "
+                        f"!= placeholder span {end - start}"
                     )
 
         input_features = comp.get("input_features")
@@ -214,23 +234,25 @@ class Gemma4UnifiedProcessor(BasicLLMProcessor):
         num_audios = 0 if input_features is None else int(input_features.shape[0])
         if len(audio_runs) != num_audios:
             raise RuntimeError(
-                f"gemma4_unified: 音频占位 run 数（{len(audio_runs)}）与音频数"
-                f"（{num_audios}）不一致（检查 prompt 占位符与 audios 参数）"
+                f"gemma4_unified: audio placeholder run count ({len(audio_runs)}) does not"
+                f" match the audio count ({num_audios}) (check prompt placeholders"
+                f" and the audios argument)"
             )
         if num_audios:
             if input_features_mask is None:
-                raise RuntimeError("gemma4_unified: 缺少 input_features_mask")
+                raise RuntimeError("gemma4_unified: missing input_features_mask")
             for index, (start, end) in enumerate(audio_runs):
                 frames = int(input_features_mask[index].sum().item())
                 if frames != end - start:
                     raise RuntimeError(
-                        f"gemma4_unified: 第 {index} 条音频有效帧数 {frames} != "
-                        f"占位跨度 {end - start}（检查 feature extractor 与占位展开）"
+                        f"gemma4_unified: valid frame count {frames} of audio {index} != "
+                        f"placeholder span {end - start} (check the feature extractor"
+                        f" and placeholder expansion)"
                     )
                 if any(token_types[pos] != 3 for pos in range(start, end)):
                     raise RuntimeError(
-                        f"gemma4_unified: 音频占位 run [{start},{end}) 的 "
-                        "mm_token_type_ids 存在非 3 值"
+                        f"gemma4_unified: mm_token_type_ids of audio placeholder run "
+                        f"[{start},{end}) contains non-3 values"
                     )
 
         comp["visual_token_ranges"] = [
@@ -238,7 +260,7 @@ class Gemma4UnifiedProcessor(BasicLLMProcessor):
         ]
         comp["audio_runs"] = [int(value) for run in audio_runs for value in run]
 
-    # ------------------------------------------------------------------ 引擎输入
+    # ------------------------------------------------------------------ engine inputs
 
     @override
     def build_model_inputs(
@@ -257,8 +279,8 @@ class Gemma4UnifiedProcessor(BasicLLMProcessor):
             return model_inputs
         if isinstance(scheduler_output, SchedulerOutput):
             raise NotImplementedError(
-                "gemma4_unified 仅支持静态 KV cache 调度"
-                "（LLM(cache_type='static')）；paged 调度未实现（台账 L2）"
+                "gemma4_unified only supports static KV-cache scheduling"
+                " (LLM(cache_type='static')); paged scheduling is not implemented (ledger L2)"
             )
         raise ValueError(
             "scheduler_output must be an instance of SchedulerOutput or "
@@ -267,23 +289,30 @@ class Gemma4UnifiedProcessor(BasicLLMProcessor):
 
     def _append_gemma4_mm_inputs(self, model_inputs: dict, scheduler_output) -> None:
         if not scheduler_output.is_prefill:
-            # decode 不再需要 mm kwargs（图像/音频嵌入已在 prefill 时写入 KV）。
+            # decode no longer needs mm kwargs (image/audio embeddings were
+            # written into the KV cache during prefill).
             return
         requests = scheduler_output.scheduled_requests
         if len(requests) != 1:
-            raise RuntimeError("gemma4_unified 静态 prefill 仅支持单请求（台账 L2）")
+            raise RuntimeError(
+                "gemma4_unified static prefill supports a single request only (ledger L2)"
+            )
         processed_inputs = requests[0].processed_inputs
-        # 纯文本请求的前缀缓存命中是合法快路径（被复用的 KV 前缀即文本嵌入）；
-        # 仅多模态请求不得命中复用（媒体嵌入在 prefill 时写入，跳过即缺数据）。
-        # 依据：官方 benchmark warmup1+实测3 用完全相同请求，文本必须支持复用。
+        # A prefix-cache hit for a pure-text request is a legitimate fast path
+        # (the reused KV prefix is text embeddings); only multimodal requests
+        # must not hit the reuse (media embeddings are written at prefill;
+        # skipping them would leave data missing). Rationale: the official
+        # benchmark runs 1 warmup + 3 measured identical requests, so text
+        # must support reuse.
         has_mm = bool(processed_inputs) and (
             processed_inputs.get("pixel_values") is not None
             or processed_inputs.get("input_features") is not None
         )
         if getattr(scheduler_output, "prefix_hit_len", 0) and has_mm:
             raise RuntimeError(
-                "gemma4_unified 多模态 prefill 不支持前缀缓存命中"
-                "（has_multimodal_inputs 请求应已被静态调度器排除复用）"
+                "gemma4_unified multimodal prefill does not support a prefix-cache hit"
+                " (has_multimodal_inputs requests should already be excluded from"
+                " reuse by the static scheduler)"
             )
         if not processed_inputs:
             return
@@ -296,7 +325,7 @@ class Gemma4UnifiedProcessor(BasicLLMProcessor):
             ranges = processed_inputs.get("visual_token_ranges")
             if position_ids is None or not ranges:
                 raise RuntimeError(
-                    "gemma4_unified: 缺少 image_position_ids / visual_token_ranges"
+                    "gemma4_unified: missing image_position_ids / visual_token_ranges"
                 )
             model_inputs["pixel_values"] = [
                 infinicore.from_torch(
@@ -315,7 +344,7 @@ class Gemma4UnifiedProcessor(BasicLLMProcessor):
         if input_features is not None:
             mask = processed_inputs.get("input_features_mask")
             if mask is None:
-                raise RuntimeError("gemma4_unified: 缺少 input_features_mask")
+                raise RuntimeError("gemma4_unified: missing input_features_mask")
             mask = mask.bool()
             model_inputs["input_features"] = [
                 infinicore.from_torch(
@@ -330,7 +359,7 @@ class Gemma4UnifiedProcessor(BasicLLMProcessor):
                 for index in range(mask.shape[0])
             ]
 
-    # ------------------------------------------------------------------ 占位映射
+    # ------------------------------------------------------------------ placeholder mapping
 
     @override
     def get_mm_token_index_list(
@@ -352,13 +381,13 @@ class Gemma4UnifiedProcessor(BasicLLMProcessor):
         )
         if len(image_runs) != len(image_ids):
             raise RuntimeError(
-                f"gemma4_unified: 图片占位 run 数 {len(image_runs)} != "
-                f"图片数 {len(image_ids)}"
+                f"gemma4_unified: image placeholder run count {len(image_runs)} != "
+                f"image count {len(image_ids)}"
             )
         if len(audio_runs) != len(audio_ids):
             raise RuntimeError(
-                f"gemma4_unified: 音频占位 run 数 {len(audio_runs)} != "
-                f"音频数 {len(audio_ids)}"
+                f"gemma4_unified: audio placeholder run count {len(audio_runs)} != "
+                f"audio count {len(audio_ids)}"
             )
         entries = []
         for (start, end), identifier in zip(image_runs, image_ids):

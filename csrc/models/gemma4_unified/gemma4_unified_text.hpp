@@ -21,18 +21,28 @@ class Gemma4DecoderLayer;
 class ProportionalRoPE;
 
 /**
- * @brief gemma4_unified 文本主干（checkpoint 前缀 model.language_model.，S3 数值打通 / S4 拆分嵌入缩放）。
+ * @brief gemma4_unified text backbone (checkpoint prefix
+ *        model.language_model., numerics brought up in S3, embedding scale
+ *        split out in S4).
  *
- * forward：embed_tokens → ×√hidden（HF EmbeddedScaledWordEmbedding 语义）→ 逐层 → final norm。
- * S4 起把"嵌入 + ×√hidden"拆成 `embed_scaled` 独立入口：多模态路径需要在缩放后的
- * embeddings 上散射视觉/音频特征（HF：scale 在 masked_scatter 之前），再走 `forward_embeds`
- * （此时 inputs_embeds 已含缩放，不再重复乘）。
- * 双制式 RoPE 的实例由本类持有并下发给各层共享：
- *   滑窗层  → 框架 infinilm::layers::RoPE（θ=1e4，全维，GPT_NEOX）
- *   全局层  → ProportionalRoPE（θ=1e6，partial=0.25，表驱动）
+ * forward: embed_tokens -> x sqrt(hidden) (HF
+ * EmbeddedScaledWordEmbedding semantics) -> layers -> final norm.
+ * Since S4, "embed + x sqrt(hidden)" is exposed as the separate
+ * `embed_scaled` entry: the multimodal path needs to scatter vision/audio
+ * features into the scaled embeddings (HF scales before masked_scatter) and
+ * then call `forward_embeds` (inputs_embeds already contain the scale, so it
+ * is not applied twice).
+ * Instances of the two RoPE variants are owned by this class and shared by
+ * all layers:
+ *   sliding layers -> framework infinilm::layers::RoPE (theta=1e4, full
+ *                     width, GPT_NEOX)
+ *   global layers  -> ProportionalRoPE (theta=1e6, partial=0.25,
+ *                     table-driven)
  *
- * PP/TP：保留模板的 PP 骨架（第一段 bind embed_tokens、层区间按比例切分、末段 bind norm）；
- * 本阶段 forward 仅支持 PP=1（PP>1 在 forward 显式报错，加固项见施工图 DR-9）。
+ * PP/TP: the template PP skeleton is kept (stage 0 binds embed_tokens, the
+ * layer range is split proportionally, the last stage binds norm); forward
+ * currently supports PP=1 only (PP>1 fails explicitly in forward; the
+ * hardening item is DR-9 in the design doc).
  */
 class Gemma4TextModel : public infinilm::weights::ModelWeights {
 public:
@@ -42,16 +52,18 @@ public:
                     backends::AttentionBackend attention_backend,
                     const layers::moe::EPConfig &ep_config);
 
-    // input.input_ids → embed(+scale) → layers → final norm
+    // input.input_ids -> embed(+scale) -> layers -> final norm
     infinilm::runtime::Tensor forward(const infinilm::InfinilmModel::Input &input,
                                       infinilm::global_state::ForwardContext &forward_context) const;
 
-    // 已嵌入并完成 ×√hidden 的 hidden（S4 多模态散射后的 inputs_embeds 入口；不再重复乘 scale）。
+    // Hidden already embedded and scaled by sqrt(hidden) (the S4 entry for
+    // inputs_embeds after multimodal scatter; the scale is not reapplied).
     infinilm::runtime::Tensor forward_embeds(const infinilm::runtime::Tensor &inputs_embeds,
                                              const infinilm::runtime::Tensor &position_ids,
                                              infinilm::global_state::ForwardContext &forward_context) const;
 
-    // HF EmbeddedScaledWordEmbedding 语义：embed_tokens(input_ids) × √hidden（按模型 dtype 取整）。
+    // HF EmbeddedScaledWordEmbedding semantics: embed_tokens(input_ids) x
+    // sqrt(hidden) (rounded to the model dtype).
     infinilm::runtime::Tensor embed_scaled(const infinilm::runtime::Tensor &input_ids,
                                            infinilm::runtime::Runtime &runtime) const;
 
@@ -68,7 +80,8 @@ protected:
     size_t num_hidden_layers_{0};
     size_t hidden_size_{0};
     double embed_scale_{1.0};
-    // P1-C：×√hidden 常量缩放张量按形状缓存（decode 固定形状 → 只 Fill 一次）。
+    // P1-C: the sqrt(hidden) constant scale tensor is cached per shape
+    // (decode shapes are fixed, so Fill runs once).
     mutable infinilm::runtime::Tensor embed_scale_tensor_;
     int pp_size_{1};
 };

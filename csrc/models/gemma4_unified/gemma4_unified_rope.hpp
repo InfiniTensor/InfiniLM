@@ -7,37 +7,49 @@
 namespace infinilm::models::gemma4_unified {
 
 /**
- * @brief Proportional RoPE（gemma4 全局层专用，S3）。
+ * @brief Proportional RoPE (gemma4 global layers only, S3).
  *
- * HF 的 rope_type="proportional"（full_attention，θ=1e6，partial_rotary_factor=0.25）：
- *   rope_angles = int(partial * head_dim) / 2           （12B: 64；tiny: 4）
- *   inv_freq[i] = 1 / θ^(2i / head_dim)   (i < rope_angles)
- *               = 0                       (i ≥ rope_angles)
- *   cos/sin 表按模型 dtype 在宿主预生成；forward 用 GPT_NEOX 半拆分配对：
- *   实际旋转维 = (i, i + head_dim/2), i < rope_angles（12B 为 0..63 与 256..319；
- *   不是"前 128 维"），其余维恒等（cos=1, sin=0）。
+ * HF rope_type="proportional" (full_attention, theta=1e6,
+ * partial_rotary_factor=0.25):
+ *   rope_angles = int(partial * head_dim) / 2           (12B: 64; tiny: 4)
+ *   inv_freq[i] = 1 / theta^(2i / head_dim)   (i < rope_angles)
+ *               = 0                           (i >= rope_angles)
+ * The cos/sin tables are precomputed on the host in the model dtype; forward
+ * applies GPT_NEOX half-split pairing: the actually rotated dimensions are
+ * (i, i + head_dim/2), i < rope_angles (for 12B: 0..63 paired with
+ * 256..319; not "the first 128 dimensions"), and the remaining dimensions
+ * are identity (cos=1, sin=0).
  *
- * 为什么不用框架 infinilm::layers::RoPE：框架频率分母恒为 rotary_dim 且尾段
- * 频率必非零，无法表达"分母=head_dim + 尾段零频率"的 proportional 语义
- * （E2 已实测公式一致，本类与 E2 公式同源）。
+ * Why not the framework infinilm::layers::RoPE: the framework always uses
+ * rotary_dim as the frequency denominator and requires nonzero tail
+ * frequencies, so it cannot express the proportional semantics
+ * (denominator=head_dim plus a zero-frequency tail). The formula is the one
+ * verified in E2, and this class shares it.
  *
- * 设备路径（与框架 RoPE 完全同构，2026-12-02 源码核实）：
- *   GPU 系（metax/nvidia/iluvatar/moore/cambricon/ascend/hygon）→ 打包表
- *     cos_sin_cache[max_seq, head_dim]（每行 = [cos 半 | sin 半]）+ infini::ops::RotaryEmbedding
- *     （metax 上实测可执行；框架所有模型在 metax 上都走这条路）。
- *   CPU → 分表 sin/cos + infini::ops::SeparateTableRope（注意：InfiniOps 的
- *     CUDA 版 separate_table_rope 硬性要求 NVIDIA（kernel.h: supports() 检查
- *     Backend::kDeviceType == kNvidia），metax 上不可用——这正是本类不能无条件
- *     走 SeparateTableRope 的原因）。
+ * Device paths (isomorphic to the framework RoPE, verified against its source
+ * on 2026-12-02):
+ *   GPU family (metax/nvidia/iluvatar/moore/cambricon/ascend/hygon) -> packed
+ *     table cos_sin_cache[max_seq, head_dim] (each row = [cos half | sin
+ *     half]) + infini::ops::RotaryEmbedding (verified to run on metax; all
+ *     framework models take this path on metax).
+ *   CPU -> separate sin/cos tables + infini::ops::SeparateTableRope (note:
+ *     the CUDA implementation of separate_table_rope requires NVIDIA
+ *     (kernel.h: supports() checks Backend::kDeviceType == kNvidia) and does
+ *     not work on metax, which is exactly why this class cannot
+ *     unconditionally use SeparateTableRope).
  */
 class ProportionalRoPE : public infinilm::weights::ModelWeights {
 public:
     /**
-     * @param head_dim    旋转向量宽度（= 全局层 global_head_dim，表宽同值）
-     * @param max_seq_len 预计算表的最大位置数（= text_config.max_position_embeddings）
-     * @param theta       RoPE θ（gemma4 全局层为 1e6）
-     * @param rope_angles 非零频率数（= int(partial*head_dim)/2）
-     * @param dtype       表的数据类型（= 模型 dtype，与框架 RoPE 缓存一致）
+     * @param head_dim    rotated vector width (= global_head_dim of global
+     *                    layers; the table width is the same)
+     * @param max_seq_len number of positions in the precomputed tables
+     *                    (= text_config.max_position_embeddings)
+     * @param theta       RoPE theta (1e6 for gemma4 global layers)
+     * @param rope_angles number of nonzero frequencies
+     *                    (= int(partial*head_dim)/2)
+     * @param dtype       table dtype (= model dtype, consistent with the
+     *                    framework RoPE cache)
      */
     ProportionalRoPE(infinilm::runtime::Runtime &runtime,
                      size_t head_dim,
@@ -47,8 +59,10 @@ public:
                      const infinilm::runtime::DataType &dtype);
 
     /**
-     * @brief 对 [.., heads, head_dim] 形状张量就地/非就地施加 proportional RoPE。
-     * @param pos 位置张量（[seq] 或 [batch, seq]，与 qwen3 RoPE 用法一致）
+     * @brief Apply proportional RoPE to a [.., heads, head_dim] tensor,
+     *        in place or out of place.
+     * @param pos position tensor ([seq] or [batch, seq], as in the qwen3
+     *            RoPE usage)
      */
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
                                       const infinilm::runtime::Tensor &x,
@@ -58,10 +72,11 @@ public:
     size_t head_dim() const { return head_dim_; }
     size_t rope_angles() const { return rope_angles_; }
 
-    // B2（预注册 2026-12-10）：打包角度表 [cos|sin]（[max_seq, head_dim]，行内
-    // 前半 cos / 后半 sin）的两个只读半拆分视图（[max_seq, head_dim/2]，行步长
-    // = head_dim），供 decode 融合算子 gemma_qkv_post 使用，语义与框架 RoPE 的
-    // packed 表拆分一致。
+    // B2 (pre-registered 2026-12-10): the two read-only half views of the
+    // packed angle table [cos|sin] ([max_seq, head_dim], first half cos and
+    // second half sin per row) as [max_seq, head_dim/2] with row stride
+    // head_dim, consumed by the decode fused op gemma_qkv_post; the semantics
+    // match the packed-table split of the framework RoPE.
     infinilm::runtime::Tensor cos_view() const {
         return cos_sin_cache_->narrow({{1, 0, static_cast<int64_t>(head_dim_ / 2)}});
     }
@@ -73,7 +88,8 @@ public:
 protected:
     infinilm::runtime::Tensor sin_cache_;
     infinilm::runtime::Tensor cos_cache_;
-    infinilm::runtime::Tensor cos_sin_cache_; // GPU 系：打包表 [max_seq, head_dim]（[cos|sin] 行布局）
+    // GPU family: packed table [max_seq, head_dim] with [cos|sin] row layout.
+    infinilm::runtime::Tensor cos_sin_cache_;
 
 private:
     infinilm::runtime::Device device_;
