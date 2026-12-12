@@ -520,18 +520,29 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
         {batch_size * seq_len * local_num_value_heads_, value_head_dim_},
         {delta_out->stride(1), delta_out->stride(2)});
     infinilm::runtime::Tensor gated;
+    // `z` is usually a slice of the merged qkv/z projection, so it is not
+    // contiguous. Its (batch, seq) rows are evenly spaced and each row holds
+    // `heads` contiguous head vectors, which is all the kernel needs.
+    const bool strided_gate = z->ndim() == 3 && z->stride(2) == 1
+        && z->shape().back() == local_num_value_heads_ * value_head_dim_
+        && (batch_size == 1
+            || z->stride(0) == static_cast<infinilm::runtime::Stride>(seq_len) * z->stride(1));
     if (runtime.device().type() == infinilm::runtime::Device::Type::kNvidia
-        && z->is_contiguous() && z->numel() == delta_out_2d->numel()
-        && z->shape().back() == value_head_dim_) {
-        // Norm, output gate and product in one kernel; numerically the same
-        // per-head RMS norm followed by the activation and multiply. `z` is
-        // [.., heads, head_dim] contiguous, so its flat rows are head rows.
-        infinilm::runtime::Shape z_rows = delta_out_2d->shape();
-        gated = infinilm::runtime::Tensor::empty(runtime, z_rows, z->dtype());
+        && strided_gate && delta_out_2d->size(1) == value_head_dim_
+        && delta_out_2d->stride(1) == 1
+        && delta_out_2d->numel() == z->numel()) {
+        // Norm, output gate and product in one kernel with the same rounding
+        // as the three-kernel path.
+        const auto z_rows = delta_out_2d->shape();
+        auto gated_rows = infinilm::runtime::Tensor::empty(runtime, z_rows, z->dtype());
+        auto gate_rows = z->as_strided(
+            {batch_size * seq_len, local_num_value_heads_, value_head_dim_},
+            {z->stride(1), static_cast<infinilm::runtime::Stride>(value_head_dim_), 1});
         infinilm::execution::submit<infini::ops::RmsNormGateMul>(
             runtime, infini::ops::RmsNormGateMul::DefaultConfig(runtime.device().type()),
-            delta_out_2d, norm_->weight(), z->view(z_rows), static_cast<float>(norm_->eps()),
-            output_gate_sigmoid_, gated);
+            delta_out_2d, norm_->weight(), gate_rows, static_cast<float>(norm_->eps()),
+            output_gate_sigmoid_, gated_rows);
+        gated = gated_rows->view(z->shape());
     } else {
         auto v_norm_2d = norm_->forward(runtime, delta_out_2d);
         auto v_norm = v_norm_2d->as_strided(

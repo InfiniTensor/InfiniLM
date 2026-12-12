@@ -2,6 +2,7 @@
 #include "../../execution/submit.hpp"
 #include "../../layers/linear/dense.hpp"
 #include <base/grouped_rms_norm.h>
+#include <base/hc_combine_grouped_rms_norm.h>
 #include <base/hc_combine.h>
 #include <base/hc_block_gate.h>
 #include <cstdlib>
@@ -209,14 +210,23 @@ void dump_first8(const char *name, const infinilm::runtime::Tensor &t) {
 
 std::tuple<infinilm::runtime::Tensor,
            infinilm::runtime::Tensor,
+           infinilm::runtime::Tensor,
            infinilm::runtime::Tensor>
 Qwen4MoeDecoderLayer::hc_mix(
     infinilm::runtime::Runtime &runtime,
     const infinilm::runtime::Tensor &hyper_input,
-    bool is_attn) {
+    bool is_attn,
+    const infinilm::runtime::Tensor &combine_block,
+    const infinilm::runtime::Tensor &combine_inject) {
     static const bool use_reference = std::getenv("INFINILM_QWEN4_HC_REFERENCE") != nullptr;
     if (use_reference || !folded_scales_) {
-        return hc_mix_reference(runtime, hyper_input, is_attn);
+        auto input = hyper_input;
+        if (combine_block) {
+            input = hc_combine(runtime, hyper_input, combine_block, combine_inject);
+        }
+        auto reference = hc_mix_reference(runtime, input, is_attn);
+        return std::make_tuple(std::get<0>(reference), std::get<1>(reference),
+                               std::get<2>(reference), input);
     }
 
     const auto &shape = hyper_input->shape();
@@ -230,10 +240,30 @@ Qwen4MoeDecoderLayer::hc_mix(
     std::vector<size_t> inject_shape(shape.begin(), shape.end() - 1);
     inject_shape.push_back(hc_count_);
     auto normed = infinilm::runtime::Tensor::empty(runtime, shape, hyper_input->dtype());
-    infinilm::execution::submit<infini::ops::GroupedRmsNorm>(
-        runtime, infini::ops::GroupedRmsNorm::DefaultConfig(runtime.device().type()),
-        hyper_input, is_attn ? hc_norm_weight_attn_ : hc_norm_weight_mlp_, normed,
-        hc_norm_eps_, hidden_size_);
+    const auto &norm_weight = is_attn ? hc_norm_weight_attn_ : hc_norm_weight_mlp_;
+    infinilm::runtime::Tensor residual = hyper_input;
+    const bool fuse_combine = combine_block && combine_inject
+        && runtime.device().type() == infinilm::runtime::Device::Type::kNvidia
+        && hyper_input->is_contiguous() && combine_block->is_contiguous()
+        && combine_inject->is_contiguous()
+        && combine_block->dtype() == hyper_input->dtype()
+        && combine_inject->dtype() == hyper_input->dtype();
+    if (fuse_combine) {
+        // The combine and the group norm read and write the same 8192 values,
+        // so one launch produces both the residual and the normalized input.
+        residual = infinilm::runtime::Tensor::empty(runtime, shape, hyper_input->dtype());
+        infinilm::execution::submit<infini::ops::HcCombineGroupedRmsNorm>(
+            runtime, infini::ops::HcCombineGroupedRmsNorm::DefaultConfig(runtime.device().type()),
+            hyper_input, combine_block, combine_inject, norm_weight, residual, normed,
+            hidden_size_, hc_count_, hc_norm_eps_);
+    } else {
+        if (combine_block) {
+            residual = hc_combine(runtime, hyper_input, combine_block, combine_inject);
+        }
+        infinilm::execution::submit<infini::ops::GroupedRmsNorm>(
+            runtime, infini::ops::GroupedRmsNorm::DefaultConfig(runtime.device().type()),
+            residual, norm_weight, normed, hc_norm_eps_, hidden_size_);
+    }
 
     // 1/hc_count is folded into the projections, so no runtime scaling is needed.
     const auto &merged = is_attn ? hc_down_inject_attn_ : hc_down_inject_mlp_;
@@ -273,7 +303,7 @@ Qwen4MoeDecoderLayer::hc_mix(
         dump_first8("  inject ref  ", std::get<2>(reference));
         dump_first8("  inject fused", inject);
     }
-    return std::make_tuple(mixed_reshaped, normed, inject);
+    return std::make_tuple(mixed_reshaped, normed, inject, residual);
 }
 
 std::tuple<infinilm::runtime::Tensor,
@@ -421,7 +451,9 @@ Qwen4MoeDecoderLayer::forward(
     auto &runtime = forward_context.require_runtime();
     runtime.assertOwnerThread();
 
-    if (prev_block_output) {
+    // A PLE sits between the previous block's combine and this mix, so only a
+    // layer without one can fold the combine into the norm launch.
+    if (prev_block_output && ple_) {
         hyper_states = hc_combine(
             runtime, hyper_states, prev_block_output, prev_injection);
     }
@@ -433,8 +465,10 @@ Qwen4MoeDecoderLayer::forward(
 
     infinilm::runtime::Tensor attn_block_input;
     infinilm::runtime::Tensor attn_injection;
-    std::tie(attn_block_input, std::ignore, attn_injection) =
-        hc_mix(runtime, hyper_states, true);
+    std::tie(attn_block_input, std::ignore, attn_injection, hyper_states) =
+        hc_mix(runtime, hyper_states, true,
+               prev_block_output && !ple_ ? prev_block_output : infinilm::runtime::Tensor(),
+               prev_block_output && !ple_ ? prev_injection : infinilm::runtime::Tensor());
 
     if (qwen4_moe_debug_enabled() && (layer_idx_ == 0 || layer_idx_ == 3)
         && runtime.device().index() == 0) {
@@ -471,7 +505,10 @@ Qwen4MoeDecoderLayer::forward(
         attn_out = self_attn_->forward(positions, attn_block_input, forward_context);
     }
 
-    hyper_states = hc_combine(runtime, hyper_states, attn_out, attn_injection);
+    infinilm::runtime::Tensor mlp_block_input;
+    infinilm::runtime::Tensor mlp_injection;
+    std::tie(mlp_block_input, std::ignore, mlp_injection, hyper_states) =
+        hc_mix(runtime, hyper_states, false, attn_out, attn_injection);
 
     if (qwen4_moe_debug_enabled() && layer_idx_ == 0 && runtime.device().index() == 0) {
         auto combined_slice3 = hyper_states->narrow({{0, 0, 1}, {1, 0, 1}, {2, 3 * hidden_size_, 8}});
@@ -486,10 +523,6 @@ Qwen4MoeDecoderLayer::forward(
     }
 
 
-    infinilm::runtime::Tensor mlp_block_input;
-    infinilm::runtime::Tensor mlp_injection;
-    std::tie(mlp_block_input, std::ignore, mlp_injection) =
-        hc_mix(runtime, hyper_states, false);
 
     if (qwen4_moe_debug_enabled() && layer_idx_ == 0 && runtime.device().index() == 0) {
         auto inj_slice = mlp_injection->narrow({{0, 0, 1}, {1, 0, 1}, {2, 0, 4}});

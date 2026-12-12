@@ -61,14 +61,20 @@ public:
     std::shared_ptr<Qwen4MoePLELayer> ple() { return ple_; }
 
 protected:
-    /// GatedResidual mix: normed -> low-rank gate -> mixed input [B,S,H]
-    /// Returns (mixed, normed_hyper, injection_weights)
+    /// GatedResidual mix: normed -> low-rank gate -> mixed input [B,S,H].
+    /// When a pending block is passed, its combine shares the norm launch and
+    /// the residual it produces is returned as the fourth element; otherwise
+    /// the fourth element is `hyper_input` itself.
+    /// Returns (mixed, normed_hyper, injection_weights, residual)
     std::tuple<infinilm::runtime::Tensor,
+               infinilm::runtime::Tensor,
                infinilm::runtime::Tensor,
                infinilm::runtime::Tensor>
     hc_mix(infinilm::runtime::Runtime &runtime,
            const infinilm::runtime::Tensor &hyper_input,
-           bool is_attn);
+           bool is_attn,
+           const infinilm::runtime::Tensor &combine_block = infinilm::runtime::Tensor(),
+           const infinilm::runtime::Tensor &combine_inject = infinilm::runtime::Tensor());
 
     /// Unfused hyper-connection mix, kept as the numerical reference.
     std::tuple<infinilm::runtime::Tensor,
