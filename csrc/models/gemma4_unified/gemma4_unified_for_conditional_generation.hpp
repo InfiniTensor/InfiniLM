@@ -21,7 +21,8 @@ class Gemma4UnifiedModel;
  *    python loader's tie special case; see the operation card);
  *  - forward: model forward (text) -> packed-prefill last-token gather (same
  *    as TextCausalLM) -> lm_head -> final softcap (cap*tanh(x/cap); tanh uses
- *    the InfiniOps metax Tanh op, R9);
+ *    the profile-provided Tanh op when present, else the disclosed sigmoid
+ *    fallback 2*sigmoid(2x)-1);
  *  - reset_cache: per-layer heterogeneous KV allocation (sliding layers
  *    head_dim/KV heads vs global layers global_head_dim/1 head; STATIC
  *    backend only).
@@ -65,10 +66,13 @@ protected:
     infinilm::runtime::Tensor last_token_shift_; // int32 [-1], used by the
                                                  // packed-prefill last-token
                                                  // gather
-    // P1-C: the two softcap constant scale tensors (1/cap and cap) are cached
-    // per shape (decode shapes are fixed, so Fill runs once).
+    // P1-C: the softcap constant tensors (1/cap and cap; plus 2 and -1 for
+    // the sigmoid tanh fallback) are cached per shape (decode shapes are
+    // fixed, so Fill runs once).
     mutable infinilm::runtime::Tensor softcap_scale_inv_;
     mutable infinilm::runtime::Tensor softcap_scale_;
+    mutable infinilm::runtime::Tensor softcap_two_;
+    mutable infinilm::runtime::Tensor softcap_minus_one_;
 };
 
 std::shared_ptr<infinilm::config::ModelConfig> create_gemma4_unified_model_config(

@@ -11,8 +11,6 @@
 #include <vector>
 
 #include <base/gemm.h>
-#include <base/gemma_qkv_post.h>
-#include <base/gemma_softmax_gemv.h>
 
 #include "runtime/custom_types.h"
 #include "runtime/device.hpp"
@@ -25,6 +23,7 @@
 #include "../../layers/normalization/rmsnorm.hpp"
 #include "../../layers/rotary_embedding/rope.hpp"
 #include "../../models/models_registry.hpp"
+#include "gemma4_unified_fused_ops.hpp"
 #include "gemma4_unified_rope.hpp"
 
 namespace infinilm::models::gemma4_unified {
@@ -322,13 +321,15 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
     } else {
         throw std::runtime_error("gemma4_unified attention: unexpected position_ids shape");
     }
-    if (seq_len == 1) {
+#if defined(INFINI_OPS_HAS_GEMMA_QKV_POST) && defined(INFINI_OPS_HAS_GEMMA_SOFTMAX_GEMV)
+    if (seq_len == 1 && gemma_fused_ops_enabled(runtime)) {
         auto fused_output = forward_static_decode_fused_(
             runtime, q, k, v, pos_for_rope, forward_context);
         if (fused_output) {
             return o_proj_->forward(runtime, fused_output);
         }
     }
+#endif
 
     auto q_normed = q_norm_->forward(runtime, q->view({batch * seq_len, num_attention_heads_, head_dim_}));
     auto k_normed = k_norm_->forward(runtime, k->view({batch * seq_len, num_key_value_heads_, head_dim_}));
@@ -738,6 +739,7 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_decode_(
 // gemma_qkv_post; the q output is naturally contiguous (the Q contiguous
 // kernel is saved). Preconditions: same as forward_static_decode_; when
 // unmet, an empty Tensor is returned and the caller falls back.
+#if defined(INFINI_OPS_HAS_GEMMA_QKV_POST) && defined(INFINI_OPS_HAS_GEMMA_SOFTMAX_GEMV)
 infinilm::runtime::Tensor Gemma4Attention::forward_static_decode_fused_(
     infinilm::runtime::Runtime &runtime,
     const infinilm::runtime::Tensor &q,
@@ -897,5 +899,6 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_decode_fused_(
     // 13-test suite and TRACE).
     return out->view({1, 1, num_heads * value_head_dim});
 }
+#endif
 
 } // namespace infinilm::models::gemma4_unified

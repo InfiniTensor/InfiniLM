@@ -54,10 +54,6 @@ public:
                        std::shared_ptr<infinilm::layers::RoPE> sliding_rope,
                        std::shared_ptr<ProportionalRoPE> global_rope);
 
-    infinilm::runtime::Tensor forward(const infinilm::runtime::Tensor &positions,
-                                      const infinilm::runtime::Tensor &hidden_states,
-                                      infinilm::global_state::ForwardContext &forward_context) const;
-
     // B2.8 (pre-registered 2026-12-11): chained interface - this layer
     // consumes the normalized vector produced by the previous layer's
     // fused tail and returns (scaled, next_normed).

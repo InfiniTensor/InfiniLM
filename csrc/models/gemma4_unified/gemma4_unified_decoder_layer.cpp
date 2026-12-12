@@ -10,11 +10,17 @@
 #include "runtime/runtime.hpp"
 #include "runtime/utils.hpp"
 
+#include <base/add.h>
+#include <base/fill.h>
+#include <base/mul.h>
+#include <base/rms_norm.h>
+
 #include "../../execution/submit.hpp"
 #include "../../global_state/forward_context.hpp"
 #include "../../layers/normalization/rmsnorm.hpp"
 #include "../../models/models_registry.hpp"
 #include "gemma4_unified_attention.hpp"
+#include "gemma4_unified_fused_ops.hpp"
 #include "gemma4_unified_mlp.hpp"
 #include "gemma4_unified_rope.hpp"
 
@@ -111,50 +117,6 @@ void Gemma4DecoderLayer::process_weights_after_loading(
     }
 }
 
-infinilm::runtime::Tensor Gemma4DecoderLayer::forward(
-    const infinilm::runtime::Tensor &positions,
-    const infinilm::runtime::Tensor &hidden_states,
-    infinilm::global_state::ForwardContext &forward_context) const {
-    auto &runtime = forward_context.require_runtime();
-
-    auto residual = hidden_states;
-    auto hidden = input_layernorm_->forward(runtime, hidden_states);
-    hidden = self_attn_->forward(positions, hidden, forward_context);
-
-    // B2.7 (pre-registered 2026-12-10): post_attn_ln -> residual add ->
-    // pre_ff_ln fused into one kernel, replicating each stage's rounding
-    // (norm fp32 reduction -> round -> fp32 add -> round -> norm), saving two
-    // launches per layer.
-    auto fused_sum = infinilm::runtime::Tensor::empty(runtime, hidden->shape(), hidden->dtype());
-    auto fused_norm = infinilm::runtime::Tensor::empty(runtime, hidden->shape(), hidden->dtype());
-    infinilm::execution::submit<infini::ops::RmsNormAddRmsNorm>(
-        runtime, infini::ops::RmsNormAddRmsNorm::DefaultConfig(runtime.device().type()),
-        hidden, residual, post_attention_layernorm_->weight(),
-        pre_feedforward_layernorm_->weight(),
-        static_cast<float>(post_attention_layernorm_->eps()), fused_sum, fused_norm);
-    INFINILM_TRACE_OP(RmsNormAddRmsNorm, fused_norm);
-    residual = fused_sum;
-    hidden = mlp_->forward(runtime, fused_norm);
-
-    // B2.7 (pre-registered 2026-12-10): post_ff_ln -> (residual add +
-    // x layer_scalar) fused into one kernel, replicating each stage's
-    // rounding (the scalar is a host constant rounded to the model dtype),
-    // saving one launch per layer.
-    float layer_scalar_f = static_cast<float>(layer_scalar_value_);
-    if (hidden->dtype() == infinilm::runtime::DataType::kBFloat16) {
-        layer_scalar_f = ::utils::cast<float, bf16_t>(::utils::cast<bf16_t, float>(layer_scalar_f));
-    } else if (hidden->dtype() == infinilm::runtime::DataType::kFloat16) {
-        layer_scalar_f = ::utils::cast<float, fp16_t>(::utils::cast<fp16_t, float>(layer_scalar_f));
-    }
-    auto scaled = infinilm::runtime::Tensor::empty(runtime, hidden->shape(), hidden->dtype());
-    infinilm::execution::submit<infini::ops::RmsNormAddScale>(
-        runtime, infini::ops::RmsNormAddScale::DefaultConfig(runtime.device().type()),
-        hidden, residual, post_feedforward_layernorm_->weight(),
-        static_cast<float>(post_feedforward_layernorm_->eps()), layer_scalar_f, scaled);
-    INFINILM_TRACE_OP(RmsNormAddScale, scaled);
-    return scaled;
-}
-
 // ===== B2.8 (pre-registered 2026-12-11): cross-layer 4-into-1 chained
 // interface =====
 infinilm::runtime::Tensor Gemma4DecoderLayer::input_norm_weight() const {
@@ -179,14 +141,30 @@ Gemma4DecoderLayer::run_core(infinilm::runtime::Runtime &runtime,
                              infinilm::global_state::ForwardContext &forward_context) const {
     auto hidden = self_attn_->forward(positions, normed_input, forward_context);
 
-    auto fused_sum = infinilm::runtime::Tensor::empty(runtime, hidden->shape(), hidden->dtype());
-    auto fused_norm = infinilm::runtime::Tensor::empty(runtime, hidden->shape(), hidden->dtype());
-    infinilm::execution::submit<infini::ops::RmsNormAddRmsNorm>(
-        runtime, infini::ops::RmsNormAddRmsNorm::DefaultConfig(runtime.device().type()),
-        hidden, residual, post_attention_layernorm_->weight(),
-        pre_feedforward_layernorm_->weight(),
-        static_cast<float>(post_attention_layernorm_->eps()), fused_sum, fused_norm);
-    INFINILM_TRACE_OP(RmsNormAddRmsNorm, fused_norm);
+    infinilm::runtime::Tensor fused_sum;
+    infinilm::runtime::Tensor fused_norm;
+#if defined(INFINI_OPS_HAS_RMS_NORM_ADD_RMS_NORM)
+    if (gemma_fused_ops_enabled(runtime)) {
+        fused_sum = infinilm::runtime::Tensor::empty(runtime, hidden->shape(), hidden->dtype());
+        fused_norm = infinilm::runtime::Tensor::empty(runtime, hidden->shape(), hidden->dtype());
+        infinilm::execution::submit<infini::ops::RmsNormAddRmsNorm>(
+            runtime, infini::ops::RmsNormAddRmsNorm::DefaultConfig(runtime.device().type()),
+            hidden, residual, post_attention_layernorm_->weight(),
+            pre_feedforward_layernorm_->weight(),
+            static_cast<float>(post_attention_layernorm_->eps()), fused_sum, fused_norm);
+        INFINILM_TRACE_OP(RmsNormAddRmsNorm, fused_norm);
+    }
+#endif
+    if (!fused_norm) {
+        // Portable fallback: RmsNorm -> Add -> RmsNorm, one launch per stage.
+        auto attn_normed = post_attention_layernorm_->forward(runtime, hidden);
+        fused_sum = infinilm::runtime::Tensor::empty(runtime, hidden->shape(), hidden->dtype());
+        infinilm::execution::submit<infini::ops::Add>(
+            runtime, infini::ops::Add::DefaultConfig(runtime.device().type()),
+            attn_normed, residual, fused_sum);
+        INFINILM_TRACE_OP(Add, fused_sum);
+        fused_norm = pre_feedforward_layernorm_->forward(runtime, fused_sum);
+    }
 
     auto mlp_out = mlp_->forward(runtime, fused_norm);
     return {fused_sum, mlp_out};
@@ -202,15 +180,48 @@ Gemma4DecoderLayer::forward_tail_from_core(
     infinilm::global_state::ForwardContext &forward_context) const {
     auto core = run_core(runtime, positions, normed_input, residual, forward_context);
     const float scalar_f = rounded_layer_scalar(core.second);
-    auto scaled = infinilm::runtime::Tensor::empty(runtime, core.second->shape(), core.second->dtype());
-    auto next_normed = infinilm::runtime::Tensor::empty(runtime, core.second->shape(), core.second->dtype());
-    infinilm::execution::submit<infini::ops::RmsNormAddScaleRmsNorm>(
-        runtime, infini::ops::RmsNormAddScaleRmsNorm::DefaultConfig(runtime.device().type()),
-        core.second, core.first, post_feedforward_layernorm_->weight(),
-        next_input_norm_weight,
-        static_cast<float>(post_feedforward_layernorm_->eps()), scalar_f, scaled,
-        next_normed);
-    INFINILM_TRACE_OP(RmsNormAddScaleRmsNorm, next_normed);
+    infinilm::runtime::Tensor scaled;
+    infinilm::runtime::Tensor next_normed;
+#if defined(INFINI_OPS_HAS_RMS_NORM_ADD_SCALE_RMS_NORM)
+    if (gemma_fused_ops_enabled(runtime)) {
+        scaled = infinilm::runtime::Tensor::empty(runtime, core.second->shape(), core.second->dtype());
+        next_normed = infinilm::runtime::Tensor::empty(runtime, core.second->shape(), core.second->dtype());
+        infinilm::execution::submit<infini::ops::RmsNormAddScaleRmsNorm>(
+            runtime, infini::ops::RmsNormAddScaleRmsNorm::DefaultConfig(runtime.device().type()),
+            core.second, core.first, post_feedforward_layernorm_->weight(),
+            next_input_norm_weight,
+            static_cast<float>(post_feedforward_layernorm_->eps()), scalar_f, scaled,
+            next_normed);
+        INFINILM_TRACE_OP(RmsNormAddScaleRmsNorm, next_normed);
+    }
+#endif
+    if (!scaled) {
+        // Portable fallback: RmsNorm -> Add -> Mul(scalar) -> RmsNorm. The
+        // scalar multiply uses a full-shape constant tensor (the same
+        // dtype-rounded constant the fused path receives), which every
+        // backend's tensor-form Mul implements.
+        auto ff_normed = post_feedforward_layernorm_->forward(runtime, core.second);
+        auto sum = infinilm::runtime::Tensor::empty(runtime, core.second->shape(), core.second->dtype());
+        infinilm::execution::submit<infini::ops::Add>(
+            runtime, infini::ops::Add::DefaultConfig(runtime.device().type()),
+            ff_normed, core.first, sum);
+        INFINILM_TRACE_OP(Add, sum);
+        auto scalar_t = infinilm::runtime::Tensor::empty(runtime, sum->shape(), sum->dtype());
+        infinilm::execution::submit<infini::ops::Fill>(
+            runtime, infini::ops::Fill::DefaultConfig(runtime.device().type()), scalar_t,
+            static_cast<double>(scalar_f), scalar_t);
+        scaled = infinilm::runtime::Tensor::empty(runtime, sum->shape(), sum->dtype());
+        infinilm::execution::submit<infini::ops::Mul>(
+            runtime, infini::ops::Mul::DefaultConfig(runtime.device().type()),
+            sum, scalar_t, scaled);
+        INFINILM_TRACE_OP(Mul, scaled);
+        next_normed = infinilm::runtime::Tensor::empty(runtime, sum->shape(), sum->dtype());
+        infinilm::execution::submit<infini::ops::RmsNorm>(
+            runtime, infini::ops::RmsNorm::DefaultConfig(runtime.device().type()),
+            scaled, next_input_norm_weight,
+            static_cast<float>(post_feedforward_layernorm_->eps()), next_normed);
+        INFINILM_TRACE_OP(RMSNorm, next_normed);
+    }
     return {scaled, next_normed};
 }
 

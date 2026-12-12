@@ -13,14 +13,17 @@
  * S3 numeric semantics (aligned with HF v5.10.0):
  *  - forward: model (text) -> lm_head; packed prefill gathers the last token
  *    the same way as TextCausalLM;
- *  - softcap: logits = cap*tanh(logits/cap), with tanh from the metax Tanh op
- *    this team added to InfiniOps (R9, aligned with torch.tanh);
+ *  - softcap: logits = cap*tanh(logits/cap); tanh uses the dedicated Tanh op
+ *    (the R9 metax kernel, or any profile-provided implementation), falling
+ *    back to tanh(x)=2*sigmoid(2x)-1 only when the build profile has no tanh
+ *    (explicit one-time warning; see gemma4_unified_fused_ops.hpp);
  *  - reset_cache: per-layer heterogeneous KV (sliding/global geometries),
  *    STATIC backend only.
  */
 #include "gemma4_unified_for_conditional_generation.hpp"
 
 #include <cstdint>
+#include <cstdio>
 #include <exception>
 #include <stdexcept>
 #include <string>
@@ -29,11 +32,17 @@
 #include "runtime/device.hpp"
 #include "runtime/runtime.hpp"
 
+#include <base/add.h>
+#include <base/fill.h>
+#include <base/mul.h>
+#include <base/sigmoid.h>
+
 #include "../../cache/kv_cache.hpp"
 #include "../../engine/distributed/communication_group.hpp"
 #include "../../execution/submit.hpp"
 #include "../../global_state/forward_context.hpp"
 #include "../../parallel/topology.hpp"
+#include "gemma4_unified_fused_ops.hpp"
 #include "gemma4_unified_model.hpp"
 
 namespace infinilm::models::gemma4_unified {
@@ -232,7 +241,9 @@ Gemma4UnifiedForConditionalGeneration::Gemma4UnifiedForConditionalGeneration(
         // flattens the logits). Final fix: add a metax Tanh kernel to
         // InfiniOps (R9; fp32 internal math, output cast to the dtype), and
         // run the chain logits/cap -> Tanh -> x cap at the end of forward
-        // (see the comments inside forward).
+        // (see the comments inside forward). P5: profiles without tanh
+        // (e.g. the official pristine profiles) keep the sigmoid composition
+        // as an explicit, warned fallback.
         // (Note: the mixed-precision bf16 x bf16 -> f32 GEMM for lm_head is
         // not supported by mcblas - the measured error is "combination of the
         // parameters Atype, Btype and Ctype is not supported" - so the
@@ -312,18 +323,22 @@ InfinilmModel::Output Gemma4UnifiedForConditionalGeneration::forward(
     }
 
     // Final softcap: cap*tanh(x/cap), matching the HF op chain
-    // (logits/cap -> tanh -> x cap) op by op. Tanh uses the metax kernel this
-    // team added to InfiniOps (the R9 fix; aligned with torch.tanh semantics:
-    // fp32 internal math, output cast to the tensor dtype). The earlier
-    // sigmoid composition had an ~0.117 bf16 staircase (R9 history in design
-    // doc section 12.16) and has been replaced by this op chain.
+    // (logits/cap -> tanh -> x cap) op by op. The dedicated Tanh op (fp32
+    // internal math, output cast to the tensor dtype; the R9 fix) is used
+    // whenever the build profile provides it (INFINI_OPS_HAS_TANH plus a
+    // live implementation for this device). Profiles without tanh fall back
+    // to tanh(x) = 2*sigmoid(2x)-1 with a one-time explicit warning (the
+    // earlier sigmoid composition had an ~0.117 bf16 staircase; that
+    // disclosure-tagged trade-off is only taken where no tanh exists). If
+    // even the fallback chain is unavailable the softcap fails explicitly.
     const auto device_type = runtime.device().type();
     const auto fill_config = infini::ops::Fill::DefaultConfig(device_type);
     const auto mul_config = infini::ops::Mul::DefaultConfig(device_type);
-    // P1-C: the two softcap constant scales are cached per shape. Decode
-    // (including the post-gather prefill last-token path) has the fixed shape
-    // [1, num_requests, vocab], so Fill runs once and every later step issues
-    // only Mul; numerics stay bit-identical.
+    // P1-C: the softcap constant tensors (1/cap, cap; plus 2 and -1 when the
+    // tanh fallback is in use) are cached per shape. Decode (including the
+    // post-gather prefill last-token path) has the fixed shape
+    // [1, num_requests, vocab], so Fill runs once and every later step
+    // issues only Mul/Add; numerics stay bit-identical.
     if (!softcap_scale_inv_ || softcap_scale_inv_->shape() != logits->shape()
         || softcap_scale_inv_->dtype() != logits->dtype()) {
         softcap_scale_inv_ = Tensor::empty(runtime, logits->shape(), logits->dtype());
@@ -332,18 +347,69 @@ InfinilmModel::Output Gemma4UnifiedForConditionalGeneration::forward(
             runtime, fill_config, softcap_scale_inv_, 1.0 / softcap_, softcap_scale_inv_);
         infinilm::execution::submit<infini::ops::Fill>(
             runtime, fill_config, softcap_scale_, softcap_, softcap_scale_);
+        // The fallback constants are only materialized when the sigmoid tanh
+        // fallback can actually run (tanh availability is constant per
+        // process), so the default fused path issues exactly the same ops as
+        // before this change.
+        if (!gemma_tanh_enabled(runtime)) {
+            softcap_two_ = Tensor::empty(runtime, logits->shape(), logits->dtype());
+            softcap_minus_one_ = Tensor::empty(runtime, logits->shape(), logits->dtype());
+            infinilm::execution::submit<infini::ops::Fill>(
+                runtime, fill_config, softcap_two_, 2.0, softcap_two_);
+            infinilm::execution::submit<infini::ops::Fill>(
+                runtime, fill_config, softcap_minus_one_, -1.0, softcap_minus_one_);
+        }
     }
     auto scaled = Tensor::empty(runtime, logits->shape(), logits->dtype());
     infinilm::execution::submit<infini::ops::Mul>(runtime, mul_config, logits, softcap_scale_inv_, scaled);
     INFINILM_TRACE_OP(Mul, scaled);
 
-    auto tanh_out = Tensor::empty(runtime, scaled->shape(), scaled->dtype());
-    infinilm::execution::submit<infini::ops::Tanh>(
-        runtime, infini::ops::Tanh::DefaultConfig(device_type), scaled, tanh_out);
-    INFINILM_TRACE_OP(Tanh, tanh_out);
+    auto capped = Tensor::empty(runtime, logits->shape(), logits->dtype());
+#if defined(INFINI_OPS_HAS_TANH)
+    if (gemma_tanh_enabled(runtime)) {
+        auto tanh_out = Tensor::empty(runtime, scaled->shape(), scaled->dtype());
+        infinilm::execution::submit<infini::ops::Tanh>(
+            runtime, infini::ops::Tanh::DefaultConfig(device_type), scaled, tanh_out);
+        INFINILM_TRACE_OP(Tanh, tanh_out);
+        infinilm::execution::submit<infini::ops::Mul>(runtime, mul_config, tanh_out, softcap_scale_, capped);
+        INFINILM_TRACE_OP(Mul, capped);
+        return {capped, hidden_states};
+    }
+#endif // defined(INFINI_OPS_HAS_TANH)
 
-    auto capped = Tensor::empty(runtime, tanh_out->shape(), tanh_out->dtype());
-    infinilm::execution::submit<infini::ops::Mul>(runtime, mul_config, tanh_out, softcap_scale_, capped);
+    // Portable tanh fallback: tanh(x) = 2*sigmoid(2x) - 1 (one-time warning;
+    // see the softcap precision note in the constructor). The dependency
+    // chain is probed first: when Sigmoid/Add/Mul are not usable on this
+    // device the profile has no tanh support at all, and the softcap must
+    // fail explicitly instead of silently degrading.
+    if (!gemma_tanh_fallback_available(runtime)) {
+        throw std::runtime_error(
+            "gemma4_unified final logit softcap: this build profile has no tanh support "
+            "(neither the Tanh op nor the sigmoid fallback chain is available for this device)");
+    }
+    static const bool fallback_warned = [] {
+        std::fprintf(stderr,
+                     "[gemma4_unified] WARNING: Tanh op unavailable; final logit softcap uses the "
+                     "sigmoid fallback tanh(x)=2*sigmoid(2x)-1 (bf16 staircase up to ~0.12 on the "
+                     "logits; disclosed trade-off)\n");
+        return true;
+    }();
+    (void)fallback_warned;
+    auto doubled = Tensor::empty(runtime, scaled->shape(), scaled->dtype());
+    infinilm::execution::submit<infini::ops::Mul>(runtime, mul_config, scaled, softcap_two_, doubled);
+    INFINILM_TRACE_OP(Mul, doubled);
+    auto sigmoid_out = Tensor::empty(runtime, doubled->shape(), doubled->dtype());
+    infinilm::execution::submit<infini::ops::Sigmoid>(
+        runtime, infini::ops::Sigmoid::DefaultConfig(device_type), doubled, sigmoid_out);
+    INFINILM_TRACE_OP(Sigmoid, sigmoid_out);
+    auto sigmoid_twice = Tensor::empty(runtime, sigmoid_out->shape(), sigmoid_out->dtype());
+    infinilm::execution::submit<infini::ops::Mul>(runtime, mul_config, sigmoid_out, softcap_two_, sigmoid_twice);
+    INFINILM_TRACE_OP(Mul, sigmoid_twice);
+    auto tanh_fallback = Tensor::empty(runtime, sigmoid_twice->shape(), sigmoid_twice->dtype());
+    infinilm::execution::submit<infini::ops::Add>(
+        runtime, infini::ops::Add::DefaultConfig(device_type), sigmoid_twice, softcap_minus_one_, tanh_fallback);
+    INFINILM_TRACE_OP(Add, tanh_fallback);
+    infinilm::execution::submit<infini::ops::Mul>(runtime, mul_config, tanh_fallback, softcap_scale_, capped);
     INFINILM_TRACE_OP(Mul, capped);
 
     return {capped, hidden_states};

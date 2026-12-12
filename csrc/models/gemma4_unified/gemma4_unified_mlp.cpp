@@ -9,9 +9,13 @@
 #include "runtime/device.hpp"
 #include "runtime/runtime.hpp"
 
+#include <base/gelu.h>
+#include <base/mul.h>
+
 #include "../../execution/submit.hpp"
 #include "../../layers/linear/linear.hpp"
 #include "../../models/models_registry.hpp"
+#include "gemma4_unified_fused_ops.hpp"
 
 namespace infinilm::models::gemma4_unified {
 
@@ -86,10 +90,31 @@ infinilm::runtime::Tensor Gemma4GeGLUMLP::forward(
     auto act_shape = gate_up->shape();
     act_shape.back() /= 2;
     auto act = infinilm::runtime::Tensor::empty(runtime, act_shape, gate_up->dtype());
-    infinilm::execution::submit<infini::ops::GelutanhAndMul>(
-        runtime, infini::ops::GelutanhAndMul::DefaultConfig(runtime.device().type()),
-        gate_up, act);
-    INFINILM_TRACE_OP(GelutanhAndMul, act);
+#if defined(INFINI_OPS_HAS_GELUTANH_AND_MUL)
+    if (gemma_fused_ops_enabled(runtime)) {
+        infinilm::execution::submit<infini::ops::GelutanhAndMul>(
+            runtime, infini::ops::GelutanhAndMul::DefaultConfig(runtime.device().type()),
+            gate_up, act);
+        INFINILM_TRACE_OP(GelutanhAndMul, act);
+        return down_proj_->forward(runtime, act);
+    }
+#endif
+    // Portable fallback (no fused GeGLU in this build/device):
+    // gelu(approximate="tanh") rounded to T, then multiply by the up half -
+    // the same op boundaries the fused operator replicates.
+    const auto last = static_cast<size_t>(gate_up->ndim() - 1);
+    const size_t half = static_cast<size_t>(act_shape.back());
+    auto gate_view = gate_up->narrow({{last, 0, half}})->contiguous(runtime);
+    auto up_view = gate_up->narrow({{last, half, half}})->contiguous(runtime);
+    auto gate_act = infinilm::runtime::Tensor::empty(runtime, act_shape, gate_up->dtype());
+    infinilm::execution::submit<infini::ops::Gelu>(
+        runtime, infini::ops::Gelu::DefaultConfig(runtime.device().type()),
+        gate_view, std::string{"tanh"}, gate_act);
+    INFINILM_TRACE_OP(Gelu, gate_act);
+    infinilm::execution::submit<infini::ops::Mul>(
+        runtime, infini::ops::Mul::DefaultConfig(runtime.device().type()),
+        gate_act, up_view, act);
+    INFINILM_TRACE_OP(Mul, act);
 
     return down_proj_->forward(runtime, act);
 }
