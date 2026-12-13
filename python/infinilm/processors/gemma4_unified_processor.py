@@ -179,10 +179,11 @@ class Gemma4UnifiedProcessor(BasicLLMProcessor):
                 return_mm_token_type_ids=True,
                 **kwargs,
             )
-        except TypeError:
-            # Older transformers processors do not accept the explicit flag;
-            # their default may still emit mm_token_type_ids and the
-            # validation below raises if it is missing.
+        except TypeError as exc:
+            # Retry only when the processor rejects the explicit flag itself;
+            # a TypeError raised inside the processor must propagate.
+            if "return_mm_token_type_ids" not in str(exc):
+                raise
             comp = self.processor(
                 text=[prompt],
                 images=list(images) if images else None,

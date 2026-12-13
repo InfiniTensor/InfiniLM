@@ -228,7 +228,10 @@ infinilm::runtime::Tensor Gemma4UnifiedModel::forward(
         // failure when the ids carry media placeholders but the corresponding
         // tensors are absent (HF substitutes pad embeddings here; this model
         // refuses to silently diverge from the requested input).
-        if (input.input_ids.has_value()) {
+        // Decode steps feed the single sampled token: a sampled media id is a
+        // legal vocabulary token there and must decode normally (the guard is
+        // a prefill input-contract check).
+        if (input.input_ids.has_value() && input.input_ids.value()->numel() > 1) {
             const auto image_runs = find_placeholder_runs(
                 runtime, input.input_ids.value(), image_token_id_,
                 "input_ids (image placeholder scan)");

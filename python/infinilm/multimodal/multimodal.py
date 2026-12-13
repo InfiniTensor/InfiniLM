@@ -8,7 +8,7 @@ import wave
 from io import BytesIO
 from typing import List, Union
 
-from PIL import Image, ImageOps
+from PIL import Image
 
 # Audio decoding (benchmarked against the S4-3c official evaluation package):
 #   1) 16 kHz mono 16-bit PCM WAV - the exact stdlib fast path (bit-identical
@@ -24,7 +24,21 @@ from PIL import Image, ImageOps
 # 16-bit) and Trump_WEF_2018_10s.mp3 (44.1 kHz stereo); both take path 2.
 
 
+def _fetch_url_bytes(url: str) -> bytes:
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(url, timeout=30) as response:
+            return response.read()
+    except Exception as exc:  # noqa: BLE001 - uniform fetch-error surface
+        raise ValueError(f"Failed to fetch media URL {url!r}: {exc}") from exc
+
+
 def _load_image(image_url):
+    if isinstance(image_url, str) and image_url.startswith(("http://", "https://")):
+        return Image.open(BytesIO(_fetch_url_bytes(image_url))).convert(
+            "RGB"
+        ), image_url
     if isinstance(image_url, str) and image_url.startswith("data:image/"):
         try:
             _, encoded = image_url.split(",", 1)
@@ -37,11 +51,9 @@ def _load_image(image_url):
             raise ValueError("Invalid base64 image data.") from exc
 
         image_id = f"data:image:{hashlib.sha256(image_data).hexdigest()}"
-        return ImageOps.exif_transpose(Image.open(BytesIO(image_data))).convert(
-            "RGB"
-        ), image_id
+        return Image.open(BytesIO(image_data)).convert("RGB"), image_id
 
-    return ImageOps.exif_transpose(Image.open(image_url)).convert("RGB"), image_url
+    return Image.open(image_url).convert("RGB"), image_url
 
 
 def _decode_wav_bytes(data: bytes):
@@ -203,6 +215,8 @@ def _load_audio(audio_url):
         waveform = audio_url.astype(np.float32, copy=False).reshape(-1)
         return waveform, f"predecoded_audio:{waveform.size}"
 
+    if isinstance(audio_url, str) and audio_url.startswith(("http://", "https://")):
+        return _decode_audio_bytes(_fetch_url_bytes(audio_url)), audio_url
     if isinstance(audio_url, str) and audio_url.startswith("data:audio/"):
         try:
             _, encoded = audio_url.split(",", 1)
