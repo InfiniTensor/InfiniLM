@@ -206,14 +206,20 @@ Gemma4DecoderLayer::forward_tail_from_core(
             runtime, infini::ops::Add::DefaultConfig(runtime.device().type()),
             ff_normed, core.first, sum);
         INFINILM_TRACE_OP(Add, sum);
-        auto scalar_t = infinilm::runtime::Tensor::empty(runtime, sum->shape(), sum->dtype());
-        infinilm::execution::submit<infini::ops::Fill>(
-            runtime, infini::ops::Fill::DefaultConfig(runtime.device().type()), scalar_t,
-            static_cast<double>(scalar_f), scalar_t);
+        // P1-C cache, shared with the portable fallback: the dtype-rounded
+        // scalar is a host constant, so its constant tensor is materialised
+        // once per shape (numerics identical to a per-call Fill).
+        if (!layer_scalar_scale_ || layer_scalar_scale_->shape() != sum->shape()
+            || layer_scalar_scale_->dtype() != sum->dtype()) {
+            layer_scalar_scale_ = infinilm::runtime::Tensor::empty(runtime, sum->shape(), sum->dtype());
+            infinilm::execution::submit<infini::ops::Fill>(
+                runtime, infini::ops::Fill::DefaultConfig(runtime.device().type()),
+                layer_scalar_scale_, static_cast<double>(scalar_f), layer_scalar_scale_);
+        }
         scaled = infinilm::runtime::Tensor::empty(runtime, sum->shape(), sum->dtype());
         infinilm::execution::submit<infini::ops::Mul>(
             runtime, infini::ops::Mul::DefaultConfig(runtime.device().type()),
-            sum, scalar_t, scaled);
+            sum, layer_scalar_scale_, scaled);
         INFINILM_TRACE_OP(Mul, scaled);
         next_normed = infinilm::runtime::Tensor::empty(runtime, sum->shape(), sum->dtype());
         infinilm::execution::submit<infini::ops::RmsNorm>(

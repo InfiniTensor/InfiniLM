@@ -127,7 +127,9 @@ class Gemma4UnifiedProcessor(BasicLLMProcessor):
                     raise NotImplementedError(
                         f"gemma4_unified chat template does not support content type: {item_type!r}"
                     )
-            normalized.append({"role": message.get("role", "user"), "content": items})
+            # Preserve message-level fields (tool_calls / reasoning / name /
+            # tool_call_id ...): the real chat template renders them.
+            normalized.append({**message, "content": items})
         if tokenize and has_media:
             raise NotImplementedError(
                 "gemma4_unified: apply_chat_template with media only supports tokenize=False"
@@ -168,13 +170,26 @@ class Gemma4UnifiedProcessor(BasicLLMProcessor):
                 "gemma4_unified multimodal input only supports return_tensors='pt'"
             )
 
-        comp = self.processor(
-            text=[prompt],
-            images=list(images) if images else None,
-            audio=list(audios) if audios else None,
-            return_tensors="pt",
-            **kwargs,
-        )
+        try:
+            comp = self.processor(
+                text=[prompt],
+                images=list(images) if images else None,
+                audio=list(audios) if audios else None,
+                return_tensors="pt",
+                return_mm_token_type_ids=True,
+                **kwargs,
+            )
+        except TypeError:
+            # Older transformers processors do not accept the explicit flag;
+            # their default may still emit mm_token_type_ids and the
+            # validation below raises if it is missing.
+            comp = self.processor(
+                text=[prompt],
+                images=list(images) if images else None,
+                audio=list(audios) if audios else None,
+                return_tensors="pt",
+                **kwargs,
+            )
         self._validate_and_annotate(comp)
         return comp
 

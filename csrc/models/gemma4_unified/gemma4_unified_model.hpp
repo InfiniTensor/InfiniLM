@@ -60,6 +60,7 @@ protected:
     // default 258881 in the v5.10.0 dataclass; when config.json does not
     // serialize the key, the HF default applies).
     int64_t audio_token_id_{258881};
+    int64_t image_token_id_{258880};
 };
 
 } // namespace infinilm::models::gemma4_unified

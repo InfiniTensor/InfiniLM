@@ -41,6 +41,18 @@ public:
     size_t intermediate_size() const { return intermediate_size_; }
 
 protected:
+    // GateUpParallelLinear participates in post-load processing through
+    // loading_children() (mirrors qwen3_next_sparse_moe_block and this
+    // model's qkv_proj handling; without this the MLP would miss the
+    // pre_transpose / quant preparation hooks).
+    std::vector<std::shared_ptr<infinilm::weights::ModelWeights>> loading_children() const override {
+        auto result = infinilm::weights::ModelWeights::loading_children();
+        if (gate_up_proj_) {
+            result.push_back(gate_up_proj_);
+        }
+        return result;
+    }
+
     // B2.5 (pre-registered 2026-12-10): gate/up merged into a single GEMM
     // (the GateUpParallelLinear used by qwen3_next; the checkpoint keys
     // gate_proj/up_proj are merged at load time and the weight-tree keys stay

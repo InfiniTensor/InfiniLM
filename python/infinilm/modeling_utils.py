@@ -509,11 +509,18 @@ def load_model_state_dict_by_file(
         checkpoint_batches(), desc="Processing files"
     ):
         tqdm.write(f"Processing: {label}")
-        embedding_key = (
-            "model.embed_tokens.weight"
-            if is_bin and not is_qwen35
-            else tie_embedding_key
-        )
+        if is_bin and not is_qwen35:
+            # A .bin checkpoint saved with the original HF key names keeps the
+            # model-specific embedding key (gemma4_unified:
+            # model.language_model.embed_tokens.weight); legacy layouts use
+            # the bare model.embed_tokens.weight.
+            embedding_key = (
+                tie_embedding_key
+                if model_type == "gemma4_unified"
+                else "model.embed_tokens.weight"
+            )
+        else:
+            embedding_key = tie_embedding_key
         if embedding_key in model_param:
             embed_tokens_torch_unscaled = model_param[embedding_key]
             if (

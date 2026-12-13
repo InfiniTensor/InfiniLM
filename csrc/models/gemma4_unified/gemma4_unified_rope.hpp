@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cassert>
 #include <memory>
 
 #include "../../weights/weights.hpp"
@@ -78,9 +79,11 @@ public:
     // head_dim, consumed by the decode fused op gemma_qkv_post; the semantics
     // match the packed-table split of the framework RoPE.
     infinilm::runtime::Tensor cos_view() const {
+        assert(cos_sin_cache_ && "ProportionalRoPE views require the packed GPU table");
         return cos_sin_cache_->narrow({{1, 0, static_cast<int64_t>(head_dim_ / 2)}});
     }
     infinilm::runtime::Tensor sin_view() const {
+        assert(cos_sin_cache_ && "ProportionalRoPE views require the packed GPU table");
         return cos_sin_cache_->narrow({{1, static_cast<int64_t>(head_dim_ / 2),
                                         static_cast<int64_t>(head_dim_ / 2)}});
     }

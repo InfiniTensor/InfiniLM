@@ -61,8 +61,9 @@ protected:
     std::shared_ptr<Gemma4UnifiedModel> model_;
     std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> lm_head_;
     double softcap_{0.0};                        // final_logit_softcapping;
-                                                 // <=0 disables softcap
-                                                 // (HF None semantics)
+                                                 // absent/null disables it
+                                                 // (HF None semantics); a
+                                                 // present value must be > 0
     infinilm::runtime::Tensor last_token_shift_; // int32 [-1], used by the
                                                  // packed-prefill last-token
                                                  // gather

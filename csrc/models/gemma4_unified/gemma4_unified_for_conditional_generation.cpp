@@ -216,8 +216,9 @@ Gemma4UnifiedForConditionalGeneration::Gemma4UnifiedForConditionalGeneration(
         const auto &dtype{model_config->get_dtype()};
 
         // Final softcap (HF final_logit_softcapping; 30 for gemma4).
-        // HF-consistent semantics: a missing/null field disables the softcap
-        // (softcap_<=0 means disabled).
+        // HF semantics: a missing/null field disables the softcap; when the
+        // field is present it must be > 0 (a serialized 0/negative value is
+        // rejected instead of being silently treated as "disabled").
         softcap_ = 0.0;
         if (text.contains("final_logit_softcapping") && !text["final_logit_softcapping"].is_null()) {
             softcap_ = text["final_logit_softcapping"].get<double>();
@@ -323,7 +324,12 @@ InfinilmModel::Output Gemma4UnifiedForConditionalGeneration::forward(
     }
 
     // Final softcap: cap*tanh(x/cap), matching the HF op chain
-    // (logits/cap -> tanh -> x cap) op by op. The dedicated Tanh op (fp32
+    // (logits/cap -> tanh -> x cap). The reciprocal 1/cap is precomputed in
+    // the model dtype (bf16 rounding of 1/30 is +0.342%), bounding the
+    // deviation from HF's exact division by <= ~0.05 absolute logits at
+    // |logits| <= 30 - below one bf16 ULP at that magnitude; the ops
+    // profiles expose no Div op, so the multiply form is the portable
+    // choice. The dedicated Tanh op (fp32
     // internal math, output cast to the tensor dtype; the R9 fix) is used
     // whenever the build profile provides it (INFINI_OPS_HAS_TANH plus a
     // live implementation for this device). Profiles without tanh fall back
@@ -389,7 +395,7 @@ InfinilmModel::Output Gemma4UnifiedForConditionalGeneration::forward(
     }
     static const bool fallback_warned = [] {
         std::fprintf(stderr,
-                     "[gemma4_unified] WARNING: Tanh op unavailable; final logit softcap uses the "
+                     "[gemma4_unified] WARNING: fused Tanh path disabled (portable override or profile without tanh); final logit softcap uses the "
                      "sigmoid fallback tanh(x)=2*sigmoid(2x)-1 (bf16 staircase up to ~0.12 on the "
                      "logits; disclosed trade-off)\n");
         return true;
@@ -437,6 +443,16 @@ void Gemma4UnifiedForConditionalGeneration::reset_cache(
     if (nullptr == static_config) {
         throw std::invalid_argument(
             "gemma4_unified requires a StaticKVCacheConfig for the STATIC backend");
+    }
+    // Adversarial-review hardening (2026-12-13): with more than one cache row
+    // the frame AttentionLayer fallback decodes several rows at once and the
+    // sliding-window truncation (ledger P1-D / L1) cannot be expressed there;
+    // sliding layers would silently attend the full history. Refuse
+    // explicitly instead of degrading silently.
+    if (static_config->max_batch_size() > 1) {
+        throw std::invalid_argument(
+            "gemma4_unified requires static-cache max_batch_size=1: batched multi-row decode "
+            "cannot preserve the sliding-window truncation semantics");
     }
 
     const auto &json = model_config_->get_config_json();

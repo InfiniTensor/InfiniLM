@@ -8,7 +8,7 @@ import wave
 from io import BytesIO
 from typing import List, Union
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 # Audio decoding (benchmarked against the S4-3c official evaluation package):
 #   1) 16 kHz mono 16-bit PCM WAV - the exact stdlib fast path (bit-identical
@@ -37,9 +37,11 @@ def _load_image(image_url):
             raise ValueError("Invalid base64 image data.") from exc
 
         image_id = f"data:image:{hashlib.sha256(image_data).hexdigest()}"
-        return Image.open(BytesIO(image_data)).convert("RGB"), image_id
+        return ImageOps.exif_transpose(Image.open(BytesIO(image_data))).convert(
+            "RGB"
+        ), image_id
 
-    return Image.open(image_url).convert("RGB"), image_url
+    return ImageOps.exif_transpose(Image.open(image_url)).convert("RGB"), image_url
 
 
 def _decode_wav_bytes(data: bytes):

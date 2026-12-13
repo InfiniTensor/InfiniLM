@@ -87,8 +87,10 @@ protected:
     std::shared_ptr<infinilm::layers::RMSNorm> post_feedforward_layernorm_;
     infinilm::runtime::Tensor layer_scalar_; // scalar [1]
     // P1-C: the constant scale tensor for x*layer_scalar is cached per shape
-    // (decode shapes are fixed, so Fill runs once; prefill shape changes
-    // rebuild it once). The numerics are bit-identical to a per-call Fill.
+    // by the portable fallback tail (decode shapes are fixed, so Fill runs
+    // once; prefill shape changes rebuild it once; numerics bit-identical to
+    // a per-call Fill). The fused tail kernel receives the same rounded host
+    // constant directly and does not use this member.
     mutable infinilm::runtime::Tensor layer_scalar_scale_;
     std::shared_ptr<Gemma4Attention> self_attn_;
     std::shared_ptr<Gemma4GeGLUMLP> mlp_;

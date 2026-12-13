@@ -109,16 +109,17 @@ size_t count_mask_true(infinilm::runtime::Runtime &runtime,
 // loop control for device-side narrow/copy_from (not tensor computation).
 // Multimodal prefill is batch=1 (ledger L2), and input_ids are scanned in
 // [1, S] row-major order.
-std::vector<std::pair<size_t, size_t>> find_audio_placeholder_runs(
+std::vector<std::pair<size_t, size_t>> find_placeholder_runs(
     infinilm::runtime::Runtime &runtime,
     const infinilm::runtime::Tensor &input_ids,
-    int64_t audio_token_id) {
-    const std::vector<int64_t> ids = read_int64_metadata(runtime, input_ids, "input_ids (audio placeholder scan)");
+    int64_t token_id,
+    const char *what) {
+    const std::vector<int64_t> ids = read_int64_metadata(runtime, input_ids, what);
     std::vector<std::pair<size_t, size_t>> runs;
     bool in_run = false;
     size_t run_start = 0;
     for (size_t i = 0; i < ids.size(); ++i) {
-        const bool is_audio = ids[i] == audio_token_id;
+        const bool is_audio = ids[i] == token_id;
         if (is_audio && !in_run) {
             run_start = i;
             in_run = true;
@@ -156,6 +157,14 @@ Gemma4UnifiedModel::Gemma4UnifiedModel(
         }
         if (audio_token_id_ < 0) {
             throw std::invalid_argument("gemma4_unified audio_token_id must be non-negative");
+        }
+        // Image placeholder token id (HF Gemma4UnifiedConfig.image_token_id,
+        // default 258880); used only by the stray-placeholder guards.
+        if (root.contains("image_token_id") && !root["image_token_id"].is_null()) {
+            image_token_id_ = root["image_token_id"].get<int64_t>();
+        }
+        if (image_token_id_ < 0) {
+            throw std::invalid_argument("gemma4_unified image_token_id must be non-negative");
         }
         auto text_config = std::make_shared<infinilm::config::ModelConfig>(root["text_config"]);
         const auto &dtype{model_config->get_dtype()};
@@ -215,7 +224,26 @@ infinilm::runtime::Tensor Gemma4UnifiedModel::forward(
     const bool has_vision = input.pixel_values.has_value() && !input.pixel_values->empty();
     const bool has_audio = input.input_features.has_value() && !input.input_features->empty();
     if (!has_vision && !has_audio) {
-        // Pure text path (S3 semantics, unchanged).
+        // Pure text path. Adversarial-review hardening (2026-12-13): explicit
+        // failure when the ids carry media placeholders but the corresponding
+        // tensors are absent (HF substitutes pad embeddings here; this model
+        // refuses to silently diverge from the requested input).
+        if (input.input_ids.has_value()) {
+            const auto image_runs = find_placeholder_runs(
+                runtime, input.input_ids.value(), image_token_id_,
+                "input_ids (image placeholder scan)");
+            if (!image_runs.empty()) {
+                throw std::invalid_argument(
+                    "gemma4_unified: input_ids contain image placeholders but pixel_values is missing");
+            }
+            const auto audio_runs = find_placeholder_runs(
+                runtime, input.input_ids.value(), audio_token_id_,
+                "input_ids (audio placeholder scan)");
+            if (!audio_runs.empty()) {
+                throw std::invalid_argument(
+                    "gemma4_unified: input_ids contain audio placeholders but input_features is missing");
+            }
+        }
         return language_model_->forward(input, forward_context);
     }
     if (runtime.isGraphRecording()) {
@@ -327,7 +355,9 @@ infinilm::runtime::Tensor Gemma4UnifiedModel::forward(
                 "gemma4_unified audio scatter requires input_ids numel == query seq_len "
                 "(batch=1 prefill)");
         }
-        const std::vector<std::pair<size_t, size_t>> audio_runs = find_audio_placeholder_runs(runtime, input.input_ids.value(), audio_token_id_);
+        const std::vector<std::pair<size_t, size_t>> audio_runs = find_placeholder_runs(
+            runtime, input.input_ids.value(), audio_token_id_,
+            "input_ids (audio placeholder scan)");
         const auto &features = input.input_features.value();
         if (audio_runs.size() != features.size()) {
             throw std::invalid_argument(
@@ -369,10 +399,24 @@ infinilm::runtime::Tensor Gemma4UnifiedModel::forward(
         // placeholders while input_features is absent fails explicitly (HF
         // silently substitutes pad embeddings for the placeholder ids; we do
         // not stay silent).
-        const std::vector<std::pair<size_t, size_t>> stray_runs = find_audio_placeholder_runs(runtime, input.input_ids.value(), audio_token_id_);
+        const std::vector<std::pair<size_t, size_t>> stray_runs = find_placeholder_runs(
+            runtime, input.input_ids.value(), audio_token_id_,
+            "input_ids (audio placeholder scan)");
         if (!stray_runs.empty()) {
             throw std::invalid_argument(
                 "gemma4_unified: input_ids contain audio placeholders but input_features is missing");
+        }
+    }
+
+    // Mirror guard for the image side: audio-only requests that still carry
+    // image placeholders fail explicitly.
+    if (!has_vision) {
+        const auto image_stray_runs = find_placeholder_runs(
+            runtime, input.input_ids.value(), image_token_id_,
+            "input_ids (image placeholder scan)");
+        if (!image_stray_runs.empty()) {
+            throw std::invalid_argument(
+                "gemma4_unified: input_ids contain image placeholders but pixel_values is missing");
         }
     }
 
