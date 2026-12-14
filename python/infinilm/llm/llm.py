@@ -230,10 +230,13 @@ class LLMEngine:
 
         self.cache_type = config.cache_type
 
-        # Get EOS token IDs from model config
-        self.eos_token_ids = self.model_runner.eos_token_id or []
-        if isinstance(self.eos_token_ids, int):
-            self.eos_token_ids = [self.eos_token_ids]
+        eos_token_ids = self.model_runner.eos_token_id
+        if isinstance(eos_token_ids, int):
+            eos_token_ids = [eos_token_ids]
+        if not eos_token_ids:
+            tokenizer_eos = getattr(self.tokenizer, "eos_token_id", None)
+            eos_token_ids = [] if tokenizer_eos is None else [tokenizer_eos]
+        self.eos_token_ids = eos_token_ids
 
         logger.info(
             f"LLMEngine initialized with model at {config.model_path} "
