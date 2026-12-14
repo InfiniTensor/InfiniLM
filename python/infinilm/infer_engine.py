@@ -229,6 +229,7 @@ class InferEngine(_infinilm.InferEngine):
         moe_ep_backend="disabled",
         moe_ep_size=1,
         pre_transpose=False,
+        rope_cache_max_len=None,
     ):
         self.hf_config = read_hf_config(model_path)
         self.hf_generation_config = read_hf_generation_config(model_path)
@@ -254,7 +255,15 @@ class InferEngine(_infinilm.InferEngine):
             distributed_config.moe_ep_backend = moe_ep_backend
             distributed_config.moe_ep_size = moe_ep_size
 
-        hf_config_str = json.dumps(self.hf_config)
+        native_config = self.hf_config
+        if rope_cache_max_len is not None:
+            if type(rope_cache_max_len) is not int or rope_cache_max_len <= 0:
+                raise ValueError("rope_cache_max_len must be a positive integer")
+            native_config = {
+                **self.hf_config,
+                "infinilm_rope_cache_max_len": rope_cache_max_len,
+            }
+        hf_config_str = json.dumps(native_config)
         super().__init__(
             hf_config_str,
             distributed_config._underlying,

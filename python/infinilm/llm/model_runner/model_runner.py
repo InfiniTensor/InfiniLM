@@ -123,6 +123,15 @@ class ModelRunner:
         else:
             raise ValueError(f"Unsupported cache_type: {config.cache_type}")
 
+        rope_cache_max_len = None
+        if hf_model_type == "qwen3_moe" and config.device.lower() in {"ascend", "npu"}:
+            # The paged scheduler cannot allocate more positions than its pool.
+            rope_cache_max_len = (
+                config.num_blocks * config.block_size
+                if config.cache_type == "paged"
+                else config.max_cache_len
+            )
+
         # InferEngine creates the per-node TP communicator first. For PP it then
         # uses the short-lived C++ TCP rendezvous to bootstrap one global
         # InfiniCCL communicator spanning every (PP stage, TP rank) pair.
@@ -144,6 +153,7 @@ class ModelRunner:
             use_mla=config.use_mla,
             weight_load_mode=config.weight_load_mode,
             pre_transpose=config.pre_transpose,
+            rope_cache_max_len=rope_cache_max_len,
         )
 
         if self.model_engine.model_type == "minicpm_eagle":

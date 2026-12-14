@@ -4,7 +4,9 @@
 #include "rope_scaling_configs.hpp"
 #include "rotary_embedding_factory.hpp"
 #include "runtime/runtime.hpp"
+#include <algorithm>
 #include <cstdint>
+#include <stdexcept>
 #include <iomanip>
 #include <memory>
 #include <sstream>
@@ -113,7 +115,13 @@ get_rope(infinilm::runtime::Runtime &runtime, const std::shared_ptr<infinilm::co
     auto scaling = make_scaling_config(model_config);
 
     const auto &dtype = model_config->get_dtype();
-    size_t max_position_embeddings = model_config->get<size_t>("max_position_embeddings");
+    const auto pretrained_positions = model_config->get<size_t>("max_position_embeddings");
+    const auto cache_positions =
+        model_config->get_or<size_t>("infinilm_rope_cache_max_len", pretrained_positions);
+    if (cache_positions == 0) {
+        throw std::invalid_argument("RoPE cache length must be positive");
+    }
+    const auto max_position_embeddings = std::min(pretrained_positions, cache_positions);
     double rope_theta = model_config->get<double>("rope_theta");
     infinilm::layers::RoPE::Algo algo = model_config->get_rope_algo();
 
