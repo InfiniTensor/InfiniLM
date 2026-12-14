@@ -240,9 +240,15 @@ def build_cpp_module(extra_staging_directory=None):
     """Build and install the C++ extension modules."""
     reject_legacy_native_artifacts()
     stage_runtime_dependencies(extra_staging_directory)
-    for target in ("infinilm_runtime", "_infinilm", "_native_v2"):
-        subprocess.run(["xmake", "build", target], check=True)
-        subprocess.run(["xmake", "install", target], check=True)
+    # Xmake owns the optional extension list for both wheel and editable builds.
+    subprocess.run(["xmake", "build", "--group=python"], check=True)
+    # Drop the previous staging copy when switching from a V2 to a legacy build.
+    # The install step restores it only if the current configuration enables V2.
+    v2_name = "_native_v2" + sysconfig.get_config_var("EXT_SUFFIX")
+    (PROJECT_ROOT / "python/infinilm/v2" / v2_name).unlink(missing_ok=True)
+    if extra_staging_directory is not None:
+        (Path(extra_staging_directory).parent / "v2" / v2_name).unlink(missing_ok=True)
+    subprocess.run(["xmake", "install", "--group=python"], check=True)
     root_extension()
 
 
