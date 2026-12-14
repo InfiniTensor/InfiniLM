@@ -39,7 +39,7 @@ PYBIND11_MODULE(_packed_graph_probe, m) {
         engine::RankBarrier ranks(1);
         std::unique_ptr<v2::RankGraphRunner> runner;
         if (capture) {
-            runner = std::make_unique<v2::RankGraphRunner>(*model, *rt, ctx, ranks, 1, 1, std::vector<size_t>{256}, padded);
+            runner = std::make_unique<v2::RankGraphRunner>(*model, *rt, ctx, ranks, 1, v2::GraphCaptureOptions{1, {}, {256}, padded});
         }
         auto dump = [&](const runtime::Tensor &t) {
             if (!t->is_contiguous()) {

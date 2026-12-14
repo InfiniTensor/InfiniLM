@@ -39,7 +39,7 @@ class RankGraphRunner {
 
 public:
     RankGraphRunner(InfinilmModel &model, runtime::Runtime &rt, global_state::ForwardContext &ctx, ::infinilm::engine::RankBarrier &ranks,
-                    size_t tp_size, std::optional<size_t> requested_limit, const std::vector<size_t> &requested_tokens, bool padded_full = false) : padded_full_(padded_full) {
+                    size_t tp_size, const GraphCaptureOptions &graphs) : padded_full_(graphs.padded_full) {
         const auto *cfg = dynamic_cast<const cache::PagedKVCacheConfig *>(model.get_cache_config());
         if (!cfg || !model.supports_kv_only_prepare()) {
             throw std::invalid_argument("V2 CUDA graphs require an ordinary paged KV model");
@@ -49,6 +49,7 @@ public:
         width_ = graph_page_table_width(model.get_model_config()->get<size_t>("max_position_embeddings"), page, pages);
         size_t initial_free{}, total{};
         INFINILM_CHECK_ERROR(infini::rt::runtime::MemGetInfo(&initial_free, &total));
+        const auto requested_limit = graphs.decode_limit();
         size_t limit = requested_limit.value_or(auto_decode_graph_limit(total >> 20, tp_size));
         if (!requested_limit && tp_size > 1) {
             // Heterogeneous TP ranks must agree on every NCCL capture.
@@ -77,8 +78,8 @@ public:
         const auto usable = pages - size_t(padded_full_);
         const auto cap = std::min({usable, cfg->max_batch_size(), limit});
         row_capacity_ = std::min(usable, cfg->max_batch_size());
-        auto descriptors = graph_capture_plan(cap, std::getenv("INFINILM_V2_GRAPH_SHAPES"));
-        const auto prefill_tokens = normalized_prefill_tokens(requested_tokens);
+        auto descriptors = graph_capture_plan(cap, std::getenv("INFINILM_V2_GRAPH_SHAPES"), graphs.decode_sizes);
+        const auto prefill_tokens = normalized_prefill_tokens(graphs.prefill_tokens);
         for (auto n : prefill_tokens) {
             descriptors.emplace_back(0, n);
         }
