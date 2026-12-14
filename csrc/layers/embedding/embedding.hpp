@@ -40,7 +40,8 @@ public:
     Embedding(infinilm::runtime::Runtime &runtime, size_t num_embeddings,
               size_t embedding_dim,
               std::optional<int64_t> padding_idx = std::nullopt,
-              const DataType &dtype = DataType::kFloat32);
+              const DataType &dtype = DataType::kFloat32,
+              size_t tp_rank = 0, size_t tp_size = 1);
 
     /**
      * @brief Forward pass: lookup embeddings for given indices

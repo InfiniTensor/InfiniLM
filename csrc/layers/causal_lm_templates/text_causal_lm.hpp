@@ -7,6 +7,7 @@
 
 #include "../../models/infinilm_model.hpp"
 #include "../linear/linear.hpp"
+#include "parallel_features.hpp"
 #include "runtime/device.hpp"
 #include <cstdint>
 #include <optional>
@@ -76,7 +77,19 @@ public:
 
             model_ = this->bind_child("model", std::make_shared<Model>(runtime, model_config, rank_info, attention_backend, ep_config));
             if (is_last_pp_stage()) {
-                lm_head_ = this->bind_child("lm_head", std::make_shared<infinilm::layers::linear::ReplicatedLinear>(runtime, hidden_size, vocab_size, false, dtype, head_output_dtype));
+                const size_t ranks = static_cast<size_t>(rank_info.tp_size);
+                if (detail::use_qwen3_moe_parallel_io(*model_config, runtime, rank_info)
+                    && vocab_size % ranks == 0) {
+                    head_ranks_ = ranks;
+                    head_comm_ = rank_info.comm;
+                    auto quantization = std::make_shared<infinilm::quantization::NoneQuantization>(
+                        nullptr, head_output_dtype);
+                    lm_head_ = this->bind_child("lm_head", std::make_shared<infinilm::layers::linear::ColumnParallelLinear>(
+                        runtime, hidden_size, vocab_size, quantization, false, dtype, rank_info.tp_rank, ranks));
+                } else {
+                    lm_head_ = this->bind_child("lm_head", std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
+                        runtime, hidden_size, vocab_size, false, dtype, head_output_dtype));
+                }
                 shift_host = infinilm::runtime::Tensor::from_blob(&shift_value, {1}, infinilm::runtime::DataType::kInt32,
                                                                   infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
                 last_token_shift_ = infinilm::runtime::Tensor::empty(runtime, {1}, infinilm::runtime::DataType::kInt32);
@@ -134,7 +147,7 @@ public:
             }
         }
 
-        auto logits = lm_head_->forward(*forward_context.runtime, lm_head_input);
+        auto logits = project_logits(*forward_context.runtime, lm_head_input);
         return {logits, hidden_states};
     }
 
@@ -148,20 +161,29 @@ public:
             throw std::runtime_error("TextCausalLM::logits_from_hidden called on a non-last pipeline stage");
         }
         auto lm_head_input = hidden_states;
-        return lm_head_->forward(runtime, lm_head_input);
+        return project_logits(runtime, lm_head_input);
     }
 
     Model &model() { return *model_; }
 
 protected:
     std::shared_ptr<Model> model_;
-    std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> lm_head_;
+    std::shared_ptr<infinilm::layers::linear::BaseLinear> lm_head_;
 
 private:
+    infinilm::runtime::Tensor project_logits(infinilm::runtime::Runtime &runtime,
+                                             infinilm::runtime::Tensor &hidden) const {
+        auto logits = lm_head_->forward(runtime, hidden);
+        return head_ranks_ > 1 ? detail::gather_last_dimension(runtime, logits, head_ranks_, head_comm_)
+                               : logits;
+    }
+
     bool is_last_pp_stage() const { return pp_stage_ + 1 == pp_size_; }
 
     size_t pp_size_{1};
     size_t pp_stage_{0};
+    size_t head_ranks_{1};
+    infinicclComm_t head_comm_{nullptr};
     infinilm::runtime::Tensor last_token_shift_;
 };
 
