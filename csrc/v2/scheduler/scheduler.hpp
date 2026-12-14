@@ -53,6 +53,7 @@ private:
     using Request = RequestState;
     using Batch = ScheduleBatch;
     friend class EventLoop;
+    friend class NativeServingEngine;
     friend struct SchedulerTestPeer;
     Batch get_next_batch_to_run();
     void process_batch_result(
@@ -67,7 +68,7 @@ private:
     void publish_event_locked(Event event);
     void rethrow_failure_locked() const;
 
-    const std::size_t num_blocks_;
+    std::size_t num_blocks_;
     const std::size_t block_size_;
     const std::size_t max_batch_size_;
     const std::size_t max_prefill_tokens_;
@@ -96,6 +97,7 @@ private:
     std::uint64_t last_log_generated_tokens_{0};
     std::size_t decode_steps_since_log_{0};
     std::uint64_t preemptions_{0};
+    std::uint64_t capacity_deferrals_{0};
     SchedulerMetrics timing_metrics_;
 };
 

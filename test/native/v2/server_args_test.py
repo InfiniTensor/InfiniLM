@@ -9,6 +9,17 @@ from infinilm.v2.server.inference_server import NativeServer, parse_args
 
 
 class ServerArgsTest(unittest.TestCase):
+    def test_static_memory_budget(self):
+        base = ["--model", "x", "--mem-fraction-static"]
+        self.assertEqual(parse_args(base + ["0.96"]).mem_fraction_static, 0.96)
+        for flags in (["0"], ["nan"], ["1"], ["0.96", "--skip-load"]):
+            with (
+                self.subTest(flags=flags),
+                redirect_stderr(StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                parse_args(base + flags)
+
     def test_reference_defaults(self):
         args = parse_args(["--model-path", "/model"])
         self.assertEqual(

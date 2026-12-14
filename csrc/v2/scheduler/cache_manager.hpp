@@ -3,6 +3,7 @@
 #include "request_state.hpp"
 #include <algorithm>
 #include <map>
+#include <stdexcept>
 #include <string>
 namespace infinilm::v2 {
 // One radix edge is a full KV page. A published node owns one allocator reference.
@@ -66,6 +67,13 @@ public:
     CacheManager(std::size_t blocks, std::size_t page, bool enabled)
         : pool_(blocks), page_(page), enabled_(enabled) {}
     std::size_t free_count() const { return pool_.free_count(); }
+    bool prefix_enabled() const { return enabled_; }
+    void resize_unused_pool(std::size_t blocks) {
+        if (pool_.capacity() != pool_.free_count() || !roots_.empty()) {
+            throw std::logic_error("cannot resize an active KV pool");
+        }
+        pool_ = BlockAllocator(blocks);
+    }
     std::size_t match(const RequestState &r, std::vector<int32_t> *blocks = nullptr) const {
         auto root = roots_.find(r.cache_salt);
         if (!enabled_ || root == roots_.end()) {

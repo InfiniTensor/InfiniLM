@@ -86,10 +86,15 @@ responses still use the tokenizer's usual one-shot decode.
 | `--page-size`, `--max-total-tokens` | 256 tokens/page, 128 pages | KV capacity rounds down to full pages. Alternatively set `--num-blocks`; cannot set both capacities. |
 | `--max-running-requests` | auto | Dense scheduler request slots, independent of graph coverage. For usable KV capacity T (after page rounding) and model context length L, auto uses `min(T // 2, clamp(T * 512 // L, 2048, 4096))`. An explicit cap uses `min(T // 2, cap)`. Actual concurrency can be lower under KV pressure. This does not resize the KV pool. |
 | `--schedule-policy`, `--disable-radix-cache` | `fcfs`, cache enabled | Choose `fcfs` or `lpm`; disabling the cache turns off prefix reuse. |
+| `--mem-fraction-static` | unset (fixed pool) | Opt in to post-load KV sizing. Each rank charges the bootstrap pool, subtracts `(1 - fraction) * initial_free_bytes` from free memory after weight loading, and rounds down to physical pages. All ranks use the minimum usable count, capped by `--max-total-tokens` or `--num-blocks`. Requires real weights. Reserve space for graph pools, activations, communication and temporary workspaces; this is not a worst-case memory guarantee. |
 | `--max-prefill-tokens` | 16384 | Prefill admission budget. Pure decode is not limited by this flag. In mixed batches each scheduled decode row uses one token of the budget. |
 | `--chunked-prefill-size` | 8192 | Per-request chunk limit (fixed A100-80GB reference default, not hardware auto-tuned). `-1` disables chunking; `0` is a legacy alias. |
 | `--enable-graph`, `--disable-cuda-graph` | eager | Capture V2 full forward graphs after real weight loading. Supports NVIDIA TP1 and single-node tensor-parallel dense Qwen2 with execution tickets. |
 | `--sampling-defaults model\|openai` | `model` | For supported fields, read the checkpoint's generation defaults, or use temperature 1, top_p 1 and top_k -1 (unrestricted). |
+
+With radix disabled, admission budgets KV growth through the last forwarded token of each `ignore_eos` request. This is a logical reservation; pages are allocated on demand. Short runs can admit more requests than long ones. Elastic requests and shared radix prefixes retain the retraction path. Check `capacity_deferrals` and `preemptions` in health statistics.
+
+For example, `--max-total-tokens 131072 --mem-fraction-static 0.85` requests at most 131072 tokens while reserving 15% of initial free memory. The default ceiling without an explicit capacity is still 128 pages. Sizing runs before graph capture, after all ranks have processed their weights. The startup log shows each rank's physical budget and the final shared capacity. To verify fixed and elastic admission with a 64-page ceiling, run `python test/native/v2/pressure_token_oracle.py --model MODEL --mem-fraction-static 0.85 --graph --results /tmp/kv-pressure.json`.
 
 Previous V2 flag spellings remain aliases, including `--model`, `--tp`,
 `--block-size`, `--max-batch-size`, `--max-num-batched-tokens`,

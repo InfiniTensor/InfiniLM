@@ -15,6 +15,7 @@ def main():
     parser.add_argument("--model", required=True)
     parser.add_argument("--results", type=Path, required=True)
     parser.add_argument("--graph", action="store_true")
+    parser.add_argument("--mem-fraction-static", type=float)
     parser.add_argument(
         "--transformers",
         action="store_true",
@@ -36,6 +37,8 @@ def main():
         "512",
         "--disable-radix-cache",
     ]
+    if cli.mem_fraction_static is not None:
+        flags += ["--mem-fraction-static", str(cli.mem_fraction_static)]
     if cli.graph:
         flags += [
             "--enable-graph",
@@ -99,6 +102,7 @@ def main():
         return
     engine = NativeModelEngine(parse_args(flags))
     load_model_state_dict_by_file(engine, cli.model, dtype=engine.dtype)
+    assert engine.kv_pages() == 64, "pressure fixture requires 64 usable pages"
 
     def drain(expected):
         tokens, reasons = {k: [] for k in expected}, {}
@@ -129,6 +133,16 @@ def main():
                 pass
             else:
                 raise AssertionError("invalid native submission accepted")
+        # The long pressure rows exceed the decode graph's block-table width.
+        # Exercise a covered prompt separately so eager fallback cannot mask a
+        # failure to replay after resizing the cache.
+        initial = engine.stats()
+        engine.submit("short", rows["red"][-512:], 48, [], True)
+        short = drain(["short"])
+        if cli.graph:
+            warm = engine.stats()
+            assert warm["graph_decode_steps"] > initial["graph_decode_steps"], warm
+            assert warm["padded_prefill_steps"] > initial["padded_prefill_steps"], warm
         reference = {}
         for rid, prompt in rows.items():
             engine.submit(rid, prompt, 48, [], True)
@@ -136,11 +150,28 @@ def main():
         before = engine.stats()
         for rid, prompt in rows.items():
             engine.submit(rid, prompt, 48, [], True)
+        fixed = drain(rows)
+        admitted = engine.stats()
+        assert admitted["capacity_deferrals"] > before["capacity_deferrals"], admitted
+        assert admitted["preemptions"] == before["preemptions"], admitted
+        assert admitted["free_blocks"] == 64 and fixed == reference
+        print("Fixed-length admission: 96/96 IDs, no preemption", flush=True)
+        for rid, prompt in rows.items():
+            # Enable elastic admission to force retraction; no stop IDs.
+            engine.submit(rid, prompt, 48, [], False)
         result = drain(rows)
         after = engine.stats()
         count = after["preemptions"] - before["preemptions"]
         cli.results.write_text(
-            json.dumps(dict(reference=reference, replay=result, preemptions=count))
+            json.dumps(
+                dict(
+                    short=short,
+                    reference=reference,
+                    fixed=fixed,
+                    replay=result,
+                    preemptions=count,
+                )
+            )
         )
         assert count > 0 and after["free_blocks"] == 64, after
         assert result == reference, f"token divergence; see {cli.results}"

@@ -67,7 +67,53 @@ NativeServingEngine::~NativeServingEngine() {
     close();
 }
 
-void NativeServingEngine::start() { loop_.start(); }
+void NativeServingEngine::configure_kv_budget(double fraction, size_t max_pages) {
+    std::lock_guard<std::mutex> lock(submission_mutex_);
+    std::lock_guard<std::mutex> scheduler_lock(scheduler_.scheduler_mutex_);
+    if (!(fraction > 0 && fraction < 1) || !max_pages || max_pages >= INT32_MAX
+        || weight_state_ != WeightState::Loading || weight_load_started_ || scheduler_.scheduler_started_ || scheduler_.num_blocks_ != 1) {
+        throw std::invalid_argument("V2 KV sizing requires a one-page bootstrap pool before loading and 0 < fraction < 1");
+    }
+    static_fraction_ = fraction;
+    max_pages_ = max_pages;
+}
+
+void NativeServingEngine::finalize_cache_before_compile() {
+    if (!max_pages_) {
+        return;
+    }
+    size_t pages = max_pages_;
+    for (const auto &worker : workers_) {
+        pages = std::min(pages, worker->kv_page_budget(static_fraction_));
+    }
+    if (!pages) {
+        throw std::runtime_error("V2 KV budget cannot fit a page after weights and memory reserve");
+    }
+    auto cfg = std::make_unique<cache::PagedKVCacheConfig>(pages, scheduler_.block_size_, scheduler_.max_batch_size_);
+    for (auto &worker : workers_) {
+        worker->reset_cache(cfg.get());
+    }
+    for (auto &worker : workers_) {
+        worker->wait();
+    }
+    cache_config_ = std::move(cfg);
+    std::lock_guard<std::mutex> lock(scheduler_.scheduler_mutex_);
+    scheduler_.cache_.resize_unused_pool(pages);
+    scheduler_.num_blocks_ = pages;
+}
+
+size_t NativeServingEngine::kv_pages() const {
+    std::lock_guard<std::mutex> lock(scheduler_.scheduler_mutex_);
+    return scheduler_.num_blocks_;
+}
+
+void NativeServingEngine::start() {
+    std::lock_guard<std::mutex> lock(submission_mutex_);
+    if (max_pages_ && weight_state_ != WeightState::Ready) {
+        throw std::logic_error("V2 automatic KV sizing requires finalized model weights");
+    }
+    loop_.start();
+}
 void NativeServingEngine::close() { loop_.close(); }
 bool NativeServingEngine::abort(const std::string &id) { return scheduler_.abort(id); }
 std::vector<NativeServingEngine::Event> NativeServingEngine::poll(std::size_t n, std::size_t ms) { return scheduler_.poll(n, ms); }

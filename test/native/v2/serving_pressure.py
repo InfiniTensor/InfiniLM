@@ -150,11 +150,14 @@ def main():
         ]
         for future, out in zip(futures, [350, 350, 12, 9]):
             assert future.result()["usage"]["completion_tokens"] == out
-        assert health()["preemptions"] > start, "expected real KV retraction"
-    recovery("mixed long/short concurrent, preemption and replay")
+        assert health()["preemptions"] == start, (
+            "fixed-length requests should wait for KV"
+        )
+    recovery("mixed long/short concurrent, fixed-length admission")
 
     for cycle in range(3):
-        live = [open_request(tokens(24, 12000)) for _ in range(2)]
+        # Both long-lived streams must fit the 16K budget simultaneously.
+        live = [open_request(tokens(24, 7000)) for _ in range(2)]
         wait("two running", lambda s: s["running_requests"] == 2)
         queued = [open_request(tokens(17, 1000)) for _ in range(3)]
         wait("three waiting", lambda s: s["waiting_requests"] == 3)

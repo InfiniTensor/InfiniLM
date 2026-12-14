@@ -21,10 +21,16 @@ namespace infinilm::v2::engine {
 using namespace ::infinilm::engine;
 
 namespace {
+size_t free_device_bytes() {
+    size_t free{}, total{};
+    INFINILM_CHECK_ERROR(infini::rt::runtime::MemGetInfo(&free, &total));
+    return free;
+}
+
 // Necessary, not sufficient: the dense paged KV tensors alone must fit on each
 // rank. Model weights, graph pools and execution workspaces need additional room.
-void check_dense_kv_capacity(const config::ModelConfig &model, const cache::PagedKVCacheConfig &pages,
-                             const distributed::RankInfo &rank) {
+size_t check_dense_kv_capacity(const config::ModelConfig &model, const cache::PagedKVCacheConfig &pages,
+                               const distributed::RankInfo &rank, size_t &free) {
     const auto heads = model.get<size_t>("num_key_value_heads");
     const auto local_heads = std::max<size_t>(1, heads / static_cast<size_t>(rank.tp_size));
     const auto layers = model.get<size_t>("num_hidden_layers");
@@ -35,13 +41,13 @@ void check_dense_kv_capacity(const config::ModelConfig &model, const cache::Page
         }
         bytes *= n;
     }
-    size_t free{}, total{};
-    INFINILM_CHECK_ERROR(infini::rt::runtime::MemGetInfo(&free, &total));
+    free = free_device_bytes();
     if (bytes > free) {
         throw std::invalid_argument("V2 dense KV pool alone needs " + std::to_string(bytes)
                                     + " bytes on TP rank " + std::to_string(rank.tp_rank)
                                     + "; only " + std::to_string(free) + " bytes free; reduce --max-total-tokens");
     }
+    return bytes / pages.num_blocks();
 }
 
 // The scheduler never allocates this private page referenced by padding queries.
@@ -581,6 +587,16 @@ RankWorker::Output RankWorker::get_output() {
     return output_;
 }
 
+size_t RankWorker::kv_page_budget(double fraction) const {
+    // All ranks have finalized their weights, but no graphs have been captured.
+    // Keep the bootstrap allocation charged until the replacement is installed.
+    const size_t reserve = initial_free_bytes_ - static_cast<size_t>(initial_free_bytes_ * fraction);
+    const size_t pages = kv_page_bytes_ && loaded_free_bytes_ > reserve ? (loaded_free_bytes_ - reserve) / kv_page_bytes_ : 0;
+    spdlog::info("V2 KV budget: rank={} initial_free={} post_load_free={} reserve={} page_bytes={} physical_pages={}",
+                 rank_info_.tp_rank, initial_free_bytes_, loaded_free_bytes_, reserve, kv_page_bytes_, pages);
+    return pages > size_t(padded_full_) ? pages - size_t(padded_full_) : 0;
+}
+
 //------------------------------------------------------
 // thread_loop
 //------------------------------------------------------
@@ -594,7 +610,7 @@ void RankWorker::thread_loop() {
             runtime_ = infinilm::runtime::Runtime::create(rank_info_.device);
             runtime_->activate();
             if (const auto *pages = dynamic_cast<const cache::PagedKVCacheConfig *>(pending_cache_config_.get())) {
-                check_dense_kv_capacity(*model_config_, *pages, rank_info_);
+                kv_page_bytes_ = check_dense_kv_capacity(*model_config_, *pages, rank_info_, initial_free_bytes_);
             }
             forward_context_.runtime = runtime_.get();
             // Submission failure is terminal for this dedicated job-host process.
@@ -731,6 +747,8 @@ void RankWorker::thread_loop() {
                         w4_plan_->prepare(*runtime_);
                         runtime_->syncStream();
                         runtime_->trimMemory();
+                        // Keep the fallible query out of the W4 commit phase.
+                        loaded_free_bytes_ = free_device_bytes();
                         w4_plan_->seal();
                     } else {
                         if (!w4_plan_) {
@@ -762,6 +780,7 @@ void RankWorker::thread_loop() {
                     model_->process_weights_after_loading(*runtime_, infinilm_config_->pre_transpose);
                     runtime_->syncStream();
                     runtime_->trimMemory();
+                    loaded_free_bytes_ = free_device_bytes();
                 } catch (...) {
                     fail("process_weights_after_loading", std::current_exception());
                     break;

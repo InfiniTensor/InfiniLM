@@ -76,6 +76,8 @@ void bind_native_serving_engine(py::module_ &module) {
             return ranks;
         })
         .def("process_weights_after_loading", &NativeServingEngine::process_weights_after_loading, py::call_guard<py::gil_scoped_release>())
+        .def("configure_kv_budget", &NativeServingEngine::configure_kv_budget)
+        .def("kv_pages", &NativeServingEngine::kv_pages)
         .def("start", &NativeServingEngine::start, py::call_guard<py::gil_scoped_release>())
         .def("close", &NativeServingEngine::close, py::call_guard<py::gil_scoped_release>())
         .def("submit", &NativeServingEngine::submit, py::arg("request_id"), py::arg("prompt_token_ids"), py::arg("max_new_tokens"), py::arg("eos_token_ids"), py::arg("ignore_eos") = false, py::arg("temperature") = 0.0f, py::arg("top_p") = 1.0f, py::arg("top_k") = 1, py::arg("server_pre_submit_ms") = 0.0, py::arg("cache_salt") = "", py::call_guard<py::gil_scoped_release>())

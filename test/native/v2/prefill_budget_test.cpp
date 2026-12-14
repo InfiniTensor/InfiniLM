@@ -46,6 +46,34 @@ static void submit(Scheduler &s, const char *id, size_t length) {
 }
 
 int main() {
+    for (const size_t output : {32, 2048}) {
+        Scheduler s(828, 64, 32, 65536, false, "fcfs", 0);
+        SchedulerTestPeer::start(s, 0);
+        for (int i = 0; i < 32; ++i) {
+            s.submit(std::to_string(i), std::vector<int64_t>(2048, 1), output, {}, true, 0, 1, 1);
+        }
+        const auto b = SchedulerTestPeer::next(s);
+        require(b.requests.size() == (output == 32 ? 25 : 12), "admission must depend on the output budget");
+        SchedulerTestPeer::complete(s, b);
+        s.abort("0");
+        auto next = SchedulerTestPeer::next(s);
+        require(next.has_prefill() && next.requests.size() == b.requests.size(), "abort must release growth budget");
+    }
+    {
+        Scheduler s(4, 4, 4, 8, false, "fcfs", 2);
+        SchedulerTestPeer::start(s, 0);
+        for (auto id : {"a", "b", "c"}) {
+            s.submit(id, std::vector<int64_t>(5, 1), 4, {}, true, 0, 1, 1);
+        }
+        for (int i = 0; i < 20 && s.stats().at("generated_tokens") < 12; ++i) {
+            auto b = SchedulerTestPeer::next(s);
+            require(!b.empty(), "chunk admission must make progress");
+            SchedulerTestPeer::complete(s, b);
+        }
+        require(s.stats().at("generated_tokens") == 12 && s.stats().at("preemptions") == 0
+                    && s.stats().at("free_blocks") == 4,
+                "exact-fit fixed-length rows must drain without retraction");
+    }
     for (const size_t chunk : {0, 8}) {
         Scheduler s(64, 1, 8, 2, false, "fcfs", chunk);
         SchedulerTestPeer::start(s, 3);
