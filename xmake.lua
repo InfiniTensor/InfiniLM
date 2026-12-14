@@ -45,6 +45,12 @@ option("cxx11-abi")
     set_values("0", "1")
 option_end()
 
+option("use-scheduler-v2")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Build the native V2 scheduler, Python extension and V2 tests")
+option_end()
+
 local cxx11_abi = os.getenv("INFINILM_CXX11_ABI")
 if not cxx11_abi or cxx11_abi == "" then
     cxx11_abi = get_config("cxx11-abi")
@@ -82,6 +88,7 @@ if os.isdir(MUSA_ROOT .. "/include") then
 end
 
 target("infinilm_runtime")
+    set_group("python")
     set_default(false)
     set_kind("shared")
     set_languages("cxx17")
@@ -118,8 +125,13 @@ target("infinilm_runtime")
     end)
 target_end()
 
-for _, extension in ipairs({"_infinilm", "_native_v2"}) do
+local extensions = {"_infinilm"}
+if has_config("use-scheduler-v2") then
+    table.insert(extensions, "_native_v2")
+end
+for _, extension in ipairs(extensions) do
 target(extension)
+    set_group("python")
     if PYBIND11_INCLUDE then
         add_includedirs(PYBIND11_INCLUDE)
         if PYTHON_INCLUDE_DIR then
@@ -179,17 +191,19 @@ target("test_rank_barrier")
     end
 target_end()
 
-target("test_v2_prefill_budget")
-    set_default(false)
-    set_kind("binary")
-    set_languages("cxx17")
-    add_includedirs("csrc")
-    add_files("test/native/v2/prefill_budget_test.cpp",
-              "csrc/v2/scheduler/scheduler.cpp", "csrc/v2/scheduler/block_allocator.cpp")
-    if is_plat("linux") then
-        add_syslinks("pthread")
-    end
-target_end()
+if has_config("use-scheduler-v2") then
+    target("test_v2_prefill_budget")
+        set_default(false)
+        set_kind("binary")
+        set_languages("cxx17")
+        add_includedirs("csrc")
+        add_files("test/native/v2/prefill_budget_test.cpp",
+                  "csrc/v2/scheduler/scheduler.cpp", "csrc/v2/scheduler/block_allocator.cpp")
+        if is_plat("linux") then
+            add_syslinks("pthread")
+        end
+    target_end()
+end
 
 for _, name in ipairs({"operator_tuning", "tensor_empty_view"}) do
     target("test_" .. name)
