@@ -235,10 +235,11 @@ void PagedCompiler::compile() {
         auto candidate_holder = infinilm::runtime::Tensor::empty(
             runtime_, {graph_blocks_per_request * max_batch_size}, infinilm::runtime::DataType::kInt32);
 
-        auto make_decode_input = [&](size_t b,
+        auto make_decode_input = [&](const std::vector<int32_t> &total_sequence_lengths_vec,
                                      size_t block_per_req,
                                      const infinilm::runtime::Tensor &block_tables_holder,
                                      size_t logical_bound) {
+            const size_t b = total_sequence_lengths_vec.size();
             InfinilmModel::Input input;
             input.logical_kv_upper_bound = logical_bound;
             input.input_ids = infinilm::runtime::Tensor::empty(runtime_, {1, b}, infinilm::runtime::DataType::kInt64);
@@ -252,7 +253,6 @@ void PagedCompiler::compile() {
             runtime_.setDeviceMemory(input.input_ids.value()->data(), 0, input.input_ids.value()->nbytes());
             runtime_.setDeviceMemory(input.position_ids.value()->data(), 0, input.position_ids.value()->nbytes());
             runtime_.setDeviceMemory(input.total_sequence_lengths.value()->data(), 0, input.total_sequence_lengths.value()->nbytes());
-            std::vector<int32_t> total_sequence_lengths_vec(b, 1);
             runtime_.memcpyH2D(input.total_sequence_lengths.value()->data(), total_sequence_lengths_vec.data(), b * sizeof(int32_t), false);
             input.input_offsets = infinilm::runtime::Tensor::empty(runtime_, {b + 1}, infinilm::runtime::DataType::kInt32);
             std::vector<int32_t> input_offsets_vec(b + 1, 0);
@@ -288,22 +288,12 @@ void PagedCompiler::compile() {
             return input;
         };
 
-        auto make_compiled_result = [this](
-                                        InfinilmModel::Input input,
-                                        std::shared_ptr<infinilm::execution::graph::Graph> graph,
-                                        const InfinilmModel::Output &output) {
-            auto shared_output = snapshot_output(output);
-
-            return CompiledResult{
-                std::move(input),
-                std::make_tuple(std::move(graph), std::move(shared_output))};
-        };
-
         auto capture_decode = [&](size_t b,
                                   size_t block_per_req,
                                   const infinilm::runtime::Tensor &block_tables_holder,
                                   size_t logical_bound) {
-            auto input = make_decode_input(b, block_per_req,
+            auto lengths = std::make_shared<std::vector<int32_t>>(b, 1);
+            auto input = make_decode_input(*lengths, block_per_req,
                                            block_tables_holder, logical_bound);
 
             try {
@@ -312,11 +302,21 @@ void PagedCompiler::compile() {
                 runtime_.syncStream();
                 GraphRecordingGuard recording{runtime_};
                 auto output = model_->forward(input, forward_context_);
-                auto graph = recording.finish();
+                const auto device_lengths = input.total_sequence_lengths.value()->view();
+                std::shared_ptr<std::vector<int32_t>> bound_lengths;
+                auto graph = recording.finish([&](const infini::ops::Tensor &tensor) -> std::shared_ptr<const void> {
+                    if (tensor.data() != device_lengths.data() || tensor.device() != device_lengths.device()
+                        || tensor.dtype() != device_lengths.dtype() || tensor.shape() != device_lengths.shape()
+                        || tensor.strides() != device_lengths.strides()) {
+                        return {};
+                    }
+                    bound_lengths = lengths;
+                    return {lengths, lengths->data()};
+                });
                 barrier_->wait();
 
-                return make_compiled_result(
-                    std::move(input), std::move(graph), output);
+                return CompiledResult{std::move(input), std::make_tuple(std::move(graph), snapshot_output(output)),
+                                      std::move(bound_lengths)};
             } catch (...) {
                 try {
                     runtime_.syncStream();
@@ -501,6 +501,16 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
         return {nullptr, nullptr};
     }
 
+    if (selected_result->host_sequence_lengths) {
+        runtime_.assertOwnerThread();
+        if (!is_cpu_contiguous_tensor(input.total_sequence_lengths,
+                                      infinilm::runtime::DataType::kInt32, {batch_size})) {
+            return {nullptr, nullptr};
+        }
+        const auto *lengths = reinterpret_cast<const int32_t *>(input.total_sequence_lengths.value()->data());
+        std::copy_n(lengths, batch_size, selected_result->host_sequence_lengths->begin());
+    }
+
     graph_input.input_ids.value()->copy_from(runtime_, input.input_ids.value());
     graph_input.position_ids.value()->copy_from(runtime_, input.position_ids.value());
     graph_input.total_sequence_lengths.value()->copy_from(runtime_, input.total_sequence_lengths.value());
@@ -527,11 +537,10 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
     }
     graph_input.slot_mapping.value()->copy_from(runtime_, input.slot_mapping.value());
 
-    auto graph = std::get<0>(selected_result->compiled);
     const auto &compiled_output = std::get<1>(selected_result->compiled);
     auto shared_output = resume_output(*compiled_output);
 
-    return std::make_tuple(graph, shared_output);
+    return std::make_tuple(std::get<0>(selected_result->compiled), shared_output);
 }
 
 } // namespace infinilm::engine
