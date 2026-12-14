@@ -64,7 +64,7 @@ public:
     // Readonly real VideoNSA raw-pool lifetime; never a tensor pointer.
     std::uint64_t get_nsa_pool_epoch();
 
-    ~InferEngine();
+    virtual ~InferEngine();
 
     const distributed::DistConfig &get_dist_config() const;
 
@@ -72,6 +72,7 @@ public:
     std::unique_ptr<cache::CacheConfig> get_cache_config() const;
 
 protected:
+    virtual void finalize_cache_before_compile() {}
     enum class WeightState { Loading,
                              Finalizing,
                              Ready,
