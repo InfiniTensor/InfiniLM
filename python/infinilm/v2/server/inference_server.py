@@ -101,8 +101,9 @@ class NativeModelEngine(_native_v2.NativeServingEngine):
             args.max_batch_size if args.max_batch_size is not None else "auto",
             tokens,
         )
+        fraction = getattr(args, "mem_fraction_static", None)
         cache_config = PagedKVCacheConfig(
-            args.num_blocks,
+            1 if fraction is not None else args.num_blocks,
             args.block_size,
             self.max_running_requests,
         )
@@ -125,6 +126,8 @@ class NativeModelEngine(_native_v2.NativeServingEngine):
             getattr(args, "piecewise_cuda_graph_tokens", None) or [],
             getattr(args, "prefill_cuda_graph_backend", "piecewise") == "full",
         )
+        if fraction is not None:
+            self.configure_kv_budget(fraction, args.num_blocks)
 
     @property
     def dtype(self):
@@ -192,6 +195,13 @@ class NativeServer:
                 dtype=self.engine.dtype,
             )
             logger.info("Loaded model weights in %.2f s", time.perf_counter() - started)
+            if getattr(args, "mem_fraction_static", None) is not None:
+                self.kv_capacity = self.engine.kv_pages() * args.block_size
+                logger.info(
+                    "V2 effective KV capacity: %d tokens (requested ceiling %d)",
+                    self.kv_capacity,
+                    args.num_blocks * args.block_size,
+                )
         self.tokenizer = AutoTokenizer.from_pretrained(
             args.model,
             trust_remote_code=True,
@@ -638,6 +648,12 @@ def parse_args(argv=None):
         "--num-blocks", type=int, default=128, help="V2 KV capacity in pages"
     )
     parser.add_argument(
+        "--mem-fraction-static",
+        type=float,
+        help="Cap KV by minimum post-load free memory across ranks, reserving "
+        "(1 - fraction) of pre-load free memory for dynamic allocations",
+    )
+    parser.add_argument(
         "--page-size", "--block-size", dest="block_size", type=int, default=256
     )
     parser.add_argument(
@@ -785,6 +801,11 @@ def parse_args(argv=None):
         if any(n < 2 or n > 2**31 - 1 for n in args.piecewise_cuda_graph_tokens):
             parser.error("piecewise token buckets must be between 2 and INT32_MAX")
     args.skip_load = args.load_format == "dummy"
+    if args.mem_fraction_static is not None:
+        if not 0 < args.mem_fraction_static < 1:
+            parser.error("--mem-fraction-static must be between 0 and 1 (exclusive)")
+        if args.skip_load:
+            parser.error("--mem-fraction-static requires real weights")
     if args.skip_load and args.enable_graph:
         parser.error("V2 CUDA graph capture requires finalized model weights")
     return args

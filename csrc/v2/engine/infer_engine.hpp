@@ -42,6 +42,8 @@ public:
 
     void start();
     void close();
+    void configure_kv_budget(double fraction, size_t max_pages);
+    size_t kv_pages() const;
 
     void submit(
         std::string request_id,
@@ -59,6 +61,9 @@ public:
     std::unordered_map<std::string, double> stats() const;
 
 private:
+    void finalize_cache_before_compile() override;
+    double static_fraction_{};
+    size_t max_pages_{};
     Scheduler scheduler_;
     EventLoop loop_;
 };
