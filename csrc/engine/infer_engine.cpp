@@ -673,4 +673,16 @@ std::vector<std::vector<infinilm::runtime::Tensor>> InferEngine::get_kv_cache() 
     return kv_cache_list;
 }
 
+void InferEngine::copy_mamba_state(size_t src_row, size_t dst_row) {
+    std::lock_guard<std::mutex> submission_lock(submission_mutex_);
+    // Fan out to every rank: TP shards the state heads, so each rank must
+    // copy the same row pair on its own device.
+    for (auto &worker : workers_) {
+        worker->copy_mamba_state(src_row, dst_row);
+    }
+    for (auto &worker : workers_) {
+        worker->wait();
+    }
+}
+
 } // namespace infinilm::engine

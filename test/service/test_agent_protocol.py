@@ -726,6 +726,25 @@ def make_client(text=XML, parser="qwen3_coder"):
     stubs["infinilm.llm"].AsyncLLMEngine = object
     stubs["infinilm.llm"].FinishReason = FinishReason
     stubs["infinilm.llm"].SamplingParams = lambda **kw: kw
+
+    # The server imports RequestBudgetError from infinilm.llm.request.
+    # Stub BOTH module names with one shared module: "infinilm.llm" must
+    # carry __path__ so the submodule import resolves, and the request
+    # module must expose the class. A fresh ValueError subclass (unrelated
+    # to AgentProtocolError's builtin-ValueError base) keeps protocol
+    # errors OUT of the 400 clause; the harness never exercises the real
+    # budget path.
+    class RequestBudgetError(ValueError):
+        pass
+
+    llm_stub = types.ModuleType("infinilm.llm")
+    llm_stub.__path__ = []  # mark as package so submodule imports resolve
+    llm_stub.AsyncLLMEngine = object
+    llm_stub.FinishReason = FinishReason
+    llm_stub.SamplingParams = lambda **kw: kw
+    llm_stub.RequestBudgetError = RequestBudgetError
+    stubs["infinilm.llm"] = llm_stub
+    stubs["infinilm.llm.request"] = llm_stub
     stubs["infinilm.moe_config"].configure_moe_ep_backend = lambda *a: None
     stubs["infinilm.server.agent_protocol"] = protocol
     stubs["infinilm.server.tool_parsers"] = parsers

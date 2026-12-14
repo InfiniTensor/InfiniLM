@@ -19,6 +19,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from infinilm.base_config import BaseConfig
 from infinilm.config import KVTransferConfig
 from infinilm.llm import AsyncLLMEngine, FinishReason, SamplingParams
+from infinilm.llm.request import RequestBudgetError
 from infinilm.moe_config import configure_moe_ep_backend
 from infinilm.server.agent_protocol import (
     AgentProtocolError,
@@ -597,6 +598,29 @@ class InferenceServer:
             logger.info(f"Request {request_id} was cancelled")
             raise
 
+        except RequestBudgetError as e:
+            # Client-input errors (e.g. the KV admission budget): emit an
+            # error chunk (headers already sent) with a 400-style body, then
+            # end the stream. AgentProtocolError is NOT this type, so
+            # model-output errors keep falling to the 502 path below.
+            logger.info(f"Rejected stream request {request_id}: {e}")
+            yield sse_json(
+                {
+                    "error": {
+                        "message": str(e),
+                        "type": "invalid_request_error",
+                    }
+                }
+            )
+            yield sse_json(
+                chunk_json(
+                    request_id,
+                    content=f"[Error: {str(e)}]",
+                    finish_reason="error",
+                    model=self.model_id,
+                )
+            )
+
         except Exception as e:
             logger.error(f"Stream error for {request_id}: {e}", exc_info=True)
             _abort_reason = FinishReason.ERROR
@@ -701,6 +725,16 @@ class InferenceServer:
         except asyncio.CancelledError:
             logger.info(f"Request {request_id} was cancelled")
             raise
+
+        except RequestBudgetError as e:
+            # Client-input error (e.g. prompt+max_tokens beyond the KV
+            # admission budget): 400. Model-output protocol errors are not
+            # this type, so they keep reaching the 502 handler below.
+            logger.info(f"Rejected request {request_id}: {e}")
+            return JSONResponse(
+                content={"error": {"message": str(e), "type": "invalid_request_error"}},
+                status_code=400,
+            )
 
         except Exception as e:
             logger.error(f"Chat error for {request_id}: {e}", exc_info=True)
@@ -836,6 +870,14 @@ class InferenceServer:
         except asyncio.CancelledError:
             logger.info(f"Completion request {request_id} was cancelled")
             raise
+
+        except RequestBudgetError as e:
+            # Client-input error, same mapping as the chat endpoints: 400.
+            logger.info(f"Rejected completion {request_id}: {e}")
+            return JSONResponse(
+                content={"error": {"message": str(e), "type": "invalid_request_error"}},
+                status_code=400,
+            )
 
         except Exception as e:
             logger.error(f"Completion error: {e}", exc_info=True)

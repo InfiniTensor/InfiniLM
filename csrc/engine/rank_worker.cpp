@@ -463,6 +463,24 @@ std::vector<infinilm::runtime::Tensor> RankWorker::get_kv_cache() {
     return forward_context_.kv_cache_vec;
 }
 
+void RankWorker::copy_mamba_state(size_t src_row, size_t dst_row) {
+    // Asynchronous submission: the caller fans out to every rank first and
+    // then waits on each worker, so the per-rank copies overlap.
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (should_exit_) {
+        if (failure_) {
+            std::rethrow_exception(failure_);
+        }
+        throw std::runtime_error("RankWorker is closing; cannot copy mamba state");
+    }
+
+    pending_mamba_copy_ = {src_row, dst_row};
+    job_cmd_ = Command::COPY_MAMBA_STATE;
+    has_job_ = true;
+    job_done_ = false;
+    cv_.notify_all();
+}
+
 //------------------------------------------------------
 // close -- request shutdown and join thread
 //------------------------------------------------------
@@ -588,6 +606,7 @@ void RankWorker::thread_loop() {
             Input local_args;
             std::unique_ptr<cache::CacheConfig> local_cache_config;
             std::uint64_t local_nsa_pool_epoch = 0;
+            std::pair<size_t, size_t> local_mamba_copy{0, 0};
 
             // Wait for a job or exit
             {
@@ -620,6 +639,8 @@ void RankWorker::thread_loop() {
                     if (pending_cache_config_ != nullptr) {
                         local_cache_config = pending_cache_config_->unique_copy();
                     }
+                } else if (local_cmd == Command::COPY_MAMBA_STATE) {
+                    local_mamba_copy = pending_mamba_copy_;
                 }
                 // mark job as being processed
                 has_job_ = false;
@@ -1132,6 +1153,39 @@ void RankWorker::thread_loop() {
                     fail("reset_cache", error);
                     break;
                 }
+            } else if (local_cmd == Command::COPY_MAMBA_STATE) {
+                try {
+                    runtime_->assertOwnerThread();
+                    const auto [src_row, dst_row] = local_mamba_copy;
+                    const size_t n = std::min(forward_context_.ssm_state_vec.size(),
+                                              forward_context_.conv_state_vec.size());
+                    for (size_t layer = 0; layer < n; ++layer) {
+                        // Non-mamba layers hold default-constructed (empty)
+                        // entries in these vectors; operator-> on them would
+                        // dereference a null impl. Copy only live pools.
+                        const auto &ssm = forward_context_.ssm_state_vec[layer];
+                        const auto &conv = forward_context_.conv_state_vec[layer];
+                        if (!ssm || !conv) {
+                            continue;
+                        }
+                        // dst_row <- src_row: copy_from reads its argument.
+                        // Tensor holds TensorImpl; narrow/copy_from live on
+                        // the impl (operator->), matching the model code.
+                        ssm->narrow({{0, dst_row, 1}})
+                            ->copy_from(ssm->narrow({{0, src_row, 1}}));
+                        conv->narrow({{0, dst_row, 1}})
+                            ->copy_from(conv->narrow({{0, src_row, 1}}));
+                    }
+                    runtime_->syncStream();
+                } catch (...) {
+                    fail("copy_mamba_state", std::current_exception());
+                    break;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(mutex_);
+                    job_done_ = true;
+                }
+                cv_.notify_all();
             } else if (local_cmd == Command::COMPILE) {
                 try {
                     if (nsa_pool_epoch_) {
