@@ -38,11 +38,12 @@ public:
                        device_graph_capture_safe, explicit_host_replay) {}
     RecordedCall(std::function<void(infini::ops::Handle &)> call,
                  bool device_graph_capture_safe, bool explicit_host_replay,
-                 std::function<bool(const infini::ops::HostInputLookup &)> prepare_capture = {})
+                 std::function<bool(const infini::ops::HostInputLookup &)> prepare_capture = {},
+                 size_t workspace_bytes = 0)
         : call_(std::move(call)),
           device_graph_capture_safe_(device_graph_capture_safe),
           explicit_host_replay_(explicit_host_replay),
-          prepare_capture_(std::move(prepare_capture)) {}
+          prepare_capture_(std::move(prepare_capture)), workspace_bytes_(workspace_bytes) {}
 
     void prepare_capture(const infini::ops::HostInputLookup &host_input) {
         if (prepare_capture_) {
@@ -50,20 +51,23 @@ public:
         }
     }
 
-    void run() const {
+    size_t workspace_bytes() const { return workspace_bytes_; }
+    void run(runtime::Memory *workspace = nullptr) const {
         infini::ops::Handle handle;
+        set_workspace(handle, workspace);
         call_(handle);
     }
     // Only a device-qualified call reaches capture. Ordinary calls keep their base handle.
-    void capture(std::shared_ptr<infini::ops::CaptureHandle::Updates> &updates) const {
+    void capture(std::shared_ptr<infini::ops::CaptureHandle::Updates> &updates, runtime::Memory *workspace) const {
         if (!prepare_capture_) {
-            run();
+            run(workspace);
             return;
         }
         if (!updates) {
             updates = std::make_shared<infini::ops::CaptureHandle::Updates>();
         }
         infini::ops::CaptureHandle handle{updates};
+        set_workspace(handle, workspace);
         call_(handle);
     }
     bool is_device_graph_capture_safe() const {
@@ -74,10 +78,18 @@ public:
     }
 
 private:
+    void set_workspace(infini::ops::Handle &handle, runtime::Memory *workspace) const {
+        if (workspace_bytes_ != 0) {
+            handle.set_workspace(workspace->data());
+            handle.set_workspace_size_in_bytes(workspace->size());
+        }
+    }
+
     std::function<void(infini::ops::Handle &)> call_;
     bool device_graph_capture_safe_;
     bool explicit_host_replay_;
     std::function<bool(const infini::ops::HostInputLookup &)> prepare_capture_;
+    size_t workspace_bytes_ = 0;
 };
 
 class Graph {
@@ -85,6 +97,7 @@ private:
     // Declared first so it outlives operators and all segment device graphs.
     std::shared_ptr<::infinilm::runtime::Runtime> runtime_lease_;
     std::shared_ptr<void> allocation_lease_;
+    std::shared_ptr<runtime::Memory> workspace_;
 
 public:
     struct ExecutionReport {
@@ -103,6 +116,7 @@ public:
 
 protected:
     void add_operator(std::shared_ptr<RecordedCall> op);
+    void allocate_workspace(runtime::Runtime &runtime);
     void instantiate(const infini::ops::HostInputLookup &host_input);
     std::vector<std::shared_ptr<RecordedCall>> op_list_;
 
@@ -121,7 +135,7 @@ private:
         explicit Segment(bool capture_safe);
         ~Segment() noexcept;
 
-        void run() const;
+        void run(runtime::Memory *workspace) const;
 
         bool capture_safe;
         std::vector<std::shared_ptr<RecordedCall>> ops;

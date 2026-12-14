@@ -96,6 +96,12 @@ public:
     // provide their own write-set contract before graph preparation is enabled.
     virtual bool supports_kv_only_prepare() const { return false; }
 
+    // Return the cache views overwritten by synthetic paged decode preparation.
+    // The default layout stores separate key/value tensors in a 5D view.
+    virtual std::vector<infinilm::runtime::Tensor> paged_prepare_write_views(
+        const global_state::ForwardContext &forward_context,
+        size_t prepare_blocks) const;
+
     void process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
     // Validation consumes worker-owned values; no implicit rank/config snapshot.
     std::unique_ptr<quantization::W4ModelPlan> validate_w4_weights(

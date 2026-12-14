@@ -321,7 +321,8 @@ void allgather_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor o
     requireCommunicator(communicator);
     const auto dtype = cclDataType(input->dtype());
     const auto count = input->numel();
-    submitCollective(runtime, output, input, false,
+    const bool capture_safe = runtime.device().type() == infinilm::runtime::Device::Type::kCambricon;
+    submitCollective(runtime, output, input, capture_safe,
                      [count, dtype, communicator](const void *src, void *dst, void *stream) {
                          return infinicclAllGather(src, dst, count, dtype, communicator, stream);
                      });
@@ -468,30 +469,15 @@ CommunicationGroup::CommunicationGroup(const DistConfig &dist_config,
 
     try {
         if (tp_size > 1) {
-            const bool use_single_node_init_all = device_type_ == infinilm::runtime::Device::Type::kCambricon;
-            if (use_single_node_init_all) {
-                try {
-                    if (infinicclCommInitAll(
-                            communicators_.data(),
-                            static_cast<int>(tp_size),
-                            dist_config_.tp_device_ids.data())
-                        != infinicclSuccess) {
-                        std::_Exit(86);
-                    }
-                } catch (...) {
-                    std::_Exit(86);
-                }
-            } else {
-                infinicclUniqueId unique_id{};
-                checkInfiniccl("infinicclGetUniqueId", infinicclGetUniqueId(&unique_id));
-                initializeCommunicators(
-                    device_type_,
-                    dist_config_.tp_device_ids,
-                    static_cast<int>(tp_size),
-                    unique_id,
-                    0,
-                    communicators_);
-            }
+            infinicclUniqueId unique_id{};
+            checkInfiniccl("infinicclGetUniqueId", infinicclGetUniqueId(&unique_id));
+            initializeCommunicators(
+                device_type_,
+                dist_config_.tp_device_ids,
+                static_cast<int>(tp_size),
+                unique_id,
+                0,
+                communicators_);
             spdlog::info(
                 "Intra-node TP communicator established: node_rank={}, local_ranks={}",
                 dist_config_.pp_stage,

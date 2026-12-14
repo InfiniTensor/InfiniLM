@@ -314,8 +314,21 @@ def load_model_state_dict_by_file(
         else "model.embed_tokens.weight"
     )
     # Ernie uses selected native reads through its single group iterator below.
+    thead = (
+        model.hf_config.get("model_type") == "deepseek_v4"
+        and "W8A8"
+        in (model.hf_config.get("quantization_config") or {}).get("config_groups", {})
+        and model.hf_config["quantization_config"].get("quant_method")
+        == "compressed-tensors"
+    )
+    if thead:
+        from .models.deepseek_v4.spec import V4Spec
+        from .models.deepseek_v4.thead import prepare_shard
+
+        V4Spec.from_config(model.hf_config)
     raw_checkpoint = (
-        not is_ernie
+        not thead
+        and not is_ernie
         and (
             remapper
             in (
@@ -413,6 +426,7 @@ def load_model_state_dict_by_file(
                     return _load_checkpoint_shard(
                         file_path, None, (), raw=raw, keys=names
                     )
+
             else:
                 file_path = os.path.join(model_path, "pytorch_model.bin")
                 if not os.path.exists(file_path):
@@ -523,6 +537,20 @@ def load_model_state_dict_by_file(
                     ),
                     float(scale_emb),
                 )
+        if model.hf_config.get("model_type") == "deepseek_v4":
+            if thead:
+                model_param = prepare_shard(model_param, model_key_set)
+            # Compressor and indexer weights are optional per attention layer.
+            # Keep the tensors bound by this model's selected implementation.
+            model_param = {
+                key: tensor
+                for key, tensor in model_param.items()
+                if (not key.startswith("mtp.") or "mtp.0.enorm.weight" in model_key_set)
+                and (
+                    key in model_key_set
+                    or not re.match(r"^layers\.\d+\.attn\.(compressor|indexer)\.", key)
+                )
+            }
         if is_pipeline_parallel:
             model_param = {
                 key: tensor
