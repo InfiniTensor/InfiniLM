@@ -77,6 +77,10 @@ def resolve_max_running_requests(requested, token_capacity, model_config):
 class NativeModelEngine(_native_v2.NativeServingEngine):
     def __init__(self, args):
         self.hf_config = read_hf_config(args.model)
+        if args.moe_align_block_size is not None:
+            if self.hf_config.get("model_type") != "qwen3_moe":
+                raise ValueError("--moe-align-block-size requires Qwen3 MoE")
+            self.hf_config["moe_align_block_size"] = args.moe_align_block_size
         self.hf_generation_config = read_hf_generation_config(args.model)
         position_axes = _infer_position_id_axes(self.hf_config)
         if position_axes != 1:
@@ -715,6 +719,12 @@ def parse_args(argv=None):
         "--ignore-eos",
         action="store_true",
         help="Default ignore_eos for omitted request fields",
+    )
+    parser.add_argument(
+        "--moe-align-block-size",
+        type=int,
+        choices=(16, 32, 64),
+        help="Expert routing tile size for Qwen3 MoE (default: model setting or 16).",
     )
     graph = parser.add_mutually_exclusive_group()
     graph.add_argument(

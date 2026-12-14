@@ -7,6 +7,9 @@
 #include "padded_prefill.hpp"
 #include "piecewise_prefill.hpp"
 #include "prefill_body.hpp"
+#if __has_include(<base/hygon_moe_policy.h>)
+#include <base/hygon_moe_policy.h>
+#endif
 #include <cstdlib>
 #include <map>
 #include <spdlog/spdlog.h>
@@ -55,6 +58,21 @@ public:
                     break;
                 }
             }
+        }
+        // Capture only sparse, stream-only expert launches. Larger batches
+        // still run eagerly; this ceiling must not reduce scheduler capacity.
+        const auto &config = *model.get_model_config();
+        if (config.get<std::string>("model_type") == "qwen3_moe") {
+#if __has_include(<base/hygon_moe_policy.h>)
+            const auto topk = config.get<size_t>("num_experts_per_tok");
+            const auto routes = infini::ops::hygon_moe::SparseRouteLimit(config.get<size_t>("num_experts"));
+            if (!topk || topk > routes) {
+                throw std::invalid_argument("Invalid Qwen3 MoE route count for decode graphs");
+            }
+            limit = std::min(limit, routes / topk);
+#else
+            throw std::invalid_argument("Qwen3 MoE graphs require InfiniOps with Hygon sparse decode support");
+#endif
         }
         const auto usable = pages - size_t(padded_full_);
         const auto cap = std::min({usable, cfg->max_batch_size(), limit});

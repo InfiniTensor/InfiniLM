@@ -40,6 +40,22 @@ class ServerArgsTest(unittest.TestCase):
         self.assertFalse(args.enable_graph)
         self.assertIsNone(args.max_batch_size)
 
+    def test_moe_routing_tile(self):
+        base = ["--model", "x"]
+        self.assertIsNone(parse_args(base).moe_align_block_size)
+        for tile in (16, 32, 64):
+            args = parse_args(base + ["--moe-align-block-size", str(tile)])
+            self.assertEqual(args.moe_align_block_size, tile)
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            parse_args(base + ["--moe-align-block-size", "48"])
+        with (
+            patch.object(
+                inference_server, "read_hf_config", return_value={"model_type": "llama"}
+            ),
+            self.assertRaisesRegex(ValueError, "requires Qwen3 MoE"),
+        ):
+            inference_server.NativeModelEngine(args)
+
     def test_request_capacity(self):
         resolve = inference_server.resolve_max_running_requests
         cfg = {"max_position_embeddings": 8192}
