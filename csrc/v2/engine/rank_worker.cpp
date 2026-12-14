@@ -106,14 +106,13 @@ RankWorker::RankWorker(
     RankBarrier *barrier,
     bool enable_graph_compiling,
     backends::AttentionBackend attention_backend,
-    std::uint64_t nsa_pool_epoch, std::optional<size_t> cuda_graph_max_bs, std::vector<size_t> prefill_graph_tokens, bool padded_full)
+    std::uint64_t nsa_pool_epoch, GraphCaptureOptions graphs)
     : infinilm_config_(infinilm_config),
       model_config_(infinilm_config->model_config),
       rank_info_(rank_info),
       attention_backend_(attention_backend),
       enable_graph_compiling_(enable_graph_compiling),
-      cuda_graph_max_bs_(cuda_graph_max_bs),
-      prefill_graph_tokens_(std::move(prefill_graph_tokens)), padded_full_(padded_full),
+      graphs_(std::move(graphs)),
       job_cmd_(Command::INIT),
       has_job_(false),
       job_done_(false),
@@ -121,11 +120,11 @@ RankWorker::RankWorker(
       init_done_(false),
       rng_(std::random_device{}()),
       barrier_(barrier) {
-    if (padded_full_ && (!enable_graph_compiling_ || attention_backend_ != backends::AttentionBackend::FLASH_ATTN)) {
+    if (graphs_.padded_full && (!enable_graph_compiling_ || attention_backend_ != backends::AttentionBackend::FLASH_ATTN)) {
         throw std::invalid_argument("padded full prefill graphs require FlashAttention and CUDA graphs");
     }
     if (cache_config != nullptr) {
-        pending_cache_config_ = physical_cache_config(*cache_config, padded_full_);
+        pending_cache_config_ = physical_cache_config(*cache_config, graphs_.padded_full);
     }
     nsa_pool_epoch_ = nsa_pool_epoch;
     // start the thread
@@ -445,7 +444,7 @@ void RankWorker::reset_cache(const cache::CacheConfig *new_config, std::uint64_t
     }
     pending_nsa_pool_epoch_ = nsa_pool_epoch;
     // Store both the position and the new config
-    pending_cache_config_ = physical_cache_config(*new_config, padded_full_);
+    pending_cache_config_ = physical_cache_config(*new_config, graphs_.padded_full);
     job_cmd_ = Command::RESET_CACHE;
     has_job_ = true;
     job_done_ = false;
@@ -594,7 +593,7 @@ size_t RankWorker::kv_page_budget(double fraction) const {
     const size_t pages = kv_page_bytes_ && loaded_free_bytes_ > reserve ? (loaded_free_bytes_ - reserve) / kv_page_bytes_ : 0;
     spdlog::info("V2 KV budget: rank={} initial_free={} post_load_free={} reserve={} page_bytes={} physical_pages={}",
                  rank_info_.tp_rank, initial_free_bytes_, loaded_free_bytes_, reserve, kv_page_bytes_, pages);
-    return pages > size_t(padded_full_) ? pages - size_t(padded_full_) : 0;
+    return pages > size_t(graphs_.padded_full) ? pages - size_t(graphs_.padded_full) : 0;
 }
 
 //------------------------------------------------------
@@ -1229,7 +1228,7 @@ void RankWorker::thread_loop() {
                     }
                     if (enable_graph_compiling_ && rank_info_.pp_size == 1) {
                         graph_runner_.reset();
-                        graph_runner_ = std::make_unique<RankGraphRunner>(*model_, *runtime_, forward_context_, *barrier_, rank_info_.tp_size, cuda_graph_max_bs_, prefill_graph_tokens_, padded_full_);
+                        graph_runner_ = std::make_unique<RankGraphRunner>(*model_, *runtime_, forward_context_, *barrier_, rank_info_.tp_size, graphs_);
                     }
                     {
                         std::lock_guard<std::mutex> lk(mutex_);
