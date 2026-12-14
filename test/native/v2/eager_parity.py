@@ -22,7 +22,7 @@ def run(model, chunk, prefix, tp, pressure=False, graph=False, device="nvidia"):
         block_size=page_size,
         max_batch_size=4,
         enable_graph=graph,
-        cuda_graph_max_bs=None,
+        cuda_graph_max_bs_decode=None,
         attn="flash-attn",
         max_num_batched_tokens=2048,
         disable_prefix_caching=not prefix,

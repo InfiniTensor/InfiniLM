@@ -122,14 +122,37 @@ class ServerArgsTest(unittest.TestCase):
                 "x",
                 "--max-running-requests",
                 "32",
-                "--cuda-graph-max-bs",
+                "--cuda-graph-max-bs-decode",
                 "4",
             ]
         )
-        self.assertEqual((args.max_batch_size, args.cuda_graph_max_bs), (32, 4))
-        self.assertIsNone(parse_args(["--model-path", "x"]).cuda_graph_max_bs)
+        self.assertEqual((args.max_batch_size, args.cuda_graph_max_bs_decode), (32, 4))
+        defaults = parse_args(["--model-path", "x"])
+        self.assertIsNone(defaults.cuda_graph_max_bs_decode)
+        self.assertIsNone(defaults.cuda_graph_bs_decode)
+
+    def test_explicit_decode_sizes(self):
+        flags = "--model x --enable-graph --max-running-requests 32".split()
+        args = parse_args(flags + "--cuda-graph-bs-decode 12 1 8 12".split())
+        self.assertEqual(args.cuda_graph_bs_decode, [1, 8, 12])
+        self.assertEqual(args.max_batch_size, 32)
+        self.assertIsNone(args.cuda_graph_max_bs_decode)
+        for invalid in (
+            "--cuda-graph-max-bs 4",
+            "--cuda-graph-max-bs-decode 0",
+            "--cuda-graph-bs-decode",
+            "--cuda-graph-bs-decode 1 0",
+            "--cuda-graph-bs-decode 33",
+            "--cuda-graph-bs-decode 8 --cuda-graph-max-bs-decode 4",
+        ):
+            with (
+                self.subTest(invalid=invalid),
+                redirect_stderr(StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                parse_args(flags + invalid.split())
         with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
-            parse_args(["--model-path", "x", "--cuda-graph-max-bs", "0"])
+            parse_args("--model x --cuda-graph-bs-decode 1 2".split())
 
     def test_full_prefill_capture_policy(self):
         flags = "--model x --enable-graph --chunked-prefill-size 250 --prefill-cuda-graph-backend full".split()

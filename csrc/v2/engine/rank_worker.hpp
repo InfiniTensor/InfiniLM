@@ -12,6 +12,7 @@
 #include "engine/nsa_owner_input.hpp"
 #include "engine/rank_barrier.hpp"
 #include "engine/static_decode_metadata.hpp"
+#include "graph/capture_plan.hpp"
 
 #include <any>
 #include <condition_variable>
@@ -134,7 +135,7 @@ public:
                RankBarrier *barrier,
                bool enable_graph_compiling,
                backends::AttentionBackend attention_backend,
-               std::uint64_t nsa_pool_epoch = 0, std::optional<size_t> cuda_graph_max_bs = std::nullopt, std::vector<size_t> prefill_graph_tokens = {}, bool padded_full = false);
+               std::uint64_t nsa_pool_epoch = 0, GraphCaptureOptions graphs = {});
 
     void wait_for_init();
 
@@ -212,9 +213,7 @@ private:
 
     // Graph Compiling
     bool enable_graph_compiling_;
-    std::optional<size_t> cuda_graph_max_bs_;
-    std::vector<size_t> prefill_graph_tokens_;
-    bool padded_full_;
+    GraphCaptureOptions graphs_;
     size_t initial_free_bytes_{}, loaded_free_bytes_{}, kv_page_bytes_{};
     std::unique_ptr<RankGraphRunner> graph_runner_;
     StaticDecodeMetadata static_decode_metadata_;

@@ -42,7 +42,7 @@ def main():
     if cli.graph:
         flags += [
             "--enable-graph",
-            "--cuda-graph-max-bs",
+            "--cuda-graph-max-bs-decode",
             "2",
             "--prefill-cuda-graph-backend",
             "full",

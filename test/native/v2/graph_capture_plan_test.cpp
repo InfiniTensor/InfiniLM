@@ -37,6 +37,20 @@ int main() {
             }
         }
     }
+    GraphCaptureOptions options{std::nullopt, {8, 12, 1, 12}, {}, false};
+    if (options.decode_limit() != 12 || graph_capture_plan(32, nullptr, options.decode_sizes) != std::vector<GraphShape>{{12, 12}, {8, 8}, {1, 1}}) {
+        throw std::logic_error("explicit decode coverage must be exact, unique and largest first");
+    }
+    for (auto invalid : {std::vector<size_t>{0}, std::vector<size_t>{1, 5}}) {
+        try {
+            (void)graph_capture_plan(4, nullptr, invalid);
+        } catch (const std::invalid_argument &) { continue; }
+        throw std::logic_error("accepted decode size outside capacity");
+    }
+    try {
+        (void)graph_capture_plan(4, "2:2", {2});
+        throw std::logic_error("accepted conflicting graph overrides");
+    } catch (const std::invalid_argument &) {}
     if (graph_capture_plan(4, "2:2,1:16,2:16,1:16") != std::vector<GraphShape>{{2, 16}, {1, 16}, {2, 2}}) {
         throw std::logic_error("incorrect explicit capture plan");
     }

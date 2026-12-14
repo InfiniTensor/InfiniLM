@@ -147,19 +147,28 @@ run eagerly. Do not enable prefill graph buckets for this model.
 
 ### CUDA graph coverage
 
-With graphs enabled, V2 captures **every exact decode row count** from
-`min(cuda_graph_max_bs, max_running_requests, num_blocks)` down to 1 during startup, following
+With graphs enabled, V2 by default captures **every exact decode row count** from
+`min(cuda_graph_max_bs_decode, max_running_requests, usable_pages)` down to 1 during startup, following
 SGLang's no-padding policy. A server with capacity for 32 requests covers BS32
 through BS1 without a shape list. Smaller batches are not padded because
 changing physical batch size changed greedy output in a real-weight regression.
 No dummy rows write into KV or advance RNG at replay. Prefill and mixed batches
 remain eager by default; this policy is for ordinary one-token decode.
 
-Omit `--cuda-graph-max-bs` to use SGLang's total GPU memory heuristic, or pass
+V2 uses the [upstream SGLang decode flag names](https://docs.sglang.io/docs/advanced_features/server_arguments).
+Use `--cuda-graph-max-bs-decode` in place of the old V2 spelling `--cuda-graph-max-bs`.
+Omit both decode options to use the total GPU memory heuristic, or pass
 a positive integer. For TP < 4 / TP >= 4 the caps are: <20 GiB: 8/8;
 20 to <35: 48/160; 35 to <60: 32/160; 60 to <160: 256/512; >=160: 512/512.
 With unequal GPUs the lowest rank cap wins. This is capture coverage, not an
 admission limit: a larger legal decode batch runs eager without being split.
+
+- `--enable-graph --cuda-graph-max-bs-decode 12` captures all eligible sizes from 12 down to 1.
+- `--enable-graph --cuda-graph-bs-decode 1 8 12` replaces automatic coverage with
+  exactly 12, 8 and 1. BS9 runs eager, not padded to 12. Duplicate sizes are
+  ignored. Each size must fit the scheduler, available KV pages and any explicit
+  decode maximum. This list cannot be combined with `INFINILM_V2_GRAPH_SHAPES`.
+  Prefill and mixed graph settings are independent.
 
 For experiments, `INFINILM_V2_GRAPH_SHAPES=4:4,1:16,2:16` selects physical
 `rows:query_tokens` descriptors instead. It covers decode batches of four, a

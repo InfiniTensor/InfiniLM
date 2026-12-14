@@ -41,7 +41,7 @@ def main():
             block_size=256,
             max_batch_size=args.rows,
             enable_graph=args.graph,
-            cuda_graph_max_bs=None,
+            cuda_graph_max_bs_decode=None,
             piecewise_cuda_graph_tokens=args.piecewise_tokens,
             prefill_cuda_graph_backend="full" if args.padded_full else "piecewise",
             attn=args.attn,

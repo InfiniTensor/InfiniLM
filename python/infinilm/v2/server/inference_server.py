@@ -126,9 +126,10 @@ class NativeModelEngine(_native_v2.NativeServingEngine):
             not args.disable_prefix_caching,
             args.schedule_policy,
             args.chunked_prefill_size,
-            args.cuda_graph_max_bs,
+            args.cuda_graph_max_bs_decode,
             getattr(args, "piecewise_cuda_graph_tokens", None) or [],
             getattr(args, "prefill_cuda_graph_backend", "piecewise") == "full",
+            getattr(args, "cuda_graph_bs_decode", None) or [],
         )
         if fraction is not None:
             self.configure_kv_budget(fraction, args.num_blocks)
@@ -738,9 +739,16 @@ def parse_args(argv=None):
         "--skip-load", dest="load_format", action="store_const", const="dummy"
     )
     parser.add_argument(
-        "--cuda-graph-max-bs",
+        "--cuda-graph-max-bs-decode",
         type=int,
         help="Maximum decode batch size to capture (default: infer from GPU capacity and TP).",
+    )
+    parser.add_argument(
+        "--cuda-graph-bs-decode",
+        type=int,
+        nargs="+",
+        metavar="N",
+        help="Capture only these exact decode batch sizes. Unlisted sizes run eager. Requires --enable-graph.",
     )
     parser.add_argument(
         "--piecewise-cuda-graph-tokens",
@@ -781,8 +789,24 @@ def parse_args(argv=None):
         and args.piecewise_cuda_graph_tokens is None
     ):
         args.piecewise_cuda_graph_tokens = []
-    if args.cuda_graph_max_bs is not None and args.cuda_graph_max_bs < 1:
-        parser.error("--cuda-graph-max-bs must be positive")
+    limit = args.cuda_graph_max_bs_decode
+    if limit is not None and not 1 <= limit <= 2**31 - 1:
+        parser.error("--cuda-graph-max-bs-decode must be a positive int32")
+    if args.cuda_graph_bs_decode is not None:
+        if not args.enable_graph:
+            parser.error("--cuda-graph-bs-decode requires --enable-graph")
+        if "INFINILM_V2_GRAPH_SHAPES" in os.environ:
+            parser.error(
+                "--cuda-graph-bs-decode conflicts with INFINILM_V2_GRAPH_SHAPES"
+            )
+        sizes = sorted(set(args.cuda_graph_bs_decode))
+        if sizes[0] < 1 or sizes[-1] > 2**31 - 1:
+            parser.error("--cuda-graph-bs-decode sizes must be positive int32 values")
+        if limit is not None and sizes[-1] > limit:
+            parser.error("--cuda-graph-bs-decode exceeds --cuda-graph-max-bs-decode")
+        if args.max_batch_size is not None and sizes[-1] > args.max_batch_size:
+            parser.error("--cuda-graph-bs-decode exceeds --max-running-requests")
+        args.cuda_graph_bs_decode = sizes
     if (
         min(
             args.tp,
