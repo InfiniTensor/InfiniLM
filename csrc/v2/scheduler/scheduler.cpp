@@ -49,9 +49,6 @@ void Scheduler::submit(
         throw std::invalid_argument("invalid sampling parameters");
     }
     const std::size_t maximum_blocks = 1 + (prompt_token_ids.size() + max_new_tokens - 2) / block_size_;
-    if (maximum_blocks > num_blocks_) {
-        throw std::invalid_argument("request maximum sequence length exceeds the paged cache");
-    }
 
     auto request = std::make_shared<Request>();
     request->request_id = std::move(request_id);
@@ -71,6 +68,9 @@ void Scheduler::submit(
         rethrow_failure_locked();
         if (!scheduler_started_ || stopping_) {
             throw std::logic_error("NativeServingEngine is not running");
+        }
+        if (maximum_blocks > num_blocks_) {
+            throw std::invalid_argument("request maximum sequence length exceeds the paged cache");
         }
         if (requests_.count(request->request_id) != 0) {
             throw std::invalid_argument("duplicate native scheduler request ID");
@@ -122,6 +122,7 @@ std::unordered_map<std::string, double> Scheduler::stats() const {
     return {
         {"waiting_requests", static_cast<double>(waiting_queue_.size())},
         {"preemptions", static_cast<double>(preemptions_)},
+        {"capacity_deferrals", static_cast<double>(capacity_deferrals_)},
         {"running_requests", static_cast<double>(running_batch_.size())},
         {"free_blocks", static_cast<double>(cache_.free_count())},
         {"forward_steps", static_cast<double>(forward_steps_)},
@@ -204,6 +205,22 @@ Scheduler::Batch Scheduler::get_next_batch_to_run() {
         ++batch.input_token_count;
     }
 
+    // For fixed-length generation without radix sharing, the final KV footprint
+    // is known. Reserve growth logically, not by pinning pages ahead of time.
+    // The final sample is returned without a forward. A retracted row's
+    // generated tokens are already part of its original output budget.
+    auto growth = [&](const Request &r) -> std::size_t {
+        if (!r.ignore_eos || cache_.prefix_enabled()) {
+            return 0;
+        }
+        return 1 + (r.prompt_token_ids.size() + r.max_new_tokens - 2) / block_size_ - r.block_table.size();
+    };
+    std::size_t reserved = 0;
+    if (!waiting_queue_.empty()) {
+        for (const auto &row : running_batch_) {
+            reserved += growth(*row);
+        }
+    }
     while (!waiting_queue_.empty() && batch.requests.size() < max_batch_size_ && batch.input_token_count < max_prefill_tokens_) {
         auto it = policy_.next(waiting_queue_, cache_);
         auto request = *it;
@@ -220,6 +237,13 @@ Scheduler::Batch Scheduler::get_next_batch_to_run() {
         // With chunking off, admit the first prefill whole. Subsequent prompts
         // that meet or exceed the remaining budget wait intact for another step.
         const bool defer = chunk_size_ == 0 && batch.has_prefill() && count >= remaining;
+        if (!defer && fresh && !cache_.prefix_enabled() && (reserved || request->ignore_eos)) {
+            const auto need = request->ignore_eos ? growth(*request) : 1 + (start + count - 1) / block_size_;
+            if (reserved + need > cache_.free_count()) {
+                ++capacity_deferrals_;
+                break;
+            }
+        }
         if (defer || !cache_.extend(*request, start + count)) {
             if (fresh) {
                 cache_.release(*request);
@@ -231,6 +255,7 @@ Scheduler::Batch Scheduler::get_next_batch_to_run() {
             batch.cached_tokens += start;
         }
         batch.ends.push_back(start + count);
+        reserved += growth(*request);
         batch.input_token_count += count;
         batch.requests.push_back(request);
         if (request->first_scheduled_at == Clock::time_point{}) {

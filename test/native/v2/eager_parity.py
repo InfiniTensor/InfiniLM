@@ -52,7 +52,8 @@ def run(model, chunk, prefix, tp, pressure=False, graph=False):
 
     try:
         for i in range(3):
-            engine.submit(str(i), prompt + [103 + i], 8, [], True)
+            # Keep testing actual retraction with elastic admission, but no stop IDs.
+            engine.submit(str(i), prompt + [103 + i], 8, [], not pressure)
         tokens, reasons = drain(["0", "1", "2"])
         assert list(reasons.values()) == ["length"] * 3
         engine.submit("eos", prompt + [103], 8, [tokens["0"][0]], False)

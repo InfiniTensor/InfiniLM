@@ -321,6 +321,7 @@ void InferEngine::process_weights_after_loading() {
                 worker->process_weights_after_loading();
             }
         }
+        finalize_cache_before_compile();
         compile_workers();
         weight_state_ = WeightState::Ready;
     } catch (...) {
