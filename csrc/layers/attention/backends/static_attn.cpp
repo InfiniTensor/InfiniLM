@@ -459,7 +459,7 @@ infinilm::runtime::Tensor StaticAttentionImpl::forward_decode_(
     kv_config.set_implementation_index(infini::ops::Config::kAutomaticImplementation);
     const std::optional<infinilm::runtime::Tensor> kv_none;
     infinilm::execution::submit<infini::ops::FlashAttnWithKvcache>(
-        runtime, infinilm::execution::RecordingPolicy::DeviceOnly, kv_config,
+        runtime, infinilm::execution::RecordingPolicy::AllowHostReplay, kv_config,
         kv_query, k_cache, v_cache, kv_none, kv_none, kv_none, kv_none,
         std::optional<infinilm::runtime::Tensor>{attn_metadata.total_sequence_lengths.value()}, kv_none, kv_none,
         std::optional<infinilm::runtime::Tensor>{attn_metadata.block_tables.value()}, kv_none,

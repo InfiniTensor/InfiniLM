@@ -85,7 +85,7 @@ infinilm::runtime::Tensor PagedAttentionImpl::forward(const AttentionLayer &laye
         kv_config.set_implementation_index(infini::ops::Config::kAutomaticImplementation);
         const std::optional<infinilm::runtime::Tensor> kv_none;
         infinilm::execution::submit<infini::ops::FlashAttnWithKvcache>(
-            runtime, infinilm::execution::RecordingPolicy::DeviceOnly, kv_config,
+            runtime, infinilm::execution::RecordingPolicy::AllowHostReplay, kv_config,
             kv_query, k_total, v_total, kv_none, kv_none, kv_none, kv_none,
             std::optional<infinilm::runtime::Tensor>{total_sequence_lengths.value()}, kv_none, kv_none,
             std::optional<infinilm::runtime::Tensor>{block_tables.value()}, kv_none,

@@ -909,8 +909,15 @@ void RankWorker::thread_loop() {
                                 && enable_graph_compiling_ && rank_info_.pp_size == 1) {
                                 GraphCompiler::Compiled compiled{nullptr, nullptr};
                                 {
+                                    const bool paged_ascend_qwen =
+                                        rank_info_.device.type() == infinilm::runtime::Device::Type::kAscend
+                                        && attention_backend_ == backends::AttentionBackend::FLASH_ATTN
+                                        && model_json.value("model_type", std::string{}) == "qwen3_moe";
+                                    const auto lookup_device = paged_ascend_qwen
+                                        ? infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu}
+                                        : rank_info_.device;
                                     const auto lookup_input = effective_args.to_model_input(
-                                        rank_info_.device,
+                                        lookup_device,
                                         forward_context_,
                                         snapshot_v4_sequence_lengths,
                                         true,

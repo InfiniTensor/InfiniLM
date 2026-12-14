@@ -375,7 +375,7 @@ class BasicLLMProcessor(InfinilmProcessor):
 
         def padded_deepseek_v4_table(field_name):
             tables = deepseek_v4_block_tables[field_name]
-            if not tables:
+            if not any(tables):
                 return None
             width = max(len(table) for table in tables)
             return self._tensor_from_list(

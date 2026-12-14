@@ -69,6 +69,7 @@ private:
         // Captured graph inputs are refreshed on every replay.
         InfinilmModel::Input input;
         Compiled compiled;
+        infinilm::runtime::Tensor decode_mask;
     };
 
     std::optional<CompiledResult> compiled_short_decode_b1_;

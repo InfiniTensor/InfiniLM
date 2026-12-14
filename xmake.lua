@@ -145,6 +145,7 @@ target("_infinilm")
     add_includedirs(INFINI_ROOT .. "/include/infiniccl")
 
     add_files("csrc/**.cpp|runtime/**.cpp")
+    remove_files("csrc/models/deepseek_v4/v4_w4_stubs.cpp")
     add_files("csrc/**.cc|runtime/**.cc|execution/graph/graph.cc|execution/trace/op_trace.cc")
 
     set_installdir("python")

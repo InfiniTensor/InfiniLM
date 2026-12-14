@@ -21,7 +21,16 @@ void allreduce_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor o
                 const infinilm::runtime::Tensor &input, infinicclRedOp_t op,
                 infinicclComm_t communicator);
 void allgather_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor output,
-                const infinilm::runtime::Tensor &input, infinicclComm_t communicator);
+                const infinilm::runtime::Tensor &input, infinicclComm_t communicator,
+                bool capture_on_ascend = false);
+void alltoallv_hccl_(infinilm::runtime::Runtime &runtime,
+                     infinilm::runtime::Tensor output,
+                     const infinilm::runtime::Tensor &input,
+                     const std::vector<uint64_t> &send_counts,
+                     const std::vector<uint64_t> &send_offsets,
+                     const std::vector<uint64_t> &recv_counts,
+                     const std::vector<uint64_t> &recv_offsets,
+                     infinicclComm_t communicator);
 void reduce_scatter_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor output,
                      const infinilm::runtime::Tensor &input, infinicclRedOp_t op,
                      infinicclComm_t communicator);

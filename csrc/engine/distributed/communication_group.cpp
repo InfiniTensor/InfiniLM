@@ -5,6 +5,7 @@
 #include <infini/rt/device_guard.h>
 
 #include <infini/rt.h>
+#include <hccl_comm_name.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -319,8 +320,39 @@ void allreduce_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor o
     INFINILM_TRACE_OP(AllReduce, output);
 }
 
+void alltoallv_hccl_(Runtime &runtime, Tensor output, const Tensor &input,
+                     const std::vector<uint64_t> &send_counts,
+                     const std::vector<uint64_t> &send_offsets,
+                     const std::vector<uint64_t> &recv_counts,
+                     const std::vector<uint64_t> &recv_offsets,
+                     infinicclComm_t communicator) {
+    validatePair(runtime, output, input, "HCCL AllToAllV");
+    requireCommunicator(communicator);
+    if (runtime.isGraphRecording() || send_counts.empty()
+        || send_counts.size() != send_offsets.size()
+        || send_counts.size() != recv_counts.size()
+        || recv_counts.size() != recv_offsets.size()) {
+        throw std::invalid_argument("HCCL AllToAllV requires eager execution and matching split arrays");
+    }
+    for (size_t rank = 0; rank < send_counts.size(); ++rank) {
+        if (send_offsets[rank] > input->numel()
+            || send_counts[rank] > input->numel() - send_offsets[rank]
+            || recv_offsets[rank] > output->numel()
+            || recv_counts[rank] > output->numel() - recv_offsets[rank]) {
+            throw std::invalid_argument("HCCL AllToAllV split exceeds tensor storage");
+        }
+    }
+    const auto dtype = cclDataType(input->dtype());
+    submitNow(runtime, output, input, [&](const void *src, void *dst, void *stream) {
+        return infinicclHcclAllToAllV(src, send_counts.data(), send_offsets.data(),
+                                    dst, recv_counts.data(), recv_offsets.data(),
+                                    dtype, communicator, stream);
+    });
+}
+
 void allgather_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor output,
-                const infinilm::runtime::Tensor &input, infinicclComm_t communicator) {
+                const infinilm::runtime::Tensor &input, infinicclComm_t communicator,
+                bool capture_on_ascend) {
     validatePair(runtime, output, input, "AllGather");
     if (input->numel() == 0 || output->numel() == 0
         || output->numel() % input->numel() != 0) {
@@ -329,7 +361,11 @@ void allgather_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor o
     requireCommunicator(communicator);
     const auto dtype = cclDataType(input->dtype());
     const auto count = input->numel();
-    submitCollective(runtime, output, input, false, "AllGather",
+    const auto *expansion_mode = std::getenv("HCCL_OP_EXPANSION_MODE");
+    const bool capture_safe = capture_on_ascend
+                              && runtime.device().type() == infini::rt::Device::Type::kAscend
+                              && expansion_mode && std::string(expansion_mode) == "AIV";
+    submitCollective(runtime, output, input, capture_safe, "AllGather",
                      [count, dtype, communicator](const void *src, void *dst, void *stream) {
                          return infinicclAllGather(src, dst, count, dtype, communicator, stream);
                      });

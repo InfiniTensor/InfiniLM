@@ -8,8 +8,6 @@
 #include <numeric>
 #include <stdexcept>
 
-#ifdef INFINILM_ENABLE_W4_MARLIN
-
 namespace infinilm::quantization {
 using infinilm::runtime::DataType;
 using infinilm::runtime::Runtime;
@@ -48,6 +46,8 @@ Tensor contiguous(Runtime &runtime, const Tensor &source) {
     }
 }
 } // namespace w4_detail
+
+#ifdef INFINILM_ENABLE_W4_MARLIN
 namespace {
 std::vector<int32_t> read_i32(Runtime &runtime, const Tensor &source) {
     require(source && source->dtype() == DataType::kInt32 && source->device() == runtime.device(),
@@ -235,6 +235,13 @@ PreparedW4 prepare_w4_marlin(Runtime &runtime, const ParamsMap &raw, const nlohm
         throw;
     }
 }
-} // namespace infinilm::quantization
+#else
+
+w4_detail::Metadata w4_detail::validate_metadata(
+    Runtime &, const ParamsMap &, const nlohmann::json &, int, bool) {
+    throw std::invalid_argument("W4 Marlin is unavailable in this build");
+}
 
 #endif
+
+} // namespace infinilm::quantization

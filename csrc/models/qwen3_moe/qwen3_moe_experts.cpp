@@ -28,16 +28,23 @@ Qwen3MoeExperts::Qwen3MoeExperts(infinilm::runtime::Runtime &runtime, std::share
         hidden_size_ = model_config->get<size_t>("hidden_size");
         const size_t intermediate_size = model_config->get<size_t>("moe_intermediate_size");
 
+        const bool ascend_ep = runtime.device().type() == infinilm::runtime::Device::Type::kAscend
+                               && ep_config.backend != layers::moe::EPBackend::Disabled;
+        const auto placement = ascend_ep
+                                   ? layers::moe::make_expert_placement(ep_config, num_experts_)
+                                   : layers::moe::make_expert_placement({}, num_experts_);
+        const int shard_rank = ascend_ep ? 0 : tp_rank;
+        const int shard_count = ascend_ep ? 1 : tp_size_;
         ASSERT((num_experts_ > 0) && (num_experts_per_tok_ > 0) && (num_experts_per_tok_ <= num_experts_));
-        ASSERT(intermediate_size % static_cast<size_t>(tp_size_) == 0);
-        intermediate_size_per_partition_ = intermediate_size / static_cast<size_t>(tp_size_);
+        ASSERT(intermediate_size % static_cast<size_t>(shard_count) == 0);
+        intermediate_size_per_partition_ = intermediate_size / static_cast<size_t>(shard_count);
 
-        w1_ = infinilm::weights::Weight(runtime, {num_experts_, 2 * intermediate_size_per_partition_, hidden_size_}, dtype);
+        w1_ = infinilm::weights::Weight(runtime, {placement.local_num_experts, 2 * intermediate_size_per_partition_, hidden_size_}, dtype);
         this->bind_derived_weight("w1", w1_);
-        w2_ = infinilm::weights::Weight(runtime, {num_experts_, hidden_size_, intermediate_size_per_partition_}, dtype);
+        w2_ = infinilm::weights::Weight(runtime, {placement.local_num_experts, hidden_size_, intermediate_size_per_partition_}, dtype);
         this->bind_derived_weight("w2", w2_);
 
-        for (size_t expert = 0; expert < num_experts_; ++expert) {
+        for (size_t expert = 0; expert < placement.local_num_experts; ++expert) {
             auto gate_weight = w1_
                                    ->narrow({{0, expert, 1}, {1, 0, intermediate_size_per_partition_}})
                                    ->squeeze(0);
@@ -48,16 +55,16 @@ Qwen3MoeExperts::Qwen3MoeExperts(infinilm::runtime::Runtime &runtime, std::share
                                    ->narrow({{0, expert, 1}})
                                    ->squeeze(0);
 
-            const std::string prefix = std::to_string(expert) + ".";
+            const std::string prefix = std::to_string(placement.local_expert_start + expert) + ".";
             this->bind_weight(
                 prefix + "gate_proj.weight",
-                infinilm::weights::Weight(gate_weight, 0, tp_rank, tp_size_));
+                infinilm::weights::Weight(gate_weight, 0, shard_rank, shard_count));
             this->bind_weight(
                 prefix + "up_proj.weight",
-                infinilm::weights::Weight(up_weight, 0, tp_rank, tp_size_));
+                infinilm::weights::Weight(up_weight, 0, shard_rank, shard_count));
             this->bind_weight(
                 prefix + "down_proj.weight",
-                infinilm::weights::Weight(down_weight, 1, tp_rank, tp_size_));
+                infinilm::weights::Weight(down_weight, 1, shard_rank, shard_count));
         }
         if (runtime.device().type() != infinilm::runtime::Device::Type::kCpu) {
             runtime.syncStream();

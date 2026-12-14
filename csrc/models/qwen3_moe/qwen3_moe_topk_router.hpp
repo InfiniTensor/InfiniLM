@@ -17,7 +17,12 @@ public:
                        const engine::distributed::RankInfo &, const layers::moe::EPConfig &);
 
     std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> forward(infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &hidden_states) const;
-    void validate_runtime(infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &hidden_states) const;
+    std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> forward_ascend(
+        infinilm::runtime::Runtime &runtime,
+        const infinilm::runtime::Tensor &hidden_states) const;
+    void validate_runtime(infinilm::runtime::Runtime &runtime,
+                          const infinilm::runtime::Tensor &hidden_states,
+                          bool allow_graph = false) const;
 
 protected:
     infinilm::weights::Weight weight_;

@@ -3,8 +3,9 @@
 #include "../../layers/linear/dense.hpp"
 #include "../../weights/weights.hpp"
 #include "../models_registry.hpp"
+#include <base/cast.h>
+#include <base/moe_gating_top_k.h>
 #include <base/topk_softmax.h>
-#include <exception>
 
 #include "../../layers/moe/ep/ep_config.hpp"
 #include "runtime/runtime.hpp"
@@ -43,7 +44,9 @@ Qwen3MoeTopKRouter::Qwen3MoeTopKRouter(infinilm::runtime::Runtime &runtime, std:
     }
 }
 
-void Qwen3MoeTopKRouter::validate_runtime(infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &hidden_states) const {
+void Qwen3MoeTopKRouter::validate_runtime(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &hidden_states, bool allow_graph) const {
     runtime.assertOwnerThread();
     if (&runtime != runtime_borrowed_) {
         throw std::invalid_argument("Legacy MoE router Runtime differs from construction owner");
@@ -51,7 +54,7 @@ void Qwen3MoeTopKRouter::validate_runtime(infinilm::runtime::Runtime &runtime, c
     if (!hidden_states || hidden_states->device() != runtime.device() || weight_->device() != runtime.device()) {
         throw std::invalid_argument("Legacy MoE router input/weight device mismatch");
     }
-    if (runtime.isGraphRecording()) {
+    if (!allow_graph && runtime.isGraphRecording()) {
         throw std::logic_error("Legacy MoE requires eager execution");
     }
 }
@@ -88,6 +91,32 @@ std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> Qwen3MoeTopKRou
         } catch (...) { std::terminate(); }
         throw;
     }
+}
+
+std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor>
+Qwen3MoeTopKRouter::forward_ascend(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &hidden_states) const {
+    using namespace infinilm::runtime;
+    validate_runtime(runtime, hidden_states, true);
+    const size_t tokens = hidden_states->size(0);
+    const size_t experts = weight_->size(0);
+    const auto dtype = hidden_states->dtype();
+    auto logits = Tensor::empty(runtime, {tokens, experts}, dtype);
+    auto selected_weights = Tensor::empty(runtime, {tokens, num_experts_per_tok_}, dtype);
+    auto weights = Tensor::empty(runtime, {tokens, num_experts_per_tok_}, DataType::kFloat32);
+    auto ids = Tensor::empty(runtime, {tokens, num_experts_per_tok_}, DataType::kInt32);
+    auto scratch = Tensor::empty(runtime, {tokens, experts}, DataType::kFloat32);
+    infinilm::layers::linear::dense_projection(
+        runtime, hidden_states, weight_.tensor(), std::nullopt, 1.0f,
+        std::nullopt, false, logits);
+    const auto device = runtime.device().type();
+    infinilm::execution::submit<infini::ops::MoeGatingTopK>(
+        runtime, infini::ops::MoeGatingTopK::DefaultConfig(device),
+        logits, norm_topk_prob_, selected_weights, ids, scratch);
+    infinilm::execution::submit<infini::ops::Cast>(
+        runtime, infini::ops::Cast::DefaultConfig(device), selected_weights, weights);
+    return {weights, ids};
 }
 
 } // namespace infinilm::models::qwen3_moe
