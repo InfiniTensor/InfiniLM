@@ -8,6 +8,7 @@
 #include "../attention_checks.hpp"
 #include "runtime/runtime.hpp"
 #include <algorithm>
+#include <base/flash_attn_paged_masked.h>
 #include <base/flash_attn_varlen_func.h>
 #include <base/reshape_and_cache_flash.h>
 #include <limits>
@@ -96,6 +97,16 @@ infinilm::runtime::Tensor FlashAttentionImpl::forward(const AttentionLayer &laye
         // k/v cache:  [num_blocks, block_size, num_kv_heads, head_dim]
         auto q_for_fa = query->view({seq_len, 1, num_heads_, head_dim_});
         auto attn_out_4d = attn_output->view({seq_len, 1, num_heads_, head_dim_});
+        if (attn_metadata.paged_decode_mask) {
+            const auto config = infini::ops::FlashAttnPagedMasked::DefaultConfig(
+                runtime.device().type());
+            infinilm::execution::submit<infini::ops::FlashAttnPagedMasked>(
+                runtime, infinilm::execution::RecordingPolicy::DeviceOnly, config,
+                q_for_fa, k_total, v_total, block_tables.value(),
+                attn_metadata.paged_decode_mask, scale_, attn_out_4d);
+            INFINILM_TRACE_OP(MhaKVCache, attn_out_4d);
+            return attn_output->view({1, seq_len, num_heads_ * head_dim_});
+        }
         const auto kv_window = layer.window_size();
         const auto kv_bound = infinilm::layers::attention::detail::check_kvcache(
             runtime, attn_out_4d, q_for_fa, k_total, v_total, total_sequence_lengths.value(), block_tables.value(),
@@ -104,7 +115,7 @@ infinilm::runtime::Tensor FlashAttentionImpl::forward(const AttentionLayer &laye
         kv_config.set_implementation_index(infini::ops::Config::kAutomaticImplementation);
         const std::optional<infinilm::runtime::Tensor> kv_none;
         infinilm::execution::submit<infini::ops::FlashAttnWithKvcache>(
-            runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+            runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
             kv_config, q_for_fa, k_total, v_total, kv_none, kv_none, kv_none,
             kv_none,
             std::optional<infinilm::runtime::Tensor>{total_sequence_lengths.value()}, kv_none, kv_none,
@@ -131,10 +142,20 @@ std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> FlashAttentionI
         const auto paged_tokens = paged_mapping->size(0);
         const infini::ops::Tensor paged_scale{nullptr, {1}, infinilm::runtime::DataType::kFloat32, runtime.device()};
         const std::string paged_mode{"auto"};
+        const bool pack_ascend_kv =
+            runtime.device().type() == infinilm::runtime::Device::Type::kAscend
+            && (key->dtype() == infinilm::runtime::DataType::kBFloat16
+                || key->dtype() == infinilm::runtime::DataType::kFloat16)
+            && k_cache_layer->is_contiguous() && v_cache_layer->is_contiguous();
         for (infinilm::runtime::Size paged_start = 0; paged_start < paged_tokens;) {
             const auto paged_count = std::min<infinilm::runtime::Size>(32768, paged_tokens - paged_start);
             auto paged_key = key->narrow({{0, paged_start, paged_count}});
             auto paged_value = value->narrow({{0, paged_start, paged_count}});
+            if (pack_ascend_kv) {
+                // Contiguous inputs use the asynchronous ScatterPaKvCache kernel.
+                paged_key = paged_key->contiguous(runtime);
+                paged_value = paged_value->contiguous(runtime);
+            }
             auto paged_slots = paged_mapping->narrow({{0, paged_start, paged_count}});
             infinilm::execution::submit<infini::ops::ReshapeAndCacheFlash>(
                 runtime, infinilm::execution::RecordingPolicy::AllowHostReplay, *paged_config,

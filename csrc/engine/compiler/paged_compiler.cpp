@@ -1,3 +1,4 @@
+#include <infini/ops.h>
 #include "paged_compiler.hpp"
 #if defined(INFINILM_V4_DYNAMIC_OFFSET)
 #include "../../models/deepseek_v4/deepseek_v4_cache.hpp"
@@ -739,6 +740,18 @@ void PagedCompiler::compile() {
             return input;
         };
 
+#if defined(INFINI_OPS_API_NPU_INCRE_FLASH_ATTENTION)
+        const bool supports_masked_decode = model_config
+            && model_config->get_or<std::string>("model_type", "") == "qwen3_moe"
+            && runtime_.device().type() == infinilm::runtime::Device::Type::kAscend
+            && graph_config_.attention_backend == backends::AttentionBackend::FLASH_ATTN
+            && paged_config->block_size() == 128
+            && model_config->get_kv_quant_scheme() == quantization::KVQuantAlgo::NONE
+            && !model_config->get_or<bool>("use_sliding_window", false)
+            && !infini::ops::NpuIncreFlashAttention::active_implementation_indices(runtime_.device().type()).empty();
+#else
+        constexpr bool supports_masked_decode = false;
+#endif
         auto capture_decode = [&](size_t b,
                                   size_t block_per_req,
                                   const infinilm::runtime::Tensor &block_tables_holder,
@@ -791,6 +804,25 @@ void PagedCompiler::compile() {
                                            block_tables_holder, logical_bound);
 #endif
 
+            infinilm::runtime::Tensor decode_mask;
+            if (supports_masked_decode && b <= 16 && block_per_req <= 64) {
+                const size_t bound = block_per_req * paged_config->block_size();
+                decode_mask = infinilm::runtime::Tensor::empty(
+                    runtime_, {b, 1, 1, bound}, infinilm::runtime::DataType::kBool);
+                // Inactive columns can reference any allocated physical block.
+                // The fixed-width kernel excludes their tokens using the mask.
+                auto &table = input.block_tables.value();
+                std::vector<int32_t> pages(b * block_per_req, 0);
+                std::vector<uint8_t> mask(b * bound, 1);
+                for (size_t row = 0; row < b; ++row) {
+                    pages[row * block_per_req] = static_cast<int32_t>(row);
+                    mask[row * bound] = 0;
+                }
+                runtime_.memcpyH2D(table->data(), pages.data(), table->nbytes(), false);
+                runtime_.memcpyH2D(decode_mask->data(), mask.data(), mask.size(), false);
+                forward_context_.attn_metadata.paged_decode_mask = decode_mask;
+            }
+
             try {
                 barrier_->wait();
                 (void)model_->forward(input, forward_context_);
@@ -815,7 +847,7 @@ void PagedCompiler::compile() {
                                     ? forward_context.deepseek_v4_qli_metadata.at(global_state::kDeepseekV4PackedVerifyQliKey)
                                     : nullptr;
 #endif
-                return CompiledResult{std::move(input), std::make_tuple(std::move(graph), snapshot_output(output)),
+                return CompiledResult{std::move(input), std::make_tuple(std::move(graph), snapshot_output(output)), std::move(decode_mask),
 #if defined(INFINILM_V4_DYNAMIC_OFFSET)
                                       std::move(bound_lengths), std::move(packed_qli), indices};
 #else
@@ -1241,7 +1273,8 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
     };
 #endif
     const size_t compiled_block_per_req = graph_input.block_tables.value()->size(1);
-    if ((!use_short_decode_graph && block_per_req > compiled_block_per_req)
+    auto &decode_mask = selected_result->decode_mask;
+    if ((!decode_mask && !use_short_decode_graph && block_per_req > compiled_block_per_req)
         || graph_input.block_tables.value()->dtype()
                != runtime_block_tables->dtype()
         || graph_input.block_tables.value()->size(0) != batch_size
@@ -1299,6 +1332,62 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
 #if defined(INFINILM_V4_DYNAMIC_OFFSET)
     // Basic graph inputs always change on decode and must be refreshed.
 #endif
+
+    if (decode_mask) {
+        if (!is_cpu_contiguous_tensor(input.total_sequence_lengths,
+                                      infinilm::runtime::DataType::kInt32, {batch_size})
+            || !is_cpu_contiguous_tensor(input.block_tables,
+                                         infinilm::runtime::DataType::kInt32, {batch_size, block_per_req})) {
+            return {nullptr, nullptr};
+        }
+        const auto *lengths = reinterpret_cast<const int32_t *>(
+            input.total_sequence_lengths.value()->data());
+        const auto *block_ids = reinterpret_cast<const int32_t *>(runtime_block_tables->data());
+        const size_t bound = decode_mask->size(3);
+        std::vector<int32_t> blocks(batch_size * compiled_block_per_req, 0);
+        std::vector<uint8_t> mask(batch_size * bound, 1);
+        for (size_t row = 0; row < batch_size; ++row) {
+            if (lengths[row] <= 0 || static_cast<size_t>(lengths[row]) > bound) {
+                return {nullptr, nullptr};
+            }
+            const size_t length = static_cast<size_t>(lengths[row]);
+            const size_t pages = 1 + (length - 1) / paged_config->block_size();
+            const auto *row_ids = block_ids + row * block_per_req;
+            if (pages > block_per_req
+                || !std::all_of(row_ids, row_ids + pages, [&](int32_t id) {
+                    return id >= 0 && static_cast<size_t>(id) < paged_config->num_blocks();
+                })) {
+                return {nullptr, nullptr};
+            }
+            std::copy_n(row_ids, pages, blocks.begin() + row * compiled_block_per_req);
+            std::fill_n(mask.begin() + row * bound, length, uint8_t{0});
+        }
+
+        const std::pair<infinilm::runtime::Tensor *, const infinilm::runtime::Tensor *> inputs[]{
+            {&graph_input.input_ids.value(), &input.input_ids.value()},
+            {&graph_input.position_ids.value(), &input.position_ids.value()},
+            {&graph_input.past_sequence_lengths.value(), &input.past_sequence_lengths.value()},
+            {&graph_input.total_sequence_lengths.value(), &input.total_sequence_lengths.value()},
+            {&graph_input.input_offsets.value(), &input.input_offsets.value()},
+            {&graph_input.cu_seqlens.value(), &input.cu_seqlens.value()},
+            {&graph_input.slot_mapping.value(), &input.slot_mapping.value()},
+        };
+        for (const auto &[target, source] : inputs) {
+            if ((*source)->device().type() != infinilm::runtime::Device::Type::kCpu
+                || !(*source)->is_contiguous() || !(*target)->is_contiguous()) {
+                return {nullptr, nullptr};
+            }
+        }
+        for (const auto &[target, source] : inputs) {
+            runtime_.memcpyH2D((*target)->data(), (*source)->data(), (*source)->nbytes());
+        }
+        runtime_.memcpyH2D(graph_input.block_tables.value()->data(),
+                           blocks.data(), blocks.size() * sizeof(int32_t));
+        runtime_.memcpyH2D(decode_mask->data(), mask.data(), mask.size(), false);
+        const auto &[graph, output] = selected_result->compiled;
+        return {graph, resume_output(*output)};
+    }
+
 
     if (selected_result->host_sequence_lengths) {
         runtime_.assertOwnerThread();

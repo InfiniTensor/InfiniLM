@@ -89,6 +89,7 @@ private:
 #endif
         InfinilmModel::Input input;
         Compiled compiled;
+        infinilm::runtime::Tensor decode_mask;
         std::shared_ptr<std::vector<int32_t>> host_sequence_lengths;
 #if defined(INFINILM_V4_DYNAMIC_OFFSET)
         std::shared_ptr<global_state::DeepseekV4QliMetadataState> packed_qli;
