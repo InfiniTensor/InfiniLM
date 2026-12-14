@@ -44,6 +44,10 @@ LM 不隐式构建依赖栈，也不安装 Core 的独立 Python runtime。
       pip install -e . --no-build-isolation
     ```
 
+    默认只编译原有引擎。需要原生 V2 调度器时，在上述 `xmake f` 命令中加上
+    `--use-scheduler-v2=y`，然后重新执行安装命令。切回原有引擎可显式设置
+    `--use-scheduler-v2=n` 并重新安装。详见 [V2 编译与验证](docs/native-serving-v2.md)。
+
     使用 CoreX PyTorch 时，需要让 InfiniLM 与 PyTorch/InfiniCore
     使用相同的 libstdc++ ABI（以下为 ABI 0 示例；ABI 1 前缀需对应改为 1）：
 
