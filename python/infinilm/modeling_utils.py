@@ -328,6 +328,7 @@ def load_model_state_dict_by_file(
                 _remap_qwen3_next,
                 _remap_qwen3_5,
                 _remap_qwen3_5_moe,
+                _remap_qwen4_moe,
                 _remap_kimi_k3,
             )
             or (
@@ -1328,6 +1329,92 @@ def _remap_kimi_k3(state_dict, config):
     return state_dict
 
 
+def _remap_qwen4_moe(state_dict, config, *, defer_tie=False):
+    """Adapt Qwen4-MoE hyper-connection weights and packed experts."""
+    state_dict = _remap_qwen3_5_moe(state_dict, config, defer_tie=defer_tie)
+
+    remapped = {}
+    for key, tensor in state_dict.items():
+        new_key = key
+        # Strip "language_model." prefix: checkpoint uses
+        # model.language_model.layers.N.* but InfiniLM model expects
+        # model.layers.N.*
+        if key.startswith("model.language_model."):
+            new_key = "model." + key[len("model.language_model.") :]
+
+        # Handle hyper-connection norm weights: split [hc_count*H] into
+        # hc_count pieces of [H], apply (1+w) -> w offset to each piece
+        if new_key.endswith("hc_norm.weight"):
+            tensor = _offset_qwen_norm_weight(tensor)
+            # Split into 4 groups for grouped RMSNorm
+            text_config = config.get("text_config", config)
+            hc_count = text_config.get("hc_count", 4)
+            hidden_size = text_config.get("hidden_size", 2048)
+            if tuple(tensor.shape) == (hc_count * hidden_size,):
+                for g in range(hc_count):
+                    gk = new_key.replace("hc_norm.weight", f"hc_norm_{g}.weight")
+                    if hasattr(tensor, "narrow"):
+                        # InfiniCore Tensor
+                        remapped[gk] = tensor.narrow(
+                            0, g * hidden_size, hidden_size
+                        ).contiguous()
+                    else:
+                        # PyTorch tensor fallback
+                        remapped[gk] = tensor[
+                            g * hidden_size : (g + 1) * hidden_size
+                        ].contiguous()
+                continue  # skip the original key
+
+        #        # Split doubled q_proj into query and gate parts
+        #        if new_key.endswith(".q_proj.weight"):
+        #            text_config = config.get("text_config", config)
+        #            num_heads = text_config.get("num_attention_heads", 16)
+        #            head_dim = text_config.get("head_dim", 256)
+        #            expected_q = num_heads * head_dim
+        #            actual_q = tensor.shape[0]
+        #            if actual_q == expected_q * 2:
+        ## Split with contiguous
+        #                print(f"[DEBUG] q_proj split: key={new_key}, actual={actual_q}, expected={expected_q}")
+        #                q_part = tensor.narrow(0, 0, expected_q).contiguous()
+        #                gate_part = tensor.narrow(0, expected_q, expected_q).contiguous()
+        #                remapped[new_key] = q_part
+        #                gate_key = new_key.replace("self_attn.q_proj", "gate_proj")
+        #                remapped[gate_key] = gate_part
+        #                continue
+
+        # Drop vision, MTP, and indexer weights for text-only inference.
+        if new_key.startswith("mtp.") or ".indexer." in new_key:
+            continue
+
+        # PLE keeps the checkpoint deltas. The gate applies (1 + weight)
+        # in FP32 after normalizing each hyper-connection stream.
+        if (
+            new_key.endswith(".ple.norm_key.weight")
+            or new_key.endswith(".ple.norm_query.weight")
+            or new_key.endswith(".ple.norm_conv.weight")
+        ):
+            text_config = config.get("text_config", config)
+            hc_count = text_config.get("hc_count", 4)
+            hidden_size = text_config.get("hidden_size", 2048)
+            if tuple(tensor.shape) == (hc_count * hidden_size,):
+                prefix = new_key.rsplit(".", 1)[0]
+                for g in range(hc_count):
+                    gk = prefix + "_" + str(g) + ".weight"
+                    if hasattr(tensor, "narrow"):
+                        remapped[gk] = tensor.narrow(
+                            0, g * hidden_size, hidden_size
+                        ).contiguous()
+                    else:
+                        remapped[gk] = tensor[
+                            g * hidden_size : (g + 1) * hidden_size
+                        ].contiguous()
+                continue
+
+        remapped[new_key] = tensor
+
+    return remapped
+
+
 _WEIGHT_REMAPPER = {
     "glm4": _remap_glm4,
     "chatglm": _remap_chatglm,
@@ -1337,6 +1424,7 @@ _WEIGHT_REMAPPER = {
     "videonsa": _remap_videonsa,
     "qwen3_5": _remap_qwen3_5,
     "qwen3_5_moe": _remap_qwen3_5_moe,
+    "qwen4_moe": _remap_qwen4_moe,
     "qwen3_next": _remap_qwen3_next,
     "kimi_k3": _remap_kimi_k3,
 }

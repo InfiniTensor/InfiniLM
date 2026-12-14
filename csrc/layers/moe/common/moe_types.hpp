@@ -90,6 +90,9 @@ struct MoeWorkspace {
     size_t blockscale_offsets_capacity = 0;
     size_t permutation_capacity = 0;
     size_t prepared_num_experts = 0;
+
+    // Scratch for the small-batch fused decode path: [tokens, topk, intermediate].
+    infinilm::runtime::Tensor fused_decode_act;
 };
 
 } // namespace infinilm::layers::moe

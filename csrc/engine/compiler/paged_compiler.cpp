@@ -209,11 +209,6 @@ void PagedCompiler::compile() {
             skip_unavailable_prepare("paged graph prepare cannot restore this model's state");
             return;
         }
-        // Rank-local violations must fail/abort the worker group, not return
-        // while peers enter capture barriers. The opt-in above is model-wide.
-        if (has_mamba_state) {
-            throw std::invalid_argument("KV-only prepare model owns recurrent state");
-        }
         const size_t position_id_axes = model_config == nullptr
                                           ? 1
                                           : model_config->get_or<size_t>("position_id_axes", 1);
@@ -228,6 +223,19 @@ void PagedCompiler::compile() {
         }
         auto write_views = paged_prepare_views(
             runtime_, forward_context, nblocks, paged_config->block_size(), max_batch_size, 1);
+        // Recurrent warmup requests all read/write the reserved last pool row;
+        // back it up together with the KV write region and restore afterwards.
+        auto recurrent_views = detail::recurrent_prepare_views(runtime_, forward_context);
+        write_views.insert(
+            write_views.end(), recurrent_views.begin(), recurrent_views.end());
+        // Model-owned per-layer state reached through the same warmup row
+        // (for example the Qwen4 PLE pools) joins the backup set.
+        const size_t warmup_row = has_mamba_state
+                                    ? detail::recurrent_warmup_row(forward_context)
+                                    : 0;
+        auto model_views = model_->graph_prepare_state_views(warmup_row);
+        write_views.insert(
+            write_views.end(), model_views.begin(), model_views.end());
         PrepareStateGuard prepare_state{runtime_, forward_context, std::move(write_views)};
         decltype(compiled_map_decode_) candidate_decode;
         decltype(compiled_short_decode_b1_) candidate_short_decode;
@@ -280,11 +288,33 @@ void PagedCompiler::compile() {
                 input.slot_mapping,
             };
             forward_context.attn_metadata.logical_kv_upper_bound = logical_bound;
-            forward_context.mamba_metadata = {
-                input.input_offsets,
-                std::nullopt,
-                std::nullopt,
-            };
+            if (has_mamba_state) {
+                // Isolated warmup row: last row of each recurrent state pool.
+                // Pools may differ in depth across layers; validate uniformity.
+                const size_t pool_depth = warmup_row + 1;
+                input.mamba_init_state_indices = infinilm::runtime::Tensor::empty(
+                    runtime_, {b}, infinilm::runtime::DataType::kInt32);
+                input.mamba_final_state_indices = infinilm::runtime::Tensor::empty(
+                    runtime_, {b}, infinilm::runtime::DataType::kInt32);
+                std::vector<int32_t> warmup_rows(b, static_cast<int32_t>(pool_depth - 1));
+                runtime_.memcpyH2D(
+                    input.mamba_init_state_indices.value()->data(),
+                    warmup_rows.data(), b * sizeof(int32_t), false);
+                runtime_.memcpyH2D(
+                    input.mamba_final_state_indices.value()->data(),
+                    warmup_rows.data(), b * sizeof(int32_t), false);
+                forward_context.mamba_metadata = {
+                    input.input_offsets,
+                    input.mamba_init_state_indices,
+                    input.mamba_final_state_indices,
+                };
+            } else {
+                forward_context.mamba_metadata = {
+                    input.input_offsets,
+                    std::nullopt,
+                    std::nullopt,
+                };
+            }
             return input;
         };
 
@@ -511,11 +541,11 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
         std::copy_n(lengths, batch_size, selected_result->host_sequence_lengths->begin());
     }
 
-    graph_input.input_ids.value()->copy_from(runtime_, input.input_ids.value());
-    graph_input.position_ids.value()->copy_from(runtime_, input.position_ids.value());
-    graph_input.total_sequence_lengths.value()->copy_from(runtime_, input.total_sequence_lengths.value());
-    graph_input.input_offsets.value()->copy_from(runtime_, input.input_offsets.value());
-    graph_input.cu_seqlens.value()->copy_from(runtime_, input.cu_seqlens.value());
+    graph_input.input_ids.value()->copy_from(runtime_, input.input_ids.value(), /*async=*/true);
+    graph_input.position_ids.value()->copy_from(runtime_, input.position_ids.value(), /*async=*/true);
+    graph_input.total_sequence_lengths.value()->copy_from(runtime_, input.total_sequence_lengths.value(), /*async=*/true);
+    graph_input.input_offsets.value()->copy_from(runtime_, input.input_offsets.value(), /*async=*/true);
+    graph_input.cu_seqlens.value()->copy_from(runtime_, input.cu_seqlens.value(), /*async=*/true);
 
     auto &graph_block_tables = graph_input.block_tables.value();
     if (use_short_decode_graph) {
@@ -525,7 +555,7 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
             graph_block_tables->data(),
             runtime_block_tables->data(),
             required_pages * sizeof(int32_t),
-            false);
+            true);
     } else {
         // Initialize only the active graph rows to -1, then overwrite the
         // runtime logical region. Avoid clearing the full preallocated holder
@@ -533,9 +563,21 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
         runtime_.setDeviceMemoryAsync(graph_block_tables->data(), 0xFF,
                                       graph_block_tables->nbytes(), runtime_.stream());
         graph_block_tables->narrow({{1, 0, block_per_req}})
-            ->copy_from(runtime_, runtime_block_tables);
+            ->copy_from(runtime_, runtime_block_tables, /*async=*/true);
     }
-    graph_input.slot_mapping.value()->copy_from(runtime_, input.slot_mapping.value());
+    graph_input.slot_mapping.value()->copy_from(runtime_, input.slot_mapping.value(), /*async=*/true);
+    if (graph_input.mamba_init_state_indices && input.mamba_init_state_indices) {
+        graph_input.mamba_init_state_indices.value()->copy_from(
+            runtime_, input.mamba_init_state_indices.value(), /*async=*/true);
+    }
+    if (graph_input.mamba_final_state_indices && input.mamba_final_state_indices) {
+        graph_input.mamba_final_state_indices.value()->copy_from(
+            runtime_, input.mamba_final_state_indices.value(), /*async=*/true);
+    }
+
+    // The graph launch is stream-ordered after the copies, but the host
+    // sources die with the caller's input; drain once for all of them.
+    runtime_.syncStream();
 
     const auto &compiled_output = std::get<1>(selected_result->compiled);
     auto shared_output = resume_output(*compiled_output);

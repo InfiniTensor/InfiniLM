@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <condition_variable>
 #include <cstdlib>
+#include <dlfcn.h>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -21,6 +22,40 @@
 
 namespace infinilm::engine::distributed {
 namespace {
+
+struct P2pArApi {
+    using RegisterFn = int (*)(const void *, int, const void *, int);
+    using UnregisterFn = void (*)(const void *);
+    using LookupFn = int (*)(const void *, void **, int *);
+    using LaunchFn = int (*)(void *, int, const void *, void *, size_t, void *);
+
+    RegisterFn register_pair = nullptr;
+    UnregisterFn unregister = nullptr;
+    LookupFn lookup = nullptr;
+    LaunchFn launch_bf16 = nullptr;
+    bool enabled = false;
+
+    P2pArApi() {
+        const char *env = std::getenv("INFINILM_P2P_ALLREDUCE");
+        if (env && std::string(env) == "0") {
+            return;
+        }
+        void *h = dlopen("libinfinilm_p2p_ar.so", RTLD_LAZY | RTLD_LOCAL);
+        if (!h) {
+            return;
+        }
+        register_pair = reinterpret_cast<RegisterFn>(dlsym(h, "infinilm_p2p_ar_register_pair"));
+        unregister = reinterpret_cast<UnregisterFn>(dlsym(h, "infinilm_p2p_ar_unregister"));
+        lookup = reinterpret_cast<LookupFn>(dlsym(h, "infinilm_p2p_ar_lookup"));
+        launch_bf16 = reinterpret_cast<LaunchFn>(dlsym(h, "infinilm_p2p_ar_launch_bf16"));
+        enabled = register_pair && unregister && lookup && launch_bf16;
+    }
+};
+
+const P2pArApi &p2pArApi() {
+    static const P2pArApi api;
+    return api;
+}
 
 using infinilm::runtime::Runtime;
 using infinilm::runtime::Tensor;
@@ -197,6 +232,9 @@ void destroyCommunicators(infinilm::runtime::Device::Type device_type,
         try {
             infini::rt::DeviceGuard device_guard(device_type, device_ids[rank], true);
             try {
+                if (p2pArApi().enabled) {
+                    p2pArApi().unregister(communicators[rank]);
+                }
                 if (infinicclCommDestroy(communicators[rank]) != infinicclSuccess) {
                     std::_Exit(86);
                 }
@@ -289,6 +327,13 @@ void initializeCommunicators(infinilm::runtime::Device::Type device_type,
     } catch (...) {
         std::_Exit(86);
     }
+    if (p2pArApi().enabled
+        && device_type == infinilm::runtime::Device::Type::kNvidia
+        && world_size == 2 && device_ids.size() == 2
+        && communicators[0] != nullptr && communicators[1] != nullptr) {
+        p2pArApi().register_pair(communicators[0], device_ids[0],
+                                 communicators[1], device_ids[1]);
+    }
 }
 
 } // namespace
@@ -304,10 +349,23 @@ void allreduce_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor o
     requireSubmissionPolicy(runtime);
     const auto dtype = cclDataType(input->dtype());
     const auto count = input->numel();
-    submitCollective(runtime, output, input, true,
-                     [count, dtype, op, communicator](const void *src, void *dst, void *stream) {
-                         return infinicclAllReduce(src, dst, count, dtype, op, communicator, stream);
-                     });
+    void *p2p_pair = nullptr;
+    int p2p_rank = -1;
+    if (p2pArApi().enabled && dtype == infinicclBFloat16 && op == infinicclSum
+        && count > 0 && count <= 16384
+        && p2pArApi().lookup(communicator, &p2p_pair, &p2p_rank)) {
+        submitCollective(runtime, output, input, true,
+                         [p2p_pair, p2p_rank, count](const void *src, void *dst, void *stream) {
+                             return p2pArApi().launch_bf16(p2p_pair, p2p_rank, src, dst, count, stream) == 0
+                                      ? infinicclSuccess
+                                      : infinicclInternalError;
+                         });
+    } else {
+        submitCollective(runtime, output, input, true,
+                         [count, dtype, op, communicator](const void *src, void *dst, void *stream) {
+                             return infinicclAllReduce(src, dst, count, dtype, op, communicator, stream);
+                         });
+    }
     INFINILM_TRACE_OP(AllReduce, output);
 }
 
@@ -321,7 +379,7 @@ void allgather_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor o
     requireCommunicator(communicator);
     const auto dtype = cclDataType(input->dtype());
     const auto count = input->numel();
-    submitCollective(runtime, output, input, false,
+    submitCollective(runtime, output, input, true,
                      [count, dtype, communicator](const void *src, void *dst, void *stream) {
                          return infinicclAllGather(src, dst, count, dtype, communicator, stream);
                      });

@@ -6,11 +6,17 @@
 #include <infini/rt/device_guard.h>
 #include <tuning.h>
 
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -21,6 +27,82 @@ enum class RecordingPolicy { AllowHostReplay,
                              HostOnly };
 
 namespace detail {
+
+// CPU-side submission profiler behind INFINILM_PROFILE_SUBMIT. Per-thread and
+// per-operator-type so TP ranks can be compared; idle cost is one cached branch.
+struct SubmitProfile {
+    static constexpr int kMaxEntries = 128;
+    struct Entry {
+        std::string_view name{};
+        unsigned long long calls = 0;
+        double ms = 0.0;
+    };
+    struct Totals {
+        unsigned long long calls = 0;
+        double guard_ms = 0.0;
+        double views_ms = 0.0;
+        double call_ms = 0.0;
+    };
+    static bool enabled() {
+        static const bool value = std::getenv("INFINILM_PROFILE_SUBMIT") != nullptr;
+        return value;
+    }
+    static Entry *entries() {
+        static thread_local Entry storage[kMaxEntries]{};
+        return storage;
+    }
+    static int &count() {
+        static thread_local int value = 0;
+        return value;
+    }
+    static Totals &totals() {
+        static thread_local Totals value;
+        return value;
+    }
+    static int slot(std::string_view name) {
+        int &n = count();
+        if (n < kMaxEntries) {
+            entries()[n].name = name;
+            return n++;
+        }
+        return kMaxEntries - 1;
+    }
+    static double ms_since(const std::chrono::steady_clock::time_point &t0) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+    static void record(int index, double call_ms, double guard_ms, double views_ms) {
+        Totals &t = totals();
+        Entry &e = entries()[index];
+        ++e.calls;
+        e.ms += call_ms;
+        ++t.calls;
+        t.call_ms += call_ms;
+        t.guard_ms += guard_ms;
+        t.views_ms += views_ms;
+        if (t.calls % 40000 == 0) {
+            dump();
+        }
+    }
+    static void dump() {
+        Totals &t = totals();
+        Entry *e = entries();
+        const int n = std::min(count(), kMaxEntries);
+        std::fprintf(stderr, "[SubmitProfile thread=%ld] calls=%llu guard=%.1fms views=%.1fms call=%.1fms (%.2f us/call)\n",
+                     static_cast<long>(gettid()), t.calls, t.guard_ms, t.views_ms, t.call_ms,
+                     t.calls ? (t.guard_ms + t.views_ms + t.call_ms) * 1000.0 / t.calls : 0.0);
+        std::vector<int> order(n);
+        for (int i = 0; i < n; ++i) {
+            order[i] = i;
+        }
+        std::sort(order.begin(), order.end(), [e](int a, int b) { return e[a].ms > e[b].ms; });
+        for (int i = 0; i < std::min(n, 24); ++i) {
+            const Entry &x = e[order[i]];
+            std::fprintf(stderr, "[SubmitProfile]   %-34.*s calls=%-7llu total=%8.1fms avg=%6.2fus\n",
+                         static_cast<int>(x.name.size()), x.name.data(), x.calls, x.ms,
+                         x.calls ? x.ms * 1000.0 / x.calls : 0.0);
+        }
+    }
+};
 
 // Ops owns instance caching and the required size. Submission supplies storage
 // whose Runtime lease releases it in stream order.
@@ -150,13 +232,23 @@ template <class OpsKey, class... Args>
 void submit(infinilm::runtime::Runtime &runtime, RecordingPolicy policy,
             const infini::ops::Config &config,
             const Args &...args) {
+    const bool profile = detail::SubmitProfile::enabled();
+    const auto t_start = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     runtime.assertOwnerThread();
     (detail::check_owner(runtime, args), ...);
     infini::rt::DeviceGuard guard{runtime.device().type(), runtime.device().index(), true};
+    const auto t_guard = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const auto views = std::make_tuple(detail::view(args)...);
+    const auto t_views = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (!runtime.isGraphRecording()) {
         detail::RuntimeWorkspaceHandle handle{runtime};
         std::apply([&](const auto &...values) { OpsKey::Call(handle, config, values...); }, views);
+        if (profile) {
+            thread_local const int index = detail::SubmitProfile::slot(infini::ops::detail::OperatorName<OpsKey>());
+            detail::SubmitProfile::record(index, detail::SubmitProfile::ms_since(t_views),
+                                          detail::SubmitProfile::ms_since(t_start),
+                                          detail::SubmitProfile::ms_since(t_guard));
+        }
         return;
     }
 
