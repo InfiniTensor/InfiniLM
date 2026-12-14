@@ -23,8 +23,11 @@ std::shared_ptr<config::ModelConfig> checked_config(
     const auto tp = dist.tp_device_ids.size();
     const bool supported_device = device == runtime::Device::Type::kNvidia || device == runtime::Device::Type::kHygon;
     if (moe) {
-        if (graph || !use_tickets()) {
-            throw std::invalid_argument("V2 Qwen3 MoE requires eager execution tickets");
+        if (!use_tickets()) {
+            throw std::invalid_argument("V2 Qwen3 MoE requires execution tickets");
+        }
+        if (graph && device != runtime::Device::Type::kHygon) {
+            throw std::invalid_argument("V2 Qwen3 MoE decode graphs require the Hygon MoE provider");
         }
         if (dist.moe_ep_size != 1 || dist.moe_ep_backend != "disabled") {
             throw std::invalid_argument("V2 Qwen3 MoE uses tensor-sharded experts; EP is not supported");
