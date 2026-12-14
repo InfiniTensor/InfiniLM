@@ -50,11 +50,11 @@ class ExecutionPolicyTest(unittest.TestCase):
             attention,
         )
 
-    def test_moe_requires_eager_tickets(self):
-        with self.assertRaisesRegex(ValueError, "requires eager execution tickets"):
+    def test_moe_requires_tickets_and_a_graph_capable_provider(self):
+        with self.assertRaisesRegex(ValueError, "Hygon MoE provider"):
             self.construct("qwen3_moe", graph=True)
         with patch.dict(os.environ, INFINILM_V2_DISABLE_TICKETS="1"):
-            with self.assertRaisesRegex(ValueError, "requires eager execution tickets"):
+            with self.assertRaisesRegex(ValueError, "requires execution tickets"):
                 self.construct("qwen3_moe")
 
     def test_no_unvalidated_model_even_in_reference_mode(self):
