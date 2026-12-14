@@ -11,6 +11,7 @@
 #include "../../parallel/topology.hpp"
 #include "../embedding/embedding.hpp"
 #include "../normalization/rmsnorm.hpp"
+#include "parallel_features.hpp"
 #include "runtime/tensor.hpp"
 #include <memory>
 #include <stdexcept>
@@ -62,7 +63,11 @@ public:
             local_layer_end_ = local_layers.second;
 
             if (is_first_pp_stage()) {
-                embed_tokens_ = this->bind_child("embed_tokens", std::make_shared<infinilm::layers::Embedding>(runtime, vocab_size, hidden_size_, std::nullopt, dtype));
+                shard_embedding_ = detail::use_qwen3_moe_parallel_io(*model_config, runtime, rank_info)
+                                   && hidden_size_ % tp_size_ == 0;
+                embed_tokens_ = this->bind_child("embed_tokens", std::make_shared<infinilm::layers::Embedding>(
+                    runtime, vocab_size, hidden_size_, std::nullopt, dtype,
+                    shard_embedding_ ? tp_rank_ : 0, shard_embedding_ ? tp_size_ : 1));
             }
 
             layers_.reserve(local_layer_end_ - local_layer_begin_);
@@ -121,7 +126,7 @@ public:
         if (!embed_tokens_) {
             throw std::runtime_error("TextModel::embed_tokens called on a non-first pipeline stage");
         }
-        return embed_tokens_->forward(*forward_context.runtime, input_ids);
+        return embed_inputs(*forward_context.runtime, input_ids);
     }
 
 protected:
@@ -130,6 +135,13 @@ protected:
     std::shared_ptr<infinilm::layers::RMSNorm> norm_;
 
 private:
+    infinilm::runtime::Tensor embed_inputs(infinilm::runtime::Runtime &runtime,
+                                          const infinilm::runtime::Tensor &ids) const {
+        auto hidden = embed_tokens_->forward(runtime, ids);
+        return shard_embedding_ ? detail::gather_last_dimension(runtime, hidden, tp_size_, tp_comm_)
+                                : hidden;
+    }
+
     infinilm::runtime::Tensor forward_hidden(
         const infinilm::runtime::Tensor &positions,
         infinilm::runtime::Tensor hidden_states,
@@ -169,7 +181,7 @@ private:
         infinilm::runtime::Runtime &runtime) const {
         auto input_ids = input.input_ids.value();
         if (is_first_pp_stage()) {
-            return embed_tokens_->forward(runtime, input_ids);
+            return embed_inputs(runtime, input_ids);
         }
         auto shape = input_ids->shape();
         return recv_pipeline_hidden(shape[0], shape[1], input_ids->dtype(), input_ids->device(), runtime);
@@ -252,6 +264,7 @@ private:
     size_t pp_stage_{0};
     size_t tp_size_{1};
     size_t tp_rank_{0};
+    bool shard_embedding_{false};
     infinicclComm_t tp_comm_{nullptr};
     infinicclComm_t world_comm_{nullptr};
     size_t local_layer_begin_{0};

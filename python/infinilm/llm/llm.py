@@ -204,6 +204,9 @@ class LLMEngine:
                 chunked_prefill_size=config.chunked_prefill_size,
                 enable_mixed_batching=config.enable_mixed_batching,
                 enable_deepseek_v4_cache=model_engine.model_type == "deepseek_v4",
+                max_model_len=(
+                    int(value) if (value := os.getenv("INFINILM_MAX_MODEL_LEN")) else None
+                ),
             )
             if model_engine.model_type == "videonsa":
                 self.model_runner.bind_nsa_scheduler(self.scheduler)

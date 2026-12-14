@@ -408,16 +408,20 @@ void PagedCompiler::compile() {
             auto input = make_decode_input(b, block_per_req,
                                            block_tables_holder, logical_bound);
             infinilm::runtime::Tensor decode_mask;
-            if (supports_masked_decode && b == 1 && block_per_req <= 8) {
+            if (supports_masked_decode && b <= 16 && block_per_req <= 64) {
                 const size_t bound = block_per_req * paged_config->block_size();
                 decode_mask = infinilm::runtime::Tensor::empty(
                     runtime_, {b, 1, 1, bound}, infinilm::runtime::DataType::kBool);
                 // Inactive columns can reference any allocated physical block.
                 // The fixed-width kernel excludes their tokens using the mask.
                 auto &table = input.block_tables.value();
-                runtime_.setDeviceMemoryAsync(table->data(), 0, table->nbytes(), runtime_.stream());
-                std::vector<uint8_t> mask(bound, 1);
-                mask.front() = 0;
+                std::vector<int32_t> pages(b * block_per_req, 0);
+                std::vector<uint8_t> mask(b * bound, 1);
+                for (size_t row = 0; row < b; ++row) {
+                    pages[row * block_per_req] = static_cast<int32_t>(row);
+                    mask[row * bound] = 0;
+                }
+                runtime_.memcpyH2D(table->data(), pages.data(), table->nbytes(), false);
                 runtime_.memcpyH2D(decode_mask->data(), mask.data(), mask.size(), false);
                 forward_context_.attn_metadata.paged_decode_mask = decode_mask;
             }
@@ -695,32 +699,36 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
     }
     if (decode_mask) {
         if (!is_cpu_contiguous_tensor(input.total_sequence_lengths,
-                                      infinilm::runtime::DataType::kInt32, {1})
+                                      infinilm::runtime::DataType::kInt32, {batch_size})
             || !is_cpu_contiguous_tensor(input.block_tables,
-                                         infinilm::runtime::DataType::kInt32, {1, block_per_req})) {
+                                         infinilm::runtime::DataType::kInt32, {batch_size, block_per_req})) {
             log_lookup("masked_decode_metadata");
             return {nullptr, nullptr};
         }
-        const auto length = *reinterpret_cast<const int32_t *>(
+        const auto *lengths = reinterpret_cast<const int32_t *>(
             input.total_sequence_lengths.value()->data());
-        if (length <= 0 || static_cast<size_t>(length) > decode_mask->size(3)) {
-            log_lookup("masked_decode_length");
-            return {nullptr, nullptr};
-        }
-        const size_t pages = 1 + (static_cast<size_t>(length) - 1) / paged_config->block_size();
         const auto *block_ids = reinterpret_cast<const int32_t *>(runtime_block_tables->data());
-        if (pages > block_per_req ||
-            !std::all_of(block_ids, block_ids + pages, [&](int32_t id) {
-                return id >= 0 && static_cast<size_t>(id) < paged_config->num_blocks();
-            })) {
-            log_lookup("masked_decode_blocks");
-            return {nullptr, nullptr};
+        const size_t bound = decode_mask->size(3);
+        std::vector<int32_t> blocks(batch_size * compiled_block_per_req, 0);
+        std::vector<uint8_t> mask(batch_size * bound, 1);
+        for (size_t row = 0; row < batch_size; ++row) {
+            if (lengths[row] <= 0 || static_cast<size_t>(lengths[row]) > bound) {
+                log_lookup("masked_decode_length");
+                return {nullptr, nullptr};
+            }
+            const size_t length = static_cast<size_t>(lengths[row]);
+            const size_t pages = 1 + (length - 1) / paged_config->block_size();
+            const auto *row_ids = block_ids + row * block_per_req;
+            if (pages > block_per_req
+                || !std::all_of(row_ids, row_ids + pages, [&](int32_t id) {
+                    return id >= 0 && static_cast<size_t>(id) < paged_config->num_blocks();
+                })) {
+                log_lookup("masked_decode_blocks");
+                return {nullptr, nullptr};
+            }
+            std::copy_n(row_ids, pages, blocks.begin() + row * compiled_block_per_req);
+            std::fill_n(mask.begin() + row * bound, length, uint8_t{0});
         }
-
-        std::vector<int32_t> blocks(compiled_block_per_req, 0);
-        std::copy_n(block_ids, pages, blocks.begin());
-        std::vector<uint8_t> mask(decode_mask->size(3), 0);
-        std::fill(mask.begin() + length, mask.end(), 1);
 
         const std::pair<infinilm::runtime::Tensor *, const infinilm::runtime::Tensor *> inputs[]{
             {&graph_input.input_ids.value(), &input.input_ids.value()},

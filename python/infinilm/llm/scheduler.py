@@ -199,6 +199,7 @@ class Scheduler:
         chunked_prefill_size: int = 0,
         enable_mixed_batching: bool = False,
         enable_deepseek_v4_cache: bool = False,
+        max_model_len: int | None = None,
     ):
         if nsa_owner_pool_epoch is not None and (
             connector is not None or has_mamba_cache
@@ -207,6 +208,9 @@ class Scheduler:
         self.waiting_queue = janus.Queue()
         self.running_queue = janus.Queue()
         self.max_batch_size = max_batch_size
+        if max_model_len is not None and max_model_len <= 0:
+            raise ValueError("max_model_len must be positive")
+        self.max_model_len = max_model_len
         self.single_prefill_step = os.getenv("INFINILM_SINGLE_PREFILL_STEP", "0") == "1"
         self.dynamic_single_prefill_min_tokens = int(
             os.getenv("INFINILM_DYNAMIC_SINGLE_PREFILL_MIN_TOKENS", "0")
@@ -347,6 +351,9 @@ class Scheduler:
 
     def add_request(self, request: InferenceRequest):
         if request is not None:
+            if (self.max_model_len is not None
+                and request.get_prompt_length() + request.sampling_params.max_tokens > self.max_model_len):
+                raise ValueError("prompt and requested generation exceed max_model_len")
             if self._completion_failed:
                 raise RuntimeError(
                     "paged scheduler cannot accept after a failed completion"

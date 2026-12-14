@@ -132,6 +132,9 @@ class ModelRunner:
                 else config.max_cache_len
             )
 
+        if rope_cache_max_len is not None and os.getenv("INFINILM_MAX_MODEL_LEN"):
+            rope_cache_max_len = min(rope_cache_max_len, int(os.environ["INFINILM_MAX_MODEL_LEN"]))
+
         # InferEngine creates the per-node TP communicator first. For PP it then
         # uses the short-lived C++ TCP rendezvous to bootstrap one global
         # InfiniCCL communicator spanning every (PP stage, TP rank) pair.

@@ -133,9 +133,9 @@ infinilm::runtime::Tensor Qwen3MoeSparseMoeBlock::forward_ascend(
 
     auto [scores, ids] = gate_->forward_ascend(runtime, tokens_local);
     auto gathered = Tensor::empty(runtime, {ranks * rows, hidden}, dtype);
-    // With a single decode sequence, vLLM's default A3 MC2 capacity rounds
-    // one token up to one token per TP rank. Larger prefills use AllToAllV.
-    if (tokens > ranks) {
+    // Capture up to 16 decode tokens on TP8, matching the two-token MC2
+    // capacity per EP rank. Larger prefills use AllToAllV.
+    if (rows > 2) {
         if (runtime.isGraphRecording()) {
             throw std::logic_error("Ascend Qwen3 MoE captures only the MC2 decode path");
         }
@@ -145,10 +145,15 @@ infinilm::runtime::Tensor Qwen3MoeSparseMoeBlock::forward_ascend(
     }
 
     auto mask = Tensor::empty(runtime, {rows}, DataType::kBool);
-    execution::submit<infini::ops::Fill>(runtime, fill, mask, valid ? 1.0 : 0.0, mask);
+    execution::submit<infini::ops::Fill>(runtime, fill, mask, valid == rows ? 1.0 : 0.0, mask);
+    if (valid != 0 && valid != rows) {
+        auto active = mask->narrow({{0, 0, valid}});
+        execution::submit<infini::ops::Fill>(runtime, fill, active, 1.0, active);
+    }
     auto expanded = Tensor::empty(runtime, {expanded_rows, hidden}, dtype);
     auto dynamic_scales = Tensor::empty(runtime, {expanded_rows}, DataType::kFloat32);
-    auto assist = Tensor::empty(runtime, {std::max<size_t>(8192, expanded_rows * 3)}, DataType::kInt32);
+    constexpr size_t assist_elements_per_row = 128;
+    auto assist = Tensor::empty(runtime, {expanded_rows * assist_elements_per_row}, DataType::kInt32);
     auto groups = Tensor::empty(runtime, {local_experts}, DataType::kInt64);
     auto ep_counts = Tensor::empty(runtime, {ranks * local_experts}, DataType::kInt32);
     auto tp_counts = Tensor::empty(runtime, {1}, DataType::kInt32);
