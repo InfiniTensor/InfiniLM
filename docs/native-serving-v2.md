@@ -1,5 +1,34 @@
 # Native serving V2 architecture
 
+## Build the optional V2 scheduler
+
+V2 is **off by default**. A standard build compiles the shared runtime and
+legacy `_infinilm` extension without compiling V2 sources or registering V2
+test targets. Keep the default on platforms that do not yet support V2.
+
+With the installed Infini stack and environment from the [build guide](../README.md),
+append `--use-scheduler-v2=y` to your normal Xmake configuration. For example,
+using a stack built with libstdc++ ABI 1:
+
+```bash
+xmake f -y -m release --cxx11-abi=1 --use-scheduler-v2=y
+python -m pip install -e . --no-build-isolation
+python test/native/v2/binding_isolation.py
+```
+
+This adds `infinilm.v2._native_v2` and the `test_v2_prefill_budget` target.
+The legacy server still uses the original engine. Launch the V2 server explicitly
+with `python -m infinilm.v2.server.inference_server --model-path MODEL`.
+
+Xmake remembers configuration options. To switch an enabled checkout back to
+legacy only, use the same ABI and explicitly disable V2, then reinstall:
+
+```bash
+xmake f -y -m release --cxx11-abi=1 --use-scheduler-v2=n
+python -m pip install -e . --no-build-isolation
+python test/native/v2/binding_isolation.py --legacy-only
+```
+
 ### CUDA graphs for chunked prefill and mixed batches
 
 Use `--enable-graph --piecewise-cuda-graph-tokens` to capture the configured
