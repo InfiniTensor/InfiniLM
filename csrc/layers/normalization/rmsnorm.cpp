@@ -3,6 +3,8 @@
 #include "../../weights/weights.hpp"
 #include "checks.hpp"
 #include "runtime/runtime.hpp"
+#include <base/fused_add_rms_norm.h>
+#include <base/rms_norm.h>
 #include <cmath>
 #include <exception>
 #include <stdexcept>

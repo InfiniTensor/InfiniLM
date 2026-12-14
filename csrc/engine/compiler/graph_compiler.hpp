@@ -86,7 +86,14 @@ protected:
     }
 
     std::shared_ptr<InfinilmModel::Output> snapshot_output(const InfinilmModel::Output &output) {
+        infinilm::runtime::Tensor graph_logits;
         infinilm::runtime::Tensor graph_hidden_states;
+        if (output.logits) {
+            graph_logits = infinilm::execution::graph::GraphTensor(
+                runtime_,
+                output.logits,
+                infinilm::execution::graph::GraphTensor::SnapshotPolicy::kBlob);
+        }
         if (output.hidden_states) {
             graph_hidden_states = infinilm::execution::graph::GraphTensor(
                 runtime_,
@@ -95,21 +102,22 @@ protected:
         }
         return std::shared_ptr<InfinilmModel::Output>(
             new InfinilmModel::Output{
-                infinilm::execution::graph::GraphTensor(
-                    runtime_,
-                    output.logits,
-                    infinilm::execution::graph::GraphTensor::SnapshotPolicy::kBlob),
+                graph_logits,
                 graph_hidden_states});
     }
 
     std::shared_ptr<InfinilmModel::Output> resume_output(const InfinilmModel::Output &output) {
+        infinilm::runtime::Tensor logits;
         infinilm::runtime::Tensor hidden_states;
+        if (output.logits) {
+            logits = output.logits->resume_from_blob_(runtime_);
+        }
         if (output.hidden_states) {
             hidden_states = output.hidden_states->resume_from_blob_(runtime_);
         }
         return std::shared_ptr<InfinilmModel::Output>(
             new InfinilmModel::Output{
-                output.logits->resume_from_blob_(runtime_),
+                logits,
                 hidden_states});
     }
 

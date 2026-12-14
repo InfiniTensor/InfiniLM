@@ -3,6 +3,7 @@
 #include "../../weights/weights.hpp"
 #include "checks.hpp"
 #include "runtime/runtime.hpp"
+#include <base/layer_norm.h>
 #include <cmath>
 #include <exception>
 #include <stdexcept>

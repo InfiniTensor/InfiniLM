@@ -1,6 +1,7 @@
 #include "kv_quant.hpp"
 #include "../../execution/submit.hpp"
 #include "runtime/runtime.hpp"
+#include <base/per_tensor_dequant_i8.h>
 #include <base/per_tensor_quant_i8.h>
 #include <stdexcept>
 
@@ -47,7 +48,7 @@ void KVQuantUtils::quantize(
         runtime, execution::RecordingPolicy::AllowHostReplay,
         infini::ops::PerTensorQuantI8::DefaultConfig(runtime.device().type()),
         v, v_quant, v_scale, std::optional<infinilm::runtime::Tensor>{}, true);
-    INFINILM_TRACE_OP(PerTensorQuantI8, v);
+    INFINILM_TRACE_OP(PerTokenQuantInt8, v);
     k = std::move(k_quant);
     v = std::move(v_quant);
 }

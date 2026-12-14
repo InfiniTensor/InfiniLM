@@ -500,7 +500,8 @@ class InferenceServer:
             messages = data.get("messages", [])
             sampling_params = self._build_sampling_params(data)
 
-            req = self.engine.add_chat_request(
+            req = await asyncio.to_thread(
+                self.engine.add_chat_request,
                 messages=messages,
                 sampling_params=sampling_params,
                 request_id=request_id,
@@ -630,7 +631,8 @@ class InferenceServer:
             messages = data.get("messages", [])
             sampling_params = self._build_sampling_params(data)
 
-            req = self.engine.add_chat_request(
+            req = await asyncio.to_thread(
+                self.engine.add_chat_request,
                 messages=messages,
                 sampling_params=sampling_params,
                 request_id=request_id,

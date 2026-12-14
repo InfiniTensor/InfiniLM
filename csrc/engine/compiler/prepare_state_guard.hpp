@@ -59,6 +59,32 @@ inline std::vector<infinilm::runtime::Tensor> paged_prepare_views(
     size_t num_blocks, size_t block_size, size_t prepare_blocks, size_t token_count) {
     runtime.assertOwnerThread();
     detail::require_no_recurrent_prepare_state(context);
+    if (context.kv_cache_vec.empty()
+        && (!context.mla_fp8_cache_vec.empty()
+            || !context.indexer_cache_vec.empty()
+            || !context.mla_vendor_cache_vec.empty())) {
+        std::vector<infinilm::runtime::Tensor> views;
+        auto append_dsa_views = [&](const std::vector<infinilm::runtime::Tensor> &caches) {
+            for (const auto &cache : caches) {
+                if (!cache) {
+                    continue;
+                }
+                if (cache->device() != runtime.device() || !cache->is_contiguous()
+                    || cache->ndim() != 3 || cache->size(0) != num_blocks
+                    || cache->size(1) != block_size || cache->size(2) == 0) {
+                    throw std::invalid_argument("paged prepare requires contiguous DSA caches");
+                }
+                views.push_back(cache->narrow({{0, 0, prepare_blocks}, {1, 0, token_count}}));
+            }
+        };
+        append_dsa_views(context.mla_fp8_cache_vec);
+        append_dsa_views(context.mla_vendor_cache_vec);
+        append_dsa_views(context.indexer_cache_vec);
+        if (views.empty()) {
+            throw std::invalid_argument("paged prepare requires at least one DSA cache");
+        }
+        return views;
+    }
     if (num_blocks == 0 || block_size == 0 || prepare_blocks == 0 || token_count == 0
         || prepare_blocks > num_blocks || token_count > block_size) {
         throw std::invalid_argument("paged prepare write region is out of bounds");
@@ -68,10 +94,13 @@ inline std::vector<infinilm::runtime::Tensor> paged_prepare_views(
         if (!cache) {
             continue;
         }
+        const bool ordinary_layout = cache->size(2) == block_size && cache->size(3) != 0;
+        const bool legacy_layout = cache->size(2) != 0 && cache->size(3) == block_size;
         if (cache->device() != runtime.device() || !cache->is_contiguous()
             || cache->ndim() != 5 || cache->size(0) != 2
-            || cache->size(1) != num_blocks || cache->size(2) != block_size
-            || cache->size(3) == 0 || cache->size(4) == 0) {
+            || cache->size(1) != num_blocks
+            || (!ordinary_layout && !legacy_layout)
+            || cache->size(4) == 0) {
             throw std::invalid_argument("paged prepare requires ordinary contiguous KV caches");
         }
         ++active_layers;
@@ -83,7 +112,11 @@ inline std::vector<infinilm::runtime::Tensor> paged_prepare_views(
     views.reserve(active_layers);
     for (const auto &cache : context.kv_cache_vec) {
         if (cache) {
-            views.push_back(cache->narrow({{1, 0, prepare_blocks}, {2, 0, token_count}}));
+            if (cache->size(2) == block_size) {
+                views.push_back(cache->narrow({{1, 0, prepare_blocks}, {2, 0, token_count}}));
+            } else {
+                views.push_back(cache->narrow({{1, 0, prepare_blocks}, {3, 0, token_count}}));
+            }
         }
     }
     return views;

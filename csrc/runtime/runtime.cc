@@ -5,8 +5,10 @@
 
 #include <infini/rt/device_guard.h>
 
+#include <spdlog/spdlog.h>
 #include <tuning.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <exception>
@@ -253,11 +255,30 @@ std::shared_ptr<Memory> Runtime::allocateMemory(size_t size) {
     }
 }
 
+std::shared_ptr<Memory> Runtime::allocateGraphWorkspace(size_t size) {
+    assertOwnerThread();
+    if (!isGraphRecording()) {
+        throw std::logic_error("graph workspace requires an active recording");
+    }
+    constexpr size_t kMinimumGraphWorkspaceBytes = 16 * 1024 * 1024;
+    if (!graph_recording_workspace_ || graph_recording_workspace_->size() < size) {
+        const auto allocation_size = std::max(size, kMinimumGraphWorkspaceBytes);
+        graph_recording_workspace_ = allocateMemory(allocation_size);
+    }
+    return graph_recording_workspace_;
+}
+
 std::shared_ptr<Memory> Runtime::allocateParameterMemory(size_t size) {
     infini::rt::DeviceGuard device_guard{device_.type(), device_.index(), true};
     auto runtime = shared_from_this();
     void *raw_ptr = nullptr;
-    INFINILM_CHECK_ERROR(infini::rt::runtime::Malloc(&raw_ptr, size));
+    try {
+        INFINILM_CHECK_ERROR(infini::rt::runtime::Malloc(&raw_ptr, size));
+    } catch (...) {
+        spdlog::error("parameter memory allocation failed: device={}, size={}B",
+                      device_.ToString(), size);
+        throw;
+    }
     auto data_ptr = static_cast<std::byte *>(raw_ptr);
     try {
         return std::make_shared<Memory>(
@@ -427,6 +448,7 @@ bool Runtime::isGraphRecording() const {
 
 void Runtime::startGraphRecording(bool require_device_graph) {
     graph_manager_->start_recording(require_device_graph);
+    graph_recording_workspace_.reset();
     try {
         device_memory_allocator_->begin_pin_mode();
     } catch (...) {
@@ -470,6 +492,7 @@ std::shared_ptr<::infinilm::execution::graph::Graph> Runtime::stopGraphRecording
         std::rethrow_exception(original_error);
     }
     graph->retain_runtime(shared_from_this(), std::move(allocation_lease));
+    graph_recording_workspace_.reset();
     try {
         graph->instantiate(host_input);
     } catch (...) {
@@ -483,6 +506,7 @@ std::shared_ptr<::infinilm::execution::graph::Graph> Runtime::stopGraphRecording
 void Runtime::cancelGraphRecording() noexcept {
     try {
         graph_manager_->cancel_recording();
+        graph_recording_workspace_.reset();
     } catch (const std::exception &error) {
         warn_runtime_cleanup_failure("canceling graph recording", error.what());
     } catch (...) {

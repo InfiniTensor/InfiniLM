@@ -200,6 +200,19 @@ void PagedCompiler::compile() {
             graph_blocks_per_request = value;
         }
         auto &forward_context = forward_context_;
+        const bool pp_graph = graph_config_.pp_size > 1
+                           && std::getenv("INFINILM_EXPERIMENTAL_PP_GRAPH") != nullptr;
+        auto sync_pp_stages = [&]() {
+            if (!pp_graph || graph_config_.world_comm == nullptr) {
+                return;
+            }
+            auto marker = infinilm::runtime::Tensor::empty(
+                runtime_, {1}, infinilm::runtime::DataType::kInt32);
+            runtime_.setDeviceMemory(marker->data(), 0, marker->nbytes());
+            infinilm::engine::distributed::allreduce_(
+                runtime_, marker, marker, infinicclSum, graph_config_.world_comm);
+            runtime_.syncStream();
+        };
         const bool has_mamba_state = has_mamba_cache(forward_context);
 
         if (decode_batch_sizes_.empty()) {
@@ -297,6 +310,7 @@ void PagedCompiler::compile() {
                                            block_tables_holder, logical_bound);
 
             try {
+                sync_pp_stages();
                 barrier_->wait();
                 (void)model_->forward(input, forward_context_);
                 runtime_.syncStream();
@@ -314,6 +328,7 @@ void PagedCompiler::compile() {
                     return {lengths, lengths->data()};
                 });
                 barrier_->wait();
+                sync_pp_stages();
 
                 return CompiledResult{std::move(input), std::make_tuple(std::move(graph), snapshot_output(output)),
                                       std::move(bound_lengths)};

@@ -10,12 +10,45 @@
 #include "request_sampling.hpp"
 #include "runtime/runtime.hpp"
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <limits>
 #include <spdlog/spdlog.h>
 #include <stdexcept>
 
 namespace infinilm::engine {
+
+namespace {
+// Diagnostic per-step timing (INFINILM_PROFILE_PP_STEP): pre = input lookup/copies,
+// run = graph launch + stream sync, post = sampling / output-id handoff until job_done.
+struct StepTiming {
+    std::chrono::steady_clock::time_point t0{std::chrono::steady_clock::now()};
+    std::chrono::steady_clock::time_point pre_end{t0};
+    std::chrono::steady_clock::time_point run_end{t0};
+    int stage{0};
+    int rank{0};
+    bool on{false};
+    ~StepTiming() {
+        if (!on) {
+            return;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        const auto ms = [](auto a, auto b) {
+            return std::chrono::duration<double, std::milli>(b - a).count();
+        };
+        spdlog::info("[ppstep] stage={} rank={} pre={:.3f} run={:.3f} post={:.3f} total={:.3f}", stage, rank,
+                     ms(t0, pre_end), ms(pre_end, run_end), ms(run_end, now), ms(t0, now));
+        if (std::getenv("INFINILM_PROFILE_PP_STEP_ABS") != nullptr) {
+            const auto us = [](auto tp) {
+                return std::chrono::duration<double, std::micro>(tp.time_since_epoch()).count();
+            };
+            spdlog::info("[ppabs] stage={} rank={} t0={:.1f} pre_end={:.1f} run_end={:.1f} now={:.1f}",
+                         stage, rank, us(t0), us(pre_end), us(run_end), us(now));
+        }
+    }
+};
+} // namespace
 
 namespace {
 infinilm::runtime::Tensor clone_nsa_cpu(const std::optional<infinilm::runtime::Tensor> &value,
@@ -740,6 +773,13 @@ void RankWorker::thread_loop() {
                         infinilm::runtime::Tensor hidden_states;
                         std::optional<infinilm::execution::graph::Graph::ExecutionReport> graph_execution;
                         auto effective_args = local_args;
+                        std::shared_ptr<StepTiming> step_timing;
+                        if (std::getenv("INFINILM_PROFILE_PP_STEP") != nullptr) {
+                            step_timing = std::make_shared<StepTiming>();
+                            step_timing->stage = rank_info_.pp_stage;
+                            step_timing->rank = rank_info_.tp_rank;
+                            step_timing->on = true;
+                        }
                         std::shared_ptr<const nsa::Proof> nsa_proof;
                         // These retained RUN locals are OUTSIDE the inner try.
                         // Its catch sees the real exception before these locals unwind.
@@ -838,7 +878,21 @@ void RankWorker::thread_loop() {
                                                                                        : "no_matching_plan";
                             // Packed all-position runs do not match the one-token-per-request
                             // output shape captured by the compiled decode graphs.
-                            if (!local_args.sample_all_positions && enable_graph_compiling_ && rank_info_.pp_size == 1) {
+                            bool graph_replayed = false;
+                            static std::atomic<std::uint64_t> eager_log_counter{0};
+                            // Diagnostic/compat switch: keep pipeline-parallel prefill eager and
+                            // replay PP graphs for packed decode steps only.
+                            const bool pp_decode_only = rank_info_.pp_size > 1
+                                                     && std::getenv("INFINILM_GLM_PP_GRAPH_DECODE_ONLY") != nullptr
+                                                     && (!effective_args.input_ids.has_value()
+                                                         || !effective_args.total_sequence_lengths.has_value()
+                                                         || effective_args.input_ids.value()->numel()
+                                                                != effective_args.total_sequence_lengths.value()->numel());
+                            if (!local_args.sample_all_positions
+                                && enable_graph_compiling_
+                                && !pp_decode_only
+                                && (rank_info_.pp_size == 1
+                                    || std::getenv("INFINILM_EXPERIMENTAL_PP_GRAPH") != nullptr)) {
                                 GraphCompiler::Compiled compiled{nullptr, nullptr};
                                 {
                                     const auto lookup_input = effective_args.to_model_input(
@@ -852,15 +906,52 @@ void RankWorker::thread_loop() {
                                     }
                                 }
                                 auto [graph, output] = std::move(compiled);
+                                static std::atomic<std::uint64_t> replay_log_counter{0};
                                 if (graph != nullptr && output != nullptr) {
+                                    if (step_timing) {
+                                        step_timing->pre_end = std::chrono::steady_clock::now();
+                                    }
+                                    const auto graph_run_start = std::chrono::steady_clock::now();
                                     graph->run();
+                                    const auto graph_run_end = std::chrono::steady_clock::now();
+                                    const auto graph_run_ms = std::chrono::duration<double, std::milli>(graph_run_end - graph_run_start).count();
+                                    if (replay_log_counter.load() <= 10 || replay_log_counter.load() % 100 == 0) {
+                                        spdlog::info("PP graph run time: stage={} rank={} ms={:.3f}",
+                                                     rank_info_.pp_stage, rank_info_.tp_rank, graph_run_ms);
+                                    }
+                                    if (rank_info_.pp_size > 1
+                                        && std::getenv("INFINILM_EXPERIMENTAL_PP_GRAPH_SYNC") != nullptr) {
+                                        runtime_->syncStream();
+                                    }
+                                    if (step_timing) {
+                                        step_timing->run_end = std::chrono::steady_clock::now();
+                                    }
                                     graph_execution = graph->execution_report();
                                     logits = output->logits;
                                     hidden_states = output->hidden_states;
+                                    graph_replayed = true;
+                                    const auto replay_count = ++replay_log_counter;
+                                    if (replay_count == 1 || replay_count % 100 == 0) {
+                                        spdlog::info(
+                                            "PP graph replay: stage={} rank={} count={} operators={} device_segments={} host_segments={} fallback={}",
+                                            rank_info_.pp_stage, rank_info_.tp_rank, replay_count,
+                                            graph_execution.value().operator_count,
+                                            graph_execution.value().device_graph_segments,
+                                            graph_execution.value().host_segments,
+                                            graph_execution.value().fallback_reason);
+                                    }
                                 }
                             }
-                            // Fall back to eager mode
-                            if (!logits) {
+                            // Fall back to eager mode only when no graph was replayed.
+                            // Non-final PP stages intentionally have empty logits.
+                            if (!graph_replayed) {
+                                const auto eager_count = ++eager_log_counter;
+                                if (eager_count <= 10 || eager_count % 100 == 0) {
+                                    spdlog::info(
+                                        "PP graph miss: stage={} rank={} count={} reason={}",
+                                        rank_info_.pp_stage, rank_info_.tp_rank, eager_count,
+                                        eager_reason);
+                                }
                                 auto model_args = effective_args.to_model_input(
                                     rank_info_.device,
                                     forward_context_,
@@ -931,6 +1022,9 @@ void RankWorker::thread_loop() {
                                 auto model_output = model_->forward(model_args, forward_context_);
                                 logits = model_output.logits;
                                 hidden_states = model_output.hidden_states;
+                                spdlog::info("PP rank model forward complete: stage={} rank={} logits_tokens={}",
+                                             rank_info_.pp_stage, rank_info_.tp_rank,
+                                             logits ? logits->numel() : 0);
                             }
 
                             if (rank_info_.pp_size > 1 && rank_info_.pp_stage + 1 != rank_info_.pp_size) {
@@ -948,7 +1042,14 @@ void RankWorker::thread_loop() {
                                         throw std::invalid_argument("Recv runtime and requested devices differ");
                                     }
                                     output_ids = infinilm::runtime::Tensor::empty(*runtime_, {n_out}, infinilm::runtime::DataType::kInt64);
+                                    const auto recv_start = std::chrono::steady_clock::now();
                                     infinilm::engine::distributed::recv_(*runtime_, output_ids, (rank_info_.pp_size - 1) * rank_info_.tp_size, rank_info_.world_comm);
+                                    const auto recv_end = std::chrono::steady_clock::now();
+                                    const auto recv_ms = std::chrono::duration<double, std::milli>(recv_end - recv_start).count();
+                                    if (eager_log_counter.load() <= 10 || eager_log_counter.load() % 100 == 0) {
+                                        spdlog::debug("PP recv time: stage={} rank={} ms={:.3f}",
+                                                      rank_info_.pp_stage, rank_info_.tp_rank, recv_ms);
+                                    }
                                     output_ids = output_ids->to(*runtime_, infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
                                     runtime_->syncStream();
                                 }
@@ -965,6 +1066,9 @@ void RankWorker::thread_loop() {
 
                             // Random sampling (rank 0 only)
                             if (rank_info_.tp_rank == 0) {
+                                spdlog::debug("PP rank sampling begin: stage={} rank={} requests={}",
+                                              rank_info_.pp_stage, rank_info_.tp_rank,
+                                              effective_args.input_offsets.value()->size(0) - 1);
                                 auto temperature{local_args.temperature};
                                 auto top_p{local_args.top_p};
                                 auto top_k{local_args.top_k};
@@ -1038,6 +1142,9 @@ void RankWorker::thread_loop() {
                                         output_ids,
                                         0,
                                         rank_info_.world_comm);
+                                    spdlog::debug("PP rank sampling output sent: stage={} rank={} tokens={}",
+                                                  rank_info_.pp_stage, rank_info_.tp_rank,
+                                                  output_ids->numel());
                                 }
 
                                 output_ids = output_ids->to(*runtime_, infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
@@ -1105,7 +1212,9 @@ void RankWorker::thread_loop() {
                     model_->reset_cache(local_cache_config != nullptr ? local_cache_config.get() : nullptr,
                                         forward_context_, attention_backend_, rank_info_);
                     refresh_finite_paged_decode_profile();
-                    if (enable_graph_compiling_ && rank_info_.pp_size == 1) {
+                    if (enable_graph_compiling_
+                        && (rank_info_.pp_size == 1
+                            || std::getenv("INFINILM_EXPERIMENTAL_PP_GRAPH") != nullptr)) {
                         PagedGraphConfig{attention_backend_, rank_info_.tp_size, rank_info_.tp_rank, rank_info_.pp_size}.validate();
                     }
                     {
@@ -1137,14 +1246,18 @@ void RankWorker::thread_loop() {
                     if (nsa_pool_epoch_) {
                         throw std::invalid_argument("NSA COMPILE rejected before compiler/cache touch");
                     }
-                    if (enable_graph_compiling_ && rank_info_.pp_size == 1) {
+                    if (enable_graph_compiling_
+                        && (rank_info_.pp_size == 1
+                            || std::getenv("INFINILM_EXPERIMENTAL_PP_GRAPH") != nullptr)) {
                         compiler_.reset();
                         if (dynamic_cast<const cache::StaticKVCacheConfig *>(model_->get_cache_config())) {
                             compiler_ = std::make_unique<StaticBatchingCompiler>(model_, barrier_, *runtime_, forward_context_);
                         } else if (dynamic_cast<const cache::PagedKVCacheConfig *>(model_->get_cache_config())) {
                             compiler_ = std::make_unique<PagedCompiler>(
                                 model_, barrier_, *runtime_, forward_context_,
-                                PagedGraphConfig{attention_backend_, rank_info_.tp_size, rank_info_.tp_rank, rank_info_.pp_size});
+                                PagedGraphConfig{
+                                    attention_backend_, rank_info_.tp_size, rank_info_.tp_rank,
+                                    rank_info_.pp_size, rank_info_.pp_stage, rank_info_.world_comm});
                         }
                         if (compiler_) {
                             compiler_->compile();

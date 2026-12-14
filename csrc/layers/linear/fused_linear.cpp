@@ -303,4 +303,110 @@ void GateUpParallelLinear::process_weights_after_loading(infinilm::runtime::Runt
     }
 }
 
+// ---------------------------------------------------------
+// Merged Replicated Linear
+// ---------------------------------------------------------
+namespace {
+size_t merged_replicated_output_size(const std::vector<size_t> &output_sizes) {
+    size_t total = 0;
+    for (const auto size : output_sizes) {
+        if (size == 0 || size > std::numeric_limits<size_t>::max() - total) {
+            throw std::invalid_argument("Invalid MergedReplicatedLinear output sizes");
+        }
+        total += size;
+    }
+    if (total == 0) {
+        throw std::invalid_argument("MergedReplicatedLinear requires non-empty output sizes");
+    }
+    return total;
+}
+} // namespace
+
+MergedReplicatedLinear::MergedReplicatedLinear(
+    infinilm::runtime::Runtime &runtime,
+    size_t input_size,
+    const std::vector<size_t> &output_sizes,
+    const std::vector<std::string> &param_names,
+    RegisterParamFn register_fn,
+    std::shared_ptr<infinilm::quantization::BaseQuantization> quantization,
+    bool bias,
+    const infinilm::runtime::DataType &dtype)
+    : infinilm::nn::Linear(
+          runtime,
+          input_size,
+          merged_replicated_output_size(output_sizes),
+          quantization == nullptr
+              ? std::make_shared<infinilm::quantization::NoneQuantization>(nullptr)
+              : quantization,
+          bias,
+          dtype),
+      output_sizes_(output_sizes),
+      register_fn_(std::move(register_fn)) {
+    if (output_sizes_.empty() || output_sizes_.size() != param_names.size()) {
+        throw std::invalid_argument(
+            "MergedReplicatedLinear expects non-empty, equally sized output_sizes and param_names");
+    }
+    try {
+        size_t offset = 0;
+        for (size_t i = 0; i < output_sizes_.size(); ++i) {
+            split_infos_.push_back({param_names[i], offset, output_sizes_[i]});
+            offset += output_sizes_[i];
+        }
+        auto params = this->split_params(split_infos_, 0, 1, -1);
+        for (auto &sp : params) {
+            register_fn_(sp.full_name, std::move(sp.param));
+        }
+    } catch (...) {
+        const auto failure = std::current_exception();
+        try {
+            runtime.syncStream();
+        } catch (...) { std::terminate(); }
+        std::rethrow_exception(failure);
+    }
+}
+
+std::vector<infinilm::runtime::Tensor> MergedReplicatedLinear::forward_split(
+    infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor &input) const {
+    auto output = this->forward(runtime, input);
+    const size_t dim = output->ndim() - 1;
+    std::vector<infinilm::runtime::Tensor> result;
+    result.reserve(output_sizes_.size());
+    size_t offset = 0;
+    for (const auto size : output_sizes_) {
+        result.push_back(output->narrow({{dim, offset, size}}));
+        offset += size;
+    }
+    return result;
+}
+
+void MergedReplicatedLinear::process_weights_after_loading(
+    infinilm::runtime::Runtime &runtime, bool pre_transpose) {
+    runtime.assertOwnerThread();
+    if (runtime.device() != device_) {
+        throw std::invalid_argument("postload Runtime and Linear devices differ");
+    }
+    if (pre_transpose && runtime.graphCaptureState() != infinilm::execution::graph::GraphManager::CaptureState::kInactive) {
+        throw std::logic_error("dense pre_transpose requires inactive graph state");
+    }
+    auto old_parameters = local_weights_;
+    auto old_bound = bound_params_;
+    auto old_quant = quantization_;
+    std::vector<infinilm::quantization::SplitParam> params;
+    try {
+        BaseLinear::process_weights_after_loading(runtime, pre_transpose);
+        if (register_fn_ && !split_infos_.empty()) {
+            params = this->split_params(split_infos_, 0, 1, -1);
+            for (auto &sp : params) {
+                register_fn_(sp.full_name, std::move(sp.param));
+            }
+        }
+    } catch (...) {
+        const auto failure = std::current_exception();
+        try {
+            runtime.syncStream();
+        } catch (...) { std::terminate(); }
+        std::rethrow_exception(failure);
+    }
+}
+
 } // namespace infinilm::layers::linear

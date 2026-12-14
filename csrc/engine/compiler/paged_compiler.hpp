@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../../backends/attention_backends.hpp"
+#include "../distributed/communication_group.hpp"
 #include "graph_compiler.hpp"
 #include "paged_decode_bucket.hpp"
 
@@ -18,6 +19,8 @@ struct PagedGraphConfig {
     int tp_size;
     int tp_rank;
     int pp_size; // Explicit caller topology; no default or TLS inference.
+    int pp_stage;
+    infinicclComm_t world_comm;
 
     void validate() const {
         if (tp_size <= 0 || tp_rank < 0 || tp_rank >= tp_size || pp_size <= 0) {

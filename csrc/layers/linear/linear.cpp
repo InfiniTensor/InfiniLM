@@ -7,12 +7,12 @@ namespace infinilm::nn {
 
 namespace {
 infinilm::runtime::Runtime &checked_row_runtime(infinilm::runtime::Runtime &runtime, infinilm::runtime::Size tp_size,
-                                                infinicclComm_t communicator) {
+                                                infinicclComm_t communicator, bool reduce_results) {
     runtime.assertOwnerThread();
     if (runtime.isGraphRecording()) {
         throw std::logic_error("Row Linear construction requires eager Runtime");
     }
-    if (tp_size > 1 && !communicator) {
+    if (reduce_results && tp_size > 1 && !communicator) {
         throw std::invalid_argument("Row Linear requires its TP communicator");
     }
     return runtime;
@@ -57,29 +57,31 @@ ColumnParallelLinear::ColumnParallelLinear(infinilm::runtime::Runtime &runtime, 
 RowParallelLinear::RowParallelLinear(infinilm::runtime::Runtime &runtime, size_t in_features, size_t out_features, bool bias,
                                      const infinilm::runtime::DataType &dtype,
                                      infinilm::runtime::Size tp_rank, infinilm::runtime::Size tp_size,
-                                     infinicclComm_t communicator)
-    : BaseLinear(checked_row_runtime(runtime, tp_size, communicator), in_features, out_features,
+                                     infinicclComm_t communicator,
+                                     bool reduce_results)
+    : BaseLinear(checked_row_runtime(runtime, tp_size, communicator, reduce_results), in_features, out_features,
                  std::make_shared<infinilm::quantization::NoneQuantization>(nullptr),
                  bias, dtype, 1, tp_rank, tp_size),
       tp_rank_(tp_rank),
-      tp_size_(tp_size), communicator_(communicator) {
+      tp_size_(tp_size), communicator_(communicator), reduce_results_(reduce_results) {
 }
 
 RowParallelLinear::RowParallelLinear(infinilm::runtime::Runtime &runtime, size_t in_features, size_t out_features,
                                      std::shared_ptr<infinilm::quantization::BaseQuantization> quantization,
                                      bool bias, const infinilm::runtime::DataType &dtype,
                                      infinilm::runtime::Size tp_rank, infinilm::runtime::Size tp_size,
-                                     infinicclComm_t communicator)
-    : BaseLinear(checked_row_runtime(runtime, tp_size, communicator), in_features, out_features, quantization, bias, dtype,
+                                     infinicclComm_t communicator,
+                                     bool reduce_results)
+    : BaseLinear(checked_row_runtime(runtime, tp_size, communicator, reduce_results), in_features, out_features, quantization, bias, dtype,
                  1, tp_rank, tp_size),
       tp_rank_(tp_rank),
-      tp_size_(tp_size), communicator_(communicator) {
+      tp_size_(tp_size), communicator_(communicator), reduce_results_(reduce_results) {
 }
 
 // ---- RowParallelLinear ----
 
 infinilm::runtime::Tensor RowParallelLinear::forward(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor &input) const {
-    if (tp_size_ > 1 && communicator_ != nullptr) {
+    if (reduce_results_ && tp_size_ > 1 && communicator_ != nullptr) {
         return compute_linear_allreduce(runtime, input, communicator_);
     }
     return BaseLinear::forward(runtime, input);

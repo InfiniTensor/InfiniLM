@@ -833,6 +833,13 @@ class Scheduler:
 
         if scheduled_requests:
             self._last_batch_was_prefill = is_prefill
+            logger.debug(
+                "Scheduler batch: requests=%d waiting=%d running=%d prefill=%s",
+                len(scheduled_requests),
+                self.waiting_queue.sync_q.qsize(),
+                self.running_queue.sync_q.qsize(),
+                is_prefill,
+            )
             if self._nsa_owner_clock is not None:
                 self.cache_manager.validate_nsa_request_writes(
                     scheduled_requests, decode=not is_prefill

@@ -33,16 +33,21 @@ class RecordedCall final {
 public:
     explicit RecordedCall(std::function<void()> call,
                           bool device_graph_capture_safe,
-                          bool explicit_host_replay = true)
+                          bool explicit_host_replay = true,
+                          std::string name = "RecordedCall")
         : RecordedCall([fn = std::move(call)](infini::ops::Handle &) { fn(); },
-                       device_graph_capture_safe, explicit_host_replay) {}
+                       device_graph_capture_safe, explicit_host_replay, {}, std::move(name)) {}
     RecordedCall(std::function<void(infini::ops::Handle &)> call,
                  bool device_graph_capture_safe, bool explicit_host_replay,
-                 std::function<bool(const infini::ops::HostInputLookup &)> prepare_capture = {})
+                 std::function<bool(const infini::ops::HostInputLookup &)> prepare_capture = {},
+                 std::string name = "RecordedCall")
         : call_(std::move(call)),
           device_graph_capture_safe_(device_graph_capture_safe),
           explicit_host_replay_(explicit_host_replay),
-          prepare_capture_(std::move(prepare_capture)) {}
+          prepare_capture_(std::move(prepare_capture)),
+          name_(std::move(name)) {}
+
+    bool has_capture_preparation() const { return static_cast<bool>(prepare_capture_); }
 
     void prepare_capture(const infini::ops::HostInputLookup &host_input) {
         if (prepare_capture_) {
@@ -72,12 +77,14 @@ public:
     bool is_explicit_host_replay() const {
         return !device_graph_capture_safe_ && explicit_host_replay_;
     }
+    const std::string &name() const { return name_; }
 
 private:
     std::function<void(infini::ops::Handle &)> call_;
     bool device_graph_capture_safe_;
     bool explicit_host_replay_;
     std::function<bool(const infini::ops::HostInputLookup &)> prepare_capture_;
+    std::string name_;
 };
 
 class Graph {

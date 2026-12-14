@@ -6,11 +6,17 @@
 #include <infini/rt/device_guard.h>
 #include <tuning.h>
 
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <execinfo.h>
 #include <memory>
 #include <optional>
+#include <spdlog/spdlog.h>
 #include <stdexcept>
 #include <tuple>
 #include <type_traits>
+#include <typeinfo>
 #include <utility>
 #include <vector>
 
@@ -52,7 +58,9 @@ template <class T>
 void check_owner(infinilm::runtime::Runtime &, const T &);
 
 inline void check_owner(infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &tensor) {
-    if (!tensor || tensor->device() != runtime.device()) {
+    // Host tensors are legitimate op metadata (linked vendor kernels read
+    // some prefill inputs on the host); reject only other-device tensors.
+    if (!tensor || (tensor->device() != runtime.device() && tensor->device().type() != infinilm::runtime::Device::Type::kCpu)) {
         throw std::invalid_argument("Ops submission requires tensors on the owning Runtime device");
     }
 }
@@ -156,6 +164,34 @@ void submit(infinilm::runtime::Runtime &runtime, RecordingPolicy policy,
     const auto views = std::make_tuple(detail::view(args)...);
     if (!runtime.isGraphRecording()) {
         detail::RuntimeWorkspaceHandle handle{runtime};
+        static std::atomic<std::uint64_t> profiled_op_count{0};
+        const bool profile_ops = std::getenv("INFINILM_PROFILE_OPS") != nullptr
+                              && profiled_op_count.load() < 20000;
+        if (profile_ops) {
+            ++profiled_op_count;
+            const auto profile_start = std::chrono::steady_clock::now();
+            std::apply([&](const auto &...values) { OpsKey::Call(handle, config, values...); }, views);
+            runtime.syncStream();
+            const auto profile_end = std::chrono::steady_clock::now();
+            const auto profile_ms = std::chrono::duration<double, std::milli>(profile_end - profile_start).count();
+            spdlog::info("op profile: {} ms={:.3f}", typeid(OpsKey).name(), profile_ms);
+            if (std::string_view(typeid(OpsKey).name()) == "N6infini3ops4CopyE") {
+                static std::atomic<std::uint64_t> copy_backtrace_count{0};
+                if (copy_backtrace_count.fetch_add(1) < 5) {
+                    void *frames[24] = {};
+                    const int frame_count = backtrace(frames, 24);
+                    char **symbols = backtrace_symbols(frames, frame_count);
+                    if (symbols != nullptr) {
+                        spdlog::info("copy backtrace:");
+                        for (int i = 0; i < frame_count; ++i) {
+                            spdlog::info("  {}", symbols[i]);
+                        }
+                        std::free(symbols);
+                    }
+                }
+            }
+            return;
+        }
         std::apply([&](const auto &...values) { OpsKey::Call(handle, config, values...); }, views);
         return;
     }
@@ -163,7 +199,11 @@ void submit(infinilm::runtime::Runtime &runtime, RecordingPolicy policy,
     auto instance = std::shared_ptr<infini::ops::Operator<OpsKey>>{
         std::apply([&](const auto &...values) { return OpsKey::Make(config, values...); }, views)};
     const auto bytes = instance->workspace_size_in_bytes();
-    auto workspace = bytes ? runtime.allocateMemory(bytes) : std::shared_ptr<infinilm::runtime::Memory>{};
+    auto workspace = bytes ? runtime.allocateGraphWorkspace(bytes) : std::shared_ptr<infinilm::runtime::Memory>{};
+    if (workspace) {
+        instance->set_workspace(workspace->data());
+        instance->set_workspace_size_in_bytes(workspace->size());
+    }
     auto recorded = std::make_tuple(detail::snapshot(runtime, args)...);
     const bool capture_safe = policy != RecordingPolicy::HostOnly && instance->capture_safe();
     std::function<bool(const infini::ops::HostInputLookup &)> prepare_capture;
@@ -190,7 +230,8 @@ void submit(infinilm::runtime::Runtime &runtime, RecordingPolicy policy,
                                            recorded);
             std::apply([&](const auto &...args) { (*instance)(handle, args...); }, values);
         },
-        capture_safe, policy != RecordingPolicy::DeviceOnly, std::move(prepare_capture)));
+        capture_safe, policy != RecordingPolicy::DeviceOnly, std::move(prepare_capture),
+        typeid(OpsKey).name()));
 }
 
 template <class OpsKey, class... Args>

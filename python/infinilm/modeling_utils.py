@@ -91,6 +91,26 @@ def _declares_tied_embeddings(config: dict | None) -> bool:
     )
 
 
+def _drop_nextn_predict_layers(
+    state_dict: Dict[str, torch.Tensor], config: dict | None
+) -> Dict[str, torch.Tensor]:
+    """Drop MTP-only decoder layers that the base model does not consume."""
+    if not config or config.get("model_type") != "glm_moe_dsa":
+        return state_dict
+    count = config.get("num_nextn_predict_layers", 0)
+    base = config.get("num_hidden_layers", 0)
+    if not isinstance(count, int) or count <= 0 or not isinstance(base, int):
+        return state_dict
+    prefixes = tuple(
+        f"{stem}.{base + index}."
+        for index in range(count)
+        for stem in ("model.layers", "layers")
+    )
+    return {
+        key: value for key, value in state_dict.items() if not key.startswith(prefixes)
+    }
+
+
 def _borrow_checkpoint_tensor(tensor) -> infinicore.Tensor:
     """Borrow a CPU checkpoint tensor until the rank-local copy has completed."""
     if isinstance(tensor, infinicore.Tensor):
@@ -289,6 +309,11 @@ def load_model_state_dict_by_file(
     t1 = time.time()
 
     model_type = model.hf_config.get("model_type", "")
+    preserve_fp32_suffixes = (
+        ".e_score_correction_bias",
+        ".weight_scale",
+        ".weight_scale_inv",
+    )
     is_ernie = model_type == "ernie4_5_moe_vl"
     tie_word_embeddings = _declares_tied_embeddings(model.hf_config)
     model_keys = model.state_dict_keyname()
@@ -467,7 +492,7 @@ def load_model_state_dict_by_file(
                             if _is_qwen_offset_norm(name)
                         )
                 params = _load_checkpoint_shard(
-                    file_path, None, (), raw=shard_raw, **selection
+                    file_path, None, preserve_fp32_suffixes, raw=shard_raw, **selection
                 )
                 if remapper is not None:
                     if remapper in (
@@ -529,6 +554,7 @@ def load_model_state_dict_by_file(
                 for key, tensor in model_param.items()
                 if key in model_key_set
             }
+        model_param = _drop_nextn_predict_layers(model_param, model.hf_config)
         already_loaded_keys.extend(model_param.keys())
         model_param_infini = {}
         for key in model_param:

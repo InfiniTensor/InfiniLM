@@ -8,6 +8,27 @@
 namespace infinilm::layers::linear {
 using RegisterParamFn = std::function<void(const std::string &, infinilm::weights::Weight)>;
 
+class MergedReplicatedLinear : public infinilm::nn::Linear {
+public:
+    MergedReplicatedLinear(infinilm::runtime::Runtime &runtime,
+                           size_t input_size,
+                           const std::vector<size_t> &output_sizes,
+                           const std::vector<std::string> &param_names,
+                           RegisterParamFn register_fn,
+                           std::shared_ptr<infinilm::quantization::BaseQuantization> quantization,
+                           bool bias,
+                           const infinilm::runtime::DataType &dtype);
+
+    std::vector<infinilm::runtime::Tensor> forward_split(
+        infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor &input) const;
+    void process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
+
+private:
+    std::vector<size_t> output_sizes_;
+    RegisterParamFn register_fn_;
+    std::vector<infinilm::quantization::SplitInfo> split_infos_;
+};
+
 class QKVParallelLinear : public infinilm::nn::ColumnParallelLinear {
 public:
     // Runtime-first supply.

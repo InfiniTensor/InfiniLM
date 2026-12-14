@@ -1,4 +1,5 @@
 import logging
+import os
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Generator
@@ -20,6 +21,84 @@ from infinilm.processors import AutoInfinilmProcessor
 from ... import _core as infinicore
 
 logger = logging.getLogger(__name__)
+
+
+def _split_pipeline_model_input(model_input: dict, group_size: int) -> list[dict]:
+    if group_size <= 1 or "input_offsets" not in model_input:
+        return [model_input]
+
+    offsets = model_input["input_offsets"].to_numpy().tolist()
+    num_requests = len(offsets) - 1
+    if num_requests <= group_size:
+        return [model_input]
+
+    microbatches = []
+    for request_begin in range(0, num_requests, group_size):
+        request_end = min(request_begin + group_size, num_requests)
+        token_begin = int(offsets[request_begin])
+        token_end = int(offsets[request_end])
+        token_count = token_end - token_begin
+        request_count = request_end - request_begin
+
+        microbatch = dict(model_input)
+        microbatch["input_ids"] = (
+            model_input["input_ids"].narrow(1, token_begin, token_count).contiguous()
+        )
+        if "position_ids" in model_input:
+            microbatch["position_ids"] = (
+                model_input["position_ids"]
+                .narrow(0, token_begin, token_count)
+                .contiguous()
+            )
+        if "past_sequence_lengths" in model_input:
+            microbatch["past_sequence_lengths"] = (
+                model_input["past_sequence_lengths"]
+                .narrow(0, request_begin, request_count)
+                .contiguous()
+            )
+        if "total_kv_lengths" in model_input:
+            microbatch["total_kv_lengths"] = (
+                model_input["total_kv_lengths"]
+                .narrow(0, request_begin, request_count)
+                .contiguous()
+            )
+        microbatch["input_offsets"] = infinicore.from_list(
+            [
+                offset - token_begin
+                for offset in offsets[request_begin : request_end + 1]
+            ],
+            dtype=infinicore.int32,
+        )
+        if "cu_seqlens" in model_input:
+            cu_seqlens = model_input["cu_seqlens"].to_numpy().tolist()
+            base = cu_seqlens[request_begin]
+            microbatch["cu_seqlens"] = infinicore.from_list(
+                [value - base for value in cu_seqlens[request_begin : request_end + 1]],
+                dtype=infinicore.int32,
+            )
+        if "block_tables" in model_input:
+            microbatch["block_tables"] = (
+                model_input["block_tables"]
+                .narrow(0, request_begin, request_count)
+                .contiguous()
+            )
+        if "slot_mapping" in model_input:
+            microbatch["slot_mapping"] = (
+                model_input["slot_mapping"]
+                .narrow(0, token_begin, token_count)
+                .contiguous()
+            )
+        if "sampling_rows" in model_input:
+            microbatch["sampling_rows"] = model_input["sampling_rows"][
+                request_begin:request_end
+            ]
+        if "random_values" in model_input:
+            microbatch["random_values"] = model_input["random_values"][
+                request_begin:request_end
+            ]
+        microbatches.append(microbatch)
+
+    return microbatches
 
 
 @dataclass
@@ -275,6 +354,11 @@ class ModelRunner:
             top_p,
             top_k,
         )
+        logger.debug(
+            "ModelRunner forward: requests=%d input_offsets_shape=%s",
+            len(requests),
+            tuple(model_input["input_offsets"].shape),
+        )
 
         if self._nsa_paged_owner:
             freeze_model_input(self.model_engine, nsa_owner, model_input, infinicore)
@@ -303,13 +387,28 @@ class ModelRunner:
             request.next_sampling_random_value() for request in requests
         ]
 
-        # Wake every stage before stage 0 enters forward. Each worker receives
-        # the same metadata and then blocks in its model on the activation from
-        # the preceding stage. Stage 0 waits for all acknowledgements afterward.
+        microbatch_requests = max(
+            1, int(os.getenv("INFINILM_PP_MICROBATCH_REQUESTS", "2"))
+        )
+        microbatches = _split_pipeline_model_input(model_input, microbatch_requests)
+        sampled_tokens_list = []
         try:
-            if self.pipeline_control is not None:
-                self.pipeline_control.dispatch_forward(model_input)
-            sampled_tokens = self.model_engine.forward(**model_input)
+            for microbatch in microbatches:
+                logger.debug(
+                    "PP microbatch: input_offsets=%s total_sequence_lengths=%s input_ids=%s",
+                    tuple(microbatch["input_offsets"].shape),
+                    tuple(microbatch["total_kv_lengths"].shape),
+                    tuple(microbatch["input_ids"].shape),
+                )
+                # Wake every stage before stage 0 enters forward. Each worker
+                # receives the same metadata and then blocks in its model on
+                # the activation from the preceding stage.
+                if self.pipeline_control is not None:
+                    self.pipeline_control.dispatch_forward(microbatch)
+                sampled_tokens = self.model_engine.forward(**microbatch)
+                if self.pipeline_control is not None:
+                    self.pipeline_control.wait_forward()
+                sampled_tokens_list.extend(sampled_tokens.to_numpy().tolist())
         except BaseException:
             if self.pipeline_control is not None:
                 # A downstream stage may already be blocked waiting for an
@@ -317,9 +416,6 @@ class ModelRunner:
                 # acknowledgement here would deadlock the coordinator.
                 self.pipeline_control.abort()
             raise
-        if self.pipeline_control is not None:
-            self.pipeline_control.wait_forward()
-        sampled_tokens_list = sampled_tokens.to_numpy().tolist()
 
         return sampled_tokens_list
 

@@ -953,6 +953,9 @@ class AsyncLLMEngine:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._healthy = True
         self._abort_queue: Optional[janus.Queue] = None
+        self._prefill_coalesce_s = max(
+            0.0, float(os.getenv("INFINILM_PREFILL_COALESCE_MS", "0")) / 1000.0
+        )
         self._stopped = False
         self._stop_lock = threading.Lock()
         self._stop_requested = False
@@ -1098,6 +1101,18 @@ class AsyncLLMEngine:
 
             _finalize_aborted_request(req, reason)
 
+    def _coalesce_prefill_if_idle(self):
+        if (
+            self._prefill_coalesce_s <= 0
+            or self.config.cache_type != "paged"
+            or self.config.max_batch_size <= 1
+        ):
+            return
+        scheduler = self.engine.scheduler
+        if not scheduler.waiting_queue.sync_q.empty():
+            time.sleep(self._prefill_coalesce_s)
+            self._drain_abort_queue()
+
     def _step_loop(self):
         """Background loop that runs inference steps."""
         while self._running:
@@ -1112,6 +1127,7 @@ class AsyncLLMEngine:
                     self._stop_drain_complete = True
                     self._running = False
                     break
+                self._coalesce_prefill_if_idle()
                 did_work = self.engine.step()
                 if not did_work:
                     time.sleep(0.003)

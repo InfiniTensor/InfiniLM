@@ -44,9 +44,11 @@ MLP::MLP(infinilm::runtime::Runtime &runtime, std::shared_ptr<config::ModelConfi
         gate_up_proj_ = std::make_shared<layers::linear::GateUpParallelLinear>(
             runtime, hidden_size_, intermediate_size_, "gate_proj", "up_proj", register_fn,
             quantization_method, use_bias_, dtype, rank_info);
+        const bool reduce_results = model_config->get_or<bool>("reduce_results", true);
         down_proj_ = std::make_shared<layers::linear::RowParallelLinear>(
             runtime, intermediate_size_, hidden_size_, quantization_method,
-            use_bias_, dtype, rank_info.tp_rank, rank_info.tp_size, rank_info.comm);
+            use_bias_, dtype, rank_info.tp_rank, rank_info.tp_size, rank_info.comm,
+            reduce_results);
         // Keep the member owner alive if map insertion throws.
         this->bind_child("down_proj", down_proj_);
     } catch (...) {

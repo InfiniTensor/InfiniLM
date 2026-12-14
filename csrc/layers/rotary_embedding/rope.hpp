@@ -94,6 +94,7 @@ public:
     // retain its shared storage beyond the RoPE lifetime, not this const reference.
     const Tensor &sin_cache() const { return sin_cache_; }
     const Tensor &cos_cache() const { return cos_cache_; }
+    const Tensor &cos_sin_cache() const { return cos_sin_cache_; }
 
     // String representation
     std::string extra_repr() const;

@@ -47,14 +47,16 @@ public:
     RowParallelLinear(infinilm::runtime::Runtime &runtime, size_t in_features, size_t out_features, bool bias,
                       const infinilm::runtime::DataType &dtype,
                       infinilm::runtime::Size tp_rank = 0, infinilm::runtime::Size tp_size = 1,
-                      infinicclComm_t communicator = nullptr);
+                      infinicclComm_t communicator = nullptr,
+                      bool reduce_results = true);
 
     RowParallelLinear(infinilm::runtime::Runtime &runtime, size_t in_features, size_t out_features,
                       std::shared_ptr<infinilm::quantization::BaseQuantization> quantization,
                       bool bias = true,
                       const infinilm::runtime::DataType &dtype = infinilm::runtime::DataType::kFloat32,
                       infinilm::runtime::Size tp_rank = 0, infinilm::runtime::Size tp_size = 1,
-                      infinicclComm_t communicator = nullptr);
+                      infinicclComm_t communicator = nullptr,
+                      bool reduce_results = true);
 
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor &input) const;
 
@@ -62,6 +64,7 @@ protected:
     infinilm::runtime::Size tp_rank_ = 0;
     infinilm::runtime::Size tp_size_ = 1;
     infinicclComm_t communicator_;
+    bool reduce_results_ = true;
 };
 
 } // namespace infinilm::nn

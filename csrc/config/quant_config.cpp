@@ -21,7 +21,11 @@ QuantConfig::get_quantization_method() const {
 
     const std::string quant_method = quantization_config.at("quant_method").get<std::string>();
 
-    if (quant_method == "compressed-tensors") {
+    if (quant_method == "glm_w8a8") {
+        return std::make_shared<infinilm::quantization::GlmW8A8>(quantization_config);
+    } else if (quant_method == "glm_w4a8") {
+        return std::make_shared<infinilm::quantization::GlmW4A8>(quantization_config);
+    } else if (quant_method == "compressed-tensors") {
         return std::make_shared<infinilm::quantization::CompressedTensors>(quantization_config);
     } else if (quant_method == "awq" || quant_method == "gptq") {
         const bool awq = quant_method == "awq";
