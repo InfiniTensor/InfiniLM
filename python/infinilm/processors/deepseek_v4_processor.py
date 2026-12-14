@@ -12,8 +12,20 @@ from .history_encoding import deepseek_history_encoder
 class DeepSeekV4Processor(BasicLLMProcessor):
     def __init__(self, model_dir_path: str):
         super().__init__(model_dir_path)
-        source = Path(model_dir_path) / "encoding/encoding_dsv4.py"
-        spec = importlib.util.spec_from_file_location("deepseek_v4_encoding", source)
+        self.encoding_source = Path(model_dir_path) / "encoding/encoding_dsv4.py"
+        self.encode_messages = None
+
+    def _load_chat_encoder(self):
+        if self.encode_messages is not None:
+            return
+        if not self.encoding_source.is_file():
+            raise FileNotFoundError(
+                f"DeepSeek V4 chat requires the checkpoint encoder at "
+                f"{self.encoding_source}. Raw text generation can use the tokenizer alone."
+            )
+        spec = importlib.util.spec_from_file_location(
+            "deepseek_v4_encoding", self.encoding_source
+        )
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         self.encode_messages = deepseek_history_encoder(module.encode_messages)
@@ -22,6 +34,7 @@ class DeepSeekV4Processor(BasicLLMProcessor):
         self, conversation, add_generation_prompt=False, tokenize=True, **kwargs
     ):
         """Render official text, or return an unbatched token-ID list when tokenized."""
+        self._load_chat_encoder()
         messages = copy.deepcopy(conversation)
         tools = kwargs.get("tools")
         if tools:

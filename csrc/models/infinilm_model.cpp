@@ -1,5 +1,6 @@
 #include "infinilm_model.hpp"
 #include "../cache/kv_cache.hpp"
+#include "../engine/compiler/prepare_state_guard.hpp"
 #include "../global_state/global_state.hpp"
 #include "../layers/embedding/embedding.hpp"
 #include "../layers/normalization/rmsnorm.hpp"
@@ -14,6 +15,16 @@
 #include "../parallel/topology.hpp"
 
 namespace infinilm {
+
+std::vector<runtime::Tensor> InfinilmModel::paged_prepare_write_views(
+    const global_state::ForwardContext &context, size_t prepare_blocks) const {
+    const auto *config = dynamic_cast<const cache::PagedKVCacheConfig *>(get_cache_config());
+    if (!config) {
+        throw std::invalid_argument("model has no paged cache for graph preparation");
+    }
+    return engine::paged_prepare_views(context.require_runtime(), context,
+                                       config->num_blocks(), config->block_size(), prepare_blocks, 1);
+}
 
 void InfinilmModel::reset_cache(const cache::CacheConfig *cache_config,
                                 global_state::ForwardContext &forward_context,

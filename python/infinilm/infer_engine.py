@@ -2,6 +2,7 @@ import json
 import os
 import time
 from dataclasses import dataclass
+from importlib import import_module
 
 from infinilm.cache import PagedKVCacheConfig
 from infinilm.distributed import DistConfig
@@ -253,6 +254,18 @@ class InferEngine(_infinilm.InferEngine):
         ):
             distributed_config.moe_ep_backend = moe_ep_backend
             distributed_config.moe_ep_size = moe_ep_size
+
+        if (
+            device.type == "mlu"
+            and self.hf_config.get("model_type") == "deepseek_v4"
+            and os.getenv("INFINIOPS_CAMBRICON_TMO_LIBRARY")
+            and (
+                os.getenv("INFINILM_DSV4_FUSED_MHC") is not None
+                or os.getenv("INFINILM_DSV4_TMO_INDEXER") == "1"
+            )
+        ):
+            # Register the MLU runtime before native workers resolve TMO symbols.
+            import_module("torch_mlu_ops")
 
         hf_config_str = json.dumps(self.hf_config)
         super().__init__(

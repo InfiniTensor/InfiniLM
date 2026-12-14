@@ -523,6 +523,18 @@ def load_model_state_dict_by_file(
                     ),
                     float(scale_emb),
                 )
+        if model.hf_config.get("model_type") == "deepseek_v4":
+            # Compressor and indexer weights are optional per attention layer.
+            # Keep the tensors bound by this model's selected implementation.
+            model_param = {
+                key: tensor
+                for key, tensor in model_param.items()
+                if not key.startswith("mtp.")
+                and (
+                    key in model_key_set
+                    or not re.match(r"^layers\.\d+\.attn\.(compressor|indexer)\.", key)
+                )
+            }
         if is_pipeline_parallel:
             model_param = {
                 key: tensor

@@ -226,8 +226,7 @@ void PagedCompiler::compile() {
             || nblocks > static_cast<size_t>(std::numeric_limits<ptrdiff_t>::max()) / max_batch_size) {
             throw std::invalid_argument("paged prepare block table size overflows");
         }
-        auto write_views = paged_prepare_views(
-            runtime_, forward_context, nblocks, paged_config->block_size(), max_batch_size, 1);
+        auto write_views = model_->paged_prepare_write_views(forward_context, max_batch_size);
         PrepareStateGuard prepare_state{runtime_, forward_context, std::move(write_views)};
         decltype(compiled_map_decode_) candidate_decode;
         decltype(compiled_short_decode_b1_) candidate_short_decode;
@@ -329,6 +328,17 @@ void PagedCompiler::compile() {
             candidate_decode.emplace(
                 std::make_pair(b, size_t{0}),
                 capture_decode(b, graph_blocks_per_request, candidate_holder, 0));
+        }
+
+        if (model_config && model_config->get<std::string>("model_type") == "deepseek_v4"
+            && std::getenv("INFINILM_DSV4_FULL_PAGED")) {
+            constexpr size_t c4_index_capacity = 4 * 512;
+            for (const auto batch : decode_batch_sizes_) {
+                candidate_decode.emplace(
+                    std::make_pair(batch, c4_index_capacity),
+                    capture_decode(batch, graph_blocks_per_request, candidate_holder,
+                                   c4_index_capacity));
+            }
         }
 
         const auto finite_profile = make_finite_paged_decode_profile(
@@ -437,6 +447,23 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
             return {nullptr, nullptr};
         }
         selected_result = &general_result->second;
+
+        constexpr size_t c4_index_capacity = 4 * 512;
+        if (logical_bound == 0
+            && is_cpu_contiguous_tensor(input.total_sequence_lengths,
+                                        infinilm::runtime::DataType::kInt32, {batch_size})) {
+            const auto short_plan = compiled_map_decode_.find(
+                std::make_pair(batch_size, c4_index_capacity));
+            if (short_plan != compiled_map_decode_.end()) {
+                const auto *lengths = reinterpret_cast<const int32_t *>(
+                    input.total_sequence_lengths.value()->data());
+                if (std::all_of(lengths, lengths + batch_size, [](int32_t length) {
+                        return length > 0 && static_cast<size_t>(length) <= c4_index_capacity;
+                    })) {
+                    selected_result = &short_plan->second;
+                }
+            }
+        }
 
         if (logical_bound == 0 && batch_size == 1
             && compiled_short_decode_b1_.has_value()) {
