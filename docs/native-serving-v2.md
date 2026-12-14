@@ -129,6 +129,22 @@ Previous V2 flag spellings remain aliases, including `--model`, `--tp`,
 `--block-size`, `--max-batch-size`, `--max-num-batched-tokens`,
 `--disable-prefix-caching`, `--attn`, and `--skip-load`.
 
+### Hygon Qwen3 MoE
+
+For tensor-sharded BF16 Qwen3 MoE, build InfiniOps with
+`-DWITH_HYGON_TRITON_MOE=ON` for the grouped prefill kernels. Use V2 with
+`--device hygon --tp-size 8 --attention-backend flash-attn --page-size 64`.
+EP and PP are not supported on this path. The optional
+`--moe-align-block-size {16,32,64}` sets the expert routing tile, **not**
+the KV page size. Start with 64 for large prefill batches on gfx936 with
+the Triton provider. Without an override the model setting or 16 is used.
+
+`--enable-graph` covers sparse decode only. InfiniOps limits capture to
+`min(65535, 4 * num_experts) / num_experts_per_tok` whole rows (64 rows
+for 128 experts and top-8 routing). This further limits the graph coverage
+below, not request admission. Larger batches, prefill and mixed batches
+run eagerly. Do not enable prefill graph buckets for this model.
+
 ### CUDA graph coverage
 
 With graphs enabled, V2 captures **every exact decode row count** from
