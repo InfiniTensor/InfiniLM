@@ -80,13 +80,19 @@ Gemma4UnifiedAttention::Gemma4UnifiedAttention(
                                               : std::vector<int64_t>{-1, -1};
         // The unfused CUDA prefill matches more BF16 greedy reference outputs.
         // Decode still uses the static cache backend's device fast path.
+        const auto device_type = runtime.device().type();
+        const bool is_nvidia = device_type == infinilm::runtime::Device::Type::kNvidia;
+        const bool is_ascend = device_type == infinilm::runtime::Device::Type::kAscend;
         const bool fuse_prefill = model_config->get_or<bool>(
-            "fuse_static_prefill", runtime.device().type() != infinilm::runtime::Device::Type::kNvidia);
+            "fuse_static_prefill", !is_nvidia && !is_ascend);
+        // Ascend has no reference SDPA provider; its manual static-attention
+        // path uses the same explicit causal/sliding/visual mask semantics.
+        const bool use_reference_sdpa = !is_ascend;
         attn_ = std::make_shared<infinilm::layers::attention::AttentionLayer>(
             num_heads_, head_dim_, 1.0f, num_kv_heads_, layer_idx_,
             infinilm::runtime::Tensor(), infinilm::runtime::Tensor(),
             attention_backend_, infinilm::quantization::KVQuantAlgo::NONE, window, fuse_prefill,
-            true);
+            use_reference_sdpa);
 
         if (runtime.device().type() != infinilm::runtime::Device::Type::kCpu) {
             runtime.syncStream();
