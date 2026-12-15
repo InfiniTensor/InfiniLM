@@ -32,7 +32,8 @@ infinilm::runtime::Tensor FlashAttentionImpl::forward(const AttentionLayer &laye
                                                       const infinilm::runtime::Tensor &value,
                                                       infinilm::runtime::Tensor &kv_cache,
                                                       const infinilm::global_state::AttentionMetadata &attn_metadata,
-                                                      infinilm::runtime::Runtime &runtime) const {
+                                                      infinilm::runtime::Runtime &runtime,
+                                                      bool pre_transpose) const {
     runtime.assertOwnerThread();
     if (!query || !key || !value || !kv_cache) {
         throw std::invalid_argument("Flash Attention requires non-null Q/K/V and KV cache tensors");
@@ -70,15 +71,21 @@ infinilm::runtime::Tensor FlashAttentionImpl::forward(const AttentionLayer &laye
     auto attn_output = infinilm::runtime::Tensor::empty(
         runtime, {seq_len, num_heads_, head_dim_}, query->dtype());
     if (is_prefill) {
+        const auto prefill_query = pre_transpose && !query->is_contiguous()
+                                     ? query->contiguous(runtime)
+                                     : query;
         if (auto *plan = v2::PiecewisePrefill::current()) {
-            plan->split(runtime, query, k_total, v_total, attn_output, scale_, layer.window_size());
+            plan->split(runtime, prefill_query, k_total, v_total, attn_output, scale_, layer.window_size());
             return attn_output->view({1, seq_len, num_heads_ * head_dim_});
         }
+        const auto prefill_block_tables = pre_transpose && !block_tables.value()->is_contiguous()
+                                            ? block_tables.value()->contiguous(runtime)
+                                            : block_tables.value();
         infinilm::execution::submit<infini::ops::FlashAttnVarlenFunc>(
             runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
             infini::ops::Config::Automatic(),
-            query, k_total, v_total, input_offsets.value(), cu_seqlens.value(),
-            std::optional<infinilm::runtime::Tensor>{}, std::optional<infinilm::runtime::Tensor>{block_tables.value()},
+            prefill_query, k_total, v_total, input_offsets.value(), cu_seqlens.value(),
+            std::optional<infinilm::runtime::Tensor>{}, std::optional<infinilm::runtime::Tensor>{prefill_block_tables},
             static_cast<int64_t>(attn_metadata.max_query_length), static_cast<int64_t>(attn_metadata.max_sequence_length),
             0.0, std::optional<double>{scale_}, true, layer.window_size(), 0.0, false, false,
             attn_output, std::optional<infinilm::runtime::Tensor>{}, std::optional<infinilm::runtime::Tensor>{});
