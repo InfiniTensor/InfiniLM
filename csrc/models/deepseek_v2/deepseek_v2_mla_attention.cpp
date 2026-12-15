@@ -51,10 +51,7 @@ DeepseekV2MLAAttention::DeepseekV2MLAAttention(infinilm::runtime::Runtime &runti
         v_head_dim_ = model_config->get<size_t>("v_head_dim");
         kv_lora_rank_ = model_config->get<size_t>("kv_lora_rank");
         mla_head_dim_ = kv_lora_rank_ + qk_rope_head_dim_;
-
-        if (model_config->get_or<size_t>("q_lora_rank", 0) != 0) {
-            throw std::runtime_error("DeepseekV2MLAAttention: q_lora_rank is not supported yet");
-        }
+        q_lora_rank_ = model_config->get_or<size_t>("q_lora_rank", 0);
 
         const auto &dtype{model_config->get_dtype()};
         const size_t total_num_heads = model_config->get<size_t>("num_attention_heads");
@@ -70,7 +67,16 @@ DeepseekV2MLAAttention::DeepseekV2MLAAttention(infinilm::runtime::Runtime &runti
         attention_backend_ = attention_backend;
 
         auto quantization_method = model_config->get_quantization_method();
-        q_proj_ = this->bind_child("q_proj", std::make_shared<std::remove_reference_t<decltype(*q_proj_)>>(runtime, hidden_size_, total_num_heads * q_head_dim_, quantization_method, false, dtype, tp_rank, tp_size));
+        if (q_lora_rank_ != 0) {
+            // Low-rank q path (DeepSeek-V2/V3 style): hidden -> q_lora -> norm
+            // -> heads * q_head_dim. q_a is replicated (small matrix);
+            // q_b fans out per head and shards column-parallel like q_proj.
+            q_a_proj_ = this->bind_child("q_a_proj", std::make_shared<std::remove_reference_t<decltype(*q_a_proj_)>>(runtime, hidden_size_, q_lora_rank_, attention_bias, dtype));
+            q_a_layernorm_ = this->bind_child("q_a_layernorm", std::make_shared<std::remove_reference_t<decltype(*q_a_layernorm_)>>(runtime, q_lora_rank_, rms_norm_eps, dtype));
+            q_b_proj_ = this->bind_child("q_b_proj", std::make_shared<std::remove_reference_t<decltype(*q_b_proj_)>>(runtime, q_lora_rank_, total_num_heads * q_head_dim_, quantization_method, false, dtype, tp_rank, tp_size));
+        } else {
+            q_proj_ = this->bind_child("q_proj", std::make_shared<std::remove_reference_t<decltype(*q_proj_)>>(runtime, hidden_size_, total_num_heads * q_head_dim_, quantization_method, false, dtype, tp_rank, tp_size));
+        }
         kv_a_proj_with_mqa_ = this->bind_child("kv_a_proj_with_mqa", std::make_shared<std::remove_reference_t<decltype(*kv_a_proj_with_mqa_)>>(runtime, hidden_size_, kv_lora_rank_ + qk_rope_head_dim_, attention_bias, dtype));
         kv_a_layernorm_ = this->bind_child("kv_a_layernorm", std::make_shared<std::remove_reference_t<decltype(*kv_a_layernorm_)>>(runtime, kv_lora_rank_, rms_norm_eps, dtype));
         kv_b_proj_ = this->bind_child("kv_b_proj", std::make_shared<std::remove_reference_t<decltype(*kv_b_proj_)>>(runtime, kv_lora_rank_, total_num_heads * (qk_nope_head_dim_ + v_head_dim_), quantization_method, false, dtype, tp_rank, tp_size));
@@ -106,6 +112,20 @@ infinilm::runtime::Tensor DeepseekV2MLAAttention::position_ids_for_rope_(infinil
 
 infinilm::runtime::Tensor DeepseekV2MLAAttention::kv_b_weight_3d_() const {
     return kv_b_proj_->weight()->view({num_attention_heads_, qk_nope_head_dim_ + v_head_dim_, kv_lora_rank_});
+}
+
+infinilm::runtime::Tensor DeepseekV2MLAAttention::project_q_(infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &hidden_states) const {
+    // The linear layers take a mutable Tensor&; hand them an owned copy.
+    auto input = hidden_states;
+    // Fused path: one column-parallel projection straight to heads*q_head_dim.
+    if (!q_a_proj_) {
+        return q_proj_->forward(runtime, input);
+    }
+    // Low-rank path: hidden -> q_lora -> RMSNorm -> heads*q_head_dim
+    // (DeepSeek-V2/V3; kimi_k3_mla_attention uses the same sequence).
+    auto q_lora = q_a_proj_->forward(runtime, input);
+    q_lora = q_a_layernorm_->forward(runtime, q_lora);
+    return q_b_proj_->forward(runtime, q_lora);
 }
 
 infinilm::runtime::Tensor DeepseekV2MLAAttention::project_q_nope_to_latent_(infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &q_nope) const {
@@ -181,7 +201,7 @@ infinilm::runtime::Tensor DeepseekV2MLAAttention::forward_static_(const infinilm
     const size_t ntokens = batch_size * seq_len;
     auto hidden_states_mutable = hidden_states;
 
-    auto q = q_proj_->forward(runtime, hidden_states_mutable)->view({ntokens, num_attention_heads_, q_head_dim_});
+    auto q = project_q_(runtime, hidden_states_mutable)->view({ntokens, num_attention_heads_, q_head_dim_});
     auto q_nope = q->narrow({{2, 0, qk_nope_head_dim_}})->contiguous(runtime);
     auto q_pe = q->narrow({{2, qk_nope_head_dim_, qk_rope_head_dim_}})->contiguous(runtime);
 
@@ -226,7 +246,7 @@ infinilm::runtime::Tensor DeepseekV2MLAAttention::forward_paged_(const infinilm:
     ASSERT_EQ(batch_size, 1);
     auto hidden_states_mutable = hidden_states;
 
-    auto q = q_proj_->forward(runtime, hidden_states_mutable)->view({seq_len, num_attention_heads_, q_head_dim_});
+    auto q = project_q_(runtime, hidden_states_mutable)->view({seq_len, num_attention_heads_, q_head_dim_});
     auto q_nope = q->narrow({{2, 0, qk_nope_head_dim_}})->contiguous(runtime);
     auto q_pe = q->narrow({{2, qk_nope_head_dim_, qk_rope_head_dim_}})->contiguous(runtime);
 
