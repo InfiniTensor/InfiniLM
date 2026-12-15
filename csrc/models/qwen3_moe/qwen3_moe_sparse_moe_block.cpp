@@ -7,7 +7,6 @@
 #include <base/fill.h>
 #include <base/moe_local_dispatch.h>
 #include <base/moe_local_combine.h>
-#include <cstdlib>
 #include <base/moe_distribute_combine.h>
 #include <base/moe_distribute_dispatch.h>
 #include <base/moe_grouped_matmul.h>
@@ -16,7 +15,9 @@
 
 #include "../../layers/moe/ep/ep_config.hpp"
 #include "runtime/runtime.hpp"
+#include <cstdlib>
 #include <exception>
+#include <string_view>
 #include <stdexcept>
 #include <string>
 
@@ -120,18 +121,20 @@ infinilm::runtime::Tensor Qwen3MoeSparseMoeBlock::forward_ascend(
     const auto weights = experts_->moe_weights(runtime);
     const auto flat = hidden_states->view({tokens, hidden});
 
-    // Attention already replicated the tokens. For small batches route the
-    // entire batch locally, then sum only the participating experts' outputs.
-    const auto *local = std::getenv("INFINILM_ASCEND_LOCAL_MOE");
-    if (tokens <= 16 && dtype == DataType::kBFloat16 && local && std::string(local) == "1") {
+    // Each shard contributes a partial down projection. One all-reduce
+    // combines both expert and channel partitions, including during prefill.
+    const auto &layout = experts_->ascend_layout();
+    const auto *setting = std::getenv("INFINILM_ASCEND_LOCAL_MOE");
+    const std::string_view local = setting ? setting : "";
+    if (dtype == DataType::kBFloat16 && (layout.shards > 1 || local == "all" || (tokens <= 16 && local == "1"))) {
         auto [scores, ids] = gate_->forward_ascend(runtime, flat);
         const size_t assignments = tokens * top_k_;
         auto expanded = Tensor::empty(runtime, {assignments, hidden}, dtype);
         auto indices = Tensor::empty(runtime, {assignments}, DataType::kInt32);
-        auto counts = Tensor::empty(runtime, {local_experts}, DataType::kInt64);
+        auto counts = Tensor::empty(runtime, {layout.placement.local_num_experts}, DataType::kInt64);
         execution::submit<infini::ops::MoeLocalDispatch>(
             runtime, infini::ops::MoeLocalDispatch::DefaultConfig(dev),
-            flat, ids, expert_count_, static_cast<int64_t>(ep_rank_ * local_experts),
+            flat, ids, expert_count_, static_cast<int64_t>(layout.placement.local_expert_start),
             expanded, indices, counts);
         auto projected = compute_experts(runtime, expanded, counts, weights);
         auto result = Tensor::empty(runtime, {tokens, hidden}, dtype);

@@ -2,6 +2,7 @@
 #pragma once
 
 #include "../../layers/moe/common/moe_types.hpp"
+#include "ascend_expert_layout.hpp"
 
 #include "../../weights/weights.hpp"
 #include "runtime/tensor.hpp"
@@ -22,7 +23,10 @@ public:
 
     infinilm::layers::moe::MoeWeights moe_weights(infinilm::runtime::Runtime &runtime) const;
 
+    const AscendExpertLayout &ascend_layout() const { return ascend_layout_; }
+
 protected:
+    AscendExpertLayout ascend_layout_{};
     infinilm::weights::Weight w1_;
     infinilm::weights::Weight w2_;
 
