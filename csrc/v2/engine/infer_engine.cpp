@@ -12,7 +12,7 @@ bool use_tickets() {
 }
 std::shared_ptr<config::ModelConfig> checked_config(
     const std::string &json, const engine::distributed::DistConfig &dist, runtime::Device::Type device,
-    bool graph, backends::AttentionBackend attention) {
+    bool graph, backends::AttentionBackend attention, const cache::PagedKVCacheConfig *cache_config) {
     auto cfg = config::ConfigFactory::createConfig(json);
     const auto type = cfg->get<std::string>("model_type");
     if (type != "qwen3" && type != "llama" && type != "qwen2") {
@@ -20,9 +20,15 @@ std::shared_ptr<config::ModelConfig> checked_config(
                                     + "; supported model types: llama, qwen2, qwen3");
     }
     const auto tp = dist.tp_device_ids.size();
-    if (dist.pp_size != 1 || !(tp == 1 || (tp > 1 && type == "qwen2")) || device != runtime::Device::Type::kNvidia
+    const bool supported_device = device == runtime::Device::Type::kNvidia || device == runtime::Device::Type::kHygon;
+    if (dist.pp_size != 1 || !(tp == 1 || (tp > 1 && type == "qwen2")) || !supported_device
         || attention == backends::AttentionBackend::STATIC_ATTN) {
-        throw std::invalid_argument("V2 optimized execution requires NVIDIA, TP=1 (or tensor-parallel Qwen2), PP=1 and paged attention");
+        throw std::invalid_argument("V2 optimized execution requires NVIDIA or Hygon, TP=1 (or tensor-parallel Qwen2), PP=1 and paged attention");
+    }
+    if (device == runtime::Device::Type::kHygon
+        && (attention == backends::AttentionBackend::FLASH_ATTN || attention == backends::AttentionBackend::PAGED_ATTN)
+        && cache_config && cache_config->block_size() != 64) {
+        throw std::invalid_argument("Hygon V2 paged decode requires a KV page size of 64 tokens");
     }
     if (graph && !use_tickets()) {
         throw std::invalid_argument("V2 CUDA graphs require execution tickets");
@@ -48,7 +54,7 @@ NativeServingEngine::NativeServingEngine(
     std::size_t max_num_batched_tokens, bool prefix_cache, const std::string &policy, std::size_t chunk_size,
     std::optional<size_t> cuda_graph_max_bs, std::vector<size_t> prefill_graph_tokens, bool padded_full)
     : InferEngine(
-          checked_config(config_str, distributed_config, device_type, enable_graph_compiling, attention_backend),
+          checked_config(config_str, distributed_config, device_type, enable_graph_compiling, attention_backend, cache_config),
           distributed_config,
           device_type,
           cache_config,
