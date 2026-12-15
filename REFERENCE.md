@@ -57,8 +57,8 @@
 1. **名称**：InfiniTensor 推理栈既有代码与接口
 2. **链接**：
    - InfiniLM：<https://github.com/InfiniTensor/InfiniLM>（本地基线 `12cc072a`）
-   - InfiniCore：<https://github.com/InfiniTensor/InfiniCore>（本地基线 `08d972c6`，改动提交 `1ca2538d`）
-   - InfiniOps：<https://github.com/InfiniTensor/InfiniOps>（本地基线 `c630ee5`，改动提交 `def5615`）
+   - InfiniCore：<https://github.com/InfiniTensor/InfiniCore>（基线 `78bdc993`，改动提交 `be51efba`）
+   - InfiniOps：<https://github.com/InfiniTensor/InfiniOps>（基线 `7ccd7827`，改动提交 `31af3911`）
    - InfiniRT：<https://github.com/InfiniTensor/InfiniRT>（子模块现有版本，未改动）
 3. **参考的具体内容**：
    - InfiniLM 既有模型组织、`InfinilmModel` 生命周期、`ReplicatedLinear`/`AttentionLayer`/`AttentionBackend`/`RoPE`/`Gelu`/`Fill` 等公共组件与 `scripts/format.py`、`CONTRIBUTING.md` 规范；
