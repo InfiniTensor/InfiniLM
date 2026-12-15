@@ -346,9 +346,57 @@ infinilm::runtime::Tensor Qwen4MoePLELayer::forward_gpu(
     infinilm::global_state::ForwardContext &forward_context) {
     runtime.assertOwnerThread();
     const auto hidden_shape = hidden_states->shape();
-    const size_t batch = hidden_shape[0];
-    const size_t sequence = hidden_shape[1];
-    const size_t tokens = batch * sequence;
+    const size_t tokens = hidden_shape[0] * hidden_shape[1];
+    const auto &metadata = forward_context.mamba_metadata;
+    const size_t batch = metadata.init_state_indices && *metadata.init_state_indices
+                           ? (*metadata.init_state_indices)->numel()
+                           : 0;
+    if (!batch || tokens < batch) {
+        throw std::invalid_argument("PLE requires nonempty requests");
+    }
+    struct Span {
+        size_t row, count, start, length;
+    };
+    std::vector<Span> spans;
+    // Decode and single-request prefill need no host offsets or synchronization.
+    if (batch > 1 && tokens > batch) {
+        if (!metadata.input_offsets || !*metadata.input_offsets || (*metadata.input_offsets)->numel() != batch + 1 || (*metadata.input_offsets)->dtype() != infinilm::runtime::DataType::kInt32) {
+            throw std::invalid_argument("PLE requires packed input offsets");
+        }
+        auto offsets = (*metadata.input_offsets)->to(runtime, infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
+        const auto *data = reinterpret_cast<const int32_t *>(offsets->data());
+        if (data[0] != 0 || data[batch] < 0 || static_cast<size_t>(data[batch]) != tokens) {
+            throw std::invalid_argument("Invalid PLE packed length");
+        }
+        for (size_t row = 0; row < batch; ++row) {
+            if (data[row + 1] <= data[row]) {
+                throw std::invalid_argument("Invalid PLE request boundaries");
+            }
+            const size_t length = data[row + 1] - data[row];
+            if (!spans.empty() && spans.back().length == length) {
+                ++spans.back().count;
+            } else {
+                spans.push_back({row, 1, static_cast<size_t>(data[row]), length});
+            }
+        }
+    }
+    const Span whole{0, batch, 0, tokens / batch};
+    const auto for_spans = [&](auto fn) {
+        auto apply = [&](const Span &span) {
+            const auto slice = [&](const infinilm::runtime::Tensor &tensor, bool indices) {
+                if (span.count == batch) {
+                    return tensor;
+                }
+                return tensor->narrow({{0, indices ? span.row : span.start, indices ? span.count : span.count * span.length}});
+            };
+            fn(span, slice);
+        };
+        if (spans.empty()) {
+            apply(whole);
+        } else {
+            for (const auto &span : spans) { apply(span); }
+        }
+    };
     const bool debug = std::getenv("INFINILM_QWEN4_DEBUG") != nullptr && runtime.device().index() == 0 && !runtime.isGraphRecording();
 
     // PLE state belongs to the request: both pools are indexed by the
@@ -368,13 +416,15 @@ infinilm::runtime::Tensor Qwen4MoePLELayer::forward_gpu(
 
     auto ngram_ids = infinilm::runtime::Tensor::empty(
         runtime, {tokens, ngram_heads_}, infinilm::runtime::DataType::kInt64);
-    infinilm::execution::submit<infini::ops::PlePagedNgramIds>(
-        runtime, infini::ops::PlePagedNgramIds::DefaultConfig(runtime.device().type()),
-        ids, history_pool_, state_indices.value(), layer_multipliers_.tensor(),
-        ngram_heads_vocab_sizes_.tensor(),
-        ngram_heads_offsets_.tensor(), ngram_ids, static_cast<int64_t>(sequence),
-        static_cast<int64_t>(eos_token_id_), static_cast<int64_t>(ngram_size_),
-        static_cast<int64_t>(heads_per_ngram_));
+    for_spans([&](const Span &span, auto slice) {
+        infinilm::execution::submit<infini::ops::PlePagedNgramIds>(
+            runtime, infini::ops::PlePagedNgramIds::DefaultConfig(runtime.device().type()),
+            slice(ids, false), history_pool_, slice(state_indices.value(), true), layer_multipliers_.tensor(),
+            ngram_heads_vocab_sizes_.tensor(),
+            ngram_heads_offsets_.tensor(), slice(ngram_ids, false), static_cast<int64_t>(span.length),
+            static_cast<int64_t>(eos_token_id_), static_cast<int64_t>(ngram_size_),
+            static_cast<int64_t>(heads_per_ngram_));
+    });
 
     auto embeddings = infinilm::runtime::Tensor::empty(
         runtime, infinilm::runtime::Shape{tokens, ple_embed_dim_}, hidden_states->dtype());
@@ -420,15 +470,14 @@ infinilm::runtime::Tensor Qwen4MoePLELayer::forward_gpu(
 
     // One kernel replaces the channel permutes, Cat, Convolution and the
     // state tail copy; it reads and writes the pooled conv state itself.
-    auto conv_input = normed->view({batch, sequence, hc_hidden_size_});
-    auto conv_output = infinilm::runtime::Tensor::empty(
-        runtime, infinilm::runtime::Shape{batch, sequence, hc_hidden_size_},
-        hidden_states->dtype());
-    infinilm::execution::submit<infini::ops::PlePagedDepthwiseConv1d>(
-        runtime, infini::ops::PlePagedDepthwiseConv1d::DefaultConfig(runtime.device().type()),
-        conv_input, conv1d_weight_.tensor(), conv_state_pool_,
-        state_indices.value(), final_indices.value(), conv_output,
-        static_cast<int64_t>(short_conv_dilation_));
+    auto conv_output = infinilm::runtime::Tensor::empty(runtime, normed->shape(), hidden_states->dtype());
+    for_spans([&](const Span &span, auto slice) {
+        infinilm::execution::submit<infini::ops::PlePagedDepthwiseConv1d>(
+            runtime, infini::ops::PlePagedDepthwiseConv1d::DefaultConfig(runtime.device().type()),
+            slice(normed, false)->view({span.count, span.length, hc_hidden_size_}), conv1d_weight_.tensor(), conv_state_pool_,
+            slice(state_indices.value(), true), slice(final_indices.value(), true), slice(conv_output, false)->view({span.count, span.length, hc_hidden_size_}),
+            static_cast<int64_t>(short_conv_dilation_));
+    });
     auto conv_activated = infinilm::runtime::Tensor::empty(
         runtime, conv_output->shape(), hidden_states->dtype());
     infinilm::execution::submit<infini::ops::Silu>(
@@ -446,10 +495,12 @@ infinilm::runtime::Tensor Qwen4MoePLELayer::forward_gpu(
         runtime, infini::ops::Add::DefaultConfig(runtime.device().type()),
         ple_output, hidden_flat_gpu, result_flat);
 
-    infinilm::execution::submit<infini::ops::PleHistoryUpdate>(
-        runtime, infini::ops::PleHistoryUpdate::DefaultConfig(runtime.device().type()),
-        history_pool_, ids, state_indices.value(), final_indices.value(),
-        static_cast<int64_t>(sequence));
+    for_spans([&](const Span &span, auto slice) {
+        infinilm::execution::submit<infini::ops::PleHistoryUpdate>(
+            runtime, infini::ops::PleHistoryUpdate::DefaultConfig(runtime.device().type()),
+            history_pool_, slice(ids, false), slice(state_indices.value(), true), slice(final_indices.value(), true),
+            static_cast<int64_t>(span.length));
+    });
 
     if (debug) {
         ple_dump_first8("result", result_flat, runtime);

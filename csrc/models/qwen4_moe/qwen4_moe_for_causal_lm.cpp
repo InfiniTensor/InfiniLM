@@ -398,11 +398,11 @@ infinilm::runtime::Tensor Qwen4MoeTextModel::forward(
     // Grouped RMSNorm for the final mixer
     auto input_view = hyper_states->view({leading, hc_count_, hidden_size_});
     auto normed = infinilm::runtime::Tensor::empty(runtime, shape, hyper_states->dtype());
-    auto normed_flat = normed->view({leading * hc_count_, hidden_size_});
+    auto normed_flat = normed->view({leading, hc_hidden_size_});
     for (size_t g = 0; g < hc_count_; ++g) {
         auto in_g = input_view->narrow({{1, g, 1}})->view({leading, hidden_size_});
         auto out_g = mixer_norm_[g]->forward(runtime, in_g);
-        auto out_slice = normed_flat->narrow({{0, g * leading, leading}});
+        auto out_slice = normed_flat->narrow({{1, g * hidden_size_, hidden_size_}});
         infinilm::execution::submit<infini::ops::Copy>(
             runtime, infini::ops::Copy::DefaultConfig(runtime.device().type()),
             out_g, false, out_slice);

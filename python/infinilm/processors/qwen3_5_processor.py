@@ -394,23 +394,30 @@ class Qwen35Processor(BasicLLMProcessor):
 
         from .. import _core as infinicore
 
+        if not scheduler_output.is_prefill:
+            # All three M-RoPE axes advance together after the visual prefix.
+            positions = [
+                req.get_total_length() - 1 + self._mrope_delta(req)
+                for req in scheduler_output.scheduled_requests
+            ]
+            if positions:
+                model_inputs["position_ids"] = infinicore.from_list(
+                    [positions] * 3, dtype=infinicore.int64
+                )
+            return
+
         position_chunks = []
         for req in scheduler_output.scheduled_requests:
-            if scheduler_output.is_prefill:
-                self._update_request_mrope_delta(req)
-                num_cached = req.num_local_cached_tokens
-                compute_len = (
-                    req.num_scheduled_tokens
-                    if req.num_scheduled_tokens is not None
-                    else len(req.get_input_tokens()) - num_cached
-                )
-                position_chunks.append(
-                    self._build_mrope_position_ids(req, num_cached, compute_len)
-                )
-            else:
-                current_position = req.get_total_length() - 1 + self._mrope_delta(req)
-                pos = torch.tensor([current_position], dtype=torch.int64)
-                position_chunks.append(pos.view(1, 1).expand(3, -1))
+            self._update_request_mrope_delta(req)
+            num_cached = req.num_local_cached_tokens
+            compute_len = (
+                req.num_scheduled_tokens
+                if req.num_scheduled_tokens is not None
+                else len(req.get_input_tokens()) - num_cached
+            )
+            position_chunks.append(
+                self._build_mrope_position_ids(req, num_cached, compute_len)
+            )
 
         if position_chunks:
             model_inputs["position_ids"] = infinicore.from_torch(

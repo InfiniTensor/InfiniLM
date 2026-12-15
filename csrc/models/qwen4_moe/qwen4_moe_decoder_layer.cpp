@@ -293,7 +293,7 @@ Qwen4MoeDecoderLayer::hc_mix(
     static const bool use_up_gate = up_gate_env == nullptr || std::string(up_gate_env) != "0";
     const auto &up_linear = is_attn ? input_mix_up_attn_ : input_mix_up_mlp_;
     const auto &up_weight = up_linear->weight();
-    if (use_up_gate
+    if (use_up_gate && normed->numel() / hc_hidden_size_ <= 4
         && runtime.device().type() == infinilm::runtime::Device::Type::kNvidia
         && down->stride(down->ndim() - 1) == 1
         && inject_logits->stride(inject_logits->ndim() - 1) == 1

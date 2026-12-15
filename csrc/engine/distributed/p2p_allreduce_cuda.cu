@@ -1,5 +1,6 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <type_traits>
 
 #include <cstdint>
 #include <cstdio>
@@ -89,6 +90,48 @@ __global__ void p2p_allreduce_bf16_kernel(
     }
 }
 
+// A naturally aligned 64-bit transfer carries two BF16 values and their
+// generation together. Each lane publishes before waiting. Stream order
+// limits the peer to one generation ahead, so two slots prevent overwrite.
+constexpr int kDecodePairs = 1024;
+struct DecodeMailbox {
+    unsigned long long payload[2][kMaxElems / 2];
+    uint32_t generation[kDecodePairs];
+};
+
+template <int Rows>
+__global__ void exchange_decode_pairs(const __nv_bfloat16 *src, __nv_bfloat16 *dst,
+                                      DecodeMailbox *local, DecodeMailbox *peer) {
+    const int lane = threadIdx.x;
+    const unsigned step = local->generation[lane] + 1;
+    local->generation[lane] = step;
+    // Publish all rows before polling, keeping the entire exchange on one CTA.
+    __nv_bfloat162 values[Rows];
+#pragma unroll
+    for (int row = 0; row < Rows; ++row) {
+        const int pos = row * kDecodePairs + lane;
+        const __nv_bfloat162 value{src[2 * pos], src[2 * pos + 1]};
+        values[row] = value;
+        const unsigned bits = __bfloat16_as_ushort(value.x) | (unsigned(__bfloat16_as_ushort(value.y)) << 16);
+        const unsigned long long packet = (static_cast<unsigned long long>(step) << 32) | bits;
+        asm volatile("st.relaxed.sys.global.u64 [%0], %1;" ::"l"(&peer->payload[step & 1][pos]), "l"(packet) : "memory");
+    }
+#pragma unroll
+    for (int row = 0; row < Rows; ++row) {
+        const int pos = row * kDecodePairs + lane;
+        const auto value = values[row];
+        unsigned long long received;
+        do {
+            asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(received) : "l"(&local->payload[step & 1][pos]) : "memory");
+        } while (static_cast<unsigned>(received >> 32) != step);
+        const __nv_bfloat162 other{__ushort_as_bfloat16(static_cast<unsigned short>(received)),
+                                   __ushort_as_bfloat16(static_cast<unsigned short>(received >> 16))};
+        const auto sum = __hadd2(value, other);
+        dst[2 * pos] = sum.x;
+        dst[2 * pos + 1] = sum.y;
+    }
+}
+
 struct P2pDevicePtrs {
     __nv_bfloat16 **peer_bufs;
     uint32_t **peer_flags;
@@ -103,6 +146,7 @@ struct P2pPairFull {
     uint32_t *flag[2][kSlots];
     uint32_t *step[2];
     P2pDevicePtrs dptrs[2];
+    DecodeMailbox *mailbox[2];
     int refcount;
 };
 
@@ -140,6 +184,17 @@ int infinilm_p2p_ar_register_pair(const void *comm0, int dev0,
             cudaSetDevice(prev_dev);
             delete pair;
             return 0;
+        }
+        cudaGetLastError();
+        int native_atomics = 0;
+        if (cudaDeviceGetP2PAttribute(&native_atomics, cudaDevP2PAttrNativeAtomicSupported,
+                                      pair->dev[r], pair->dev[1 - r])
+                == cudaSuccess
+            && native_atomics && cudaMalloc(&pair->mailbox[r], sizeof(DecodeMailbox)) == cudaSuccess) {
+            if (cudaMemset(pair->mailbox[r], 0, sizeof(DecodeMailbox)) != cudaSuccess || cudaStreamSynchronize(nullptr) != cudaSuccess) {
+                cudaFree(pair->mailbox[r]);
+                pair->mailbox[r] = nullptr;
+            }
         }
         cudaGetLastError();
         cudaMalloc(&pair->step[r], sizeof(uint32_t));
@@ -196,6 +251,7 @@ void infinilm_p2p_ar_unregister(const void *comm) {
             cudaFree(to_free->dptrs[r].peer_flags);
             cudaFree(to_free->dptrs[r].local_bufs);
             cudaFree(to_free->dptrs[r].local_flags);
+            cudaFree(to_free->mailbox[r]);
             cudaFree(to_free->step[r]);
             for (int s = 0; s < kSlots; ++s) {
                 cudaFree(to_free->buf[r][s]);
@@ -225,6 +281,24 @@ int infinilm_p2p_ar_launch_bf16(void *pair_ptr, int rank,
         return -1;
     }
     auto *pair = static_cast<P2pPairFull *>(pair_ptr);
+    if (pair->mailbox[0] && pair->mailbox[1]) {
+        const auto launch = [&](auto rows) {
+            exchange_decode_pairs<decltype(rows)::value><<<1, kDecodePairs, 0, static_cast<cudaStream_t>(stream)>>>(
+                static_cast<const __nv_bfloat16 *>(src), static_cast<__nv_bfloat16 *>(dst),
+                pair->mailbox[rank], pair->mailbox[1 - rank]);
+            return cudaGetLastError() == cudaSuccess ? 0 : -1;
+        };
+        switch (count) {
+        case 2048:
+            return launch(std::integral_constant<int, 1>{});
+        case 4096:
+            return launch(std::integral_constant<int, 2>{});
+        case 8192:
+            return launch(std::integral_constant<int, 4>{});
+        case 16384:
+            return launch(std::integral_constant<int, 8>{});
+        }
+    }
     const auto &dp = pair->dptrs[rank];
     p2p_allreduce_bf16_kernel<<<1, 256, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const __nv_bfloat16 *>(src),
