@@ -14,6 +14,13 @@
 namespace infinilm::v2 {
 using GraphShape = std::pair<size_t, size_t>; // physical rows, query tokens
 
+inline size_t graph_page_table_width(size_t context_tokens, size_t page_size, size_t pool_pages) {
+    if (!context_tokens || !page_size || !pool_pages) {
+        throw std::invalid_argument("invalid V2 graph KV capacity");
+    }
+    return std::min(pool_pages, 1 + (context_tokens - 1) / page_size);
+}
+
 // SGLang's decode capture ceiling uses total device memory, not remaining KV space.
 inline size_t auto_decode_graph_limit(size_t total_mib, size_t tp_size) {
     if (!total_mib) {
