@@ -5,6 +5,9 @@
 #include "../../execution/submit.hpp"
 #include "../../layers/mlp/fused_activation.hpp"
 #include <base/fill.h>
+#include <base/moe_local_dispatch.h>
+#include <base/moe_local_combine.h>
+#include <cstdlib>
 #include <base/moe_distribute_combine.h>
 #include <base/moe_distribute_dispatch.h>
 #include <base/moe_grouped_matmul.h>
@@ -116,6 +119,28 @@ infinilm::runtime::Tensor Qwen3MoeSparseMoeBlock::forward_ascend(
     const auto dev = runtime.device().type();
     const auto weights = experts_->moe_weights(runtime);
     const auto flat = hidden_states->view({tokens, hidden});
+
+    // Attention already replicated the tokens. For small batches route the
+    // entire batch locally, then sum only the participating experts' outputs.
+    const auto *local = std::getenv("INFINILM_ASCEND_LOCAL_MOE");
+    if (tokens <= 16 && dtype == DataType::kBFloat16 && local && std::string(local) == "1") {
+        auto [scores, ids] = gate_->forward_ascend(runtime, flat);
+        const size_t assignments = tokens * top_k_;
+        auto expanded = Tensor::empty(runtime, {assignments, hidden}, dtype);
+        auto indices = Tensor::empty(runtime, {assignments}, DataType::kInt32);
+        auto counts = Tensor::empty(runtime, {local_experts}, DataType::kInt64);
+        execution::submit<infini::ops::MoeLocalDispatch>(
+            runtime, infini::ops::MoeLocalDispatch::DefaultConfig(dev),
+            flat, ids, expert_count_, static_cast<int64_t>(ep_rank_ * local_experts),
+            expanded, indices, counts);
+        auto projected = compute_experts(runtime, expanded, counts, weights);
+        auto result = Tensor::empty(runtime, {tokens, hidden}, dtype);
+        execution::submit<infini::ops::MoeLocalCombine>(
+            runtime, infini::ops::MoeLocalCombine::DefaultConfig(dev),
+            projected->view({tokens, top_k_, hidden}), indices, scores, result);
+        engine::distributed::allreduce_(runtime, result, result, infinicclSum, ascend_comm_);
+        return result->view(shape);
+    }
 
     Tensor tokens_local;
     const auto fill = infini::ops::Fill::DefaultConfig(dev);

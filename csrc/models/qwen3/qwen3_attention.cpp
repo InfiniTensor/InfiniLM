@@ -5,6 +5,8 @@
 #include "../../utils.hpp"
 #include "../../weights/weights.hpp"
 #include "../models_registry.hpp"
+#include <base/qk_decode.h>
+#include <cstdlib>
 #include <exception>
 
 namespace infinilm::models::qwen3 {
@@ -164,6 +166,28 @@ infinilm::runtime::Tensor Qwen3Attention::forward_paged_(const infinilm::runtime
     // Only support batchsize==1, all requests should be flattened along seqlen dimension
     ASSERT_EQ(batch_size, 1);
 
+    auto &runtime = *forward_context.runtime;
+    const auto *fuse = std::getenv("INFINILM_ASCEND_QK_DECODE");
+    if (device_.type() == infinilm::runtime::Device::Type::kAscend &&
+        fuse && std::string(fuse) == "1" && seq_len > 0 && seq_len <= 16 &&
+        num_attention_heads_ == 8 && num_key_value_heads_ == 1 && head_dim_ == 128 &&
+        hidden_states->dtype() == infinilm::runtime::DataType::kBFloat16 &&
+        rotary_emb_->algo() == layers::RoPE::Algo::GPT_NEOX &&
+        rotary_emb_->rotary_dim() == head_dim_ && rotary_emb_->packed_cache() &&
+        position_ids->numel() == seq_len && position_ids->is_contiguous()) {
+        using infinilm::runtime::Tensor;
+        auto packed = qkv_proj_->forward(runtime, hidden_states_mutable)->view({seq_len, 1280});
+        auto query = Tensor::empty(runtime, {seq_len, 8, 128}, hidden_states->dtype());
+        auto key = Tensor::empty(runtime, {seq_len, 1, 128}, hidden_states->dtype());
+        auto value = Tensor::empty(runtime, {seq_len, 1, 128}, hidden_states->dtype());
+        execution::submit<infini::ops::QkDecode>(
+            runtime, infini::ops::QkDecode::DefaultConfig(device_.type()),
+            packed, q_norm_->weight(), k_norm_->weight(), position_ids,
+            rotary_emb_->packed_cache(), static_cast<float>(q_norm_->eps()), query, key, value);
+        auto attn_output = attn_->forward(query, key, value, forward_context);
+        return o_proj_->forward(runtime, attn_output);
+    }
+
     // 1. Project Q, K, V
     auto qkv_split =
 #if defined(INFINI_OPS_HAS_FUSED_QK_RMS_NORM)
@@ -205,8 +229,13 @@ infinilm::runtime::Tensor Qwen3Attention::forward_paged_(const infinilm::runtime
     }
 
     // 4. Apply RoPE to QK
-    rotary_emb_->forward(*forward_context.runtime, q_reshaped, pos_ids_for_rope, true);
-    rotary_emb_->forward(*forward_context.runtime, k_reshaped, pos_ids_for_rope, true);
+    if (device_.type() == infinilm::runtime::Device::Type::kAscend) {
+        rotary_emb_->forward(*forward_context.runtime, q_reshaped, k_reshaped,
+                             q_reshaped, k_reshaped, pos_ids_for_rope);
+    } else {
+        rotary_emb_->forward(*forward_context.runtime, q_reshaped, pos_ids_for_rope, true);
+        rotary_emb_->forward(*forward_context.runtime, k_reshaped, pos_ids_for_rope, true);
+    }
 
     // 5. Attn Backend calculate
     auto attn_output = attn_->forward(q_reshaped, k_reshaped, v_reshaped, forward_context);
