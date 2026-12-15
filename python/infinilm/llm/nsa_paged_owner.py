@@ -263,12 +263,6 @@ def freeze_model_input(engine, batch, model_input, core):
     if any(
         model_input.get(k) is not None
         for k in (
-            "pixel_values",
-            "image_bound",
-            "tgt_sizes",
-            "image_grid_thw",
-            "image_req_ids",
-            "visual_token_ranges",
             "target_hidden_states",
             "mamba_init_state_indices",
             "mamba_final_state_indices",

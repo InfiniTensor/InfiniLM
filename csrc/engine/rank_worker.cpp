@@ -551,6 +551,7 @@ void RankWorker::thread_loop() {
             runtime_ = infinilm::runtime::Runtime::create(rank_info_.device);
             runtime_->activate();
             forward_context_.runtime = runtime_.get();
+            forward_context_.pre_transpose = infinilm_config_->pre_transpose;
             // Submission failure is terminal for this dedicated job-host process.
             // This also opts every worker into the existing strict failure-drain paths.
             runtime_->enableOwnerDrainFailStop();
@@ -745,9 +746,7 @@ void RankWorker::thread_loop() {
                         try {
                             if (nsa_pool_epoch_) {
                                 if (runtime_->isGraphRecording() || rank_info_.pp_size != 1
-                                    || local_args.sample_all_positions || local_args.target_hidden_states || local_args.pixel_values
-                                    || local_args.image_bound || local_args.tgt_sizes || local_args.image_grid_thw
-                                    || local_args.image_req_ids || local_args.visual_token_ranges
+                                    || local_args.sample_all_positions || local_args.target_hidden_states
                                     || local_args.mamba_init_state_indices || local_args.mamba_final_state_indices
                                     || !local_args.nsa_owner_snapshot || local_args.nsa_owner_snapshot->pool_epoch != nsa_pool_epoch_) {
                                     throw std::invalid_argument("NSA RUN requires current ordinary text owner DTO and eager worker");

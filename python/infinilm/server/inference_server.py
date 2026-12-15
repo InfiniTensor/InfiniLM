@@ -23,6 +23,7 @@ from infinilm.moe_config import configure_moe_ep_backend
 from infinilm.server.agent_protocol import (
     AgentProtocolError,
     collect_message,
+    discover_template_variables,
     prepare_agent_request,
 )
 from infinilm.server.tool_parsers import TOOL_CALL_FORMATS, ToolCallParser
@@ -219,6 +220,9 @@ class InferenceServer:
         self.enable_mixed_batching = enable_mixed_batching
 
         self.engine: AsyncLLMEngine = None
+        # Set during lifespan after the engine (and its tokenizer) is up;
+        # None until then, which makes prepare_agent_request use its fallback.
+        self.template_variables: Optional[frozenset] = None
 
     def start(self):
         """Start the HTTP server."""
@@ -264,8 +268,24 @@ class InferenceServer:
                 enable_mixed_batching=self.enable_mixed_batching,
             )
             self.engine.start()
+            # Discover which thinking switch (if any) the model's chat template
+            # references, so protocol translation injects only what the
+            # template understands. Unavailable template source -> None, and
+            # prepare_agent_request keeps its conservative fallback.
+            template_src = getattr(self.engine.tokenizer, "chat_template", None)
+            # transformers may store the template as a dict of named variants;
+            # only a plain string is analyzable, anything else falls back.
+            if not isinstance(template_src, str):
+                template_src = None
+            self.template_variables = discover_template_variables(template_src)
+            switches = (
+                sorted(self.template_variables & {"enable_thinking", "thinking"})
+                if self.template_variables is not None
+                else None
+            )
             logger.info(f"Engine initialized with model at {self.model_path}")
             logger.info(f"  enable_graph: {self.enable_graph}")
+            logger.info(f"  template thinking switches: {switches}")
             yield
             self.engine.stop()
 
@@ -275,6 +295,29 @@ class InferenceServer:
 
     def _register_routes(self, app: FastAPI):
         """Register API routes."""
+
+        # OpenAI-compatible text completions endpoint.
+        # Support both legacy path and OpenAI-style /v1 prefix.
+        @app.post("/completions")
+        @app.post("/v1/completions")
+        async def completions(request: Request):
+            try:
+                data = await request.json()
+            except Exception as e:
+                logger.error(f"Failed to parse request JSON: {e}")
+                return JSONResponse(content={"error": "Invalid JSON"}, status_code=400)
+
+            if not isinstance(data, dict):
+                return JSONResponse(
+                    content={"error": "Request must be an object"}, status_code=400
+                )
+            if not data.get("prompt"):
+                return JSONResponse(
+                    content={"error": "No prompt provided"}, status_code=400
+                )
+
+            request_id = f"cmpl-{uuid.uuid4().hex}"
+            return await self._completions(request_id, data, request)
 
         # OpenAI-compatible chat completions endpoint.
         # Support both legacy path and OpenAI-style /v1 prefix for proxy/router compatibility.
@@ -306,7 +349,7 @@ class InferenceServer:
 
             try:
                 data, schemas, choice = prepare_agent_request(
-                    data, self.tool_call_parser
+                    data, self.tool_call_parser, self.template_variables
                 )
                 data["_agent_schemas"] = schemas
                 data["_agent_choice"] = choice
@@ -672,6 +715,134 @@ class InferenceServer:
         finally:
             # Unified abort: reason is ERROR if we got here via Exception, else CANCELED.
             # req.close() is handled by stream_request.finally.
+            if req and not req.is_finished():
+                self.engine.add_aborted_req(req, _abort_reason)
+
+    async def _completions(self, request_id: str, data: dict, http_request: Request):
+        """Handle a non-streaming OpenAI-compatible text completion."""
+        req = None
+        _abort_reason = FinishReason.CANCELED
+        echo = bool(data.get("echo", False))
+        logprobs_requested = data.get("logprobs") is not None
+        prompt = data.get("prompt")
+
+        try:
+            if not isinstance(prompt, str) or not prompt:
+                return JSONResponse(
+                    content={"error": "prompt must be a non-empty string"},
+                    status_code=400,
+                )
+            if logprobs_requested and not echo:
+                return JSONResponse(
+                    content={
+                        "error": "logprobs currently requires echo=True for prompt evaluation"
+                    },
+                    status_code=400,
+                )
+
+            if logprobs_requested:
+                result = await self.engine.prompt_logprobs(prompt)
+                token_ids = result["token_ids"]
+                token_logprobs = result["token_logprobs"]
+                tokens = [
+                    self.engine.tokenizer.decode([token_id]) for token_id in token_ids
+                ]
+                return {
+                    "id": request_id,
+                    "object": "text_completion",
+                    "created": int(time.time()),
+                    "model": self.model_id,
+                    "choices": [
+                        {
+                            "text": prompt,
+                            "index": 0,
+                            "logprobs": {
+                                "token_logprobs": token_logprobs,
+                                "tokens": tokens,
+                                "top_logprobs": [],
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": result["prompt_tokens"],
+                        "completion_tokens": 0,
+                        "total_tokens": result["prompt_tokens"],
+                    },
+                }
+
+            sampling_params = self._build_sampling_params(data)
+            req = self.engine.add_request(
+                messages=None,
+                prompt=prompt,
+                sampling_params=sampling_params,
+                request_id=request_id,
+                request_data=data,
+            )
+
+            output_text = ""
+            async for token_output in self.engine.stream_request(
+                req,
+                timeout=DEFAULT_STREAM_TIMEOUT,
+                request_timeout=DEFAULT_REQUEST_TIMEOUT,
+            ):
+                if await http_request.is_disconnected():
+                    logger.info(f"Request {request_id} was cancelled")
+                    break
+
+                if token_output.finish_reason == FinishReason.TIMEOUT:
+                    _abort_reason = FinishReason.TIMEOUT
+                    logger.warning(f"Request {request_id} exceeded its deadline")
+                    if req and not req.is_finished():
+                        self.engine.add_aborted_req(req, FinishReason.TIMEOUT)
+                    return JSONResponse(
+                        content={
+                            "error": {
+                                "message": "Request deadline exceeded",
+                                "type": "timeout_error",
+                            }
+                        },
+                        status_code=504,
+                    )
+
+                if token_output.token_text:
+                    output_text += token_output.token_text
+
+                if token_output.finished:
+                    break
+
+            finish_reason = self._convert_finish_reason(req.finish_reason)
+            final_text = prompt + output_text if echo else output_text
+            return {
+                "id": request_id,
+                "object": "text_completion",
+                "created": int(time.time()),
+                "model": self.model_id,
+                "choices": [
+                    {
+                        "text": final_text,
+                        "index": 0,
+                        "logprobs": None,
+                        "finish_reason": finish_reason or "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": req.get_prompt_length(),
+                    "completion_tokens": req.get_num_generated_tokens(),
+                    "total_tokens": req.get_total_length(),
+                },
+            }
+
+        except asyncio.CancelledError:
+            logger.info(f"Completion request {request_id} was cancelled")
+            raise
+
+        except Exception as e:
+            logger.error(f"Completion error: {e}", exc_info=True)
+            _abort_reason = FinishReason.ERROR
+            return JSONResponse(content={"error": str(e)}, status_code=500)
+
+        finally:
             if req and not req.is_finished():
                 self.engine.add_aborted_req(req, _abort_reason)
 

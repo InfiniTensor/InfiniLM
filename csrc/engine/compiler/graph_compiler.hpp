@@ -39,9 +39,9 @@ public:
     GraphRecordingGuard(GraphRecordingGuard &&) = delete;
     GraphRecordingGuard &operator=(GraphRecordingGuard &&) = delete;
 
-    std::shared_ptr<infinilm::execution::graph::Graph> finish() {
+    std::shared_ptr<infinilm::execution::graph::Graph> finish(const infini::ops::HostInputLookup &host_input = {}) {
         try {
-            auto graph = runtime_.stopGraphRecording();
+            auto graph = runtime_.stopGraphRecording(host_input);
             active_ = false;
             return graph;
         } catch (...) {
