@@ -1,0 +1,18 @@
+name: InfiniOps profiles
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  profiles:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch pinned operator definitions
+        run: |
+          git submodule update --init --depth 1 third_party/InfiniCore
+          git -C third_party/InfiniCore submodule update --init --depth 1 submodules/InfiniOps
+      - run: python3 scripts/infiniops_profile.py --check
+      - run: python3 -m unittest discover -s test/scripts -p test_infiniops_profile.py
