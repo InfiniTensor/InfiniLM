@@ -16,7 +16,7 @@ namespace infinilm::engine {
 
 class GraphRecordingGuard {
 public:
-    explicit GraphRecordingGuard(infinilm::runtime::Runtime &runtime)
+    explicit GraphRecordingGuard(infinilm::runtime::Runtime &runtime, bool require_device_graph = false)
         : runtime_(runtime) {
         runtime_.assertOwnerThread();
         if (runtime_.isGraphRecording()) {
@@ -24,7 +24,7 @@ public:
         }
         const char *strict = std::getenv("INFINILM_REQUIRE_DEVICE_GRAPH");
         runtime_.startGraphRecording(
-            strict != nullptr && std::string_view(strict) == "1");
+            require_device_graph || (strict != nullptr && std::string_view(strict) == "1"));
         active_ = true;
     }
 
@@ -39,9 +39,9 @@ public:
     GraphRecordingGuard(GraphRecordingGuard &&) = delete;
     GraphRecordingGuard &operator=(GraphRecordingGuard &&) = delete;
 
-    std::shared_ptr<infinilm::execution::graph::Graph> finish(const infini::ops::HostInputLookup &host_input = {}) {
+    std::shared_ptr<infinilm::execution::graph::Graph> finish(const infini::ops::HostInputLookup &host_input = {}, bool retain_intermediates = false) {
         try {
-            auto graph = runtime_.stopGraphRecording(host_input);
+            auto graph = runtime_.stopGraphRecording(host_input, retain_intermediates);
             active_ = false;
             return graph;
         } catch (...) {

@@ -41,9 +41,15 @@ void sample_request_token(
     if (greedy) {
         INFINILM_ASSERT((logits->ndim() == 1 || batched) && logits->numel() > 0);
         INFINILM_ASSERT(indices->numel() == num_rows);
-        // Provider Argmax supports the common one-dimensional reduction. Keep
-        // each result scalar (including B=1), matching a full-row reduction.
+        // Prefer a batched reduction when the provider supports it.
+        // Scalar-only providers keep the per-row reduction.
         auto flat_indices = indices->view({num_rows});
+        const auto config = infini::ops::Argmax::DefaultConfig(device_type);
+        if (batched && infini::ops::Argmax::CanMake(config, execution::detail::view(logits), std::optional<int64_t>{1}, false, execution::detail::view(flat_indices))) {
+            execution::submit<infini::ops::Argmax>(runtime, config, logits,
+                                                   std::optional<int64_t>{1}, false, flat_indices);
+            return;
+        }
         for (size_t row = 0; row < num_rows; ++row) {
             auto row_logits = batched
                                 ? logits->narrow({{0, row, 1}})->view({logits->size(1)})

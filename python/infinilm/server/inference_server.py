@@ -153,11 +153,15 @@ class InferenceServer:
         tool_call_parser: str = "none",
         chunked_prefill_size: int = 0,
         enable_mixed_batching: bool = False,
+        draft_model_path: Optional[str] = None,
+        num_draft_tokens: int = 4,
     ):
         """Initialize inference server.
 
         Args:
             model_path: Path to the model directory.
+            draft_model_path: Optional Eagle/MTP draft model directory.
+            num_draft_tokens: Number of draft tokens to verify per step.
             device: Device type ('cpu', 'cuda', 'mlu', 'moore').
             dtype: Data type ('float16', 'bfloat16', 'float32').
             tensor_parallel_size: Number of devices for tensor parallelism.
@@ -219,6 +223,8 @@ class InferenceServer:
         self.tool_call_parser = tool_call_parser
         self.chunked_prefill_size = chunked_prefill_size
         self.enable_mixed_batching = enable_mixed_batching
+        self.draft_model_path = draft_model_path
+        self.num_draft_tokens = num_draft_tokens
 
         self.engine: AsyncLLMEngine = None
         # Set during lifespan after the engine (and its tokenizer) is up;
@@ -239,6 +245,8 @@ class InferenceServer:
         async def lifespan(app: FastAPI):
             self.engine = AsyncLLMEngine(
                 model_path=self.model_path,
+                draft_model_path=self.draft_model_path,
+                num_draft_tokens=self.num_draft_tokens,
                 device=self.device,
                 dtype=self.dtype,
                 tensor_parallel_size=self.tensor_parallel_size,
@@ -1001,6 +1009,8 @@ def main():
         tool_call_parser=cfg.tool_call_parser,
         chunked_prefill_size=cfg.chunked_prefill_size,
         enable_mixed_batching=cfg.enable_mixed_batching,
+        draft_model_path=cfg.draft_model,
+        num_draft_tokens=cfg.num_draft_tokens,
     )
     server.start()
 

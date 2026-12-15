@@ -174,6 +174,8 @@ class LLMEngine:
                 enable_prefix_caching=config.enable_prefix_caching,
                 cache_capacity=config.static_cache_capacity,
                 on_aborted_request=self._on_static_scheduler_abort,
+                speculative=config.draft_model_path is not None,
+                prefill_batching=self.processor.supports_static_prefill_batching,
             )
             logger.info(
                 f"Using Static KV Cache with max_cache_len={config.max_cache_len}"
@@ -709,6 +711,7 @@ class LLM:
         static_cache_capacity: int = 1,
         chunked_prefill_size: int = 0,
         enable_mixed_batching: bool = False,
+        compilation_config: Optional[dict] = None,
     ):
         """Initialize LLM.
 
@@ -728,6 +731,7 @@ class LLM:
             top_p: Default top-p sampling parameter.
             top_k: Default top-k sampling parameter.
             enable_graph: Whether to enable graph compiling.
+            compilation_config: Capture query-token sizes and limit, used with enable_graph.
             attn_backend: Attention backend to use ('default', 'flash-attn').
             use_mla: Whether to use DeepSeek V2 MLA attention when supported.
             weight_load_mode: Weight loading mode across tensor-parallel workers.
@@ -750,6 +754,7 @@ class LLM:
             static_cache_capacity=static_cache_capacity,
             chunked_prefill_size=chunked_prefill_size,
             enable_mixed_batching=enable_mixed_batching,
+            compilation_config=compilation_config,
             max_tokens=max_tokens,
             num_blocks=num_blocks,
             block_size=block_size,
@@ -956,6 +961,7 @@ class AsyncLLMEngine:
         static_cache_capacity: int = 1,
         chunked_prefill_size: int = 0,
         enable_mixed_batching: bool = False,
+        compilation_config: Optional[dict] = None,
     ):
         """Initialize AsyncLLMEngine.
 
@@ -975,6 +981,7 @@ class AsyncLLMEngine:
             top_p: Default top-p sampling parameter.
             top_k: Default top-k sampling parameter.
             enable_graph: Whether to enable graph compiling.
+            compilation_config: Capture query-token sizes and limit, used with enable_graph.
             attn_backend: Attention backend to use ('default', 'flash-attn').
             kv_connector: KV connector type ('MooncakeConnector').
             kv_role: Role in KV connector ('kv_producer' or 'kv_consumer').
@@ -1001,6 +1008,7 @@ class AsyncLLMEngine:
             static_cache_capacity=static_cache_capacity,
             chunked_prefill_size=chunked_prefill_size,
             enable_mixed_batching=enable_mixed_batching,
+            compilation_config=compilation_config,
             max_tokens=max_tokens,
             num_blocks=num_blocks,
             block_size=block_size,

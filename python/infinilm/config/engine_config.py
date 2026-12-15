@@ -23,7 +23,7 @@ class EngineConfig:
         moe_ep_size: MoE expert-parallel size.
         cache_type: Cache type ('paged' or 'static').
         max_batch_size: Maximum batch size for inference (only for paged cache).
-        static_cache_capacity: Physical static KV rows (1 or 2); prefills are separate and decode can batch both rows.
+        static_cache_capacity: Number of physical static KV rows.
         max_tokens: Default maximum tokens to generate.
         num_blocks: Number of KV cache blocks (only for paged cache).
         block_size: Size of each KV cache block (only for paged cache).
@@ -33,6 +33,8 @@ class EngineConfig:
         top_p: Default top-p sampling parameter.
         top_k: Default top-k sampling parameter.
         enable_graph: Whether to enable graph compiling.
+        compilation_config: Optional graph configuration used with enable_graph. Capture sizes
+            and max_cudagraph_capture_size count query tokens per forward.
         attn_backend: Attention backend to use ('default', 'flash-attn').
         use_mla: Whether to use DeepSeek V2 MLA attention when supported.
         weight_load_mode: Weight loading mode across tensor-parallel workers.
@@ -71,6 +73,7 @@ class EngineConfig:
     static_cache_capacity: int = 1
     chunked_prefill_size: int = 0
     enable_mixed_batching: bool = False
+    compilation_config: Optional[dict] = None
 
     def __post_init__(self) -> None:
         if (

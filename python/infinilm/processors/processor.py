@@ -9,6 +9,17 @@ class InfinilmProcessor:
     hook only for text conversations; raw prompts and media use ``__call__``.
     """
 
+    supports_static_prefill_batching = False
+
+    @classmethod
+    def native_speculative_runner(cls):
+        return None
+
+    @classmethod
+    def checkpoint_load_options(cls, model_config):
+        """Return any model-specific options for reading checkpoint shards."""
+        return {}
+
     def __init__(self, model_dir_path: str):
         """Initialize the processor with the model directory path."""
         raise NotImplementedError("ModelInputProcessor is not implemented yet")
@@ -97,6 +108,11 @@ def register_processor(model_type: str):
         return cls
 
     return decorator
+
+
+def has_registered_processor(model_type: str) -> bool:
+    """Check for an explicit processor before resolving a fallback."""
+    return model_type in _PROCESSOR_REGISTRY or model_type in _BUILTIN_PROCESSORS
 
 
 def get_processor_class(model_type: str):

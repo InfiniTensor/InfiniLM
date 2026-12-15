@@ -74,6 +74,10 @@ QuantConfig::get_quantization_method() const {
             return std::make_shared<infinilm::quantization::AWQ>(quantization_config);
         }
         return std::make_shared<infinilm::quantization::GPTQ>(quantization_config);
+#if defined(INFINILM_ENABLE_BLOCK_FP8)
+    } else if (quant_method == "fp8") {
+        return std::make_shared<infinilm::quantization::BlockFp8>(quantization_config);
+#endif
     } else if (quant_method == "quark") {
         throw std::runtime_error(
             "MXFP4 quantization is unsupported because InfiniLM has no InfiniOps-backed MXFP4 execution path.");

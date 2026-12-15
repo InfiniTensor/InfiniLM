@@ -118,8 +118,6 @@ class BasicLLMProcessor(InfinilmProcessor):
 
         """Build model input from static scheduler output."""
         if scheduler_output.num_requests > 1:
-            if scheduler_output.is_prefill:
-                raise ValueError("static multi-row forward only supports decode")
             rows = scheduler_output.physical_rows
             count = scheduler_output.num_requests
             if (
@@ -131,7 +129,7 @@ class BasicLLMProcessor(InfinilmProcessor):
                 )
                 or scheduler_output.cache_row_length <= 0
             ):
-                raise ValueError("static decode requires two distinct physical rows")
+                raise ValueError("static batch requires distinct physical rows")
             input_ids = []
             position_ids = []
             past_lengths = []
@@ -149,16 +147,23 @@ class BasicLLMProcessor(InfinilmProcessor):
                     raise ValueError(
                         "static decode length or token exceeds its cache row"
                     )
-                last_token = (
-                    req.generated_token_ids[-1]
-                    if req.generated_token_ids
-                    else req.prompt_token_ids[-1]
-                )
-                input_ids.append([last_token])
-                position_ids.append([past])
+                if scheduler_output.is_prefill:
+                    tokens = req.get_input_tokens()[scheduler_output.prefix_hit_len :]
+                    past = scheduler_output.prefix_hit_len
+                else:
+                    tokens = [
+                        req.generated_token_ids[-1]
+                        if req.generated_token_ids
+                        else req.prompt_token_ids[-1]
+                    ]
+                input_ids.append(tokens)
+                position_ids.append(list(range(past, total)))
                 past_lengths.append(past)
                 total_lengths.append(total)
-                slots.append(row * scheduler_output.cache_row_length + past)
+                slots.extend(
+                    row * scheduler_output.cache_row_length + t
+                    for t in range(past, total)
+                )
             if sum(total_lengths) > 2**31 - 1:
                 raise ValueError(
                     "static decode cumulative sequence length overflows int32"
@@ -175,7 +180,8 @@ class BasicLLMProcessor(InfinilmProcessor):
                     total_lengths, dtype=infinicore.int32
                 ),
                 "input_offsets": infinicore.from_list(
-                    list(range(count + 1)), dtype=infinicore.int32
+                    [i * len(input_ids[0]) for i in range(count + 1)],
+                    dtype=infinicore.int32,
                 ),
                 "cu_seqlens": infinicore.from_list(
                     [0] + [sum(total_lengths[:i]) for i in range(1, count + 1)],

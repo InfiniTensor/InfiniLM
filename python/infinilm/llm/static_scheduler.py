@@ -40,7 +40,6 @@ class StaticSchedulerOutput:
             or len(rows) != len(scheduled_requests)
             or len(set(rows)) != len(rows)
             or any(row < 0 or row >= cache_capacity for row in rows)
-            or (is_prefill and len(rows) != 1)
         ):
             raise ValueError(
                 "static scheduler output requires one unique cache row per request"
@@ -71,7 +70,7 @@ class StaticScheduler:
     """Request scheduler for separate prefills and batched decode over physical cache rows.
 
     Simplified scheduling logic:
-    - Prefill is one request; two ready leases may decode together
+    - Equal-length text prefills may batch; ready leases decode together
     - No cache block management needed
     - Simple waiting queue for incoming requests
     - Prefix cache reuse via chained block hashing (block size = _BLOCK_SIZE)
@@ -83,6 +82,8 @@ class StaticScheduler:
         enable_prefix_caching: bool = True,
         cache_capacity: int = 1,
         on_aborted_request=None,
+        speculative: bool = False,
+        prefill_batching: bool = False,
     ):
         if (
             isinstance(cache_capacity, bool)
@@ -96,8 +97,11 @@ class StaticScheduler:
         self._dequeued_request: InferenceRequest | None = None
         self._next_generation = 0
         self._next_row = 0
+        self._last_was_prefill = False
         self._poisoned_rows: set[int] = set()
         self.cache_capacity = cache_capacity
+        self.speculative = speculative
+        self.prefill_batching = prefill_batching
         self._on_aborted_request = on_aborted_request
         self.max_cache_len = max_cache_len
         self.enable_prefix_caching = enable_prefix_caching
@@ -162,7 +166,7 @@ class StaticScheduler:
                 raise
 
     def schedule(self) -> Optional[StaticSchedulerOutput]:
-        """Schedule one prefill or one/two ready decode requests."""
+        """Schedule one prefill or a batch of ready decode requests."""
         while True:
             if self._poisoned_rows:
                 raise RuntimeError("static cache row has an unresolved failed forward")
@@ -227,97 +231,131 @@ class StaticScheduler:
                 for row in range(self.cache_capacity)
                 if row not in self._leases_by_row
             ]
-            # A steady stream of short prefills must not starve an existing
-            # decoder. Give the row at the round-robin cursor its turn first.
-            if free_rows and self._next_row not in self._leases_by_row:
-                try:
-                    req = self.waiting_queue.sync_q.get_nowait()
-                    self._dequeued_request = req
-                except queue.Empty:
-                    req = None
-                if req is not None:
-                    self._queued_request_ids.remove(id(req))
-                    if req.is_aborted() or req.is_finished():
-                        if (
-                            req.is_aborted()
-                            and not req.is_finished()
-                            and self._on_aborted_request is not None
+            # Alternate batched prefills with decode. Single prefills keep the
+            # round-robin cursor so an existing decoder gets its turn.
+            admit_prefill = (
+                not self._leases_by_row or not self._last_was_prefill
+                if self.prefill_batching
+                else self._next_row not in self._leases_by_row
+            )
+            if free_rows and admit_prefill:
+                prefill_requests, prefill_rows = [], []
+                while free_rows:
+                    try:
+                        req = self._dequeued_request
+                        if req is None:
+                            req = self.waiting_queue.sync_q.get_nowait()
+                            self._dequeued_request = req
+                    except queue.Empty:
+                        break
+                    if req is not None:
+                        if prefill_requests and (
+                            req.get_prompt_length()
+                            != prefill_requests[0].get_prompt_length()
+                            or req.has_multimodal_inputs
+                            or (
+                                self.speculative
+                                and req.sampling_params.is_greedy
+                                != prefill_requests[0].sampling_params.is_greedy
+                            )
                         ):
-                            self._on_aborted_request(req)
-                        self._dequeued_request = None
-                        continue
-                    prompt_len = req.get_prompt_length()
-                    if prompt_len > self.max_cache_len:
-                        with req._terminal_lock:
-                            if req.is_aborted() or req.is_finished():
-                                if (
-                                    req.is_aborted()
-                                    and not req.is_finished()
-                                    and self._on_aborted_request is not None
-                                ):
-                                    self._on_aborted_request(req)
-                                self._dequeued_request = None
-                                continue
-                            logger.error(
-                                f"Request {req.request_id} prompt length {prompt_len} "
-                                f"exceeds max_cache_len={self.max_cache_len}. Request rejected."
-                            )
-                            req.mark_failed(FinishReason.LENGTH)
-                            output = TokenOutput(
-                                request_id=req.request_id,
-                                token_id=-1,
-                                token_text="",
-                                finished=True,
-                                finish_reason=req.finish_reason,
-                                generated_text=req.generated_text,
-                            )
-                            try:
-                                req.output_queue.sync_q.put(output)
-                            except Exception as e:
-                                logger.warning(
-                                    f"Failed to put completion token for {req.request_id}: {e}. "
-                                    "Likely due to client disconnecting or request cancelation."
+                            break
+                        self._queued_request_ids.remove(id(req))
+                        if req.is_aborted() or req.is_finished():
+                            if (
+                                req.is_aborted()
+                                and not req.is_finished()
+                                and self._on_aborted_request is not None
+                            ):
+                                self._on_aborted_request(req)
+                            self._dequeued_request = None
+                            continue
+                        prompt_len = req.get_prompt_length()
+                        if prompt_len > self.max_cache_len:
+                            with req._terminal_lock:
+                                if req.is_aborted() or req.is_finished():
+                                    if (
+                                        req.is_aborted()
+                                        and not req.is_finished()
+                                        and self._on_aborted_request is not None
+                                    ):
+                                        self._on_aborted_request(req)
+                                    self._dequeued_request = None
+                                    continue
+                                logger.error(
+                                    f"Request {req.request_id} prompt length {prompt_len} "
+                                    f"exceeds max_cache_len={self.max_cache_len}. Request rejected."
                                 )
-                        self._dequeued_request = None
-                        continue
+                                req.mark_failed(FinishReason.LENGTH)
+                                output = TokenOutput(
+                                    request_id=req.request_id,
+                                    token_id=-1,
+                                    token_text="",
+                                    finished=True,
+                                    finish_reason=req.finish_reason,
+                                    generated_text=req.generated_text,
+                                )
+                                try:
+                                    req.output_queue.sync_q.put(output)
+                                except Exception as e:
+                                    logger.warning(
+                                        f"Failed to put completion token for {req.request_id}: {e}. "
+                                        "Likely due to client disconnecting or request cancelation."
+                                    )
+                            self._dequeued_request = None
+                            continue
 
-                    def match_count(row: int) -> int:
-                        if not self.enable_prefix_caching:
-                            return 0
+                        def match_count(row: int) -> int:
+                            if not self.enable_prefix_caching:
+                                return 0
+                            cached = self._cached_block_hashes_by_row[row]
+                            count = 0
+                            for wanted, existing in zip(req.block_hashes, cached):
+                                if wanted != existing:
+                                    break
+                                count += 1
+                            return count
+
+                        row = min(free_rows, key=lambda r: (-match_count(r), r))
+                        matched = match_count(row)
                         cached = self._cached_block_hashes_by_row[row]
-                        count = 0
-                        for wanted, existing in zip(req.block_hashes, cached):
-                            if wanted != existing:
-                                break
-                            count += 1
-                        return count
-
-                    row = min(free_rows, key=lambda r: (-match_count(r), r))
-                    matched = match_count(row)
-                    cached = self._cached_block_hashes_by_row[row]
-                    del cached[matched:]
-                    prefix_hit_len = min(matched * _BLOCK_SIZE, max(prompt_len - 1, 0))
-                    logger.info(
-                        "Prefill cache match: %s/%s blocks (%s tokens reused) in row %s",
-                        matched,
-                        len(req.block_hashes),
-                        prefix_hit_len,
-                        row,
-                    )
-                    req.status = RequestStatus.RUNNING
-                    self._next_generation += 1
-                    req._static_cache_lease_generation = self._next_generation
-                    self._leases_by_row[row] = _RowLease(
-                        row, self._next_generation, req
-                    )
-                    self._dequeued_request = None
-                    self._next_row = (row + 1) % self.cache_capacity
+                        del cached[matched:]
+                        prefix_hit_len = min(
+                            matched * _BLOCK_SIZE, max(prompt_len - 1, 0)
+                        )
+                        logger.info(
+                            "Prefill cache match: %s/%s blocks (%s tokens reused) in row %s",
+                            matched,
+                            len(req.block_hashes),
+                            prefix_hit_len,
+                            row,
+                        )
+                        req.status = RequestStatus.RUNNING
+                        self._next_generation += 1
+                        req._static_cache_lease_generation = self._next_generation
+                        self._leases_by_row[row] = _RowLease(
+                            row, self._next_generation, req
+                        )
+                        self._dequeued_request = None
+                        prefill_requests.append(req)
+                        prefill_rows.append(row)
+                        free_rows = [r for r in free_rows if r != row]
+                        if (
+                            not self.prefill_batching
+                            or self.enable_prefix_caching
+                            or req.has_multimodal_inputs
+                        ):
+                            break
+                if prefill_requests:
+                    self._last_was_prefill = True
+                    if not self.prefill_batching:
+                        self._next_row = (prefill_rows[0] + 1) % self.cache_capacity
                     return StaticSchedulerOutput(
-                        scheduled_requests=[req],
+                        scheduled_requests=prefill_requests,
                         cache_row_length=self.max_cache_len,
                         is_prefill=True,
                         prefix_hit_len=prefix_hit_len,
-                        physical_row=row,
+                        physical_rows=prefill_rows,
                         cache_capacity=self.cache_capacity,
                     )
 
@@ -327,12 +365,24 @@ class StaticScheduler:
             first_row = next((r for r in rows if r >= self._next_row), rows[0])
             start = rows.index(first_row)
             decode_rows = rows[start:] + rows[:start]
+            if self.speculative:
+                # Keep speculative requests separate from regular sampling.
+                greedy = self._leases_by_row[
+                    first_row
+                ].request.sampling_params.is_greedy
+                decode_rows = [
+                    row
+                    for row in decode_rows
+                    if self._leases_by_row[row].request.sampling_params.is_greedy
+                    == greedy
+                ]
             requests = [self._leases_by_row[row].request for row in decode_rows]
             for row in decode_rows:
                 lease = self._leases_by_row[row]
                 lease.in_flight = True
                 lease.forward_returned = False
             self._next_row = (first_row + 1) % self.cache_capacity
+            self._last_was_prefill = False
             return StaticSchedulerOutput(
                 scheduled_requests=requests,
                 cache_row_length=self.max_cache_len,
@@ -451,8 +501,10 @@ class StaticScheduler:
         seen = set()
         while True:
             try:
-                req = self.waiting_queue.sync_q.get_nowait()
-                self._dequeued_request = req
+                req = self._dequeued_request
+                if req is None:
+                    req = self.waiting_queue.sync_q.get_nowait()
+                    self._dequeued_request = req
             except queue.Empty:
                 break
             self._queued_request_ids.remove(id(req))
@@ -495,5 +547,6 @@ class StaticScheduler:
             "running_request": next(iter(running_by_row.values()), None),
             "running_requests_by_row": running_by_row,
             "poisoned_rows": sorted(self._poisoned_rows),
-            "waiting_queue_size": self.waiting_queue.sync_q.qsize(),
+            "waiting_queue_size": self.waiting_queue.sync_q.qsize()
+            + int(self._dequeued_request is not None),
         }

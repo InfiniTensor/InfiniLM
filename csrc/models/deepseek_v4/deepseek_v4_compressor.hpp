@@ -1,0 +1,30 @@
+#pragma once
+
+#include "../../cache/deepseek_v4_cache.hpp"
+#include "../../weights/weights.hpp"
+
+namespace infinilm::models::deepseek_v4 {
+class DeepseekV4Compressor : public weights::ModelWeights {
+public:
+    DeepseekV4Compressor(runtime::Runtime &runtime, const config::ModelConfig &config, size_t ratio, size_t dim,
+                         const runtime::Tensor &projection, bool indexer = false);
+    runtime::Tensor forward(runtime::Runtime &runtime, const std::vector<runtime::Tensor> &projected,
+                            const std::vector<size_t> &starts, const std::vector<cache::DeepseekV4CompressState *> &states,
+                            const runtime::Tensor &table) const;
+    struct PreparedOutput {
+        runtime::Tensor values, slots;
+    };
+    PreparedOutput forward_prepared(runtime::Runtime &runtime, const runtime::Tensor &projected,
+                                    const runtime::Tensor &starts, const runtime::Tensor &slots,
+                                    const runtime::Tensor &kv_state, const runtime::Tensor &score_state,
+                                    size_t cache_stride, const runtime::Tensor &table) const;
+    const runtime::Tensor &ape() const { return ape_; }
+    void process_weights_after_loading(runtime::Runtime &runtime, bool pre_transpose) override;
+
+private:
+    size_t ratio_, dim_;
+    double eps_;
+    bool indexer_;
+    runtime::Tensor ape_, norm_, norm_fp32_;
+};
+} // namespace infinilm::models::deepseek_v4

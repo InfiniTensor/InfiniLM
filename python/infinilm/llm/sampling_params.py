@@ -39,3 +39,7 @@ class SamplingParams:
             stop_token_ids=self.stop_token_ids.copy() if self.stop_token_ids else None,
             ignore_eos=self.ignore_eos,
         )
+
+    @property
+    def is_greedy(self) -> bool:
+        return self.top_k == 1 or self.top_p == 0.0 or self.temperature == 0.0

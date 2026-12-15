@@ -4,6 +4,7 @@
 #include "../backends/attention_backends.hpp"
 #include "../cache/cache.hpp"
 #include "../config/model_config.hpp"
+#include "../execution/graph/graph.hpp"
 #include "../layers/quantization/w4_model_plan.hpp"
 #include "../weights/weights.hpp"
 #include "runtime/tensor.hpp"
@@ -24,6 +25,21 @@ public:
     struct Config {
         std::string model_type;
         virtual ~Config() = default;
+    };
+
+    struct SpeculativeRequest {
+        int64_t remaining_tokens;
+        std::vector<int64_t> eos_token_ids;
+    };
+
+    struct SpeculativeRound {
+        size_t draft_tokens;
+        std::vector<SpeculativeRequest> requests;
+    };
+
+    struct SpeculativeCounts {
+        size_t accepted{0};
+        size_t proposed{0};
     };
 
     struct Input {
@@ -67,6 +83,8 @@ public:
         /// Preserve logits for every packed position for speculative/MTP callers.
         bool sample_all_positions{false};
         size_t logical_kv_upper_bound{0};
+        /// Optional round executed by a model that manages its own speculative state.
+        std::optional<SpeculativeRound> speculative_round;
     };
 
     struct Output {
@@ -74,6 +92,10 @@ public:
         infinilm::runtime::Tensor logits;
         /// Optional final hidden states, used by MTP/Eagle draft models.
         infinilm::runtime::Tensor hidden_states;
+        /// Completed tokens for models that execute their own speculative round.
+        infinilm::runtime::Tensor output_ids;
+        SpeculativeCounts speculative_counts;
+        std::optional<execution::graph::Graph::ExecutionReport> graph_execution;
     };
 
     virtual ~InfinilmModel() = default;
@@ -95,6 +117,10 @@ public:
     // ordinary ForwardContext KV caches. Recurrent/vision/MLA models must
     // provide their own write-set contract before graph preparation is enabled.
     virtual bool supports_kv_only_prepare() const { return false; }
+
+    // Model-managed preparation runs on all rank owners after weights/cache
+    // are ready. Return true when it owns graph preparation and dispatch.
+    virtual bool prepare_graphs(global_state::ForwardContext &) { return false; }
 
     void process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
     // Validation consumes worker-owned values; no implicit rank/config snapshot.

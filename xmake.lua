@@ -45,6 +45,15 @@ option("cxx11-abi")
     set_values("0", "1")
 option_end()
 
+option("deepseek-v4")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Build DeepSeek V4 with a Moore MP31 InfiniOps SDK with MATE providers")
+option_end()
+
+local build_deepseek_v4 = has_config("deepseek-v4")
+local block_fp8_source = "csrc/layers/quantization/block_fp8.cpp"
+
 local cxx11_abi = os.getenv("INFINILM_CXX11_ABI")
 if not cxx11_abi or cxx11_abi == "" then
     cxx11_abi = get_config("cxx11-abi")
@@ -144,8 +153,13 @@ target("_infinilm")
     add_includedirs(INFINI_ROOT .. "/include")
     add_includedirs(INFINI_ROOT .. "/include/infiniccl")
 
-    add_files("csrc/**.cpp|runtime/**.cpp")
+    add_files("csrc/**.cpp|runtime/**.cpp|models/deepseek_v4/**.cpp|cache/deepseek_v4_cache.cpp|layers/quantization/block_fp8.cpp")
     add_files("csrc/**.cc|runtime/**.cc|execution/graph/graph.cc|execution/trace/op_trace.cc")
+    if build_deepseek_v4 then
+        add_files("csrc/models/deepseek_v4/*.cpp", "csrc/cache/deepseek_v4_cache.cpp", block_fp8_source)
+        add_defines("INFINILM_ENABLE_BLOCK_FP8")
+        add_links("musart")
+    end
 
     set_installdir("python")
     on_install(function (target)

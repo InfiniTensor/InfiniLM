@@ -229,8 +229,11 @@ class InferEngine(_infinilm.InferEngine):
         moe_ep_backend="disabled",
         moe_ep_size=1,
         pre_transpose=False,
+        hf_config=None,
     ):
-        self.hf_config = read_hf_config(model_path)
+        self.hf_config = (
+            read_hf_config(model_path) if hf_config is None else hf_config.copy()
+        )
         self.hf_generation_config = read_hf_generation_config(model_path)
         self.position_id_axes = _infer_position_id_axes(self.hf_config)
         self.hf_config["position_id_axes"] = self.position_id_axes
@@ -305,11 +308,11 @@ class InferEngine(_infinilm.InferEngine):
         # InternLM3's config.json has eos_token_id=2, while
         # generation_config.json has eos_token_id=[2, 128131].
         # Following this priority ensures we always get the authoritative value.
-        eos_token_id = (
-            self.hf_generation_config.get("eos_token_id")
-            or self.hf_config.get("eos_token_id")
-            or []
-        )
+        eos_token_id = self.hf_generation_config.get("eos_token_id")
+        if eos_token_id is None:
+            eos_token_id = self.hf_config.get("eos_token_id")
+        if eos_token_id is None:
+            eos_token_id = []
         if isinstance(eos_token_id, int):
             eos_token_id = [eos_token_id]
         return eos_token_id
@@ -569,6 +572,16 @@ class InferEngine(_infinilm.InferEngine):
                 "hidden_states": infinicore.Tensor(output.hidden_states),
                 "execution_report": output.execution_report,
             }
+        except BaseException as e:
+            handle_oom_and_exit(e)
+            raise
+
+    def _forward_speculative(self, round, **model_input):
+        try:
+            model_input = self._build_input(**model_input)
+            model_input._speculative_round = round
+            output = super().forward(model_input)
+            return infinicore.Tensor(output.output_ids), output.speculative_counts
         except BaseException as e:
             handle_oom_and_exit(e)
             raise

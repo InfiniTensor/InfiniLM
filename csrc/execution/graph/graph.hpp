@@ -1,6 +1,11 @@
 #pragma once
 
+#if __has_include(<capture_handle.h>)
 #include <capture_handle.h>
+#else
+// The pinned Moore SDK predates the upstream InfiniOps capture interface.
+#include "moore_capture_handle.hpp"
+#endif
 #include <functional>
 #include <memory>
 #include <string>
@@ -93,6 +98,7 @@ public:
         size_t host_segments = 0;
         bool capture_attempted = false;
         std::string fallback_reason;
+        size_t eager_model_steps = 0;
     };
 
     Graph();

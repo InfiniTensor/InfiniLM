@@ -216,6 +216,7 @@ def _load_checkpoint_shard(file_path, dtype, preserve_fp32_suffixes, *, raw, key
             "I16": infinicore.int16,
             "I32": infinicore.int32,
             "I64": infinicore.int64,
+            "F8_E4M3": infinicore.uint8,
             "F16": infinicore.float16,
             "BF16": infinicore.bfloat16,
             "F32": infinicore.float32,
@@ -240,6 +241,7 @@ def _load_checkpoint_shard(file_path, dtype, preserve_fp32_suffixes, *, raw, key
                 and (
                     (dtype is None and types[info.dtype] in cast_types)
                     or not info.dtype.startswith(("F", "BF"))
+                    or info.dtype == "F8_E4M3"
                     or name.endswith(preserve_fp32_suffixes)
                     or types[info.dtype] == dtype
                     or (types[info.dtype] in cast_types and dtype in cast_types)
@@ -300,6 +302,15 @@ def load_model_state_dict_by_file(
     }
     dist_config = getattr(model, "distributed_config", None)
     is_pipeline_parallel = dist_config is not None and dist_config.pp_size > 1
+    load_options = {}
+    if not is_pipeline_parallel:
+        from .processors import get_processor_class
+
+        load_options = get_processor_class(model_type).checkpoint_load_options(
+            model.hf_config
+        )
+    tensor_batch_size = load_options.get("tensor_batch_size")
+    skip_weight_prefixes = load_options.get("skip_weight_prefixes", ())
     scale_emb = _get_scale_emb(model_path)
     already_loaded_keys = []
     embed_tokens_torch_unscaled = None
@@ -435,6 +446,37 @@ def load_model_state_dict_by_file(
             return
         if file_list:
             for file_path in file_list:
+                if tensor_batch_size is not None:
+                    if weight_map is None:
+                        with SafeTensorsMmap(file_path) as shard:
+                            names = list(shard.tensors)
+                    else:
+                        names = [
+                            name
+                            for name, filename in weight_map.items()
+                            if os.path.join(model_path, filename) == file_path
+                        ]
+                    names = sorted(
+                        name
+                        for name in names
+                        if not name.startswith(skip_weight_prefixes)
+                    )
+                    for offset in range(0, len(names), tensor_batch_size):
+                        params = _load_checkpoint_shard(
+                            file_path,
+                            None,
+                            (),
+                            raw=True,
+                            keys=names[offset : offset + tensor_batch_size],
+                        )
+                        try:
+                            # Each rank consumes its bindings; finalization checks
+                            # the complete required/expected key union.
+                            yield os.path.basename(file_path), params, False
+                        finally:
+                            params.clear()
+                            del params
+                    continue
                 shard_raw = raw_checkpoint
                 selection = {}
                 if shard_raw and (

@@ -10,9 +10,48 @@ from .history_encoding import deepseek_history_encoder
 
 
 class DeepSeekV4Processor(BasicLLMProcessor):
+    supports_static_prefill_batching = True
+
+    @classmethod
+    def native_speculative_runner(cls):
+        from ..llm.model_runner.deepseek_v4_runner import DeepseekV4SpeculativeRunner
+
+        return DeepseekV4SpeculativeRunner
+
+    @classmethod
+    def checkpoint_load_options(cls, model_config):
+        return {
+            "tensor_batch_size": 64,
+            "skip_weight_prefixes": () if model_config.get("enable_mtp") else ("mtp.",),
+        }
+
+    _text_chat_template = """
+        {{- bos_token -}}
+        {%- for message in messages -%}
+            {%- if tools or message.get('tools') or message.get('tool_calls') -%}
+                {{- raise_exception('DeepSeek V4 text chat does not support tools.') -}}
+            {%- elif message.role == 'system' -%}
+                {{- message.content -}}
+            {%- elif message.role == 'user' -%}
+                {{- '<｜User｜>' + message.content -}}
+                {%- if (loop.last and add_generation_prompt) or
+                    (not loop.last and messages[loop.index].role == 'assistant') -%}
+                    {{- '<｜Assistant｜></think>' -}}
+                {%- endif -%}
+            {%- elif message.role == 'assistant' -%}
+                {{- message.content + eos_token -}}
+            {%- else -%}
+                {{- raise_exception('DeepSeek V4 text chat requires system, user or assistant roles.') -}}
+            {%- endif -%}
+        {%- endfor -%}
+    """
+
     def __init__(self, model_dir_path: str):
         super().__init__(model_dir_path)
         source = Path(model_dir_path) / "encoding/encoding_dsv4.py"
+        if not source.is_file():
+            self.encode_messages = None
+            return
         spec = importlib.util.spec_from_file_location("deepseek_v4_encoding", source)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
@@ -22,6 +61,21 @@ class DeepSeekV4Processor(BasicLLMProcessor):
         self, conversation, add_generation_prompt=False, tokenize=True, **kwargs
     ):
         """Render official text, or return an unbatched token-ID list when tokenized."""
+        if self.encode_messages is None:
+            if self.tokenizer.chat_template is None:
+                kwargs.setdefault("chat_template", self._text_chat_template)
+            prompt = super().apply_chat_template(
+                conversation,
+                add_generation_prompt=add_generation_prompt,
+                tokenize=False,
+                **kwargs,
+            )
+            return (
+                self.tokenizer.encode(prompt, add_special_tokens=False)
+                if tokenize
+                else prompt
+            )
+
         messages = copy.deepcopy(conversation)
         tools = kwargs.get("tools")
         if tools:
