@@ -2,7 +2,9 @@
 Scheduler - Request scheduling and batch management with Paged Attention KV Cache.
 """
 
+import heapq
 import logging
+import os
 import queue
 from typing import List, Optional
 
@@ -74,6 +76,15 @@ class Scheduler:
     ):
         self.waiting_queue = janus.Queue()
         self.running_queue = janus.Queue()
+        self._waiting_heap: list[tuple[int, int, InferenceRequest]] = []
+        self._arrival_counter: int = 0
+        self._has_low_priority_seen: bool = False
+        self.hp_priority_threshold: int = int(
+            os.environ.get("INFINILM_HP_PRIORITY_THRESHOLD", "0")
+        )
+        self.hp_reserved_blocks: int = int(
+            os.environ.get("INFINILM_HP_RESERVED_BLOCKS", "16")
+        )
         self.max_batch_size = max_batch_size
 
         self.finished_receiving_kv_req_ids: set[str] = set()
@@ -106,7 +117,24 @@ class Scheduler:
                 and not request.has_multimodal_inputs,
             )
             request.status = RequestStatus.WAITING
+            self._arrival_counter += 1
+            request.arrival_seq = self._arrival_counter
+            if request.priority > self.hp_priority_threshold:
+                self._has_low_priority_seen = True
             self.waiting_queue.sync_q.put(request)
+
+    def _drain_waiting_to_heap(self) -> None:
+        while True:
+            try:
+                req = self.waiting_queue.sync_q.get_nowait()
+            except queue.Empty:
+                break
+            if req.arrival_seq == 0:
+                self._arrival_counter += 1
+                req.arrival_seq = self._arrival_counter
+            if req.priority > self.hp_priority_threshold:
+                self._has_low_priority_seen = True
+            heapq.heappush(self._waiting_heap, (req.priority, req.arrival_seq, req))
 
     def _exceeds_token_budget(
         self,
@@ -134,19 +162,33 @@ class Scheduler:
         current_num_batched_tokens = 0
         current_prefill_extra_blocks = 0
 
-        # Process Waiting queue (prefill phase)
+        # Drain newly arrived waiting requests into the priority heap.
+        self._drain_waiting_to_heap()
+
+        # Process Waiting queue (prefill phase) in strict (priority, arrival_seq) order.
+        has_hp_scheduled = False
         while (
             len(scheduled_requests) < self.max_batch_size
             and current_num_batched_tokens < self.max_num_batched_tokens
+            and self._waiting_heap
         ):
-            try:
-                req = self.waiting_queue.sync_q.get_nowait()
-            except queue.Empty:
-                break
+            _, _, req = heapq.heappop(self._waiting_heap)
             # Skip requests that were already finished (e.g., timed out/canceled while waiting)
             if req.is_finished():
                 self.complete_requests([req])
                 continue
+
+            is_low_prio = req.priority > self.hp_priority_threshold
+            # High-priority fast-path isolation:
+            # 1) Never bundle lower-priority prefills into a high-priority prefill step.
+            # 2) When mixed priorities are active, admit at most 1 low-priority prefill
+            #    per step so an arriving high-priority request can preempt on the next step.
+            if scheduled_requests and (
+                (has_hp_scheduled and is_low_prio)
+                or (self._has_low_priority_seen and is_low_prio)
+            ):
+                deferred_requests.append(req)
+                break
 
             if req.num_computed_tokens == 0:
                 if self.has_mamba_cache:
@@ -282,6 +324,8 @@ class Scheduler:
 
             current_prefill_extra_blocks += self._get_prefill_extra_blocks(req)
             scheduled_requests.append(req)
+            if req.priority <= self.hp_priority_threshold:
+                has_hp_scheduled = True
 
             num_tokens_this_step = req.get_prompt_length() - req.num_local_cached_tokens
             current_num_batched_tokens += num_tokens_this_step
@@ -290,7 +334,7 @@ class Scheduler:
 
         if deferred_requests:
             for req in deferred_requests:
-                self.waiting_queue.sync_q.put(req)
+                heapq.heappush(self._waiting_heap, (req.priority, req.arrival_seq, req))
 
         # Return prefill batch if any waiting requests were scheduled
         if scheduled_requests:
@@ -491,8 +535,17 @@ class Scheduler:
         # Include decode headroom for requests accepted earlier in this batch.
         total_required_blocks += current_prefill_extra_blocks
 
+        # Reserve KV headroom for high-priority requests so background low-priority
+        # traffic cannot saturate all KV blocks and block high-priority admission.
+        usable_blocks = self.cache_manager.get_total_usable_blocks()
+        if (
+            self.hp_reserved_blocks > 0
+            and request.priority > self.hp_priority_threshold
+        ):
+            usable_blocks = max(0, usable_blocks - self.hp_reserved_blocks)
+
         # Compare with total usable blocks in cache manager
-        return total_required_blocks <= self.cache_manager.get_total_usable_blocks()
+        return total_required_blocks <= usable_blocks
 
     def _get_prefill_extra_blocks(self, request: InferenceRequest) -> int:
         total_length = request.get_prompt_length()

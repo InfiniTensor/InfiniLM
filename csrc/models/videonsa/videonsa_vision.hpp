@@ -32,6 +32,9 @@ public:
                             const infinicore::Device &device);
 
     infinicore::Tensor forward(const infinicore::Tensor &hidden_states,
+                               const infinicore::Tensor &pos_ids,
+                               const infinicore::Tensor &sin_table,
+                               const infinicore::Tensor &cos_table,
                                const std::vector<int64_t> *cu_window_seqlens = nullptr) const;
 
 private:
@@ -65,6 +68,9 @@ public:
                         const infinicore::Device &device);
 
     infinicore::Tensor forward(const infinicore::Tensor &hidden_states,
+                               const infinicore::Tensor &pos_ids,
+                               const infinicore::Tensor &sin_table,
+                               const infinicore::Tensor &cos_table,
                                const std::vector<int64_t> *cu_window_seqlens = nullptr) const;
 
 private:
@@ -105,6 +111,8 @@ private:
     struct WindowMetadata {
         std::vector<int64_t> patch_order;
         std::vector<int64_t> reverse_order;
+        std::vector<int64_t> patch_pos_h;
+        std::vector<int64_t> patch_pos_w;
         std::vector<int64_t> cu_window_seqlens;
         std::vector<int64_t> cu_full_seqlens;
     };
@@ -115,6 +123,7 @@ private:
 
     size_t depth_;
     size_t hidden_size_;
+    size_t num_heads_;
     size_t patch_size_;
     size_t spatial_merge_size_;
     size_t spatial_merge_unit_;

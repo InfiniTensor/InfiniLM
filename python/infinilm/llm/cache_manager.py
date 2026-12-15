@@ -318,7 +318,8 @@ class BlockManager:
         self, block_table: List[int], num_tokens: int
     ) -> tuple[List[int], int]:
         """Allocate the slot used to compute the latest logical token."""
-        if (num_tokens - 1) % self.block_size == 0:
+        required_blocks = (num_tokens + self.block_size - 1) // self.block_size
+        while len(block_table) < required_blocks:
             if not self.free_block_ids and not self.try_free_blocks(1):
                 raise RuntimeError("No available cache blocks")
             block_table.append(self._allocate_block().block_id)

@@ -250,6 +250,8 @@ class InferenceServer:
         # Support both legacy path and OpenAI-style /v1 prefix for proxy/router compatibility.
         @app.post("/chat/completions")
         @app.post("/v1/chat/completions")
+        @app.post("/completions")
+        @app.post("/v1/completions")
         async def chat_completions(request: Request):
             try:
                 data = await request.json()
@@ -258,16 +260,19 @@ class InferenceServer:
                 logger.error(f"Failed to parse request JSON: {e}")
                 return JSONResponse(content={"error": "Invalid JSON"}, status_code=400)
 
-            if not data.get("messages"):
-                if not data.get("prompt"):
-                    return JSONResponse(
-                        content={"error": "No message provided"}, status_code=400
-                    )
-                else:
-                    data["messages"] = [{"role": "user", "content": data.get("prompt")}]
+            # Support priority via JSON body or HTTP header X-Request-Priority
+            if data.get("priority") is None:
+                hdr_prio = request.headers.get("x-request-priority")
+                if hdr_prio is not None:
+                    try:
+                        data["priority"] = int(hdr_prio)
+                    except ValueError:
+                        pass
 
-            # Normalize messages to handle multimodal content (list format)
-            data["messages"] = data.get("messages", [])
+            if not data.get("messages") and data.get("prompt") is None:
+                return JSONResponse(
+                    content={"error": "No message provided"}, status_code=400
+                )
 
             stream = data.get("stream", False)
             request_id = f"cmpl-{uuid.uuid4().hex}"
@@ -382,7 +387,7 @@ class InferenceServer:
             top_k=int(pick("top_k", self.top_k)),
             max_tokens=int(max_tokens) if max_tokens is not None else None,
             stop=stop,
-            ignore_eos=self.ignore_eos,
+            ignore_eos=bool(pick("ignore_eos", self.ignore_eos)),
         )
 
     async def _stream_chat(self, request_id: str, data: dict, http_request: Request):
@@ -391,17 +396,25 @@ class InferenceServer:
         _abort_reason = FinishReason.CANCELED
 
         try:
-            messages = data.get("messages", [])
             sampling_params = self._build_sampling_params(data)
 
-            req = self.engine.add_chat_request(
-                messages=messages,
-                sampling_params=sampling_params,
-                request_id=request_id,
-                request_data=data,
-                add_generation_prompt=bool(data.get("add_generation_prompt", True)),
-                chat_template_kwargs=data.get("chat_template_kwargs") or {},
-            )
+            if data.get("messages"):
+                req = self.engine.add_chat_request(
+                    messages=data["messages"],
+                    sampling_params=sampling_params,
+                    request_id=request_id,
+                    request_data=data,
+                    add_generation_prompt=bool(data.get("add_generation_prompt", True)),
+                    chat_template_kwargs=data.get("chat_template_kwargs") or {},
+                )
+            else:
+                req = self.engine.add_request(
+                    messages=None,
+                    prompt=data["prompt"],
+                    sampling_params=sampling_params,
+                    request_id=request_id,
+                    request_data=data,
+                )
 
             async for token_output in self.engine.stream_request(
                 req,
@@ -496,17 +509,25 @@ class InferenceServer:
         _abort_reason = FinishReason.CANCELED
 
         try:
-            messages = data.get("messages", [])
             sampling_params = self._build_sampling_params(data)
 
-            req = self.engine.add_chat_request(
-                messages=messages,
-                sampling_params=sampling_params,
-                request_id=request_id,
-                request_data=data,
-                add_generation_prompt=bool(data.get("add_generation_prompt", True)),
-                chat_template_kwargs=data.get("chat_template_kwargs") or {},
-            )
+            if data.get("messages"):
+                req = self.engine.add_chat_request(
+                    messages=data["messages"],
+                    sampling_params=sampling_params,
+                    request_id=request_id,
+                    request_data=data,
+                    add_generation_prompt=bool(data.get("add_generation_prompt", True)),
+                    chat_template_kwargs=data.get("chat_template_kwargs") or {},
+                )
+            else:
+                req = self.engine.add_request(
+                    messages=None,
+                    prompt=data["prompt"],
+                    sampling_params=sampling_params,
+                    request_id=request_id,
+                    request_data=data,
+                )
 
             # Collect all generated tokens
             output_text = ""
@@ -528,7 +549,11 @@ class InferenceServer:
                 # Skip EOS token text for OpenAI API compatibility
                 # Check if this token is an EOS token by comparing token_id with eos_token_ids
                 eos_token_ids = self.engine.engine.eos_token_ids
-                is_eos_token = eos_token_ids and token_output.token_id in eos_token_ids
+                is_eos_token = (
+                    not sampling_params.ignore_eos
+                    and eos_token_ids
+                    and token_output.token_id in eos_token_ids
+                )
 
                 if not is_eos_token and token_output.token_text:
                     output_text += token_output.token_text

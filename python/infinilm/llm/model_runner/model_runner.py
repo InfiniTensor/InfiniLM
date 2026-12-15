@@ -1,4 +1,6 @@
 import logging
+import os
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Generator
@@ -18,6 +20,27 @@ from infinilm.modeling_utils import load_model_state_dict_by_file
 from infinilm.processors import AutoInfinilmProcessor
 
 logger = logging.getLogger(__name__)
+
+# Optional NVTX ranges for ixsys (`-t cuda,nvtx`), enabled by INFINI_NVTX.
+# Disabled by default; when disabled the helpers below are no-ops.
+_nvtx_lib = None
+if os.environ.get("INFINI_NVTX"):
+    try:
+        import ctypes
+
+        _nvtx_lib = ctypes.CDLL("/usr/local/corex/lib64/libnvToolsExt.so")
+    except OSError:
+        _nvtx_lib = None
+
+
+def _nvtx_range_push(name: str) -> None:
+    if _nvtx_lib is not None:
+        _nvtx_lib.nvtxRangePushA(name.encode())
+
+
+def _nvtx_range_pop() -> None:
+    if _nvtx_lib is not None:
+        _nvtx_lib.nvtxRangePop()
 
 
 @dataclass
@@ -221,6 +244,9 @@ class ModelRunner:
         if self.speculative_runner is not None:
             return self._model_forward_with_speculative(scheduler_output, model_input)
 
+        if self._use_deepseek_dspark(scheduler_output):
+            return self._deepseek_dspark_forward(scheduler_output, model_input)
+
         # Wake every stage before stage 0 enters forward. Each worker receives
         # the same metadata and then blocks in its model on the activation from
         # the preceding stage. Stage 0 waits for all acknowledgements afterward.
@@ -243,6 +269,114 @@ class ModelRunner:
 
     def _model_forward_with_speculative(self, scheduler_output, model_input):
         return self.speculative_runner.forward(scheduler_output, model_input)
+
+    def _use_deepseek_dspark(self, scheduler_output):
+        return (
+            self.model_engine.model_type == "deepseek_v4"
+            and self.config.top_k == 1
+            and scheduler_output.num_requests >= 1
+            and not scheduler_output.is_prefill
+        )
+
+    def _deepseek_dspark_forward(self, scheduler_output, model_input):
+        # The target forward also runs the DSpark block for all active requests.
+        # `hidden_states` carries the drafted token ids of shape [B, chain_len],
+        # starting with each request's own next token.
+        metric_timer = os.environ.get("INFINI_METRIC_TIMER")
+        metric_start = time.perf_counter() if metric_timer else 0.0
+        _nvtx_range_push("dspark_target_plus_draft")
+        try:
+            raw = self.model_engine.forward_raw(
+                **model_input, sample_all_positions=False
+            )
+        finally:
+            _nvtx_range_pop()
+        if metric_timer:
+            print(
+                f"METRIC_MTP target_plus_draft_ms {(time.perf_counter() - metric_start) * 1000.0:.3f}",
+                flush=True,
+            )
+        sampled = raw["output_ids"].to_numpy().tolist()
+        draft_tensor = raw["hidden_states"]
+        num_reqs = scheduler_output.num_requests
+        if draft_tensor is None or draft_tensor.numel() == 0 or len(sampled) != num_reqs:
+            return sampled
+        flat_draft = [int(token) for token in draft_tensor.to_numpy().reshape(-1).tolist()]
+        if not flat_draft or len(flat_draft) % num_reqs != 0:
+            return sampled
+        chain_len = len(flat_draft) // num_reqs
+        drafts = [
+            flat_draft[r * chain_len : (r + 1) * chain_len] for r in range(num_reqs)
+        ]
+        for r in range(num_reqs):
+            if drafts[r][0] != int(sampled[r]):
+                return sampled
+
+        verify_tokens = []
+        verify_positions = []
+        past_lens = []
+        total_lens = []
+        input_offsets = [0]
+        cu_seqlens = [0]
+        for r, req in enumerate(scheduler_output.scheduled_requests):
+            base_len = req.get_total_length()
+            verify_tokens.extend(drafts[r])
+            verify_positions.extend(range(base_len, base_len + chain_len))
+            past_lens.append(base_len)
+            total_len = base_len + chain_len
+            total_lens.append(total_len)
+            input_offsets.append(len(verify_tokens))
+            cu_seqlens.append(cu_seqlens[-1] + total_len)
+
+        verify_start = time.perf_counter() if metric_timer else 0.0
+        _nvtx_range_push("dspark_verify")
+        verify = self.model_engine.forward_raw(
+            input_ids=infinicore.from_list([verify_tokens], dtype=infinicore.int64),
+            position_ids=infinicore.from_list(verify_positions, dtype=infinicore.int64),
+            past_kv_lengths=infinicore.from_list(past_lens, dtype=infinicore.int32),
+            total_kv_lengths=infinicore.from_list(total_lens, dtype=infinicore.int32),
+            input_offsets=infinicore.from_list(input_offsets, dtype=infinicore.int32),
+            cu_seqlens=infinicore.from_list(cu_seqlens, dtype=infinicore.int32),
+            block_tables=model_input.get("block_tables"),
+            sample_all_positions=True,
+            temperature=1.0,
+            top_k=1,
+            top_p=1.0,
+        )
+        _nvtx_range_pop()
+        if metric_timer:
+            print(
+                f"METRIC_MTP verify_ms {(time.perf_counter() - verify_start) * 1000.0:.3f}",
+                flush=True,
+            )
+        verify_ids = [
+            int(token) for token in verify["output_ids"].to_numpy().reshape(-1).tolist()
+        ]
+        if len(verify_ids) < num_reqs * chain_len:
+            return sampled
+
+        batch_outputs = []
+        for r, req in enumerate(scheduler_output.scheduled_requests):
+            draft = drafts[r]
+            req_verify = verify_ids[r * chain_len : (r + 1) * chain_len]
+            accepted = 1
+            correction = None
+            for idx in range(1, chain_len):
+                expected = req_verify[idx - 1]
+                if draft[idx] != expected:
+                    correction = expected
+                    break
+                accepted += 1
+            if correction is None:
+                correction = req_verify[chain_len - 1]
+            output_tokens = draft[:accepted] + [correction]
+            max_tokens = req.sampling_params.max_tokens
+            if max_tokens is not None:
+                remaining = max_tokens - req.get_num_generated_tokens()
+                if remaining > 0:
+                    output_tokens = output_tokens[:remaining]
+            batch_outputs.append(output_tokens)
+        return batch_outputs
 
     @contextmanager
     def maybe_get_kv_connector_output(

@@ -1,8 +1,74 @@
 #include "mamba_for_causal_lm.hpp"
+#include "../../utils.hpp"
 #include "../models_registry.hpp"
+#include "infinicore/context/context.hpp"
+#include <cstdio>
+#include <cstdlib>
+#include <infinirt.h>
 #include <stdexcept>
+#include <vector>
 
 namespace infinilm::models::mamba {
+namespace {
+
+struct MambaGenTimer {
+    bool enabled = std::getenv("INFINI_MODEL_TIMER") != nullptr;
+    bool dev_ok = false;
+    infiniDevice_t dev_kind{};
+    int dev_id = 0;
+    void capture_device() {
+        if (!dev_ok) {
+            dev_ok = infinirtGetDevice(&dev_kind, &dev_id) == INFINI_STATUS_SUCCESS;
+        }
+    }
+    struct Entry {
+        int bucket = 0; // 0: prefill, 1: decode
+        size_t seq = 0;
+        infinirtEvent_t a = nullptr, b = nullptr;
+    };
+    std::vector<Entry> entries;
+    ~MambaGenTimer() {
+        if (!enabled || entries.empty()) {
+            return;
+        }
+        if (dev_ok) {
+            infinirtSetDevice(dev_kind, dev_id);
+        }
+        const char *names[2] = {"prefill", "decode"};
+        double ms[2] = {0, 0};
+        size_t calls[2] = {0, 0};
+        size_t last_seq[2] = {0, 0};
+        for (const auto &e : entries) {
+            float m = 0.0f;
+            infinirtEventSynchronize(e.b);
+            infinirtEventElapsedTime(&m, e.a, e.b);
+            infinirtEventDestroy(e.a);
+            infinirtEventDestroy(e.b);
+            ms[e.bucket] += m;
+            calls[e.bucket] += 1;
+            last_seq[e.bucket] = e.seq;
+        }
+        for (int b = 0; b < 2; ++b) {
+            if (calls[b] == 0) {
+                continue;
+            }
+            std::fprintf(stderr,
+                         "METRIC_MAMBA_GEN %s seq %zu calls %zu total_ms %.3f avg_ms %.4f\n",
+                         names[b],
+                         last_seq[b],
+                         calls[b],
+                         ms[b],
+                         ms[b] / static_cast<double>(calls[b]));
+        }
+    }
+};
+
+MambaGenTimer &mamba_gen_timer() {
+    thread_local MambaGenTimer timer;
+    return timer;
+}
+
+} // namespace
 
 std::shared_ptr<infinilm::config::ModelConfig>
 create_mamba_model_config(std::shared_ptr<infinilm::config::ModelConfig> config) {
@@ -54,8 +120,19 @@ MambaMixer::MambaMixer(std::shared_ptr<infinilm::config::ModelConfig> config,
 infinicore::Tensor MambaMixer::forward(const infinicore::Tensor &hidden_states) const {
     auto x_mut = const_cast<infinicore::Tensor &>(hidden_states);
     auto projected = in_proj_->forward(x_mut);
-    auto x = projected->narrow({{2, 0, intermediate_size_}})->contiguous();
-    auto gate = projected->narrow({{2, intermediate_size_, intermediate_size_}})->contiguous();
+    const size_t batch = projected->size(0);
+    const size_t seq_len = projected->size(1);
+    const bool single_token = (batch == 1 && seq_len == 1);
+    infinicore::Tensor x;
+    infinicore::Tensor gate;
+    if (single_token) {
+        auto proj_1d = projected->view({intermediate_size_ * 2});
+        x = proj_1d->narrow({{0, 0, intermediate_size_}})->view({1, 1, intermediate_size_});
+        gate = proj_1d->narrow({{0, intermediate_size_, intermediate_size_}})->view({1, 1, intermediate_size_});
+    } else {
+        x = projected->narrow({{2, 0, intermediate_size_}})->contiguous();
+        gate = projected->narrow({{2, intermediate_size_, intermediate_size_}})->contiguous();
+    }
 
     auto &cache_vec = infinilm::global_state::get_forward_context().kv_cache_vec;
     const size_t conv_idx = layer_idx_ * 2;
@@ -77,16 +154,42 @@ infinicore::Tensor MambaMixer::forward(const infinicore::Tensor &hidden_states) 
         std::nullopt,
         std::nullopt,
         std::nullopt);
-    conv_out = infinicore::op::silu(conv_out);
+    infinicore::op::silu_(conv_out, conv_out);
 
     auto ssm_params_in = conv_out;
     auto ssm_params = x_proj_->forward(ssm_params_in);
-    auto time_step = ssm_params->narrow({{2, 0, time_step_rank_}})->contiguous();
-    auto b = ssm_params->narrow({{2, time_step_rank_, state_size_}})->contiguous();
-    auto c = ssm_params->narrow({{2, time_step_rank_ + state_size_, state_size_}})->contiguous();
+    infinicore::Tensor time_step;
+    infinicore::Tensor b;
+    infinicore::Tensor c;
+    if (single_token) {
+        auto p1d = ssm_params->view({time_step_rank_ + state_size_ * 2});
+        time_step = p1d->narrow({{0, 0, time_step_rank_}})->view({1, 1, time_step_rank_});
+        b = p1d->narrow({{0, time_step_rank_, state_size_}})->view({1, 1, state_size_});
+        c = p1d->narrow({{0, time_step_rank_ + state_size_, state_size_}})->view({1, 1, state_size_});
+    } else {
+        time_step = ssm_params->narrow({{2, 0, time_step_rank_}})->contiguous();
+        b = ssm_params->narrow({{2, time_step_rank_, state_size_}})->contiguous();
+        c = ssm_params->narrow({{2, time_step_rank_ + state_size_, state_size_}})->contiguous();
+    }
     auto dt_in = time_step;
     auto dt = dt_proj_->forward(dt_in);
+    auto &mt = mamba_gen_timer();
+    MambaGenTimer::Entry mentry{};
+    infinirtStream_t mstream = mt.enabled ? infinicore::context::getStream() : nullptr;
+    if (mt.enabled) {
+        mt.capture_device();
+        const size_t seq = conv_out->size(1);
+        mentry.bucket = seq > 1 ? 0 : 1;
+        mentry.seq = seq;
+        infinirtEventCreate(&mentry.a);
+        infinirtEventCreate(&mentry.b);
+        infinirtEventRecord(mentry.a, mstream);
+    }
     auto scan = infinicore::op::mamba_selective_scan(conv_out, dt, b, c, A_log_, D_, gate, dt_bias_zero_, ssm_state);
+    if (mt.enabled) {
+        infinirtEventRecord(mentry.b, mstream);
+        mt.entries.push_back(mentry);
+    }
     auto scan_mut = scan;
     return out_proj_->forward(scan_mut);
 }
@@ -105,7 +208,8 @@ infinicore::Tensor MambaBlock::forward(const infinicore::Tensor &hidden_states) 
     auto residual = hidden_states;
     auto x = norm_->forward(hidden_states);
     x = mixer_->forward(x);
-    return infinicore::op::add(x, residual);
+    infinicore::op::add_(x, x, residual);
+    return x;
 }
 
 MambaModel::MambaModel(std::shared_ptr<infinilm::config::ModelConfig> config,
@@ -124,6 +228,17 @@ MambaModel::MambaModel(std::shared_ptr<infinilm::config::ModelConfig> config,
 }
 
 infinicore::Tensor MambaModel::forward(const infinilm::InfinilmModel::Input &input) const {
+    if (input.past_sequence_lengths.has_value()) {
+        auto past_cpu = input.past_sequence_lengths.value()->to(infinicore::Device::cpu());
+        if (past_cpu->numel() > 0 && reinterpret_cast<const int32_t *>(past_cpu->data())[0] == 0) {
+            auto &cache_vec = infinilm::global_state::get_forward_context().kv_cache_vec;
+            for (auto &state : cache_vec) {
+                if (state && state->numel() > 0) {
+                    ::set_zeros_device_async(state);
+                }
+            }
+        }
+    }
     auto input_ids = input.input_ids.value();
     if (input_ids->shape().size() == 1) {
         input_ids = input_ids->view({1, input_ids->shape()[0]});

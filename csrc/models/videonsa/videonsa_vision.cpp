@@ -1,15 +1,91 @@
 #include "videonsa_vision.hpp"
 
+#include "../../utils.hpp"
 #include "infinicore/context/context.hpp"
+#include "infinicore/nn/rope.hpp"
 #include "infinicore/ops.hpp"
 #include "infinicore/ops/cat.hpp"
-#include "infinicore/ops/take.hpp"
+#include "infinicore/ops/embedding.hpp"
+#include "infinicore/ops/rope.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <numeric>
 #include <stdexcept>
 
 namespace infinilm::models::videonsa {
+
+namespace {
+
+constexpr size_t kVisionDenseQTile = 512;
+
+void build_vision_rope_tables(const std::vector<int64_t> &pos_h,
+                              const std::vector<int64_t> &pos_w,
+                              size_t head_dim,
+                              const infinicore::DataType &dtype,
+                              const infinicore::Device &device,
+                              infinicore::Tensor &pos_ids_out,
+                              infinicore::Tensor &sin_table_out,
+                              infinicore::Tensor &cos_table_out) {
+    const size_t seq_len = pos_h.size();
+    const size_t half_dim = head_dim / 2;
+    const size_t quarter_dim = half_dim / 2;
+    std::vector<float> inv_freq(quarter_dim);
+    for (size_t k = 0; k < quarter_dim; ++k) {
+        inv_freq[k] = 1.0f / std::pow(10000.0f, static_cast<float>(2 * k) / static_cast<float>(half_dim));
+    }
+
+    const size_t numel = seq_len * half_dim;
+    std::vector<float> sin_f32(numel);
+    std::vector<float> cos_f32(numel);
+    std::vector<int64_t> seq_pos(seq_len);
+    for (size_t p = 0; p < seq_len; ++p) {
+        seq_pos[p] = static_cast<int64_t>(p);
+        const float h = static_cast<float>(pos_h[p]);
+        const float w = static_cast<float>(pos_w[p]);
+        const size_t base = p * half_dim;
+        for (size_t k = 0; k < quarter_dim; ++k) {
+            const float ah = h * inv_freq[k];
+            const float aw = w * inv_freq[k];
+            sin_f32[base + k] = std::sin(ah);
+            cos_f32[base + k] = std::cos(ah);
+            sin_f32[base + quarter_dim + k] = std::sin(aw);
+            cos_f32[base + quarter_dim + k] = std::cos(aw);
+        }
+    }
+
+    const auto cpu = infinicore::Device::cpu();
+    pos_ids_out = infinicore::Tensor::empty({seq_len}, infinicore::DataType::I64, device);
+    auto pos_cpu = infinicore::Tensor::from_blob(seq_pos.data(), {seq_len}, infinicore::DataType::I64, cpu);
+    pos_ids_out->copy_from(pos_cpu);
+
+    sin_table_out = infinicore::Tensor::empty({seq_len, half_dim}, dtype, device);
+    cos_table_out = infinicore::Tensor::empty({seq_len, half_dim}, dtype, device);
+    if (dtype == infinicore::DataType::F32) {
+        sin_table_out->copy_from(infinicore::Tensor::from_blob(sin_f32.data(), {seq_len, half_dim}, infinicore::DataType::F32, cpu));
+        cos_table_out->copy_from(infinicore::Tensor::from_blob(cos_f32.data(), {seq_len, half_dim}, infinicore::DataType::F32, cpu));
+    } else if (dtype == infinicore::DataType::BF16) {
+        std::vector<uint16_t> sin_bf16(numel), cos_bf16(numel);
+        for (size_t i = 0; i < numel; ++i) {
+            sin_bf16[i] = f32_to_bf16(sin_f32[i]);
+            cos_bf16[i] = f32_to_bf16(cos_f32[i]);
+        }
+        sin_table_out->copy_from(infinicore::Tensor::from_blob(sin_bf16.data(), {seq_len, half_dim}, infinicore::DataType::BF16, cpu));
+        cos_table_out->copy_from(infinicore::Tensor::from_blob(cos_bf16.data(), {seq_len, half_dim}, infinicore::DataType::BF16, cpu));
+    } else if (dtype == infinicore::DataType::F16) {
+        std::vector<uint16_t> sin_f16(numel), cos_f16(numel);
+        for (size_t i = 0; i < numel; ++i) {
+            sin_f16[i] = f32_to_f16(sin_f32[i]);
+            cos_f16[i] = f32_to_f16(cos_f32[i]);
+        }
+        sin_table_out->copy_from(infinicore::Tensor::from_blob(sin_f16.data(), {seq_len, half_dim}, infinicore::DataType::F16, cpu));
+        cos_table_out->copy_from(infinicore::Tensor::from_blob(cos_f16.data(), {seq_len, half_dim}, infinicore::DataType::F16, cpu));
+    } else {
+        throw std::runtime_error("VideoNSAVisionModel: unsupported dtype for vision RoPE");
+    }
+}
+
+} // namespace
 
 VideoNSAPatchEmbed::VideoNSAPatchEmbed(const nlohmann::json &config,
                                        const infinicore::DataType &dtype,
@@ -40,10 +116,19 @@ VideoNSAVisionAttention::VideoNSAVisionAttention(const nlohmann::json &config,
 }
 
 infinicore::Tensor VideoNSAVisionAttention::forward(const infinicore::Tensor &hidden_states,
+                                                    const infinicore::Tensor &pos_ids,
+                                                    const infinicore::Tensor &sin_table,
+                                                    const infinicore::Tensor &cos_table,
                                                     const std::vector<int64_t> *cu_window_seqlens) const {
     const size_t seq_len = hidden_states->size(0);
     auto hidden = const_cast<infinicore::Tensor &>(hidden_states);
     auto qkv = qkv_->forward(hidden)->view({seq_len, 3, num_heads_, head_dim_});
+
+    // Apply 2D axial vision RoPE (GPT-NeoX half-split) in-place to Q and K.
+    auto q_all = qkv->narrow({{1, 0, 1}})->squeeze(1);
+    auto k_all = qkv->narrow({{1, 1, 1}})->squeeze(1);
+    infinicore::op::rope_(q_all, q_all, pos_ids, sin_table, cos_table, infinicore::nn::RoPE::Algo::GPT_NEOX);
+    infinicore::op::rope_(k_all, k_all, pos_ids, sin_table, cos_table, infinicore::nn::RoPE::Algo::GPT_NEOX);
 
     auto run_dense = [&](size_t start, size_t len) -> infinicore::Tensor {
         auto q = qkv->narrow({{0, start, len}, {1, 0, 1}})->squeeze(1)->permute({1, 0, 2})->contiguous();
@@ -53,13 +138,31 @@ infinicore::Tensor VideoNSAVisionAttention::forward(const infinicore::Tensor &hi
         auto q_flat = q->view({num_heads_, len, head_dim_});
         auto k_flat = k->view({num_heads_, len, head_dim_});
         auto v_flat = v->view({num_heads_, len, head_dim_});
-        auto attn = infinicore::op::matmul(q_flat, k_flat->permute({0, 2, 1}), scale_);
-        infinicore::op::softmax_(attn, attn, -1);
-        return infinicore::op::matmul(attn, v_flat)
-            ->view({num_heads_, len, head_dim_})
-            ->permute({1, 0, 2})
-            ->contiguous()
-            ->view({len, hidden_size_});
+        if (len <= kVisionDenseQTile) {
+            auto attn = infinicore::op::matmul(q_flat, k_flat->permute({0, 2, 1}), scale_);
+            infinicore::op::softmax_(attn, attn, -1);
+            return infinicore::op::matmul(attn, v_flat)
+                ->view({num_heads_, len, head_dim_})
+                ->permute({1, 0, 2})
+                ->contiguous()
+                ->view({len, hidden_size_});
+        }
+        // Q-tiled dense attention for full-attention layers to avoid multi-GiB [H, L, L] allocation and L2 thrashing.
+        auto k_t = k_flat->permute({0, 2, 1});
+        auto out_buf = infinicore::Tensor::empty({len, hidden_size_}, hidden_states->dtype(), hidden_states->device());
+        for (size_t q_off = 0; q_off < len; q_off += kVisionDenseQTile) {
+            const size_t q_len = std::min(kVisionDenseQTile, len - q_off);
+            auto q_tile = q_flat->narrow({{1, q_off, q_len}})->contiguous();
+            auto attn = infinicore::op::matmul(q_tile, k_t, scale_);
+            infinicore::op::softmax_(attn, attn, -1);
+            auto out_tile = infinicore::op::matmul(attn, v_flat)
+                                ->view({num_heads_, q_len, head_dim_})
+                                ->permute({1, 0, 2})
+                                ->contiguous()
+                                ->view({q_len, hidden_size_});
+            out_buf->narrow({{0, q_off, q_len}})->copy_from(out_tile);
+        }
+        return out_buf;
     };
 
     infinicore::Tensor out;
@@ -90,16 +193,48 @@ infinicore::Tensor VideoNSAVisionAttention::forward(const infinicore::Tensor &hi
                       ->contiguous()
                       ->view({seq_len, hidden_size_});
         } else {
-            std::vector<infinicore::Tensor> chunks;
-            chunks.reserve(cu_window_seqlens->size() - 1);
-            for (size_t i = 0; i + 1 < cu_window_seqlens->size(); ++i) {
-                const size_t start = static_cast<size_t>((*cu_window_seqlens)[i]);
-                const size_t end = static_cast<size_t>((*cu_window_seqlens)[i + 1]);
-                if (end > start) {
-                    chunks.push_back(run_dense(start, end - start));
+            // Batch contiguous runs of equal-length windows to avoid launching hundreds of tiny matmuls.
+            auto out_buf = infinicore::Tensor::empty({seq_len, hidden_size_}, hidden_states->dtype(), hidden_states->device());
+            const size_t total_windows = cu_window_seqlens->size() - 1;
+            size_t idx = 0;
+            while (idx < total_windows) {
+                const size_t run_start = static_cast<size_t>((*cu_window_seqlens)[idx]);
+                const size_t win_len = static_cast<size_t>((*cu_window_seqlens)[idx + 1] - (*cu_window_seqlens)[idx]);
+                if (win_len == 0) {
+                    ++idx;
+                    continue;
                 }
+                size_t run_end_idx = idx + 1;
+                while (run_end_idx < total_windows
+                       && static_cast<size_t>((*cu_window_seqlens)[run_end_idx + 1] - (*cu_window_seqlens)[run_end_idx]) == win_len) {
+                    ++run_end_idx;
+                }
+                const size_t num_win = run_end_idx - idx;
+                const size_t run_tokens = num_win * win_len;
+                if (num_win == 1) {
+                    out_buf->narrow({{0, run_start, win_len}})->copy_from(run_dense(run_start, win_len));
+                } else {
+                    auto qkv_run = qkv->narrow({{0, run_start, run_tokens}})
+                                       ->contiguous()
+                                       ->view({num_win, win_len, 3, num_heads_, head_dim_});
+                    auto q = qkv_run->narrow({{2, 0, 1}})->squeeze(2)->permute({0, 2, 1, 3})->contiguous();
+                    auto k = qkv_run->narrow({{2, 1, 1}})->squeeze(2)->permute({0, 2, 1, 3})->contiguous();
+                    auto v = qkv_run->narrow({{2, 2, 1}})->squeeze(2)->permute({0, 2, 1, 3})->contiguous();
+                    auto q_flat = q->view({num_win * num_heads_, win_len, head_dim_});
+                    auto k_flat = k->view({num_win * num_heads_, win_len, head_dim_});
+                    auto v_flat = v->view({num_win * num_heads_, win_len, head_dim_});
+                    auto attn = infinicore::op::matmul(q_flat, k_flat->permute({0, 2, 1}), scale_);
+                    infinicore::op::softmax_(attn, attn, -1);
+                    auto run_out = infinicore::op::matmul(attn, v_flat)
+                                       ->view({num_win, num_heads_, win_len, head_dim_})
+                                       ->permute({0, 2, 1, 3})
+                                       ->contiguous()
+                                       ->view({run_tokens, hidden_size_});
+                    out_buf->narrow({{0, run_start, run_tokens}})->copy_from(run_out);
+                }
+                idx = run_end_idx;
             }
-            out = chunks.size() == 1 ? chunks.front() : infinicore::op::cat(chunks, 0);
+            out = out_buf;
         }
     }
     return proj_->forward(out);
@@ -134,10 +269,13 @@ VideoNSAVisionBlock::VideoNSAVisionBlock(const nlohmann::json &config,
 }
 
 infinicore::Tensor VideoNSAVisionBlock::forward(const infinicore::Tensor &hidden_states,
+                                                const infinicore::Tensor &pos_ids,
+                                                const infinicore::Tensor &sin_table,
+                                                const infinicore::Tensor &cos_table,
                                                 const std::vector<int64_t> *cu_window_seqlens) const {
     auto residual = hidden_states;
     auto x = norm1_->forward(hidden_states);
-    x = attn_->forward(x, cu_window_seqlens);
+    x = attn_->forward(x, pos_ids, sin_table, cos_table, cu_window_seqlens);
     x = infinicore::op::add(x, residual);
 
     residual = x;
@@ -170,6 +308,7 @@ VideoNSAVisionModel::VideoNSAVisionModel(const nlohmann::json &config,
                                          const infinicore::Device &device)
     : depth_(config.value("depth", 32)),
       hidden_size_(config.value("hidden_size", 1280)),
+      num_heads_(config.value("num_heads", 16)),
       patch_size_(config.value("patch_size", 14)),
       spatial_merge_size_(config.value("spatial_merge_size", 2)),
       spatial_merge_unit_(spatial_merge_size_ * spatial_merge_size_),
@@ -229,6 +368,10 @@ VideoNSAVisionModel::WindowMetadata VideoNSAVisionModel::build_window_metadata_(
                             const int64_t merged_idx = merged_offset + t * llm_h * llm_w + h * llm_w + w;
                             for (size_t u = 0; u < spatial_merge_unit_; ++u) {
                                 meta.patch_order.push_back(merged_idx * static_cast<int64_t>(spatial_merge_unit_) + static_cast<int64_t>(u));
+                                const int64_t dh = static_cast<int64_t>(u / spatial_merge_size_);
+                                const int64_t dw = static_cast<int64_t>(u % spatial_merge_size_);
+                                meta.patch_pos_h.push_back(h * static_cast<int64_t>(spatial_merge_size_) + dh);
+                                meta.patch_pos_w.push_back(w * static_cast<int64_t>(spatial_merge_size_) + dw);
                             }
                             ++merged_in_window;
                         }
@@ -255,18 +398,13 @@ VideoNSAVisionModel::WindowMetadata VideoNSAVisionModel::build_window_metadata_(
 
 infinicore::Tensor VideoNSAVisionModel::gather_rows_(const infinicore::Tensor &hidden_states,
                                                      const std::vector<int64_t> &row_order) const {
-    const size_t rows = row_order.size();
-    const size_t width = hidden_states->size(1);
-    std::vector<int64_t> flat_indices(rows * width);
-    for (size_t r = 0; r < rows; ++r) {
-        const int64_t src_row = row_order[r];
-        for (size_t c = 0; c < width; ++c) {
-            flat_indices[r * width + c] = src_row * static_cast<int64_t>(width) + static_cast<int64_t>(c);
-        }
-    }
-    auto indices = infinicore::Tensor::empty({rows, width}, infinicore::DataType::I64, hidden_states->device());
-    infinicore::context::memcpyH2D(indices->data(), flat_indices.data(), flat_indices.size() * sizeof(int64_t), false);
-    return infinicore::op::take(hidden_states->contiguous(), indices);
+    auto indices_cpu = infinicore::Tensor::from_blob(
+        const_cast<int64_t *>(row_order.data()),
+        {row_order.size()},
+        infinicore::DataType::I64,
+        infinicore::Device::cpu());
+    auto indices = indices_cpu->to(hidden_states->device());
+    return infinicore::op::embedding(indices, hidden_states->contiguous());
 }
 
 infinicore::Tensor VideoNSAVisionModel::forward(const infinicore::Tensor &pixel_values,
@@ -276,10 +414,19 @@ infinicore::Tensor VideoNSAVisionModel::forward(const infinicore::Tensor &pixel_
     if (window_meta.patch_order.size() != hidden_states->size(0)) {
         throw std::runtime_error("VideoNSAVisionModel: window metadata does not match patch sequence length");
     }
+    infinicore::Tensor vision_pos_ids, vision_sin_table, vision_cos_table;
+    build_vision_rope_tables(window_meta.patch_pos_h,
+                             window_meta.patch_pos_w,
+                             hidden_size_ / num_heads_,
+                             hidden_states->dtype(),
+                             hidden_states->device(),
+                             vision_pos_ids,
+                             vision_sin_table,
+                             vision_cos_table);
     hidden_states = gather_rows_(hidden_states, window_meta.patch_order);
     for (size_t i = 0; i < blocks_.size(); ++i) {
         const auto *cu_segments = fullatt_block_indexes_.count(i) > 0 ? &window_meta.cu_full_seqlens : &window_meta.cu_window_seqlens;
-        hidden_states = blocks_[i]->forward(hidden_states, cu_segments);
+        hidden_states = blocks_[i]->forward(hidden_states, vision_pos_ids, vision_sin_table, vision_cos_table, cu_segments);
     }
     auto merged = merger_->forward(hidden_states);
     return gather_rows_(merged, window_meta.reverse_order);

@@ -4,6 +4,7 @@
 #include "infinicore/context/context.hpp"
 #include "infinicore/ops/add.hpp"
 #include "infinicore/ops/cat.hpp"
+#include "infinicore/ops/causal_softmax.hpp"
 #include "infinicore/ops/matmul.hpp"
 #include "infinicore/ops/mha_varlen.hpp"
 #include "infinicore/ops/mrope.hpp"
@@ -20,6 +21,9 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <infinirt.h>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -30,6 +34,96 @@ namespace {
 
 constexpr size_t kNsaBlockSize = 64;
 constexpr int kNsaSelectBlocks = 4;
+constexpr size_t kPrefillQTile = 512;
+
+infinicore::Tensor tiled_gqa_causal_prefill(const infinicore::Tensor &q,
+                                            const infinicore::Tensor &k,
+                                            const infinicore::Tensor &v,
+                                            size_t num_heads,
+                                            size_t num_kv_heads,
+                                            size_t head_dim,
+                                            float scale) {
+    const size_t seq_len = q->size(0);
+    const size_t group_size = num_heads / num_kv_heads;
+    // [num_kv_heads, seq_len, head_dim]
+    auto k_heads = k->permute({1, 0, 2})->contiguous();
+    auto v_heads = v->permute({1, 0, 2})->contiguous();
+    auto out = infinicore::Tensor::empty({seq_len, num_heads * head_dim}, q->dtype(), q->device());
+
+    for (size_t q_start = 0; q_start < seq_len; q_start += kPrefillQTile) {
+        const size_t q_len = std::min(kPrefillQTile, seq_len - q_start);
+        const size_t kv_len = q_start + q_len;
+        // Group Q heads per KV head so we avoid repeating K and V in memory.
+        auto q_tile = q->narrow({{0, q_start, q_len}})
+                          ->contiguous()
+                          ->view({q_len, num_kv_heads, group_size, head_dim})
+                          ->permute({1, 2, 0, 3})
+                          ->contiguous()
+                          ->view({num_kv_heads, group_size * q_len, head_dim});
+        auto k_slice = k_heads->narrow({{1, 0, kv_len}});
+        auto v_slice = v_heads->narrow({{1, 0, kv_len}});
+        auto scores = infinicore::op::matmul(q_tile, k_slice->permute({0, 2, 1}), scale);
+        auto scores_3d = scores->view({num_heads, q_len, kv_len});
+        infinicore::op::causal_softmax_(scores_3d, scores_3d);
+        auto out_tile = infinicore::op::matmul(scores, v_slice)
+                            ->view({num_kv_heads, group_size, q_len, head_dim})
+                            ->permute({2, 0, 1, 3})
+                            ->contiguous()
+                            ->view({q_len, num_heads * head_dim});
+        out->narrow({{0, q_start, q_len}})->copy_from(out_tile);
+    }
+    return out;
+}
+
+struct NsaGenTimer {
+    bool enabled = std::getenv("INFINI_MODEL_TIMER") != nullptr;
+    bool dev_ok = false;
+    infiniDevice_t dev_kind{};
+    int dev_id = 0;
+    void capture_device() {
+        if (!dev_ok) {
+            dev_ok = infinirtGetDevice(&dev_kind, &dev_id) == INFINI_STATUS_SUCCESS;
+        }
+    }
+    struct Entry {
+        infinirtEvent_t c0 = nullptr, c1 = nullptr, a0 = nullptr, a1 = nullptr;
+    };
+    std::vector<Entry> entries;
+    ~NsaGenTimer() {
+        if (!enabled || entries.empty()) {
+            return;
+        }
+        if (dev_ok) {
+            infinirtSetDevice(dev_kind, dev_id);
+        }
+        double comp_ms = 0.0, attn_ms = 0.0;
+        for (const auto &e : entries) {
+            float cm = 0.0f, am = 0.0f;
+            infinirtEventSynchronize(e.a1);
+            infinirtEventElapsedTime(&cm, e.c0, e.c1);
+            infinirtEventElapsedTime(&am, e.a0, e.a1);
+            infinirtEventDestroy(e.c0);
+            infinirtEventDestroy(e.c1);
+            infinirtEventDestroy(e.a0);
+            infinirtEventDestroy(e.a1);
+            comp_ms += cm;
+            attn_ms += am;
+        }
+        const double n = static_cast<double>(entries.size());
+        std::fprintf(stderr,
+                     "METRIC_NSA_GEN calls %zu compress_total_ms %.3f compress_avg_ms %.3f attn_total_ms %.3f attn_avg_ms %.3f\n",
+                     entries.size(),
+                     comp_ms,
+                     comp_ms / n,
+                     attn_ms,
+                     attn_ms / n);
+    }
+};
+
+NsaGenTimer &nsa_gen_timer() {
+    thread_local NsaGenTimer timer;
+    return timer;
+}
 
 infinicore::Tensor scalar_tensor(float value, const infinicore::Device &device) {
     auto cpu = infinicore::Tensor::from_blob(&value, {1}, infinicore::DataType::F32, infinicore::Device::cpu());
@@ -259,22 +353,12 @@ infinicore::Tensor VideoNSAAttention::forward(const infinicore::Tensor &position
                         && hidden_states->size(0) == 1
                         && hidden_states->size(1) == attn_metadata.total_sequence_lengths.value()->shape()[0];
     const bool can_use_paged_decode_nsa = is_paged && has_paged_metadata && is_decode;
-    const bool can_use_fast_prefill = is_flash_attn
-                                   && has_paged_metadata
-                                   && hidden_states->size(0) == 1
-                                   && !is_decode;
-    const bool can_use_paged_prefill_nsa = false && has_visual_ranges
-                                        && is_paged
-                                        && has_paged_metadata
-                                        && hidden_states->size(0) == 1
-                                        && hidden_states->size(1) != attn_metadata.total_sequence_lengths.value()->shape()[0];
-
+    const bool can_use_paged_prefill_mrope = is_paged
+                                          && has_paged_metadata
+                                          && hidden_states->size(0) == 1
+                                          && !is_decode;
     const bool can_use_static_scattered_nsa = ::infinilm::backends::AttentionBackend::STATIC_ATTN == attention_backend_;
-    if (!can_use_static_scattered_nsa && !can_use_fast_prefill && !can_use_paged_prefill_nsa && !can_use_paged_decode_nsa) {
-        return infinilm::layers::attention::Attention::forward(positions, hidden_states);
-    }
-
-    if (can_use_fast_prefill && !can_use_paged_prefill_nsa) {
+    if (!can_use_static_scattered_nsa && !can_use_paged_prefill_mrope && !can_use_paged_decode_nsa) {
         return infinilm::layers::attention::Attention::forward(positions, hidden_states);
     }
 
@@ -374,6 +458,64 @@ infinicore::Tensor VideoNSAAttention::forward(const infinicore::Tensor &position
     q_reshaped = qk_rope.first;
     k_reshaped = qk_rope.second;
 
+    if (can_use_paged_prefill_mrope) {
+        nsa_cmp_cache_ready_ = false;
+        bool can_use_tiled_prefill = attn_metadata.input_offsets.has_value();
+        std::vector<size_t> seq_starts;
+        std::vector<size_t> seq_lens;
+        if (can_use_tiled_prefill) {
+            auto offsets_cpu = attn_metadata.input_offsets.value()->to(infinicore::Device::cpu());
+            auto totals_cpu = attn_metadata.total_sequence_lengths.value()->to(infinicore::Device::cpu());
+            const size_t num_seqs = totals_cpu->shape()[0];
+            const int32_t *offsets_ptr = reinterpret_cast<const int32_t *>(offsets_cpu->data());
+            const int32_t *totals_ptr = reinterpret_cast<const int32_t *>(totals_cpu->data());
+            seq_starts.reserve(num_seqs);
+            seq_lens.reserve(num_seqs);
+            for (size_t i = 0; i < num_seqs; ++i) {
+                const size_t s0 = static_cast<size_t>(offsets_ptr[i]);
+                const size_t s1 = static_cast<size_t>(offsets_ptr[i + 1]);
+                const size_t cur_len = s1 - s0;
+                if (static_cast<size_t>(totals_ptr[i]) != cur_len) {
+                    can_use_tiled_prefill = false;
+                    break;
+                }
+                seq_starts.push_back(s0);
+                seq_lens.push_back(cur_len);
+            }
+        }
+        if (!can_use_tiled_prefill) {
+            auto attn_output = attn_->forward(q_reshaped, k_reshaped, v_reshaped);
+            return o_proj_->forward(attn_output);
+        }
+        auto &kv_cache = forward_context.kv_cache_vec[layer_idx_];
+        auto k_cache_layer = kv_cache->narrow({{0, 0, 1}})->squeeze(0);
+        auto v_cache_layer = kv_cache->narrow({{0, 1, 1}})->squeeze(0);
+        auto k_cache_for_nsa = is_flash_attn ? k_cache_layer->permute({0, 2, 1, 3}) : k_cache_layer;
+        auto v_cache_for_nsa = is_flash_attn ? v_cache_layer->permute({0, 2, 1, 3}) : v_cache_layer;
+        infinicore::op::paged_caching_(k_cache_for_nsa, v_cache_for_nsa, k_reshaped, v_reshaped, attn_metadata.slot_mapping.value());
+
+        infinicore::Tensor prefill_out;
+        if (seq_lens.size() == 1) {
+            prefill_out = tiled_gqa_causal_prefill(
+                q_reshaped, k_reshaped, v_reshaped,
+                num_attention_heads_, num_key_value_heads_, head_dim_, scale);
+        } else {
+            std::vector<infinicore::Tensor> parts;
+            parts.reserve(seq_lens.size());
+            for (size_t i = 0; i < seq_lens.size(); ++i) {
+                auto qi = q_reshaped->narrow({{0, seq_starts[i], seq_lens[i]}});
+                auto ki = k_reshaped->narrow({{0, seq_starts[i], seq_lens[i]}});
+                auto vi = v_reshaped->narrow({{0, seq_starts[i], seq_lens[i]}});
+                parts.push_back(tiled_gqa_causal_prefill(
+                    qi, ki, vi,
+                    num_attention_heads_, num_key_value_heads_, head_dim_, scale));
+            }
+            prefill_out = infinicore::op::cat(parts, 0);
+        }
+        auto prefill_attn_out = prefill_out->view({1, seq_len, num_attention_heads_ * head_dim_});
+        return o_proj_->forward(prefill_attn_out);
+    }
+
     auto &kv_cache = forward_context.kv_cache_vec[layer_idx_];
     auto k_cache_layer = kv_cache->narrow({{0, 0, 1}})->squeeze(0);
     auto v_cache_layer = kv_cache->narrow({{0, 1, 1}})->squeeze(0);
@@ -403,6 +545,17 @@ infinicore::Tensor VideoNSAAttention::forward(const infinicore::Tensor &position
             nsa_cmp_cache_ready_ = false;
         }
         const bool update_last_only = nsa_cmp_cache_ready_;
+        auto &nt = nsa_gen_timer();
+        NsaGenTimer::Entry nentry{};
+        infinirtStream_t nstream = nt.enabled ? infinicore::context::getStream() : nullptr;
+        if (nt.enabled) {
+            nt.capture_device();
+            infinirtEventCreate(&nentry.c0);
+            infinirtEventCreate(&nentry.c1);
+            infinirtEventCreate(&nentry.a0);
+            infinirtEventCreate(&nentry.a1);
+            infinirtEventRecord(nentry.c0, nstream);
+        }
         infinicore::op::nsa_compress_paged_cache_(
             nsa_k_cmp_cache_.value(),
             nsa_v_cmp_cache_.value(),
@@ -412,9 +565,15 @@ infinicore::Tensor VideoNSAAttention::forward(const infinicore::Tensor &position
             attn_metadata.total_sequence_lengths.value(),
             static_cast<int>(kNsaBlockSize),
             update_last_only);
+        if (nt.enabled) {
+            infinirtEventRecord(nentry.c1, nstream);
+        }
         nsa_cmp_cache_ready_ = true;
 
         auto nsa_heads = infinicore::Tensor::empty({seq_len, num_attention_heads_, head_dim_}, q_reshaped->dtype(), q_reshaped->device());
+        if (nt.enabled) {
+            infinirtEventRecord(nentry.a0, nstream);
+        }
         infinicore::op::nsa_paged_attention_(
             nsa_heads,
             q_reshaped,
@@ -429,6 +588,10 @@ infinicore::Tensor VideoNSAAttention::forward(const infinicore::Tensor &position
             static_cast<int>(kNsaBlockSize),
             256,
             kNsaSelectBlocks);
+        if (nt.enabled) {
+            infinirtEventRecord(nentry.a1, nstream);
+            nt.entries.push_back(nentry);
+        }
         auto attn_output = nsa_heads->view({1, seq_len, num_attention_heads_ * head_dim_});
         return o_proj_->forward(attn_output);
     }

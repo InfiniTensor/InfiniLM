@@ -156,11 +156,13 @@ class InferenceRequest:
         arrival_time: Optional[float] = None,
         # For server use
         request_data: Optional[dict] = None,
+        priority: Optional[int] = None,
         *,
         has_multimodal_inputs: bool = False,
     ):
         self.arrival_time: float = arrival_time or time.time()
         self.finished_time: Optional[float] = None
+        self.arrival_seq: int = 0
 
         # Request metadata
         self.request_id: str = request_id
@@ -174,7 +176,10 @@ class InferenceRequest:
         self.has_multimodal_inputs: bool = has_multimodal_inputs or bool(
             mm_token_index_mappings
         )
-        self.priority: int = 0
+        if priority is None and isinstance(request_data, dict):
+            raw_prio = request_data.get("priority")
+            priority = int(raw_prio) if raw_prio is not None else 0
+        self.priority: int = int(priority) if priority is not None else 0
 
         # Sampling & stopping criteria
         self.sampling_params: SamplingParams = sampling_params or SamplingParams()

@@ -1,7 +1,18 @@
 #include "model_config.hpp"
 
 namespace infinilm::config {
+namespace {
+void normalize_rope_config(nlohmann::json &j) {
+    if (!j.contains("rope_theta") && j.contains("rope_parameters")
+        && j["rope_parameters"].is_object()
+        && j["rope_parameters"].contains("rope_theta")) {
+        j["rope_theta"] = j["rope_parameters"]["rope_theta"];
+    }
+}
+} // namespace
+
 ModelConfig::ModelConfig(const nlohmann::json &json) : config_json(json) {
+    normalize_rope_config(config_json);
     this->quant_config = QuantConfig(config_json["quantization_config"]);
 };
 
@@ -13,6 +24,7 @@ ModelConfig::ModelConfig(const std::string &path) {
     } else {
         throw std::runtime_error("Could not open config file: " + path);
     }
+    normalize_rope_config(config_json);
     this->quant_config = QuantConfig(config_json["quantization_config"]);
 }
 

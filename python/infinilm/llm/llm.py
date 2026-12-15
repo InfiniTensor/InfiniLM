@@ -34,6 +34,27 @@ from infinilm.multimodal.multimodal import resolve_multimodal_inputs
 
 logger = logging.getLogger(__name__)
 
+# Optional NVTX ranges for ixsys (`-t cuda,nvtx`), enabled by INFINI_NVTX.
+# Disabled by default; when disabled the helpers below are no-ops.
+_nvtx_lib = None
+if os.environ.get("INFINI_NVTX"):
+    try:
+        import ctypes
+
+        _nvtx_lib = ctypes.CDLL("/usr/local/corex/lib64/libnvToolsExt.so")
+    except OSError:
+        _nvtx_lib = None
+
+
+def _nvtx_range_push(name: str) -> None:
+    if _nvtx_lib is not None:
+        _nvtx_lib.nvtxRangePushA(name.encode())
+
+
+def _nvtx_range_pop() -> None:
+    if _nvtx_lib is not None:
+        _nvtx_lib.nvtxRangePop()
+
 
 class LLMEngine:
     """Low-level LLM engine that handles inference execution."""
@@ -154,7 +175,23 @@ class LLMEngine:
         if scheduler_output is None:
             return False, []
 
-        runner_output = self.model_runner.execute_model(scheduler_output)
+        metric_timer = os.environ.get("INFINI_METRIC_TIMER")
+        metric_start = time.perf_counter() if metric_timer else 0.0
+        _nvtx_range_push(
+            "e2e_prefill" if scheduler_output.is_prefill else "e2e_decode"
+        )
+        try:
+            runner_output = self.model_runner.execute_model(scheduler_output)
+        finally:
+            _nvtx_range_pop()
+        if metric_timer and scheduler_output.scheduled_requests:
+            tokens = 0
+            for req in scheduler_output.scheduled_requests:
+                tokens += req.get_prompt_length() if scheduler_output.is_prefill else 1
+            print(
+                f"METRIC_E2E {'prefill' if scheduler_output.is_prefill else 'decode'} tokens {tokens} ms {(time.perf_counter() - metric_start) * 1000.0:.3f}",
+                flush=True,
+            )
         sampled_token_ids = runner_output.sampled_token_ids
         self.scheduler.update_from_output(runner_output)
         pending = self._update_requests(
@@ -878,6 +915,12 @@ class AsyncLLMEngine:
             sampling_params=sampling_params,
             eos_token_ids=self.engine.eos_token_ids,
             request_data=request_data,
+            priority=(
+                int(request_data["priority"])
+                if isinstance(request_data, dict)
+                and request_data.get("priority") is not None
+                else 0
+            ),
         )
 
         if request_data and "kv_transfer_params" in request_data:
