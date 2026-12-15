@@ -802,6 +802,7 @@ class LLM:
         sampling_params = _resolve_sampling_params(sampling_params, self.config)
 
         requests = []
+        pending_budgets = []
         for content in contents:
             request_id = f"cmpl-{uuid.uuid4().hex}"
             processed_inputs = None
@@ -849,12 +850,21 @@ class LLM:
                 sampling_params=sampling_params,
                 eos_token_ids=self.engine.eos_token_ids,
             )
-            # Offline path enforces the same admission budget as the server:
-            # a doomed request should fail fast, not hang the generate loop.
-            self.engine.check_request_budget(
-                len(prompt_token_ids), sampling_params.max_tokens
-            )
+            # Offline path enforces the same admission budget as the
+            # server: a doomed request should fail fast, not hang the
+            # generate loop. Validate the whole batch BEFORE admitting
+            # anything - a mid-batch failure after add_request would
+            # leave earlier requests queued with no caller to drain them.
+            pending_budgets.append((len(prompt_token_ids), sampling_params.max_tokens))
             requests.append(req)
+
+        # Validation and admission are separate passes: every request is
+        # budget-checked BEFORE anything is queued, so a mid-batch
+        # failure cannot leave earlier requests in the waiting queue
+        # with no caller to drain them.
+        for prompt_len, max_tokens in pending_budgets:
+            self.engine.check_request_budget(prompt_len, max_tokens)
+        for req in requests:
             self.engine.add_request(req)
 
         # Run inference until all requests are finished

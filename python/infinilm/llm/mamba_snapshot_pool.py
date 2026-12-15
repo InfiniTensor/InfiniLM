@@ -26,16 +26,36 @@ def model_supports_state_snapshots(hf_config: dict) -> bool:
     """True when the model's linear-attention layers live in per-layer
     ssm/conv pools the engine's COPY_MAMBA_STATE can copy.
 
-    Mirrors the C++ config handling: qwen3-next / qwen3.5 declare
-    ``layer_types`` directly, while kimi_k3 synthesizes them at runtime
-    from ``linear_attn_config.kda_layers`` (config.json carries only the
-    KDA layer indexes). A pure ``mamba`` model has neither and routes its
-    state through kv_cache_vec instead, so snapshots are unrecoverable.
+    Mirrors the C++ config handling (qwen3_next_for_causal_lm.cpp):
+    qwen3-next / qwen3.5 declare ``layer_types`` directly or synthesize
+    them from ``full_attention_interval`` (every interval-th layer is
+    full attention, the rest linear), while kimi_k3 synthesizes them at
+    runtime from ``linear_attn_config.kda_layers`` (config.json carries
+    only the KDA layer indexes). A pure ``mamba`` model has neither and
+    routes its state through kv_cache_vec instead, so snapshots are
+    unrecoverable.
     """
     cfg = hf_config.get("text_config", hf_config)
     layer_types = cfg.get("layer_types") or []
+    if "linear_attention" in layer_types:
+        return True
     linear_attn = cfg.get("linear_attn_config") or {}
-    return "linear_attention" in layer_types or bool(linear_attn.get("kda_layers"))
+    if linear_attn.get("kda_layers"):
+        return True
+    # No explicit layer_types: mirror the C++ per-layer derivation from
+    # full_attention_interval exactly (1-based layer i is full attention
+    # iff i % interval == 0, linear otherwise).
+    interval = cfg.get("full_attention_interval")
+    layers = cfg.get("num_hidden_layers")
+    try:
+        interval = int(interval)
+        layers = int(layers)
+    except (TypeError, ValueError):
+        return False
+    if interval < 1 or layers < 1:
+        return False
+    linear_count = layers - layers // interval
+    return linear_count > 0
 
 
 # Snapshot slots reserved from the state pool tail, sized for a 27B
@@ -43,6 +63,11 @@ def model_supports_state_snapshots(hf_config: dict) -> bool:
 # (zero-state row + at least one request row) by MambaSnapshotManager;
 # the MambaCacheManager reserves this many tail rows up front.
 DEFAULT_SNAPSHOT_SLOTS = 32
+# Small state pools must not hand most of their rows to snapshots: the
+# snapshot tail never holds more than a quarter of the pool (and never
+# pushes request rows below the two-row minimum). Large pools keep the
+# full DEFAULT_SNAPSHOT_SLOTS.
+SNAPSHOT_MAX_POOL_FRACTION = 4
 
 
 class MambaCacheManager:
@@ -194,7 +219,14 @@ class MambaSnapshotManager:
         block_size: int = 1,
     ):
         self.block_size = max(1, int(block_size))
-        reserved = max(0, min(num_slots, state_pool.num_blocks - 2))
+        # The snapshot tail must never exceed the rows the state pool
+        # actually reserved: slots beyond it would map onto live request
+        # rows. A MambaCacheManager publishes its reservation; a bare
+        # pool falls back to the two-row minimum cap.
+        reserved_cap = getattr(state_pool, "reserved_tail_rows", None)
+        if reserved_cap is None:
+            reserved_cap = state_pool.num_blocks - 2
+        reserved = max(0, min(num_slots, reserved_cap))
         self._reserved = reserved
         self._base_row = state_pool.num_blocks - reserved
         self._copy_rows = copy_rows
@@ -236,7 +268,13 @@ class MambaSnapshotManager:
         """
         if not enabled or not supports_snapshots:
             return None
-        num_slots = max(0, min(num_slots, state_pool.num_blocks - 2))
+        # Mirror the constructor cap: slots may never exceed the rows the
+        # state pool reserved for snapshots (its tail), or slot->row
+        # conversion would land on live request rows.
+        reserved_cap = getattr(state_pool, "reserved_tail_rows", None)
+        if reserved_cap is None:
+            reserved_cap = state_pool.num_blocks - 2
+        num_slots = max(0, min(num_slots, reserved_cap))
         if num_slots == 0:
             return None
         return cls(
@@ -253,16 +291,19 @@ class MambaSnapshotManager:
     def has_snapshot(self, block_hash) -> bool:
         return self.pool is not None and self.pool.has_snapshot(block_hash)
 
-    def longest_snapshotted_prefix(self, block_hashes) -> int:
-        """Longest full-block prefix (in blocks) with a live snapshot.
+    def snapshotted_prefix_within(self, block_hashes, max_blocks: int) -> int:
+        """Longest snapshotted full-block prefix bounded by ``max_blocks``.
 
-        The KV hit should be truncated to this boundary: boundaries
-        without a snapshot restore to a zero state, which would silently
-        discard the reused prefix's recurrent context.
+        The bound must be the KV hit actually pinned by
+        ``get_computed_blocks`` (prompt_len - 1 capped): a boundary beyond
+        it has no pinned block, so restoring it would resume into blocks
+        the engine will re-prefill anyway - and ``restore_hit`` then
+        fails loudly because that boundary's snapshot does not exist.
         """
         if self.pool is None:
             return 0
-        for length in range(len(block_hashes), 0, -1):
+        limit = min(max_blocks, len(block_hashes))
+        for length in range(limit, 0, -1):
             if self.pool.has_snapshot(block_hashes[length - 1]):
                 return length
         return 0
@@ -355,7 +396,10 @@ class MambaSnapshotManager:
         block_table, _ = block_manager.get_computed_blocks(
             request.block_hashes, request.get_prompt_length() - 1
         )
-        keep = self.longest_snapshotted_prefix(request.block_hashes)
+        # Only boundaries the KV hit actually pinned are eligible: the
+        # pinned table is capped at prompt_len - 1 (the last block is
+        # never reused), so a snapshot beyond it is unreachable.
+        keep = self.snapshotted_prefix_within(request.block_hashes, len(block_table))
         while len(block_table) > keep:
             # Unpinned blocks are released as the hit boundary shrinks;
             # re-pin on the final one.
@@ -435,18 +479,25 @@ def build_mamba_caches(
     if not has_mamba_cache:
         return None, None
     pool_rows = num_mamba_cache_blocks or max(2, num_blocks // 4)
-    # Never starve request rows below the pool minimum (zero-state row
-    # + at least one request row); create() re-clamps to the same cap.
-    reserved_tail = (
-        max(0, min(MambaSnapshotManager.DEFAULT_RESERVATION_CAP, pool_rows - 2))
-        if enable_prefix_caching
-        else 0
-    )
+    # Reserve a snapshot tail only when the model can actually use it: an
+    # unsupported model would idle the rows for the process lifetime
+    # (concurrency visibly shrinks on small pools - e.g. a 128-block KV
+    # config gives a 32-row state pool, where reserving 30 left one
+    # request row and max batch collapsed to 1). The tail also never
+    # exceeds a quarter of the pool so snapshot capacity scales with
+    # pool size instead of crowding out concurrent requests; create()
+    # re-clamps against the same caps.
+    reserved_tail = 0
+    if enable_prefix_caching and supports_snapshots:
+        reserved_tail = max(
+            0,
+            min(
+                MambaSnapshotManager.DEFAULT_RESERVATION_CAP,
+                pool_rows // SNAPSHOT_MAX_POOL_FRACTION,
+                pool_rows - 2,
+            ),
+        )
     cache_manager = MambaCacheManager(pool_rows, reserved_tail_rows=reserved_tail)
-    # The tail reservation is charged even when create() returns None
-    # (unsupported model); at worst the clamped cap in rows stays idle for
-    # the process lifetime. Reclaiming them per model type would fork the
-    # MambaCacheManager geometry, so accept the bounded waste.
     snapshot_manager = MambaSnapshotManager.create(
         cache_manager,
         enabled=enable_prefix_caching,

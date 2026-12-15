@@ -7,6 +7,7 @@ engine sees the reserved tail rows, not raw slots (that conversion bug
 overwrote live request rows and eventually the zero-state row).
 """
 
+import re
 import unittest
 from unittest import mock
 
@@ -233,6 +234,72 @@ class TestRequestBudget(unittest.TestCase):
         src = inspect.getsource(LLM.generate)
         self.assertIn("check_request_budget", src)
 
+    def test_generate_admission_happens_after_full_validation(self):
+        """Source-level lock: EVERY check_request_budget call site must
+        precede EVERY add_request call site in generate (two-pass
+        admission). max(checks) < min(adds), not merely first < first:
+        an interleaved check/add loop passes the naive assertion while
+        still leaving residue on a mid-batch failure."""
+        import inspect
+
+        from infinilm.llm.llm import LLM
+
+        src = inspect.getsource(LLM.generate)
+        checks = [
+            m.start() for m in re.finditer(r"self\.engine\.check_request_budget", src)
+        ]
+        adds = [m.start() for m in re.finditer(r"self\.engine\.add_request\(", src)]
+        self.assertTrue(checks, "generate lost its budget checks")
+        self.assertTrue(adds, "generate lost its admission loop")
+        self.assertLess(max(checks), min(adds))
+
+    def test_generate_batch_budget_failure_leaves_no_residue_end_to_end(self):
+        """Behavioral lock on the real generate admission path: drive
+        LLM.generate with a mocked engine whose second request exceeds
+        the budget; nothing may reach add_request, and a follow-up
+        generate must work untouched (reviewer P2)."""
+        from infinilm import llm as llm_mod
+
+        added = []
+
+        class _Engine:
+            _max_request_tokens = 100
+            eos_token_ids = []
+
+            def check_request_budget(self, p, m):
+                if p + m > self._max_request_tokens:
+                    raise ValueError("budget exceeded")
+
+            def add_request(self, req):
+                added.append(req)
+                # Finish immediately so generate()'s drain loop exits
+                # without a real forward pass.
+                from infinilm.llm.request import RequestStatus
+
+                req.status = RequestStatus.FINISHED
+
+            def tokenize(self, text):
+                return list(range(1000, 1000 + len(text)))
+
+            def step(self):
+                pass
+
+        engine = _Engine()
+        # Bypass LLM.__init__ (needs real weights/config) and inject the
+        # fake engine directly; generate() is exercised only up to and
+        # through the admission pass.
+        instance = llm_mod.LLM.__new__(llm_mod.LLM)
+        instance.engine = engine
+        instance.config = mock.MagicMock(
+            temperature=0.0, top_p=1.0, top_k=1, max_tokens=8
+        )
+        with self.assertRaises(ValueError):
+            instance.generate(["short", "x" * 200])
+        self.assertEqual(added, [])
+        # Engine state identical to pre-call: next batch works.
+        instance.generate(["tiny"])
+        self.assertEqual(len(added), 1)
+
 
 class TestModelSupportsSnapshots(unittest.TestCase):
     def test_qwen3_next_style_layer_types(self):
@@ -241,6 +308,38 @@ class TestModelSupportsSnapshots(unittest.TestCase):
                 {"layer_types": ["full_attention", "linear_attention"]}
             )
         )
+
+    def test_qwen3_next_full_attention_interval(self):
+        """Qwen3-Next configs carry full_attention_interval=4 and no
+        layer_types; the C++ derives every 4th layer as full attention
+        and the rest linear. Python must recognize those hybrids too
+        (round-3 reviewer finding: the 4-layer checkpoint returned
+        False, so the snapshot manager stayed None)."""
+        self.assertTrue(
+            model_supports_state_snapshots(
+                {"num_hidden_layers": 4, "full_attention_interval": 4}
+            )
+        )
+        self.assertTrue(
+            model_supports_state_snapshots(
+                {"num_hidden_layers": 80, "full_attention_interval": 4}
+            )
+        )
+        # 1 layer with interval 1: pure attention, no linear layers.
+        self.assertFalse(
+            model_supports_state_snapshots(
+                {"num_hidden_layers": 1, "full_attention_interval": 1}
+            )
+        )
+        # Pure-attention degenerate case: interval 1 means every layer
+        # is full attention regardless of depth.
+        self.assertFalse(
+            model_supports_state_snapshots(
+                {"num_hidden_layers": 12, "full_attention_interval": 1}
+            )
+        )
+        # Missing fields must not raise.
+        self.assertFalse(model_supports_state_snapshots({}))
 
     def test_kimi_k3_kda_layers(self):
         # kimi_k3 synthesizes layer_types in C++; config.json only carries
@@ -260,6 +359,80 @@ class TestModelSupportsSnapshots(unittest.TestCase):
                 {"text_config": {"linear_attn_config": {"kda_layers": [1]}}}
             )
         )
+
+
+class TestPoolReservation(unittest.TestCase):
+    """Reviewer P2: the snapshot tail must not eat the request rows on
+    small pools, and an unsupported model must not reserve at all."""
+
+    def _build(self, num_blocks, supports, enable=True):
+        from infinilm.llm.mamba_snapshot_pool import build_mamba_caches
+
+        cm, sm = build_mamba_caches(
+            has_mamba_cache=True,
+            enable_prefix_caching=enable,
+            supports_snapshots=supports,
+            num_mamba_cache_blocks=num_blocks,
+            num_blocks=1024,
+            block_size=16,
+            copy_rows=lambda s, d: None,
+        )
+        return cm, sm
+
+    def test_unsupported_model_reserves_nothing(self):
+        # 128 KV blocks -> 32 state rows; all must stay request rows.
+        cm, sm = self._build(32, supports=False)
+        self.assertEqual(cm.reserved_tail_rows, 0)
+        self.assertIsNone(sm)
+        self.assertEqual(cm.get_num_free_blocks(), 31)  # 32 - zero row
+
+    def test_small_pool_reservation_is_fractional(self):
+        # 32 rows (num_blocks=128): a quarter (8) is reserved, not 30.
+        cm, sm = self._build(32, supports=True)
+        self.assertEqual(cm.reserved_tail_rows, 8)
+        self.assertIsNotNone(sm)
+        self.assertEqual(cm.get_num_free_blocks(), 23)  # 32 - 1 zero - 8 tail
+        self.assertEqual(sm.reserved_rows, 8)
+
+    def test_64_block_pool_reservation(self):
+        # 16 rows (num_blocks=64): a quarter (4) is reserved; 11 request
+        # rows stay available (reviewer P2 named the 64-block case).
+        cm, sm = self._build(16, supports=True)
+        self.assertEqual(cm.reserved_tail_rows, 4)
+        self.assertIsNotNone(sm)
+        self.assertEqual(cm.get_num_free_blocks(), 11)  # 16 - 1 zero - 4 tail
+        self.assertEqual(sm.reserved_rows, 4)
+
+    def test_64_block_unsupported_reserves_nothing(self):
+        # Same 16-row pool without snapshot support: everything but the
+        # zero row stays a request row.
+        cm, sm = self._build(16, supports=False)
+        self.assertEqual(cm.reserved_tail_rows, 0)
+        self.assertIsNone(sm)
+        self.assertEqual(cm.get_num_free_blocks(), 15)
+
+    def test_tiny_pool_keeps_two_request_rows(self):
+        # 4 rows: quarter = 1, but two request rows minimum wins.
+        cm, sm = self._build(4, supports=True)
+        self.assertEqual(cm.reserved_tail_rows, 1)
+        self.assertEqual(cm.get_num_free_blocks(), 2)  # 4 - 1 zero - 1 tail
+
+    def test_large_pool_keeps_default_cap(self):
+        # 256 rows: a quarter would be 64, but the 32-slot default caps.
+        cm, sm = self._build(256, supports=True)
+        self.assertEqual(cm.reserved_tail_rows, 32)
+
+    def test_disabled_caching_reserves_nothing(self):
+        cm, sm = self._build(32, supports=True, enable=False)
+        self.assertEqual(cm.reserved_tail_rows, 0)
+        self.assertIsNone(sm)
+
+    def test_concurrency_not_degraded(self):
+        """The reviewer's concurrency regression: 4 concurrent requests
+        on a 32-row pool must all find a state row."""
+        cm, sm = self._build(32, supports=True)
+        rows = [cm.allocate() for _ in range(4)]
+        self.assertEqual(len([r for r in rows if r is not None]), 4)
 
 
 class TestManagerCreate(unittest.TestCase):
@@ -327,6 +500,89 @@ class TestTruncateAndRestore(unittest.TestCase):
         s.mamba_snapshot_pool = None
         table, tokens = s._truncate_mamba_prefill_hit(req)
         self.assertEqual((table, tokens), ([], 0))
+
+    def test_snapshot_beyond_kv_hit_falls_back_to_zero(self):
+        """Reviewer P1 repro: block_size=16, a 64-token prompt publishes 4
+        block hashes but only the first 3 blocks are pinnable (hit capped
+        at prompt_len - 1). A snapshot at boundary 4 (block 4's end) is
+        beyond the pinned table, so the hit must shrink to 0 instead of
+        restoring a boundary the engine cannot use."""
+        from infinilm.llm.cache_manager import BlockManager
+
+        bm = BlockManager(64, 16)
+        req = self._hit_request(64)
+        alloc = bm.allocate_slots(64, num_computed_tokens=0)
+        self.assertIsNotNone(alloc)
+        blocks, _slot_mapping = alloc
+        self.assertEqual(len(blocks), 4)
+        bm.publish_computed_blocks(blocks, req.block_hashes, 0, 64)
+
+        mgr, pool, copies = make_manager()
+        row = pool.allocate()
+
+        class _SnapReq:
+            mamba_cache_index = row
+
+        # Only the 4th block boundary (token 64) has a snapshot.
+        mgr.save_at_boundary(_SnapReq(), 64, req.block_hashes)
+        self.assertEqual(len(copies), 1)
+        self.assertTrue(mgr.has_snapshot(req.block_hashes[3]))
+
+        # A second identical request: pinned blocks are capped at
+        # prompt_len - 1 = 63 tokens = 3 blocks; boundary 4 is out of
+        # reach -> fall back to a zero-state prefill of the full prompt.
+        req2 = self._hit_request(64)
+        table, tokens = mgr.truncate_prefill_hit(req2, bm)
+        self.assertEqual((table, tokens), ([], 0))
+        # The 3 pinned blocks were released again.
+        self.assertEqual(bm.blocks[blocks[0]].ref_count, 1)
+        self.assertEqual(bm.blocks[blocks[1]].ref_count, 1)
+        self.assertEqual(bm.blocks[blocks[2]].ref_count, 1)
+
+    def test_mid_chain_snapshot_restores_to_its_boundary(self):
+        """Reviewer P1 second case: snapshots at block 2 and block 4 of a
+        4-block prompt; the 4th boundary is beyond the KV hit (capped at
+        prompt_len - 1), so the hit must restore to block 2 (32 tokens),
+        and only the surviving boundary's blocks stay pinned."""
+        from infinilm.llm.cache_manager import BlockManager
+
+        bm = BlockManager(64, 16)
+        req = self._hit_request(64)
+        alloc = bm.allocate_slots(64, num_computed_tokens=0)
+        self.assertIsNotNone(alloc)
+        blocks, _slot_mapping = alloc
+        bm.publish_computed_blocks(blocks, req.block_hashes, 0, 64)
+
+        mgr, pool, copies = make_manager()
+        row = pool.allocate()
+
+        class _SnapReq:
+            mamba_cache_index = row
+
+        mgr.save_at_boundary(_SnapReq(), 32, req.block_hashes)  # block 2
+        mgr.save_at_boundary(_SnapReq(), 64, req.block_hashes)  # block 4
+        self.assertEqual(len(copies), 2)
+
+        req2 = self._hit_request(64)
+        table, tokens = mgr.truncate_prefill_hit(req2, bm)
+        self.assertEqual(len(table), 2)  # block 2 boundary survives
+        self.assertEqual(tokens, 32)
+        self.assertEqual(
+            mgr.snapshotted_prefix_within(req2.block_hashes, len(table)), 2
+        )
+
+        # Block 4's snapshot is unreachable from the hit, so its blocks
+        # were released; blocks 1-2 stay pinned by the new request.
+        self.assertEqual(bm.blocks[blocks[0]].ref_count, 2)
+        self.assertEqual(bm.blocks[blocks[1]].ref_count, 2)
+        self.assertEqual(bm.blocks[blocks[2]].ref_count, 1)
+        self.assertEqual(bm.blocks[blocks[3]].ref_count, 1)
+
+        # Restore covers exactly the 32-token boundary hash.
+        copies.clear()
+        req2.mamba_cache_index = pool.allocate()
+        mgr.restore_hit(req2, tokens)
+        self.assertEqual(len(copies), 1)
 
     def test_hit_truncated_to_snapshot_boundary(self):
         from infinilm.llm.cache_manager import BlockManager
