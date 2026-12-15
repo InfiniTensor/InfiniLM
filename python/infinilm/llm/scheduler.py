@@ -6,6 +6,7 @@ import logging
 import os
 import queue
 import threading
+import time
 from contextlib import ExitStack, contextmanager
 from typing import List, Optional
 
@@ -208,6 +209,9 @@ class Scheduler:
         self.waiting_queue = janus.Queue()
         self.running_queue = janus.Queue()
         self.max_batch_size = max_batch_size
+        self.prefill_coalesce_ms = int(os.getenv("INFINILM_PREFILL_COALESCE_MS", "0"))
+        if not 0 <= self.prefill_coalesce_ms <= 1000:
+            raise ValueError("INFINILM_PREFILL_COALESCE_MS must be between 0 and 1000")
         if max_model_len is not None and max_model_len <= 0:
             raise ValueError("max_model_len must be positive")
         self.max_model_len = max_model_len
@@ -545,6 +549,17 @@ class Scheduler:
             and self._last_batch_was_prefill
             and self.running_queue.sync_q.qsize() > 0
         )
+
+        # Coalesce a burst only on an idle engine. Never delay active decode.
+        if (
+            self.prefill_coalesce_ms
+            and not scheduled_requests
+            and not retry_whole
+            and self.running_queue.sync_q.empty()
+            and not self._paused_running_requests
+            and 0 < self.waiting_queue.sync_q.qsize() < self.max_batch_size
+        ):
+            time.sleep(self.prefill_coalesce_ms / 1000)
 
         # Process Waiting queue (prefill phase)
         waiting_to_inspect = 0 if skip_waiting else self.waiting_queue.sync_q.qsize()

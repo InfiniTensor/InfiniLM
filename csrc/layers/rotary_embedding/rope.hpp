@@ -96,6 +96,7 @@ public:
     // table: shape [M, R/2], strides [R, 1], cos offset 0, sin offset R/2 elements.
     // Nonpacked/MRoPE tables remain contiguous. Copy the returned Tensor value to
     // retain its shared storage beyond the RoPE lifetime, not this const reference.
+    const Tensor &packed_cache() const { return cos_sin_cache_; }
     const Tensor &sin_cache() const { return sin_cache_; }
     const Tensor &cos_cache() const { return cos_cache_; }
     const Tensor &interleaved_sin_cache() const { return interleaved_sin_cache_; }

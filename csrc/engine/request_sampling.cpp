@@ -42,6 +42,15 @@ void sample_request_token(
         INFINILM_ASSERT((logits->ndim() == 1 || batched) && logits->numel() > 0);
         INFINILM_ASSERT(indices->numel() == num_rows);
         auto flat_indices = indices->view({num_rows});
+        if (device_type == Device::Type::kAscend && batched && num_rows > 1
+            && num_rows <= 16 && logits->is_contiguous() && indices->is_contiguous()
+            && indices->dtype() == DataType::kInt64) {
+            execution::submit<infini::ops::Argmax>(
+                runtime, execution::RecordingPolicy::AllowHostReplay,
+                infini::ops::Argmax::DefaultConfig(device_type),
+                logits, std::optional<int64_t>{1}, false, flat_indices);
+            return;
+        }
         for (size_t row = 0; row < num_rows; ++row) {
             auto row_logits = batched
                                 ? logits->narrow({{0, row, 1}})->view({logits->size(1)})
