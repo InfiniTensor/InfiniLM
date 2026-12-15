@@ -27,6 +27,8 @@ public:
                      MoeWorkspace &workspace) const;
 
 private:
+    CombineInput run_w8a8(infinilm::runtime::Runtime &runtime, const DispatchOutput &input, const MoeWeights &weights) const;
+
     CudaFusedMoeRunnerInput prepare_runner_input(infinilm::runtime::Runtime &runtime,
                                                  const DispatchOutput &dispatch_output,
                                                  MoeWorkspace &workspace) const;

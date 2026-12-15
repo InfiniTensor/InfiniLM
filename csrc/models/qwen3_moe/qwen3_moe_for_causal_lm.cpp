@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <set>
 #include <stdexcept>
 #include <string>
 
@@ -14,10 +15,27 @@ std::shared_ptr<infinilm::config::ModelConfig> create_qwen3_moe_model_config(std
     if ("qwen3_moe" != model_type) {
         throw std::runtime_error("create_qwen3_moe_model_config: model_type is not qwen3_moe");
     }
-    if (model_config->get_quant_scheme() != infinilm::quantization::QuantScheme::NONE) {
-        throw std::invalid_argument("Qwen3MoE requires NONE quantization");
-    }
     const auto &json = model_config->get_config_json();
+    const auto scheme = model_config->get_quant_scheme();
+    if (scheme == quantization::QuantScheme::COMPRESSED_TENSOR_W8A8I8) {
+        const auto &quant = json.at("quantization_config");
+        const auto &groups = quant.at("config_groups");
+        if (groups.size() != 1 || groups.begin()->at("targets") != nlohmann::json::array({"Linear"})
+            || !quant.value("kv_cache_scheme", nlohmann::json{}).is_null()
+            || !quant.value("transform_config", nlohmann::json{}).empty()
+            || !quant.value("sparsity_config", nlohmann::json{}).empty()) {
+            throw std::invalid_argument("Qwen3 MoE W8A8 requires channel-quantized linear projections with dense KV cache.");
+        }
+        std::set<std::string> dense_modules{"lm_head"};
+        for (int64_t i = 0; i < model_config->get<int64_t>("num_hidden_layers"); ++i) {
+            dense_modules.insert("model.layers." + std::to_string(i) + ".mlp.gate");
+        }
+        if (quant.value("ignore", std::set<std::string>{}) != dense_modules) {
+            throw std::invalid_argument("Qwen3 MoE W8A8 requires dense routers and a dense output head.");
+        }
+    } else if (scheme != quantization::QuantScheme::NONE) {
+        throw std::invalid_argument("Unsupported Qwen3 MoE quantization scheme.");
+    }
     if ((json.contains("decoder_sparse_step") && model_config->get<int64_t>("decoder_sparse_step") != 1)
         || (json.contains("mlp_only_layers") && (!json.at("mlp_only_layers").is_array() || !json.at("mlp_only_layers").empty()))) {
         throw std::invalid_argument("Qwen3MoE requires decoder_sparse_step=1 and empty mlp_only_layers");

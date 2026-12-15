@@ -25,6 +25,8 @@ public:
 protected:
     infinilm::weights::Weight w1_;
     infinilm::weights::Weight w2_;
+    infinilm::weights::Weight w1_scale_;
+    infinilm::weights::Weight w2_scale_;
 
     size_t num_experts_per_tok_{0};
     size_t num_experts_{0};

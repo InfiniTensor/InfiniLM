@@ -68,17 +68,17 @@ void check_packed_weight_tensor(const infinilm::runtime::Tensor &tensor,
                                 const infinilm::runtime::DataType dtype,
                                 const infinilm::runtime::Shape &shape) {
     if (!tensor) {
-        throw std::runtime_error("MoE fused dense core requires " + name);
+        throw std::runtime_error("MoE runner requires " + name);
     }
     if (tensor->device().type() != device.type() || tensor->device().index() != device.index()) {
-        throw std::runtime_error("MoE fused dense core requires packed weights on the hidden_states device");
+        throw std::runtime_error("MoE runner requires " + name + " on the hidden_states device");
     }
     if (tensor->dtype() != dtype) {
-        throw std::runtime_error("MoE fused dense core requires packed weights to have the same dtype as hidden_states");
+        throw std::runtime_error("MoE runner packed weight dtype mismatch for " + name);
     }
     if (tensor->shape() != shape) {
         throw std::runtime_error(
-            "MoE fused dense core packed weight shape mismatch for " + name + ": expected " + shape_to_string(shape) + ", got " + shape_to_string(tensor->shape()));
+            "MoE runner packed weight shape mismatch for " + name + ": expected " + shape_to_string(shape) + ", got " + shape_to_string(tensor->shape()));
     }
 }
 
@@ -111,6 +111,16 @@ CombineInput CudaFusedMoeRunner::run(infinilm::runtime::Runtime &runtime,
     CudaFusedMoeRunnerInput runner_input;
     const bool recording = runtime.isGraphRecording();
     try {
+        if (weights.packed_w13_scale || weights.packed_w2_scale) {
+            using runtime::DataType;
+            const auto &device = runtime.device();
+            const size_t gate_up = 2 * intermediate_size_per_partition_;
+            check_packed_weight_tensor(weights.packed_w13, "w13", device, DataType::kInt8, {num_local_experts_, gate_up, hidden_size_});
+            check_packed_weight_tensor(weights.packed_w2, "w2", device, DataType::kInt8, {num_local_experts_, hidden_size_, intermediate_size_per_partition_});
+            check_packed_weight_tensor(weights.packed_w13_scale, "w13_scale", device, DataType::kFloat32, {num_local_experts_, gate_up, 1});
+            check_packed_weight_tensor(weights.packed_w2_scale, "w2_scale", device, DataType::kFloat32, {num_local_experts_, hidden_size_, 1});
+            return run_w8a8(runtime, dispatch_output, weights);
+        }
         runner_input = prepare_runner_input(runtime, dispatch_output, workspace);
         auto runner_output = run_fused_core(runtime, runner_input, weights, workspace);
         return CombineInput{
