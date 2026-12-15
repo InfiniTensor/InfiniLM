@@ -253,16 +253,16 @@ Qwen4MoeDecoderLayer::hc_mix(
         // so one launch produces both the residual and the normalized input.
         residual = infinilm::runtime::Tensor::empty(runtime, shape, hyper_input->dtype());
         infinilm::execution::submit<infini::ops::HcCombineWeightedRmsNorm>(
-            runtime, infini::ops::HcCombineWeightedRmsNorm::DefaultConfig(runtime.device().type()),
-            hyper_input, combine_block, combine_inject, norm_weight, residual, normed,
-            hidden_size_, hc_count_, hc_norm_eps_);
+            runtime, infini::ops::HcCombineWeightedRmsNorm::DefaultConfig(runtime.device().type()), hyper_input,
+            combine_block, combine_inject, norm_weight, hidden_size_, hc_count_, hc_norm_eps_, residual,
+            normed);
     } else {
         if (combine_block) {
             residual = hc_combine(runtime, hyper_input, combine_block, combine_inject);
         }
         infinilm::execution::submit<infini::ops::GroupedRmsNorm>(
-            runtime, infini::ops::GroupedRmsNorm::DefaultConfig(runtime.device().type()),
-            residual, norm_weight, normed, hc_norm_eps_, hidden_size_);
+            runtime, infini::ops::GroupedRmsNorm::DefaultConfig(runtime.device().type()), residual, norm_weight,
+            hc_norm_eps_, hidden_size_, normed);
     }
 
     // 1/hc_count is folded into the projections, so no runtime scaling is needed.
@@ -302,17 +302,16 @@ Qwen4MoeDecoderLayer::hc_mix(
         && down->dtype() == up_weight->dtype()
         && down->size(down->ndim() - 1) == hc_lowrank_) {
         infinilm::execution::submit<infini::ops::HcUpGate>(
-            runtime, infini::ops::HcUpGate::DefaultConfig(runtime.device().type()),
-            down, up_weight, normed, inject_logits, mixed, inject,
-            hidden_size_, hc_count_);
+            runtime, infini::ops::HcUpGate::DefaultConfig(runtime.device().type()), down, up_weight, normed,
+            inject_logits, hidden_size_, hc_count_, mixed, inject);
     } else {
         auto act = infinilm::runtime::Tensor::empty(runtime, down->shape(), down->dtype());
         infinilm::execution::submit<Silu>(
             runtime, Silu::DefaultConfig(runtime.device().type()), down, act);
         auto up = up_linear->forward(runtime, act);
         infinilm::execution::submit<infini::ops::HcBlockGate>(
-            runtime, infini::ops::HcBlockGate::DefaultConfig(runtime.device().type()),
-            up, normed, inject_logits, mixed, inject, hidden_size_, hc_count_);
+            runtime, infini::ops::HcBlockGate::DefaultConfig(runtime.device().type()), up, normed,
+            inject_logits, hidden_size_, hc_count_, mixed, inject);
     }
     auto mixed_reshaped = mixed;
 
@@ -457,8 +456,8 @@ infinilm::runtime::Tensor Qwen4MoeDecoderLayer::hc_combine(
     // out[..., hc*H + j] = hyper_input[..., hc*H + j] + block_output[..., j] * injection_weights[..., hc]
     auto out = infinilm::runtime::Tensor::empty(runtime, hyper_input->shape(), hyper_input->dtype());
     infinilm::execution::submit<infini::ops::HcCombineWeighted>(
-        runtime, infini::ops::HcCombineWeighted::DefaultConfig(runtime.device().type()),
-        hyper_input, block_output, injection_weights, out, hidden_size_, hc_count_);
+        runtime, infini::ops::HcCombineWeighted::DefaultConfig(runtime.device().type()), hyper_input,
+        block_output, injection_weights, hidden_size_, hc_count_, out);
     return out;
 }
 

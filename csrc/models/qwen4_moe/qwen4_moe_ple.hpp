@@ -116,7 +116,7 @@ protected:
     std::vector<infinilm::runtime::Tensor> embedding_shards_;
 
     std::shared_ptr<infinilm::runtime::Runtime> cpu_runtime_;
-    infinilm::runtime::Tensor embedding_shard_ptrs_gpu_;
+    std::vector<infinilm::runtime::Tensor> resident_shards_;
     // Row 0 is the canonical fresh row: EOS-padded history, zero conv state.
     infinilm::runtime::Tensor history_pool_;    // [rows, ngram_size_ - 1]
     infinilm::runtime::Tensor conv_state_pool_; // [rows, hc_hidden_size_, state_len]

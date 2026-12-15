@@ -131,10 +131,9 @@ TopKRouter::route_logits_shared(
         infini::ops::TopkSoftmaxSharedRoute::DefaultConfig(runtime.device().type())
             .implementation_index());
     infinilm::execution::submit<infini::ops::TopkSoftmaxSharedRoute>(
-        runtime, infinilm::execution::RecordingPolicy::AllowHostReplay, config,
-        router_logits, std::optional<infinilm::runtime::Tensor>{},
-        std::optional<infinilm::runtime::Tensor>{}, norm_topk_prob_, shared_logit,
-        weights, ids, token_expert_indices, shared_expert);
+        runtime, infinilm::execution::RecordingPolicy::AllowHostReplay, config, router_logits,
+        std::optional<infinilm::runtime::Tensor>{}, std::optional<infinilm::runtime::Tensor>{}, shared_logit,
+        norm_topk_prob_, shared_expert, weights, ids, token_expert_indices);
     INFINILM_TRACE_OP(MoeTopkSoftmax, weights);
     return std::make_tuple(weights, ids, token_expert_indices);
 }

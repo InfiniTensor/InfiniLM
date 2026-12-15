@@ -145,19 +145,11 @@ void Qwen4MoePLELayer::process_weights_after_loading(
 
     const size_t total_rows = shard_rows_ * split_ngram_parts_;
     const bool reference = ple_reference_enabled_impl();
-    // Keep the n-gram shards resident and gather rows through a device
-    // pointer table. A consolidated GPU table would need another 41 GB.
-    std::vector<int64_t> pointers(shard_count_);
-    for (size_t shard = 0; shard < shard_count_; ++shard) {
-        pointers[shard] = reinterpret_cast<int64_t>(embedding_shards_[shard_first_ + shard]->data());
+    // Keep owning Tensor handles alive for all graph replays.
+    if (!reference) {
+        resident_shards_.assign(embedding_shards_.begin() + shard_first_,
+                                embedding_shards_.begin() + shard_first_ + shard_count_);
     }
-    auto pointer_owner = std::make_shared<std::vector<int64_t>>(std::move(pointers));
-    auto pointer_host = infinilm::runtime::Tensor::from_blob(
-        pointer_owner->data(), {shard_count_}, infinilm::runtime::DataType::kInt64,
-        infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu}, pointer_owner);
-    embedding_shard_ptrs_gpu_ = infinilm::runtime::Tensor::empty(
-        runtime, {shard_count_}, infinilm::runtime::DataType::kInt64);
-    embedding_shard_ptrs_gpu_->copy_from(runtime, pointer_host);
     if (reference) {
         embedding_table_cpu_ = infinilm::runtime::Tensor::empty(
             {total_rows, ple_embed_dim_ / ngram_heads_}, embedding_dtype_,
@@ -297,7 +289,7 @@ infinilm::runtime::Tensor Qwen4MoePLELayer::forward(
     if (ple_reference_enabled_impl()) {
         return forward_reference(runtime, hidden_states, input_ids, forward_context);
     }
-    if (!embedding_shard_ptrs_gpu_) {
+    if (resident_shards_.empty()) {
         return hidden_states;
     }
     return forward_gpu(runtime, hidden_states, input_ids, forward_context);
@@ -418,19 +410,18 @@ infinilm::runtime::Tensor Qwen4MoePLELayer::forward_gpu(
         runtime, {tokens, ngram_heads_}, infinilm::runtime::DataType::kInt64);
     for_spans([&](const Span &span, auto slice) {
         infinilm::execution::submit<infini::ops::PlePagedNgramIds>(
-            runtime, infini::ops::PlePagedNgramIds::DefaultConfig(runtime.device().type()),
-            slice(ids, false), history_pool_, slice(state_indices.value(), true), layer_multipliers_.tensor(),
-            ngram_heads_vocab_sizes_.tensor(),
-            ngram_heads_offsets_.tensor(), slice(ngram_ids, false), static_cast<int64_t>(span.length),
+            runtime, infini::ops::PlePagedNgramIds::DefaultConfig(runtime.device().type()), slice(ids, false),
+            history_pool_, slice(state_indices.value(), true), layer_multipliers_.tensor(),
+            ngram_heads_vocab_sizes_.tensor(), ngram_heads_offsets_.tensor(), static_cast<int64_t>(span.length),
             static_cast<int64_t>(eos_token_id_), static_cast<int64_t>(ngram_size_),
-            static_cast<int64_t>(heads_per_ngram_));
+            static_cast<int64_t>(heads_per_ngram_), slice(ngram_ids, false));
     });
 
     auto embeddings = infinilm::runtime::Tensor::empty(
         runtime, infinilm::runtime::Shape{tokens, ple_embed_dim_}, hidden_states->dtype());
     infinilm::execution::submit<infini::ops::PleEmbeddingLookup>(
         runtime, infini::ops::PleEmbeddingLookup::DefaultConfig(runtime.device().type()),
-        ngram_ids, embedding_shard_ptrs_gpu_, static_cast<int64_t>(shard_rows_),
+        ngram_ids, resident_shards_, static_cast<int64_t>(shard_rows_),
         static_cast<int64_t>(shard_first_), embeddings);
     // Rows owned by other ranks were gathered as exact zeros, so the sum
     // reproduces the unsharded lookup bit for bit. It has to complete before
@@ -473,10 +464,9 @@ infinilm::runtime::Tensor Qwen4MoePLELayer::forward_gpu(
     auto conv_output = infinilm::runtime::Tensor::empty(runtime, normed->shape(), hidden_states->dtype());
     for_spans([&](const Span &span, auto slice) {
         infinilm::execution::submit<infini::ops::PlePagedDepthwiseConv1d>(
-            runtime, infini::ops::PlePagedDepthwiseConv1d::DefaultConfig(runtime.device().type()),
-            slice(normed, false)->view({span.count, span.length, hc_hidden_size_}), conv1d_weight_.tensor(), conv_state_pool_,
-            slice(state_indices.value(), true), slice(final_indices.value(), true), slice(conv_output, false)->view({span.count, span.length, hc_hidden_size_}),
-            static_cast<int64_t>(short_conv_dilation_));
+            runtime, infini::ops::PlePagedDepthwiseConv1d::DefaultConfig(runtime.device().type()), slice(normed, false)->view({span.count, span.length, hc_hidden_size_}), conv1d_weight_.tensor(), conv_state_pool_,
+            slice(state_indices.value(), true), slice(final_indices.value(), true),
+            static_cast<int64_t>(short_conv_dilation_), slice(conv_output, false)->view({span.count, span.length, hc_hidden_size_}));
     });
     auto conv_activated = infinilm::runtime::Tensor::empty(
         runtime, conv_output->shape(), hidden_states->dtype());

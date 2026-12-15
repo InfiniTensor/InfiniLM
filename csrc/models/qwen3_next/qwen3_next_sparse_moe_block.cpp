@@ -201,9 +201,9 @@ infinilm::runtime::Tensor Qwen3NextSparseMoeBlock::forward(infinilm::runtime::Ru
             runtime, {tokens, topk + 1}, selected_experts->dtype());
         // Negative shared_expert tells MoeAppendSharedRoute to apply sigmoid inline.
         infinilm::execution::submit<infini::ops::MoeAppendSharedRoute>(
-            runtime, infini::ops::MoeAppendSharedRoute::DefaultConfig(runtime.device().type()),
-            routing_weights, selected_experts, gate_logit, fused_weights, fused_ids,
-            -(static_cast<int64_t>(local_experts_) + 1));
+            runtime, infini::ops::MoeAppendSharedRoute::DefaultConfig(runtime.device().type()), routing_weights,
+            selected_experts, gate_logit, -(static_cast<int64_t>(local_experts_) + 1), fused_weights,
+            fused_ids);
         infinilm::layers::moe::TopKOutput topk_output{
             fused_weights, fused_ids, infinilm::runtime::Tensor()};
         return fused_moe_->forward(runtime, hidden_states_reshaped, topk_output, experts_->moe_weights())

@@ -155,9 +155,8 @@ CombineInput CudaFusedMoeRunner::run(infinilm::runtime::Runtime &runtime,
             infinilm::execution::submit<infini::ops::MoeDecodeDense>(
                 runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
                 infini::ops::MoeDecodeDense::DefaultConfig(runtime.device().type()),
-                workspace.fused_moe_output, dispatch_output.hidden_states, weights.packed_w13,
-                weights.packed_w2, topk_output.topk_weights, topk_output.topk_ids,
-                workspace.fused_decode_act);
+                dispatch_output.hidden_states, weights.packed_w13, weights.packed_w2, topk_output.topk_weights,
+                topk_output.topk_ids, workspace.fused_moe_output, workspace.fused_decode_act);
             INFINILM_TRACE_OP(MoeDecodeDense, workspace.fused_moe_output);
             return CombineInput{
                 CombineInputFormat::Standard,
