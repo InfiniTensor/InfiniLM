@@ -71,6 +71,22 @@ config parsing, tokenizer / processor preprocessing, checkpoint key mapping,
 and copying small `[start,end)` metadata tensors to host for bounds validation
 (`memcpyD2H`), all of which the competition spec permits as control plane.
 
+## Ascend 910B2 support
+
+`gemma4_unified` runs on Ascend through the native InfiniOps ACLNN providers
+(no CPU fallback). The operator profile is
+`docs/infiniops_ops_ascend_gemma4.json`.
+
+| Area | Ascend behavior |
+| --- | --- |
+| Attention | `gemma4_unified_attention.cpp` sets `fuse_static_prefill=false` and `use_reference_sdpa=false` on Ascend, so prefill/decode use the manual static-attention path (explicit causal/sliding/visual additive masks) with ACLNN `Gemm`, `Softmax`, `Add`, `Mul`; no reference SDPA provider is required. |
+| Missing native ops | Added Ascend ACLNN providers for `Div` (tensor + scalar, with rounding mode), `Gelu` (`tanh` approximation), `LayerNorm`, and `Tanh`; scalar `Mul`/`Div` are used by the staged logit softcap `Div -> Tanh -> Mul`. |
+| In-place / aliasing safety | `Add`, `Mul`, `Softmax`, `Tanh`, `Gelu`, `Div` and `LayerNorm` stage inputs into the workspace pool via ACLNN `aclnnInplaceCopy` when input/output storage aliases, avoiding CANN aliasing corruption. |
+| Batched GEMM | 3D `Gemm` with batch=1 (full-attention layers use `num_kv_heads=1`) dispatches to `aclnnBaddbmm`; only 2D GEMMs use `aclnnAddmm`. |
+| RoPE tables | The expanded `[max_seq_len, head_dim]` cos/sin device tables are cached per source `cos_sin_cache` pointer/shape/dtype and shared across operator cache entries (q/k, sliding/full, every sequence length), preventing HBM exhaustion under multi-request runs. Allocation/copy failures raise instead of silently continuing. |
+| CUDA 12.8 build | NVIDIA `Mul` provider includes `caster.cuh` directly; this fixes the standalone header build used by the A100 CUDA 12.8 toolchain and does not change CUDA behavior. |
+| Evidence | Ascend 910B2 fixed 22-case run: 19/22 exact (text 17/20, image 1/1, audio 1/1); three text near-ties (cases 13/15/16). Trace audit over text/image/audio (2 generated tokens each): 10077 traced op calls, all `ascend`, 0 `cpu`. A100 CUDA fixed 22-case run: 18/22 (text 17/20, image 1/1, audio 0/1); trace audit: 9525 calls, all `nvidia`, 0 `cpu`. |
+
 ## Performance methodology and microbenchmarks
 
 Guiding rule (from the local DiffusionGemma walkthrough): optimise **large-tensor
