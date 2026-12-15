@@ -71,6 +71,21 @@ class ServerArgsTest(unittest.TestCase):
             {k: v for k, v in vars(old).items() if k != "max_total_tokens"},
         )
 
+    def test_hygon_flash_attention_pages(self):
+        base = ["--model-path", "x", "--device", "hygon", "--max-total-tokens", "1024"]
+        for flags in ([], ["--page-size", "64"]):
+            args = parse_args(base + flags)
+            self.assertEqual((args.block_size, args.num_blocks), (64, 16))
+        for size in ("1", "128", "256"):
+            with (
+                self.subTest(size=size),
+                redirect_stderr(StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                parse_args(base + ["--block-size", size])
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            parse_args(base + ["--attn", "paged-attn", "--page-size", "16"])
+
     def test_reject_invalid_capacity(self):
         for flags in (
             ["--max-running-requests", "0"],

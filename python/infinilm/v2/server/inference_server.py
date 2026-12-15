@@ -654,7 +654,11 @@ def parse_args(argv=None):
         "(1 - fraction) of pre-load free memory for dynamic allocations",
     )
     parser.add_argument(
-        "--page-size", "--block-size", dest="block_size", type=int, default=256
+        "--page-size",
+        "--block-size",
+        dest="block_size",
+        type=int,
+        help="KV tokens per page (Hygon paged decode requires 64; default elsewhere: 256)",
     )
     parser.add_argument(
         "--max-running-requests",
@@ -744,6 +748,14 @@ def parse_args(argv=None):
         help="Full captures attention with padded rows and tokens; piecewise keeps attention eager.",
     )
     args = parser.parse_args(argv)
+    if args.block_size is None:
+        args.block_size = 64 if args.device == "hygon" else 256
+    if (
+        args.device == "hygon"
+        and args.attn in ("flash-attn", "paged-attn")
+        and args.block_size != 64
+    ):
+        parser.error("Hygon V2 paged decode requires --page-size 64")
     if args.max_queued_requests is not None and args.max_queued_requests < 0:
         parser.error("--max-queued-requests must be nonnegative")
     if min(args.max_request_bytes, args.max_buffered_events) < 1:

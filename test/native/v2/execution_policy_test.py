@@ -12,7 +12,15 @@ from infinilm.v2 import _native_v2
 
 
 class ExecutionPolicyTest(unittest.TestCase):
-    def construct(self, model, tp=1, graph=False):
+    def construct(
+        self,
+        model,
+        tp=1,
+        graph=False,
+        device="cuda",
+        page_size=256,
+        attention="flash-attn",
+    ):
         return _native_v2.NativeServingEngine(
             json.dumps(
                 {
@@ -36,10 +44,10 @@ class ExecutionPolicyTest(unittest.TestCase):
                 }
             ),
             DistConfig(tp)._underlying,
-            _core.device("cuda", 0)._underlying.type,
-            PagedKVCacheConfig(1),
+            _core.device(device, 0)._underlying.type,
+            PagedKVCacheConfig(1, page_size),
             graph,
-            "flash-attn",
+            attention,
         )
 
     def test_no_unvalidated_model_even_in_reference_mode(self):
@@ -56,6 +64,16 @@ class ExecutionPolicyTest(unittest.TestCase):
     def test_no_silent_synchronous_mode(self):
         with self.assertRaisesRegex(ValueError, "TP=1"):
             self.construct("llama", tp=2)
+
+    def test_hygon_paged_decode_rejects_non_native_pages(self):
+        for backend in ("flash-attn", "paged-attn"):
+            with (
+                self.subTest(backend=backend),
+                self.assertRaisesRegex(ValueError, "page size of 64"),
+            ):
+                self.construct(
+                    "qwen3", device="hygon", page_size=256, attention=backend
+                )
 
     def test_graph_requires_tickets(self):
         with patch.dict(os.environ, INFINILM_V2_DISABLE_TICKETS="1"):
