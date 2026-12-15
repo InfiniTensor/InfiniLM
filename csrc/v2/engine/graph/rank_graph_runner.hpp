@@ -43,7 +43,7 @@ public:
         }
         const size_t pages = cfg->num_blocks(), page = cfg->block_size();
         scratch_page_ = pages - 1;
-        width_ = std::min<size_t>(pages, 16);
+        width_ = graph_page_table_width(model.get_model_config()->get<size_t>("max_position_embeddings"), page, pages);
         size_t initial_free{}, total{};
         INFINILM_CHECK_ERROR(infini::rt::runtime::MemGetInfo(&initial_free, &total));
         size_t limit = requested_limit.value_or(auto_decode_graph_limit(total >> 20, tp_size));
@@ -67,7 +67,7 @@ public:
         if (!prefill_tokens.empty()) {
             prefill_body_ = std::make_unique<PrefillBody>(model, rt);
         }
-        spdlog::info("V2 graph coverage: scheduler_rows={} graph_max_bs={} policy={} shapes={}", cfg->max_batch_size(), cap, requested_limit ? "explicit" : "auto", descriptors.size());
+        spdlog::info("V2 graph coverage: scheduler_rows={} graph_max_bs={} policy={} shapes={} page_size={} table_width={}", cfg->max_batch_size(), cap, requested_limit ? "explicit" : "auto", descriptors.size(), page, width_);
         auto free_bytes = [] {
             size_t free{}, total{};
             INFINILM_CHECK_ERROR(infini::rt::runtime::MemGetInfo(&free, &total));

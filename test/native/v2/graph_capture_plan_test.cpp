@@ -5,6 +5,12 @@
 
 int main() {
     using namespace infinilm::v2;
+    for (auto [context, page, pool, expected] : std::vector<std::tuple<size_t, size_t, size_t, size_t>>{
+             {4096, 256, 2304, 16}, {4096, 64, 2304, 64}, {4097, 64, 2304, 65}, {65536, 64, 2304, 1024}, {65536, 64, 12, 12}, {1, 256, 1, 1}}) {
+        if (graph_page_table_width(context, page, pool) != expected) {
+            throw std::logic_error("incorrect graph page-table coverage");
+        }
+    }
     if (!normalized_prefill_tokens({}).empty() || normalized_prefill_tokens({16, 256, 16}) != std::vector<size_t>{256, 16}) {
         throw std::logic_error("invalid prefill bucket order or opt-in");
     }
