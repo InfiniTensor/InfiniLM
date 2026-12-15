@@ -104,6 +104,7 @@ GraphTensor::GraphTensor(::infinilm::runtime::Runtime &runtime, const ::infinilm
 
 #ifdef USE_INFINIRT_GRAPH
 struct Graph::DeviceGraph {
+    std::shared_ptr<infini::ops::CaptureHandle::Updates> updates;
     rt_runtime::Graph graph = nullptr;
     rt_runtime::GraphExec exec = nullptr;
     rt_runtime::Stream stream = nullptr;
@@ -132,6 +133,11 @@ struct Graph::DeviceGraph {
     void launch() {
         infini::rt::DeviceGuard guard{device_type, device_index};
         INFINILM_ASSERT(guard.active());
+        if (updates) {
+            for (const auto &update : *updates) {
+                update();
+            }
+        }
         INFINILM_CHECK_ERROR(rt_runtime::GraphLaunch(exec, stream));
     }
 
@@ -194,15 +200,6 @@ void Graph::run() const {
         }
         const Segment *previous = nullptr;
         for (const auto &segment : segments_) {
-#ifdef USE_INFINIRT_GRAPH
-            if (!segment->capture_safe && previous != nullptr
-                && previous->device_graph_ != nullptr
-                && previous->device_graph_->exec != nullptr) {
-                // Host code may inspect the preceding device result. Later device
-                // work is submitted on the same stream, so it stays ordered.
-                previous->device_graph_->synchronize();
-            }
-#endif
             segment->run();
             previous = segment.get();
         }
@@ -222,7 +219,7 @@ void Graph::add_operator(std::shared_ptr<RecordedCall> op) {
     op_list_.push_back(std::move(op));
 }
 
-void Graph::instantiate() {
+void Graph::instantiate(const infini::ops::HostInputLookup &host_input) {
     execution_report_ = {};
     execution_report_.operator_count = op_list_.size();
 #ifdef USE_INFINIRT_GRAPH
@@ -240,6 +237,7 @@ void Graph::instantiate() {
     }
 
     for (const auto &op : op_list_) {
+        op->prepare_capture(host_input);
         const bool capture_safe = op->is_device_graph_capture_safe();
         if (segments_.empty()
             || segments_.back()->capture_safe != capture_safe) {
@@ -313,8 +311,9 @@ void Graph::instantiate() {
                                      + std::to_string(static_cast<int>(begin_status)) + ")");
         }
 
-        // Running the segment records only capture-safe operators.
-        segment->run();
+        for (const auto &op : segment->ops) {
+            op->capture(segment->device_graph_->updates);
+        }
 
         auto end_status = capture_guard.end(&segment->device_graph_->graph);
         if (end_status != rt_runtime::kSuccess) {

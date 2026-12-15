@@ -33,6 +33,11 @@ _PARAMETER_BLOCKS = {
 }
 
 
+# Finish reasons that mean the model ended its turn on its own; anything
+# else (length/canceled/timeout/error) means generation was cut off.
+_STOP_REASONS = frozenset({"stop", "eos_token", "stop_string"})
+
+
 def _trim_newline(text):
     return re.sub(r"\r?\n$", "", re.sub(r"^\r?\n", "", text))
 
@@ -239,6 +244,8 @@ class ToolCallParser:
         self.parser = parser
         self.start, self.end = TOOL_CALL_FORMATS[parser]
         self.at_start = True
+        self.final_seen = False
+        self.final_reason = "stop"
         self.think_start, self.think_end = "<think>", "</think>"
         self.ignored = []
         if parser == "kimi_k3":
@@ -275,7 +282,16 @@ class ToolCallParser:
                     return None
             calls = json.loads(body)
         except ValueError as exc:
-            raise AgentProtocolError("Malformed or truncated JSON tool call") from exc
+            if not self.final_seen:
+                raise AgentProtocolError(
+                    "Malformed or truncated JSON tool call"
+                ) from exc
+            if self.final_reason in _STOP_REASONS:
+                # The model believes it finished its turn, so the failure is a
+                # format error, not a cutoff: surface it instead of masking a
+                # broken call as an ordinary answer.
+                raise AgentProtocolError("Malformed JSON tool call") from exc
+            return None
         calls = calls if isinstance(calls, list) else [calls]
         if not calls:
             raise AgentProtocolError("Empty tool calls")
@@ -291,8 +307,27 @@ class ToolCallParser:
             for c in calls
         ]
 
+    def _truncate_tool_events(self, events):
+        """Degrade a tool call cut off before completion into plain content.
+
+        Generation ended inside a tool call (typically max_tokens ran out
+        mid-arguments). Raising here would fail a streamed response that
+        already went out with 200; that turns a benign, client-recoverable
+        cutoff into a dead turn. Surface the partial text as content
+        instead and let the real finish_reason (length/canceled/...) reach
+        the client.
+        """
+        if self.buffer:
+            events.append({"content": self.buffer})
+            self.buffer = ""
+        self.mode = "content"
+        return events
+
     def feed(self, text, final=False, finish_reason="stop"):
         self.buffer += text
+        if final:
+            self.final_seen = True
+            self.final_reason = finish_reason
         events = []
         while self.buffer:
             if (
@@ -316,18 +351,19 @@ class ToolCallParser:
                     except ValueError:
                         if not final:
                             break
-                        raise AgentProtocolError(
-                            "Malformed or truncated JSON tool call"
-                        )
+                        if self.end in self.buffer:
+                            raise AgentProtocolError("Malformed JSON tool call")
+                        break  # truncated: the final block degrades to content
                     end = len(self.buffer) - len(body) + size
                     tail = self.buffer[end:].lstrip()
                     end = len(self.buffer) - len(tail)
                     if not tail.startswith(self.end):
-                        if not final and self.end.startswith(tail):
+                        if not final:
                             break
-                        raise AgentProtocolError(
-                            "Malformed or truncated JSON tool call"
-                        )
+                        if self.end.startswith(tail):
+                            # The end marker itself was cut off: truncation.
+                            break  # the final block degrades to content
+                        raise AgentProtocolError("Malformed JSON tool call")
                     end += len(self.end)
                 if self.parser in _PARAMETER_BLOCKS:
                     parameter = _PARAMETER_BLOCKS[self.parser]
@@ -415,12 +451,17 @@ class ToolCallParser:
             break
         if final:
             if self.mode == "tool":
-                raise AgentProtocolError("Truncated tool call")
+                if finish_reason in _STOP_REASONS:
+                    # The model ended its own turn inside an unterminated tool
+                    # call: a format error, not a cutoff. Same contract as the
+                    # JSON path in _parse_calls.
+                    raise AgentProtocolError("Malformed or unterminated tool call")
+                events = self._truncate_tool_events(events)
             if self.buffer:
                 events.append({self.mode: self.buffer})
                 self.buffer = ""
             if (
-                finish_reason in ("stop", "eos_token", "stop_string")
+                finish_reason in _STOP_REASONS
                 and self.choice not in ("auto", "none")
                 and not self.calls
             ):

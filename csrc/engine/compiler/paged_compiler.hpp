@@ -63,6 +63,7 @@ private:
     struct CompiledResult {
         InfinilmModel::Input input;
         Compiled compiled;
+        std::shared_ptr<std::vector<int32_t>> host_sequence_lengths;
     };
 
     std::optional<CompiledResult> compiled_short_decode_b1_;
