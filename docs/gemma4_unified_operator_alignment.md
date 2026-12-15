@@ -28,22 +28,24 @@ and the mapping to InfiniLM / InfiniOps primitives. The main reference is
 | Unified K/V representation | vLLM `qkv_proj` split into Q/K/V with per-tensor normalization | separate `ReplicatedLinear`s + per-head norms | `hidden [T,H]` | Q/K/V `[T,heads,D]` / `[T,kv_heads,D]` | Split exposures keep HF checkpoint names (`q_proj`, `k_proj`, `v_proj`); no private fused semantics. Sliding layers bind all three; `attention_k_eq_v` full layers bind q/k only. |
 | Decoder residual pattern | HF `Gemma4UnifiedTextDecoderLayer.forward` | `gemma4_unified_text.cpp::Gemma4UnifiedDecoderLayer::forward` | `hidden [B,S,H]` | `[B,S,H]` | `norm→attn→norm→+residual→norm→MLP→norm→+residual→*layer_scalar`. No Llama-style fused add-and-norm. |
 | MLP / activation | HF `Gemma4UnifiedTextMLP`: `down_proj(act(gate_proj(x)) * up_proj(x))` | `ReplicatedLinear` ×3 + `infini::ops::Gelu("tanh")` + `Mul` | `[T,H]` | `[T,H]` | `hidden_activation = gelu_pytorch_tanh`. |
-| Encoder-free image projection | HF `Gemma4UnifiedVisionEmbedder`: `LN1→Dense→LN2→+posemb→LN3→RMSNorm→Linear` | `gemma4_unified_image_projection.cpp` | `pixel_values [P,6912]`, flat position indices `[P,2]` int64 | `[P,3840]` | Factorized 2D table flattened to `[2*mm_posemb_size,3840]`; lookup uses `infini::ops::Embedding` then `Sum` over the axis dimension. Padding patches are stripped by the processor, so no host-side tensor arithmetic in inference. |
+| Encoder-free image projection | HF `Gemma4UnifiedVisionEmbedder`: `LN1→Dense→LN2→+posemb→LN3→RMSNorm→Linear` | `gemma4_unified_image_projection.cpp` | `pixel_values [P,6912]`, flat position indices `[P,2]` int64 | `[P,3840]` | Factorized 2D table flattened to `[2*mm_posemb_size,3840]`; x/y index columns are split with `narrow` and looked up with two `infini::ops::Embedding` calls plus `Add` (the generic `Sum` kernel is not available on MetaX). Padding patches are stripped by the processor, so no host-side tensor arithmetic in inference. |
 | Encoder-free audio projection | HF `Gemma4UnifiedMultimodalEmbedder`: `RMSNorm(no scale)→Linear` | `gemma4_unified_audio_projection.cpp` | `input_features [T,640]` | `[T,3840]` | Raw waveform frames, no mel/conformer/speech tokenizer. |
 | Embedding insertion | HF `Gemma4UnifiedModel.forward` scatters projected features at placeholder mask | `gemma4_unified_for_conditional_generation.cpp::replace_multimodal_embeds` | projected `[N,H]`, spans `[start,end)` | in-place on `inputs_embeds` | Device `copy_from` into the placeholder span; spans come from processor metadata (control plane). |
 | k_eq_v full layers | HF `value_states = v_proj(x) if v_proj is not None else key_states` (pre k-norm), then `v_norm` | `gemma4_unified_attention.cpp::forward` | raw K `[T,1,512]` | V `[T,1,512]` | Full layers ship no `v_proj`/`v_norm` weight; V is the scale-less V-norm of the **raw** K projection (before k-norm/RoPE). |
-| Final logit softcapping | HF `logits = tanh(logits / cap) * cap` | `gemma4_unified_for_conditional_generation.cpp::forward` | `[T,V]` | `[T,V]` | The current sampled path uses a six-pass sigmoid approximation; greedy currently skips the cap. Both require correction for exact HF BF16 behavior: rounding can create a tie and change argmax. |
+| Final logit softcapping | HF `logits = tanh(logits / cap) * cap` | `gemma4_unified_for_conditional_generation.cpp::forward` | `[T,V]` | `[T,V]` | Applies staged `Div(logits, cap)`, `Tanh`, `Mul(logits, cap)` in model dtype for greedy and sampled modes alike, matching HF's per-stage BF16 rounding including tie cases. |
 | Checkpoint remap | vLLM `Gemma4UnifiedForConditionalGeneration.hf_to_vllm_mapper` | `python/infinilm/modeling_utils.py::_remap_gemma4_unified` | HF state dict | InfiniLM state dict | Maps `model.vision_embedder.*` (patch projection) and `model.embed_vision.embedding_projection.*` (final projection) to the `vision_embedder.*` tree, `model.embed_audio.*` to `embed_audio.*`, flattens `pos_embedding`, ties `lm_head`. |
 
 ## Deliberate differences / open items
 
 1. **Bidirectional image attention.** HF builds a custom causal mask with
    blockwise-bidirectional attention over each image group and applies it to
-   full-attention layers (`use_bidirectional_attention="vision"`). InfiniLM's
-   shared `AttentionLayer` only exposes causal masks plus a finite left window.
-   This milestone therefore uses the standard causal mask; adding a blockwise
-   bidirectional mask requires an attention-backend extension and is tracked as
-   the first post-hardware task. It does **not** change the public operator
+   full-attention layers (`use_bidirectional_attention="vision"`). The static
+   reference-SDPA path now carries `bidirectional_visual_ranges` and zeroes the
+   additive mask inside each image span; this currently requires an uncached
+   single prefill and is not yet wired into the paged or flash-attention
+   backends. The image block also overrides the sliding band rather than
+   clamping it to the sliding window as vLLM does; image spans within the
+   1024-token window are unaffected. It does **not** change the public operator
    interface described above.
 2. **Tensor / pipeline parallelism.** The current wrapper requires PP=1 and
    TP=1. The 12B single-device target does not require TP; per-layer geometry
@@ -80,16 +82,15 @@ removing the largest bottleneck, and compare at a fixed decoder-call count.
 Already applied:
 
 * **Softcap in place.** The path reuses the `lm_head` output buffer and keeps
-  HF's BF16 rounding stages while approximating `Tanh` through `Sigmoid`. Six
-  elementwise passes are used; only four scalar `{1}` constants are allocated
-  at construction. `test/models/gemma4_unified/test_softcap_math.py` checks the
-  staged BF16 arithmetic against HF without hardware.
-* **Greedy softcap gap.** Monotonicity preserves argmax over real numbers, but
-  BF16 rounding can make different scores equal. HF then picks the first index
-  of the tie. The current greedy skip can pick a different token, and the
-  sigmoid approximation is not exact enough to repair that. See
-  `test_bf16_softcap_can_change_greedy_tie_break`; the implementation still
-  needs an HF-compatible device path before exact-output acceptance.
+  HF's BF16 rounding stages through `Div` / `Tanh` / `Mul` with scalar
+  arguments, with no logits-sized temporaries. It runs for greedy and sampled
+  modes alike, so BF16 ties resolve exactly as in HF.
+  `test/models/gemma4_unified/test_softcap_math.py` checks the staged BF16
+  arithmetic against HF without hardware.
+* **MetaX prefill attention.** On the MetaX stack the 256-dim sliding layers
+  use the vendor `libmcFlashAttn` `mha_fwd` kernel for uncached prefill, while
+  decode and 512-dim full layers use math SDPA, matching HF's SDPA dispatch on
+  the same stack.
 * **Per-layer KV geometry.** Sliding layers use `8 × 256`, full layers
   `1 × 512`; the cache is allocated per layer rather than with one global
   `head_dim`, avoiding per-layer reshape/copy work.
@@ -98,21 +99,19 @@ Microbenchmarks to run on the C500/C550 container (hardware not yet available):
 
 | Bench | Shape / config | Measure | Goal |
 | --- | --- | --- | --- |
-| softcap in-place vs out-of-place | `[1, 262144]` bf16 | latency + allocator peak | 6 passes, 0 logits-sized temporaries |
+| softcap in-place vs out-of-place | `[1, 262144]` bf16 | latency + allocator peak | 3 passes, 0 logits-sized temporaries |
 | sliding vs full attention layer | same token budget, `8×256` vs `1×512` | per-layer latency | confirm k_eq_v full layer is not slower |
 | KV cache allocator | 48 layers, mixed geometry | allocation time + memory | no cross-layer reshape/copy |
 | greedy vs sampled end-to-end | fixed 16 decoder calls | tok/s | quantify softcap cost on sampling only |
 
 A host-proxy microbenchmark (`test/bench/bench_gemma4_unified_softcap.py`,
 torch bf16 on a local CUDA GPU, `V = 262144`, **not** a MetaX measurement)
-already ran: the shipped four-pass in-place path adds **zero** logits-sized
-temporaries (peak 0.5 MB, just the `lm_head` output) versus 1 MB for vLLM's
-`div_.tanh_().mul_` and 1.5 MB for the naive out-of-place form, at 17.8 / 15.2 /
-17.1 us per call respectively. The extra pass is the price of having no `Tanh`
-in the C500 profile; on MetaX the same pass-count/allocation tradeoff must be
-re-measured with `INFINILM_TRACE_CALLS=1`. The greedy-skip follow-up would remove
-all four passes for greedy batches, but cannot be done inside the model forward
-because `forward_raw` (speculative verification) also consumes these logits.
+already ran with the earlier sigmoid-based approximation: an in-place path adds
+**zero** logits-sized temporaries (peak 0.5 MB, just the `lm_head` output)
+versus 1 MB for vLLM's `div_.tanh_().mul_` and 1.5 MB for the naive
+out-of-place form. The shipped path now uses the three native staged ops
+(`Div` / `Tanh` / `Mul`); its pass-count/allocation cost should be re-measured
+on MetaX with `INFINILM_TRACE_CALLS=1`.
 
 Report both sides with identical decoder-call counts; do not compare a path
 that skips layers against one that runs them.
@@ -150,7 +149,7 @@ A greedy-only skip was considered and rejected: `rank_worker.cpp` builds
 captured CUDA graph, so a per-call `apply_softcap` flag cannot change a baked
 graph without a second graph variant.
 
-### Gemma4 blockwise-bidirectional image mask (the open item)
+### Gemma4 blockwise-bidirectional image mask (static path implemented)
 
 `vllm-metax/vllm_metax/v1/attention/backends/triton_attn.py` forwards
 `mm_prefix_range` and `mm_prefix_clamp_sliding_window` into
@@ -167,14 +166,12 @@ mask     = base OR mm_mask
 This is HF's `(causal OR blockwise) AND sliding_window` for image spans.
 `Gemma4Attention` sets `mm_prefix_clamp_sliding_window=self.is_sliding`, so
 the image block cannot exceed the 1024 window; full layers use the unclamped
-form. InfiniLM's `AttentionLayer` (`csrc/layers/attention/backends/
-attention_layer.hpp`) only accepts a scalar `window_size`, with no per-sequence
-range tensor, so implementing this needs a backend-level mask extension:
-add `mm_prefix_range [B, max_ranges, 2]` to `Attention::Input`/`AttentionLayer`,
-OR it into each backend's `seq_mask`, and extend tile-loop bounds to include
-intersecting ranges. This remains the first post-hardware task; the C500
-reference paths above are the exact semantics to copy, and no operator-level
-CPU fallback is involved.
+form. InfiniLM's static reference-SDPA path now builds this explicit mask from
+`forward_context.attn_metadata.bidirectional_visual_ranges` (image spans
+supplied by the model wrapper) and invalidates the mask inside each span; it
+currently supports uncached single prefill and leaves the paged/flash backends
+to be wired. The sliding-window clamp is not yet applied to the image block.
+No operator-level CPU fallback is involved.
 
 ## CUDA optional bonus validation
 
