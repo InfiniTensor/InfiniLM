@@ -1,15 +1,33 @@
 import json
+import os
 
 import kaldi_native_fbank as knf
 import numpy as np
 import torch
+from conformer_encoder import ConformerEncoder
 from encoder_graph import EncoderGraph
 from safetensors.torch import load_file
 
-from conformer_encoder import ConformerEncoder
-
 
 class BatchedConformer(ConformerEncoder):
+    def forward_equal(self, x):
+        # Preprocessor padding only extends the convolution's receptive field.
+        # The final output frame starts at 4 * floor((length - 1) / 4).
+        from torch.nn import functional as F
+
+        x = F.pad(x, (0, 0, 0, self.input_preprocessor.context - 1))
+        conv = self.input_preprocessor
+        z = conv.conv(x.unsqueeze(1))
+        z = conv.out(z.transpose(1, 2).contiguous().flatten(2))
+        pos = self.positional_encoding(z)
+        for layer in self.layer_stack:
+            z = 0.5 * z + 0.5 * layer.ffn1(z)
+            z = layer.mhsa(z, z, z, pos)[0]
+            z = conformer_conv(layer.conv, z)
+            z = 0.5 * z + 0.5 * layer.ffn2(z)
+            z = layer.layer_norm(z)
+        return z
+
     def padding_position_is_0(self, padded_input, input_lengths):
         positions = torch.arange(padded_input.shape[1], device=padded_input.device)
         return (positions < input_lengths[:, None, None]).to(torch.uint8)
@@ -29,6 +47,13 @@ class FEncoder(EncoderGraph):
             {k[8:]: v for k, v in d.items() if k.startswith("encoder.")}
         )
         self.tower.eval().cuda().bfloat16()
+        self.mars = os.getenv("ASR_DEVICE") == "mars"
+        if self.mars:
+            for layer in self.tower.layer_stack:
+                layer.mhsa._rel_shift = relative_view
+                layer.ffn1.net[2] = torch.nn.SiLU()
+                layer.ffn2.net[2] = torch.nn.SiLU()
+                layer.conv.swish = torch.nn.SiLU()
         self.weights = {
             k[18:]: v.cuda().bfloat16()
             for k, v in d.items()
@@ -71,7 +96,10 @@ class FEncoder(EncoderGraph):
         return self.run_encoder(self.project, x)
 
     def project(self, x):
-        y, _, _ = self.tower(x, torch.full((len(x),), x.shape[1], device="cuda"))
+        if self.mars:
+            y = self.tower.forward_equal(x)
+        else:
+            y, _, _ = self.tower(x, torch.full((len(x),), x.shape[1], device="cuda"))
         y = y[:, : y.shape[1] // 2 * 2].reshape(len(x), -1, 2560)
 
         def lin(x, name):
@@ -80,3 +108,23 @@ class FEncoder(EncoderGraph):
             )
 
         return lin(lin(y, "linear1").relu(), "linear2")
+
+
+def relative_view(x):
+    # In the shifted square, element (i,j) reads column T-1-i+j.
+    b, h, t, w = x.shape
+    assert w == 2 * t - 1
+    a, c, s, d = x.stride()
+    return x.as_strided(
+        (b, h, t, t), (a, c, s - d, d), x.storage_offset() + (t - 1) * d
+    ).contiguous()
+
+
+def conformer_conv(m, x):
+    from torch.nn import functional as F
+
+    y = F.linear(m.pre_layer_norm(x), m.pointwise_conv1.weight.squeeze(2))
+    y = F.glu(y, dim=-1)
+    y = m.depthwise_conv(y.transpose(1, 2)).transpose(1, 2)
+    y = m.swish(m.batch_norm(y))
+    return x + F.linear(y, m.pointwise_conv2.weight.squeeze(2))

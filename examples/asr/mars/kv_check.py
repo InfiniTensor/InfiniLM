@@ -43,7 +43,16 @@ def check(b, h, kv, width, shared):
     print("KV_PASS", b, h, kv, width, shared, worst)
 
 
-for size in (1, 8, 16, 32, 64):
+for size in (1, 4, 8, 16, 32, 64):
     for heads, groups in ((16, 8), (28, 4)):
         for prefix in (0, 1, 4):
             check(size, heads, groups, 5, prefix)
+
+# Long-context replay with almost the entire history on shared pages.
+for heads, groups in ((16, 8), (28, 4)):
+    for prefix in (0, 15):
+        check(32, heads, groups, 17, prefix)
+
+for size in (4, 8, 16):
+    for prefix in (0, 15):
+        check(size, 28, 4, 17, prefix)
