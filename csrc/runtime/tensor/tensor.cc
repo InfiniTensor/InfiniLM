@@ -214,11 +214,7 @@ bool TensorImpl::is_contiguous() const {
 }
 
 Size TensorImpl::numel() const {
-    Size total = 1;
-    for (const auto &dim : meta_.shape) {
-        total *= dim;
-    }
-    return total;
+    return infini::rt::TensorBase<TensorImpl>::numel();
 }
 
 size_t TensorImpl::element_size() const {

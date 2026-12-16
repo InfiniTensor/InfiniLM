@@ -75,6 +75,9 @@ void check_owner(infinilm::runtime::Runtime &runtime, const T &value) {
     }
 }
 
+// The RT view borrows the logical data pointer. For eager submission the
+// caller must keep external storage alive until the consuming stream finishes.
+// Recorded calls retain GraphTensor snapshots for capture and replay.
 inline auto view(const infinilm::runtime::Tensor &tensor) {
     return tensor->as_tensor_view();
 }

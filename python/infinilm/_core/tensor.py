@@ -107,6 +107,10 @@ def empty(size, *, dtype=None, device=None, pin_memory=False):
 
 
 def from_blob(data_ptr, size, *, dtype, device, owner=None):
+    """Borrow contiguous storage at data_ptr. Pass owner to retain its allocation
+    for the tensor's lifetime. For asynchronous use, keep the tensor or the
+    external allocation alive and avoid reusing it until the stream completes.
+    """
     return Tensor(
         _infinicore.from_blob(
             data_ptr,

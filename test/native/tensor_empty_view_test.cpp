@@ -57,6 +57,7 @@ void run() {
     float value = 31.0F;
     auto scalar = Tensor::from_blob(&value, {}, DataType::kFloat32, cpu);
     auto singleton = scalar->view({1, 1});
+    require(scalar->numel() == 1);
     require(singleton->strides() == Strides({1, 1}));
     require(singleton->data() == reinterpret_cast<std::byte *>(&value));
     require(singleton->view({})->shape().empty());
@@ -74,6 +75,7 @@ void run() {
     expect_error<std::invalid_argument>([&] { (void)ordinary->view({11}); });
     expect_error<std::length_error>([&] { (void)ordinary->view({max_size, max_size}); });
     auto transposed = ordinary->permute({1, 0});
+    require(transposed->numel() == 12);
     expect_error<std::runtime_error>([&] { (void)transposed->view({12}); });
 }
 } // namespace
