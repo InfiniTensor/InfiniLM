@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import soundfile as sf
 import torch
+from bench_grid import grid, trials
 from history import history
 from infinilm import _core as core
 from infinilm.cache import PagedKVCacheConfig
@@ -22,7 +23,10 @@ class Speech:
             from qenc import QEncoder
 
             self.enc = QEncoder()
-            p = "/data-aisoft/mechdancer/models/Qwen3-ASR-1.7B"
+            p = os.path.join(
+                os.getenv("ASR_MODEL_ROOT", "/data-aisoft/mechdancer/models"),
+                "Qwen3-ASR-1.7B",
+            )
             self.token = 151676
             self.ids = [
                 151644,
@@ -64,7 +68,7 @@ class Speech:
         self.cap = cap
         self.engine = InferEngine(
             path,
-            device=core.device("cuda", 0),
+            device=core.device(os.getenv("ASR_DEVICE", "cuda"), 0),
             cache_config=PagedKVCacheConfig(
                 num_blocks=cap * 17, block_size=256, max_batch_size=cap
             ),
@@ -112,7 +116,7 @@ class Speech:
             x.data_ptr(),
             [1, b * len(ids), x.shape[-1]],
             dtype=core.bfloat16,
-            device=core.device("cuda", 0),
+            device=core.device(os.getenv("ASR_DEVICE", "cuda"), 0),
             owner=x,
         )
         out = self.engine.generate(
@@ -146,10 +150,10 @@ if __name__ == "__main__":
         if "meeting" in sys.argv:
             a, s = sf.read("meeting.wav", frames=192000, dtype="float32")
             print("MEETING", engine.transcribe(a))
-        for b in [1, 8, 32, 64]:
-            for n in [256, 1024, 4096]:
+        for b in grid()[0]:
+            for n in grid()[1]:
                 batch = [a * (1 - i / 1000) for i in range(b)]
-                for j in range(3):
+                for j in trials():
                     t = time.perf_counter()
                     out = engine.generate(batch, n, 32)
                     print("RESULT", b, n, j, time.perf_counter() - t, list(out[0]))

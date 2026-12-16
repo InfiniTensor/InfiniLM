@@ -1,0 +1,13 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 900bea3..1eab0dd 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -167,7 +167,7 @@ if(AUTO_DETECT_BACKENDS)
+ endif()
+
+ # Fallback: If no backends are enabled or auto-detected, fall back to OpenMPI as the default bootstrap profile.
+-if(NOT WITH_OMPI AND NOT WITH_MPICH AND NOT WITH_NCCL AND NOT WITH_MCCL AND NOT WITH_CNCL AND NOT WITH_HCCL)
++if(NOT WITH_CPU AND NOT WITH_OMPI AND NOT WITH_MPICH AND NOT WITH_NCCL AND NOT WITH_MCCL AND NOT WITH_CNCL AND NOT WITH_HCCL)
+     set(WITH_OMPI ON)
+     message(STATUS "No backend specified or detected. Defaulting to `WITH_OMPI=ON`")
+ endif()

@@ -1,3 +1,5 @@
+import os
+
 import torch
 from encoder_graph import EncoderGraph
 from transformers import WhisperFeatureExtractor
@@ -5,7 +7,10 @@ from transformers import WhisperFeatureExtractor
 
 class QEncoder(EncoderGraph):
     def __init__(self):
-        p = "/data-aisoft/mechdancer/models/Qwen3-ASR-1.7B"
+        p = os.path.join(
+            os.getenv("ASR_MODEL_ROOT", "/data-aisoft/mechdancer/models"),
+            "Qwen3-ASR-1.7B",
+        )
         import glob
         import json
 

@@ -31,7 +31,7 @@ def packed(engine, x, ids, limit, budget, shared=0, stop=False):
             h.data_ptr(),
             [1, size * width, d],
             dtype=core.bfloat16,
-            device=core.device("cuda", 0),
+            device=core.device(os.getenv("ASR_DEVICE", "cuda"), 0),
             owner=h,
         )
         pos = np.arange(begin, end, dtype=np.int64)
