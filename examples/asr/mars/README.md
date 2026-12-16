@@ -109,3 +109,9 @@ matrices. To override both layouts set ASR_TRANSPOSE explicitly. Use
 directly. No offline prefix reuse is required for the service.
 For a shorter regression pass use `ASR_FULL_GRID=0 ASR_REPEATS=2`.
 See [the measurement notes](RESULTS.md) for the actual test conditions.
+
+The default `ASR_FIRST=mars` computes the first row together with the prefix
+except on the 3584-wide decoder with at least 16 rows and 2048 shared tokens.
+For those batches the prefix runs separately so all suffixes can run together.
+Use `ASR_FIRST=1` to always include the first suffix or `ASR_FIRST=0` to
+prefill the prefix alone. These settings have no effect with sharing disabled.

@@ -56,7 +56,11 @@ def packed(engine, x, ids, limit, budget, shared=0, stop=False):
         return token.to_numpy().copy().reshape(-1)
 
     if shared:
-        if os.getenv("ASR_FIRST") == "1":
+        policy = os.getenv("ASR_FIRST")
+        # A separate long prefill keeps all suffixes in one aligned batch
+        # for the 3584-wide FireRed decoder on Mars.
+        separate = d == 3584 and b >= 16 and shared >= 2048
+        if policy == "1" or (policy == "mars" and not separate):
             first.append(prefill(0, 1, 0, n))
         else:
             prefill(0, 1, 0, shared)
