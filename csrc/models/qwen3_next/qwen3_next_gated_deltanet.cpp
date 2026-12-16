@@ -183,15 +183,15 @@ infinilm::runtime::Tensor Qwen3NextCausalConv1D::forward(const infinilm::runtime
     }
     auto conv_out = infinilm::runtime::Tensor::empty(runtime, qkv->shape(), qkv->dtype());
     const std::optional<infinilm::runtime::Tensor> no_conv_tensor;
+    infini::ops::CausalConv1dConfig conv_config{/*apply_silu=*/true};
+    conv_config.set_implementation_index(infini::ops::CausalConv1d::DefaultConfig(runtime.device().type()).implementation_index());
     infinilm::execution::submit<infini::ops::CausalConv1d>(
         runtime,
-        infini::ops::CausalConv1d::DefaultConfig(runtime.device().type()),
+        conv_config,
         qkv, conv_weight, conv_state, no_conv_tensor,
         std::optional<infinilm::runtime::Tensor>{conv_offsets}, std::optional<infinilm::runtime::Tensor>{conv_initial},
         std::optional<infinilm::runtime::Tensor>{conv_final}, conv_out, no_conv_tensor);
     INFINILM_TRACE_OP(CausalConv1d, conv_out);
-    // The NVIDIA conv kernel applies the silu itself (same rounding as the
-    // separate SiluKernel), so no activation launch follows.
     return conv_out;
 }
 

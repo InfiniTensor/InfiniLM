@@ -306,9 +306,11 @@ infinilm::runtime::Tensor MambaMixer::forward(const infinilm::runtime::Tensor &h
     if (!conv_state || !conv_weight) {
         throw std::invalid_argument("causal conv required tensor missing");
     }
+    infini::ops::CausalConv1dConfig conv_config{/*apply_silu=*/true};
+    conv_config.set_implementation_index(infini::ops::CausalConv1d::DefaultConfig(runtime.device().type()).implementation_index());
     infinilm::execution::submit<infini::ops::CausalConv1d>(
         runtime, infinilm::execution::RecordingPolicy::HostOnly,
-        infini::ops::CausalConv1d::DefaultConfig(runtime.device().type()),
+        conv_config,
         x, conv_weight, conv_state, conv_bias, no_conv_tensor, no_conv_tensor,
         no_conv_tensor, conv_out, std::optional<infinilm::runtime::Tensor>{conv_state});
     INFINILM_TRACE_OP(CausalConv1d, conv_out);
@@ -319,8 +321,6 @@ infinilm::runtime::Tensor MambaMixer::forward(const infinilm::runtime::Tensor &h
             copy_state_row(runtime, conv_pool->narrow({{0, slot, 1}}), conv_state->narrow({{0, request, 1}}));
         });
     }
-    // The NVIDIA conv kernel applies the silu itself with the same rounding
-    // as SiluKernel, so the separate activation launch is gone.
 
     auto ssm_params_in = conv_out;
     auto ssm_params = x_proj_->forward(runtime, ssm_params_in);
