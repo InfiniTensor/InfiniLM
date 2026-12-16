@@ -1,0 +1,8 @@
+FEncoder FireRedASR2S-main/assets/hello_zh.wav 1 torch.Size([1, 29, 3584]) 0.9999675750732422 0.03515625
+FEncoder FireRedASR2S-main/assets/hello_zh.wav 4 torch.Size([4, 29, 3584]) 0.9999662041664124 0.0625
+FEncoder meeting.wav 1 torch.Size([1, 222, 3584]) 0.9999342560768127 0.078125
+FEncoder meeting.wav 4 torch.Size([4, 222, 3584]) 0.9999312162399292 0.109375
+QEncoder FireRedASR2S-main/assets/hello_zh.wav 1 torch.Size([1, 30, 2048]) 0.9998172521591187 0.0048828125
+QEncoder FireRedASR2S-main/assets/hello_zh.wav 4 torch.Size([4, 30, 2048]) 0.9998441934585571 0.0040283203125
+QEncoder meeting.wav 1 torch.Size([1, 231, 2048]) 0.999848484992981 0.0037384033203125
+QEncoder meeting.wav 4 torch.Size([4, 231, 2048]) 0.9998508095741272 0.0078125

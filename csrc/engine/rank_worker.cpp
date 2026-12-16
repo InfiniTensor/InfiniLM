@@ -859,7 +859,11 @@ void RankWorker::thread_loop() {
                                                                                        : "no_matching_plan";
                             // Packed all-position runs do not match the one-token-per-request
                             // output shape captured by the compiled decode graphs.
-                            if (!local_args.sample_all_positions && enable_graph_compiling_ && rank_info_.pp_size == 1) {
+                            // Projected audio prompts require eager prefill. A decode graph lookup
+                            // would first stage the entire GPU embedding tensor on the host.
+                            const bool audio_prompt = effective_args.pixel_values && !effective_args.pixel_values->empty()
+                                                      && model_config_->get_config_json().value("asr_projected_prompt", false);
+                            if (!audio_prompt && !local_args.sample_all_positions && enable_graph_compiling_ && rank_info_.pp_size == 1) {
                                 GraphCompiler::Compiled compiled{nullptr, nullptr};
                                 {
                                     const auto lookup_input = effective_args.to_model_input(
