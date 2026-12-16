@@ -13,10 +13,19 @@ from .recurrent_inputs import append_recurrent_state_inputs
 class Qwen35Processor(BasicLLMProcessor):
     def __init__(self, model_dir_path: str):
         self.pixel_values_dtype = None
+        self.image_min_pixels = 3136
         config_path = os.path.join(model_dir_path, "config.json")
         if os.path.exists(config_path):
             with open(config_path, "r") as f:
                 config_json = json.load(f)
+            if config_json.get("model_type") == "qwen4_moe":
+                self.image_min_pixels = int(
+                    os.getenv("INFINILM_QWEN4_MIN_PIXELS", "3136")
+                )
+                if not 0 < self.image_min_pixels <= 2000000:
+                    raise ValueError(
+                        "INFINILM_QWEN4_MIN_PIXELS must be in [1, 2000000]"
+                    )
             dtype_name = (
                 config_json.get("torch_dtype")
                 or config_json.get("dtype")
@@ -83,7 +92,7 @@ class Qwen35Processor(BasicLLMProcessor):
             media_kwargs["images"] = images
             images_kwargs = dict(kwargs.pop("images_kwargs", {}) or {})
             image_size = dict(images_kwargs.get("size", {}) or {})
-            image_size.setdefault("shortest_edge", 3136)
+            image_size.setdefault("shortest_edge", self.image_min_pixels)
             image_size.setdefault("longest_edge", 2000000)
             images_kwargs["size"] = image_size
             kwargs["images_kwargs"] = images_kwargs

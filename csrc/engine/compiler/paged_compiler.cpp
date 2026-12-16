@@ -20,6 +20,7 @@
 namespace infinilm::engine {
 namespace {
 
+constexpr size_t kMediumDecodePages = 16;
 constexpr size_t kShortDecodeBlockTableWidth = 8;
 constexpr size_t kShortDecodeBlockSize = 256;
 constexpr size_t kShortDecodeMaxSequenceLength = kShortDecodeBlockTableWidth * kShortDecodeBlockSize;
@@ -355,10 +356,25 @@ void PagedCompiler::compile() {
             }
         };
 
+        // Avoid splitting short Qwen4 attention over the entire KV pool. Retain
+        // the general graph for larger requests and honor explicit width overrides.
+        const bool capture_medium = graph_blocks_per_request > kMediumDecodePages
+                                 && paged_config->block_size() == kShortDecodeBlockSize
+                                 && runtime_.device().type() == infinilm::runtime::Device::Type::kNvidia
+                                 && graph_config_.attention_backend == backends::AttentionBackend::FLASH_ATTN
+                                 && graph_config_.pp_size == 1 && model_config
+                                 && model_config->get_or<std::string>("model_type", "") == "qwen4_moe"
+                                 && model_config->get_kv_quant_scheme() == quantization::KVQuantAlgo::NONE
+                                 && !std::getenv("INFINILM_GRAPH_MAX_BLOCKS_PER_REQUEST");
         for (size_t b : decode_batch_sizes_) {
             candidate_decode.emplace(
                 std::make_pair(b, size_t{0}),
                 capture_decode(b, graph_blocks_per_request, candidate_holder, 0));
+            if (capture_medium && b <= 8) {
+                candidate_decode.emplace(
+                    std::make_pair(b, kMediumDecodePages * kShortDecodeBlockSize),
+                    capture_decode(b, kMediumDecodePages, candidate_holder, 0));
+            }
         }
 
         const auto finite_profile = make_finite_paged_decode_profile(
@@ -503,6 +519,21 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
         }
     }
 
+    if (!use_short_decode_graph && input.logical_kv_upper_bound == 0
+        && block_per_req > 0 && block_per_req <= kMediumDecodePages) {
+        auto medium = compiled_map_decode_.find(
+            std::make_pair(batch_size, kMediumDecodePages * kShortDecodeBlockSize));
+        if (medium != compiled_map_decode_.end()
+            && is_cpu_contiguous_tensor(input.total_sequence_lengths,
+                                        infinilm::runtime::DataType::kInt32, {batch_size})) {
+            const auto *lengths = reinterpret_cast<const int32_t *>(input.total_sequence_lengths.value()->data());
+            if (std::all_of(lengths, lengths + batch_size, [block_per_req](int32_t n) {
+                    return n > 0 && static_cast<size_t>(n) <= block_per_req * kShortDecodeBlockSize;
+                })) {
+                selected_result = &medium->second;
+            }
+        }
+    }
     auto &graph_input = selected_result->input;
     const size_t compiled_block_per_req = graph_input.block_tables.value()->size(1);
     if ((!use_short_decode_graph && block_per_req > compiled_block_per_req)
