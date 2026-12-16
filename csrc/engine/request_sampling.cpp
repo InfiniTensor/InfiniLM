@@ -44,6 +44,14 @@ void sample_request_token(
         // Provider Argmax supports the common one-dimensional reduction. Keep
         // each result scalar (including B=1), matching a full-row reduction.
         auto flat_indices = indices->view({num_rows});
+        if (batched && device_type == infinilm::runtime::Device::Type::kMars) {
+            // The ATen Mars provider supports an entire batch in one launch.
+            execution::submit<infini::ops::Argmax>(
+                runtime, execution::RecordingPolicy::AllowHostReplay,
+                infini::ops::Argmax::DefaultConfig(device_type),
+                logits, std::optional<int64_t>{1}, false, flat_indices);
+            return;
+        }
         for (size_t row = 0; row < num_rows; ++row) {
             auto row_logits = batched
                                 ? logits->narrow({{0, row, 1}})->view({logits->size(1)})

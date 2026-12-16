@@ -1,0 +1,8 @@
+None 0 ['你好世界', 'hello speech', '你好世界', 'hello speech', '你好世界', 'hello speech', '你好世界', 'hello speech']
+exact_text_agreement None 8
+1024 0 ['你好世界', 'hello speech', '你好世界', 'hello speech', '你好世界', 'hello speech', '你好世界', 'hello speech']
+1024 1 ['你好世界', 'hello speech', '你好世界', 'hello speech', '你好世界', 'hello speech', '你好世界', 'hello speech']
+exact_text_agreement 1024 8
+4096 0 ['你好世界', 'hello speech', '你好世界', 'hello speech', '你好世界', 'hello speech', '你好世界', 'hello speech']
+4096 1 ['你好世界', 'hello speech', '你好世界', 'hello speech', '你好世界', 'hello speech', '你好世界', 'hello speech']
+exact_text_agreement 4096 8
