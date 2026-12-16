@@ -74,6 +74,12 @@ infinilm::runtime::Tensor FlashAttentionImpl::forward(const AttentionLayer &laye
         const auto prefill_query = pre_transpose && !query->is_contiguous()
                                        ? query->contiguous(runtime)
                                        : query;
+        // With a full rectangular prompt every row already has max_sequence_length
+        // new tokens. No row can have prior KV, so use the projected K/V directly.
+        const auto rows = total_sequence_lengths.value()->size(0);
+        const bool direct = seq_len % rows == 0
+                            && seq_len / rows == attn_metadata.max_sequence_length
+                            && attn_metadata.max_query_length == attn_metadata.max_sequence_length;
         const auto prefill_block_tables =
             pre_transpose && !block_tables.value()->is_contiguous()
                 ? block_tables.value()->contiguous(runtime)
@@ -81,9 +87,9 @@ infinilm::runtime::Tensor FlashAttentionImpl::forward(const AttentionLayer &laye
         infinilm::execution::submit<infini::ops::FlashAttnVarlenFunc>(
             runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
             infini::ops::Config::Automatic(),
-            prefill_query, k_total, v_total, input_offsets.value(), cu_seqlens.value(),
+            prefill_query, direct ? key : k_total, direct ? value : v_total, input_offsets.value(), cu_seqlens.value(),
             std::optional<infinilm::runtime::Tensor>{},
-            std::optional<infinilm::runtime::Tensor>{prefill_block_tables},
+            direct ? std::optional<infinilm::runtime::Tensor>{} : std::optional<infinilm::runtime::Tensor>{prefill_block_tables},
             static_cast<int64_t>(attn_metadata.max_query_length), static_cast<int64_t>(attn_metadata.max_sequence_length),
             0.0, std::optional<double>{scale_}, true, layer.window_size(), 0.0, false, false,
             attn_output, std::optional<infinilm::runtime::Tensor>{},
@@ -110,7 +116,9 @@ infinilm::runtime::Tensor FlashAttentionImpl::forward(const AttentionLayer &laye
             std::optional<infinilm::runtime::Tensor>{total_sequence_lengths.value()}, kv_none, kv_none,
             std::optional<infinilm::runtime::Tensor>{block_tables.value()}, kv_none,
             std::optional<double>{scale_}, true, kv_window, double{0.0}, true,
-            int64_t{0}, false, attn_out_4d, kv_none);
+            int64_t{seq_len * num_kv_heads_ >= 64 && block_tables.value()->size(1) <= 5
+                        && k_total->size(1) == 256 ? 1 : 0},
+            false, attn_out_4d, kv_none);
         INFINILM_TRACE_OP(MhaKVCache, attn_out_4d);
     }
     return attn_output->view({1, seq_len, num_heads_ * head_dim_});

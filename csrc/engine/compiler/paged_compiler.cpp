@@ -329,6 +329,13 @@ void PagedCompiler::compile() {
             candidate_decode.emplace(
                 std::make_pair(b, size_t{0}),
                 capture_decode(b, graph_blocks_per_request, candidate_holder, 0));
+            // Keep the original wide plan. A compact plan avoids parallel
+            // split-KV reduction on short grouped-query ASR batches.
+            if (b == 8 && graph_blocks_per_request > 5 && paged_config->block_size() == 256
+                && model_config && model_config->get_config_json().value("asr_projected_prompt", false)) {
+                candidate_decode.emplace(std::make_pair(b, size_t{1280}),
+                                         capture_decode(b, 5, candidate_holder, 0));
+            }
         }
 
         const auto finite_profile = make_finite_paged_decode_profile(
@@ -437,6 +444,12 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
             return {nullptr, nullptr};
         }
         selected_result = &general_result->second;
+        if (logical_bound == 0 && batch_size == 8 && block_per_req <= 5) {
+            const auto compact = compiled_map_decode_.find(std::make_pair(batch_size, size_t{1280}));
+            if (compact != compiled_map_decode_.end()) {
+                selected_result = &compact->second;
+            }
+        }
 
         if (logical_bound == 0 && batch_size == 1
             && compiled_short_decode_b1_.has_value()) {

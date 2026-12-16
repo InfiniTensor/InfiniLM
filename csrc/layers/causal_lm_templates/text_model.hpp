@@ -42,6 +42,7 @@ public:
 
             const auto &dtype{model_config->get_dtype()};
             dtype_ = dtype;
+            asr_ = model_config->get_config_json().value("asr_projected_prompt", false);
             size_t vocab_size = model_config->get<size_t>("vocab_size");
             hidden_size_ = model_config->get<size_t>("hidden_size");
             size_t num_hidden_layers = model_config->get<size_t>("num_hidden_layers");
@@ -169,6 +170,16 @@ private:
         infinilm::runtime::Runtime &runtime) const {
         auto input_ids = input.input_ids.value();
         if (is_first_pp_stage()) {
+            // ASR supplies the complete projected prompt through the multimodal tensor list.
+            if (asr_ && input.pixel_values && !input.pixel_values->empty()) {
+                auto prompt = input.pixel_values->at(0);
+                if (prompt->dtype() != dtype_ || input.pixel_values->size() != 1 || prompt->shape().size() != 3
+                    || prompt->size(0) != input_ids->size(0) || prompt->size(1) != input_ids->size(1)
+                    || prompt->size(2) != hidden_size_) {
+                    throw std::invalid_argument("invalid projected ASR prompt shape");
+                }
+                return prompt;
+            }
             return embed_tokens_->forward(runtime, input_ids);
         }
         auto shape = input_ids->shape();
@@ -248,6 +259,7 @@ private:
 
     infinilm::runtime::DataType dtype_{infinilm::runtime::DataType::kFloat32};
     size_t hidden_size_{0};
+    bool asr_{false};
     size_t pp_size_{1};
     size_t pp_stage_{0};
     size_t tp_size_{1};
