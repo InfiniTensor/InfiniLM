@@ -106,6 +106,22 @@ InfiniRT/InfiniOps/InfiniLM this backend is registered as `Device::Type::kMars`
 | §15.2 3-modality performance (1 warmup + 3 measured, median, `ignore_eos=True`) | Baseline -> Optimized (Opt3): **text 2048→128**: 14.73 → **38.55 tok/s** (2.62x, TTFT 91.1 → **35.5 ms**); **image+text→128** (278→128): 17.10 → **36.06 tok/s** (2.11x, TTFT 130.7 ms); **audio+text→128** (59→128): 15.35 → **36.81 tok/s** (2.40x, TTFT 79.6 ms); **3-modality average**: 15.73 → **37.14 tok/s (2.36x)**; peak VRAM **30,200 MiB** (29.5 GiB / 63.6 GiB). |
 | Model & regression tests | Full `pytest test/models/gemma4_unified/ -v` on C550 with real 12B model + image + audio: **15 passed, 0 skipped** (98.8s). InfiniLM runtime/service/script/bench suite on C550: **257/258 passed** (sole skip/fail is CPU `cast` pruned in the minimal Gemma4 operator profile). |
 
+## NVIDIA CUDA (A100-PCIE-40GB) support and optimization
+
+`gemma4_unified` runs on NVIDIA CUDA (`Device::Type::kNvidia`, `"cuda"`) with
+native InfiniOps CUDA kernels, Ampere Tensor Core GQA FlashDecoding, and full
+CUDA Graph capture (`enable_graph=True`). The operator profile is
+`docs/infiniops_ops_cuda_gemma4.json`.
+
+| Area | NVIDIA A100 behavior |
+| --- | --- |
+| cuBLAS GEMM & workspace | `NvidiaGemmHandle` allocates a persistent 32 MiB device workspace with `CUBLAS_DEFAULT_MATH` (`cublas.h` sets `capture_safe() = true`), sustaining **1,174 GB/s** (75.5% of A100-PCIE-40GB HBM roofline) across all 337 decoder GEMMs with bit-for-bit parity against PyTorch `F.linear`. |
+| Bit-exact BF16 RMSNorm | Custom `Bf16RmsNorm` (`nvidia/ops/rms_norm/kernel.h`, `uint2` register-cached loads + explicit `__fmul_rn`/`__fadd_rn` tree reduction) matches PyTorch RMSNorm with `0` diffs across all hidden/head dimensions (`256/512/3840`) and supports CUDA Graph capture. |
+| Ampere Tensor Core Split-K GQA Decode | New native `FlashAttnWithKvcache` impl 2 (`nvidia/ops/flash_attn_with_kvcache/gqa_decode.{h,cu}`) uses `mma.sync.aligned.m16n8k16` with templated `kQTile` (`2` for sliding, `8` for full), 32-row streaming `V` staging (`ld.global.cs.v4.u32`), and single-split Tile-128 base-2 softmax + `MemoryEfficientAttentionNormalize` epilogue for `active_len <= 512` (**0 / 6,096 layer diffs** across all 128 audio decode steps against PyTorch `fmha_cutlassF_bf16_aligned_32x128_gmem_sm80`), switching cleanly to 32-token Split-K across all 108 SMs for `active_len > 512`. `static_attn.cpp` routes NVIDIA single-token decode to this path with zero-copy `query->squeeze(2)->contiguous(runtime)` (eliminating 48 `Copy` kernels/token). |
+| Native capture-safe elementwise ops | Added native CUDA `Div` (scalar) and `Tanh` operators and `uint4` (`vec8` BF16) fast paths for `Add`, `Mul` (including broadcast device scalar), `Gelu("tanh")`, `Copy`, `Div`, and `Tanh`, all `capture_safe() = true` and bit-exact to PyTorch (`0 / 262,144` step-1 logit diffs). Combined with fused slot-2 Q+K `RotaryEmbedding` and per-layer `head_dim` support in `static_batching_compiler.cpp`, CUDA Graph capture covers the entire decode step. |
+| Correctness & trace audit | Fixed 22-case greedy vs HF Transformers 5.14.1 (`torch 2.8.0+cu128`, `a100_ref.jsonl`): **21/22 exact** in **both** Eager (`enable_graph=False`) and CUDA Graph (`enable_graph=True`) — **text 20/20 (100%)**, **image 1/1 (100%)**, **audio 0/1** (533-char exact prefix; verified root cause is a single 1-ULP difference between IEEE `glibc std::pow` and PyTorch CPU vectorized SLEEF `powf_u10` at `full_attention_inv_freq[29]`). Trace audit over text/image/audio (2 generated tokens each): **7,778 traced op calls — `nvidia=7778`, `cpu=0`** (down from 9,525 calls; zero operator-level CPU fallback). |
+| A100-PCIE-40GB performance (`google/gemma-4-12B-it`) | Text 2048→128 (`perf_both.py`, median of 3): baseline Eager **29.84 tok/s** warmed / **27.31 tok/s** fresh → optimized Eager **38.50 tok/s** warmed (+29.0%) / **35.38 tok/s** fresh (+29.5%); optimized **CUDA Graph 40.87 tok/s warmed** (`24.47 ms/tok`, peak 40.95 tok/s, **+37.0%**) / **37.36 tok/s fresh** (**+36.8%**). 3-modality fresh E2E (`max_cache_len=2560`, `ignore_eos=True`, CUDA Graph): text 2048→128 **36.88 tok/s**, image+text **30.52 tok/s**, audio+text **33.71 tok/s**. |
+
 ## Performance methodology and microbenchmarks
 
 Guiding rule (from the local DiffusionGemma walkthrough): optimise **large-tensor

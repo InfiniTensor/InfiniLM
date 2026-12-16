@@ -159,7 +159,8 @@ infinilm::runtime::Tensor StaticAttentionImpl::forward(const AttentionLayer &lay
     }
 
     if (seq_len == 1) {
-        if (!layer.use_reference_sdpa()
+        if ((!layer.use_reference_sdpa()
+             || runtime.device().type() == infinilm::runtime::Device::Type::kNvidia)
             && kv_quant_scheme_ == infinilm::quantization::KVQuantAlgo::NONE
             && use_cache_decode_(q_reshaped, k_permuted, v_permuted, kv_cache, attn_metadata, runtime, window_size)) {
             return forward_decode_(q_reshaped, k_permuted, v_permuted, kv_cache, attn_metadata, runtime, window_size);
@@ -775,8 +776,7 @@ infinilm::runtime::Tensor StaticAttentionImpl::forward_decode_(
         }
     }
 
-    q_decode = query->contiguous(runtime);
-    q_decode = q_decode->view({query->size(0), query->size(1), query->size(3)});
+    q_decode = query->squeeze(2)->contiguous(runtime);
     output = infinilm::runtime::Tensor::empty(runtime, q_decode->shape(), q_decode->dtype());
     ASSERT(q_decode->ndim() == 3 && output->shape() == q_decode->shape());
     // Build the singleton sequence axis with a real stride. `unsqueeze`
