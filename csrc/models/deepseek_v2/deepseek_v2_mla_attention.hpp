@@ -34,6 +34,7 @@ private:
                                              infinilm::global_state::ForwardContext &forward_context) const;
     infinilm::runtime::Tensor position_ids_for_rope_(infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &position_ids) const;
     infinilm::runtime::Tensor kv_b_weight_3d_() const;
+    infinilm::runtime::Tensor project_q_(infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &hidden_states) const;
     infinilm::runtime::Tensor project_q_nope_to_latent_(infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &q_nope) const;
     infinilm::runtime::Tensor project_latent_to_value_(infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &attn_output,
                                                        size_t batch_size,
@@ -47,10 +48,16 @@ private:
     size_t q_head_dim_{0};
     size_t v_head_dim_{0};
     size_t kv_lora_rank_{0};
+    size_t q_lora_rank_{0};
     size_t mla_head_dim_{0};
     float softmax_scale_{1.0f};
     infinilm::backends::AttentionBackend attention_backend_;
 
+    // With q_lora_rank: hidden -> q_lora (replicated) -> norm -> heads*q_head_dim
+    // (column-parallel). Without it a single fused q_proj_ replaces the three.
+    std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> q_a_proj_;
+    std::shared_ptr<infinilm::layers::RMSNorm> q_a_layernorm_;
+    std::shared_ptr<infinilm::layers::linear::ColumnParallelLinear> q_b_proj_;
     std::shared_ptr<infinilm::layers::linear::ColumnParallelLinear> q_proj_;
     std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> kv_a_proj_with_mqa_;
     std::shared_ptr<infinilm::layers::RMSNorm> kv_a_layernorm_;

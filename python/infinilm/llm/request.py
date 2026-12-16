@@ -24,6 +24,14 @@ from infinilm.llm.sampling_params import SamplingParams
 logger = logging.getLogger(__name__)
 
 
+class RequestBudgetError(ValueError):
+    """The request's worst case (prompt + generated tokens) exceeds the
+    engine's request admission budget (the KV-cache pool and the model's
+    context length). Named separately from AgentProtocolError so the
+    server layer maps budget rejections to 400 and model-output protocol
+    errors to 502 by type, without isinstance guessing."""
+
+
 class _SequenceView(Sequence):
     """Live read-only view over an internally mutable list."""
 

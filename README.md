@@ -147,6 +147,21 @@ LM 不隐式构建依赖栈，也不安装 Core 的独立 Python runtime。
       python test/service/request.py --content="text:Image 1:" --content="image_url:xxx.jpg" --content="text:Image 2:" --content="image_url:xxxx.jpg" --content="text:Compare the 2 images."
       ```
 
+  - 困惑度测试
+    - 离线评估
+      ```bash
+      python scripts/test_ppl.py --device nvidia --model=<path/to/model_dir> --chunk 2048
+      ```
+      - 默认使用 WikiText-2 raw test 全量语料，按 `--chunk` 切成非重叠窗口。
+      - `--text-file` 可指定本地语料文件；`--limit` 可限制评估窗口数量。
+    - 推理服务评估
+      ```bash
+      python scripts/test_ppl_service.py --base-url=http://127.0.0.1:8000 --model=<model-name> --model-path=<path/to/model_dir> --chunk 2048
+      ```
+      - 面向 OpenAI-compatible `/v1/completions` 服务。
+      - InfiniLM 服务端已支持 `/v1/completions` 的 `echo` 与 `logprobs`，可直接用于本脚本。
+      - `--tokenizer-path` 可指定与服务端一致的本地 tokenizer。
+
   - 运行推理基准测试（C-Eval/MMLU）
 
     ```bash
