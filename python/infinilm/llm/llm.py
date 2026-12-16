@@ -24,10 +24,12 @@ from infinilm.config.engine_config import EngineConfig
 from infinilm.config.kv_transfer import KVTransferConfig
 from infinilm.infer_engine import model_uses_mamba_cache, read_hf_config
 from infinilm.kv_connector import KVConnectorFactory, KVConnectorRole
+from infinilm.llm.mamba_snapshot_pool import model_supports_state_snapshots
 from infinilm.llm.model_runner.model_runner import ModelRunner
 from infinilm.llm.request import (
     FinishReason,
     InferenceRequest,
+    RequestBudgetError,
     RequestOutput,
     TokenOutput,
 )
@@ -121,13 +123,29 @@ class LLMEngine:
         self._model_lock = threading.RLock()
         hf_config = read_hf_config(config.model_path)
         has_mamba_cache = model_uses_mamba_cache(hf_config)
-        if has_mamba_cache and config.enable_prefix_caching:
-            model_type = hf_config["model_type"]
-            raise RuntimeError(
-                "Prefix caching is not supported for Mamba-cache model "
-                f"{model_type!r} yet. Restart with "
-                "--disable-prefix-caching."
+        if (
+            has_mamba_cache
+            and config.enable_prefix_caching
+            and not model_supports_state_snapshots(hf_config)
+        ):
+            # Pure mamba (or another recurrent model whose state the engine
+            # cannot copy) runs with prefix caching requested but unable to
+            # reuse anything: hits are dropped rather than restored from a
+            # zero state. Warn so the operator can disable the flag instead
+            # of paying hashing work for nothing.
+            logger.warning(
+                "Model %r uses a mamba-style cache without copyable "
+                "linear-attention state; prefix caching will not reuse "
+                "any blocks. Restart with --disable-prefix-caching to "
+                "skip the hashing overhead.",
+                hf_config.get("model_type"),
             )
+        if has_mamba_cache and config.draft_model_path is not None:
+            # Speculative verify commits several accepted tokens in one
+            # output step; the scheduler's mamba snapshots assume the state
+            # row advances one aligned block boundary at a time, and the
+            # draft head has no recurrent-state path of its own.
+            raise ValueError("mamba-cache models do not support speculative decoding")
 
         if config.pipeline_parallel_size > 1 and config.pipeline_parallel_stage != 0:
             raise ValueError(
@@ -180,6 +198,14 @@ class LLMEngine:
             max_position_embeddings = llm_config.get(
                 "max_position_embeddings", config.max_cache_len
             )
+            # Worst-case request budget for admission checks: the paged
+            # pool holds num_blocks * block_size tokens (matches the
+            # scheduler's block accounting), and the model itself caps at
+            # max_position_embeddings. AddRequest rejects early over both.
+            self._max_request_tokens = min(
+                config.num_blocks * config.block_size,
+                int(max_position_embeddings),
+            )
             num_mamba_cache_blocks = max(2, config.num_blocks // 4)
 
             max_num_batched_tokens = int(
@@ -207,6 +233,7 @@ class LLMEngine:
                 max_num_batched_tokens=max_num_batched_tokens,
                 connector=connector,
                 has_mamba_cache=has_mamba_cache,
+                has_linear_attention_layers=(model_supports_state_snapshots(hf_config)),
                 num_mamba_cache_blocks=num_mamba_cache_blocks,
                 enable_prefix_caching=config.enable_prefix_caching,
                 nsa_owner_pool_epoch=(
@@ -225,6 +252,7 @@ class LLMEngine:
                     "Using Mamba cache with num_blocks=%s, zero_state_index=0",
                     num_mamba_cache_blocks,
                 )
+                self._bind_mamba_state_copier()
         else:
             raise ValueError(f"Unsupported cache_type: {config.cache_type}")
 
@@ -241,9 +269,39 @@ class LLMEngine:
             f"enable_graph={config.enable_graph}"
         )
 
+    def _bind_mamba_state_copier(self):
+        """Give the scheduler the engine row-copy callback.
+
+        Snapshots save/restore one state pool row per layer through the
+        engine: each TP rank holds a shard of the state heads on its own
+        device and copies the same row pair locally. Row indexing (the
+        snapshot tail-row conversion) lives in the scheduler's snapshot
+        manager; the callback is copy_mamba_state(src_row, dst_row)."""
+        self.scheduler.mamba_state_copier = (
+            self.model_runner.model_engine.copy_mamba_state
+        )
+
     def add_request(self, request: InferenceRequest):
         """Add a request to the scheduler."""
         self.scheduler.add_request(request)
+
+    def check_request_budget(self, prompt_len: int, max_tokens: int) -> None:
+        """Reject requests whose worst case can never be admitted (the
+        paged cache has no preemption). Shared by the offline path so
+        LLM.generate fails fast with the same vLLM-style error."""
+        max_request_tokens = getattr(self, "_max_request_tokens", None)
+        if (
+            max_request_tokens is not None
+            and prompt_len + max_tokens > max_request_tokens
+        ):
+            raise RequestBudgetError(
+                f"This model's maximum context length is "
+                f"{max_request_tokens} tokens. However, you requested "
+                f"{prompt_len} input tokens plus "
+                f"{max_tokens} output tokens "
+                f"({prompt_len + max_tokens} in total), which exceeds the limit. "
+                f"Please reduce the length of the input prompt or max_tokens."
+            )
 
     def close(self):
         self.model_runner.close()
@@ -744,6 +802,7 @@ class LLM:
         sampling_params = _resolve_sampling_params(sampling_params, self.config)
 
         requests = []
+        pending_budgets = []
         for content in contents:
             request_id = f"cmpl-{uuid.uuid4().hex}"
             processed_inputs = None
@@ -791,7 +850,21 @@ class LLM:
                 sampling_params=sampling_params,
                 eos_token_ids=self.engine.eos_token_ids,
             )
+            # Offline path enforces the same admission budget as the
+            # server: a doomed request should fail fast, not hang the
+            # generate loop. Validate the whole batch BEFORE admitting
+            # anything - a mid-batch failure after add_request would
+            # leave earlier requests queued with no caller to drain them.
+            pending_budgets.append((len(prompt_token_ids), sampling_params.max_tokens))
             requests.append(req)
+
+        # Validation and admission are separate passes: every request is
+        # budget-checked BEFORE anything is queued, so a mid-batch
+        # failure cannot leave earlier requests in the waiting queue
+        # with no caller to drain them.
+        for prompt_len, max_tokens in pending_budgets:
+            self.engine.check_request_budget(prompt_len, max_tokens)
+        for req in requests:
             self.engine.add_request(req)
 
         # Run inference until all requests are finished
@@ -1286,6 +1359,17 @@ class AsyncLLMEngine:
             )
 
         sampling_params = _resolve_sampling_params(sampling_params, self.config)
+
+        # Reject early what the scheduler can never admit: with the paged
+        # cache there is no preemption, so a request whose worst case
+        # (prompt + max_tokens) exceeds the pool or the model context would
+        # either hang in the waiting queue forever or exhaust the cache
+        # mid-decode and take the engine down. vLLM-style client error: the
+        # server layer maps ValueError to HTTP 400. The budget lives on the
+        # inner engine (composition, not inheritance): read self.engine.
+        self.engine.check_request_budget(
+            len(prompt_token_ids), sampling_params.max_tokens
+        )
 
         request = InferenceRequest(
             request_id=request_id,
