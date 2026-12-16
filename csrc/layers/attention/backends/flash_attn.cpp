@@ -64,16 +64,20 @@ infinilm::runtime::Tensor FlashAttentionImpl::forward(const AttentionLayer &laye
         throw std::invalid_argument("Flash Attention prefill requires offsets and positive batch maximum lengths");
     }
 
+    const bool ascend = runtime.device().type() == infinilm::runtime::Device::Type::kAscend;
+    // Reuse dense K/V for both CANN cache scatter and full-prompt attention.
+    const auto dense_key = ascend && is_prefill ? key->contiguous(runtime) : key;
+    const auto dense_value = ascend && is_prefill ? value->contiguous(runtime) : value;
     // 1. update paged kv cache
-    auto [k_total, v_total] = do_kv_cache_update(layer, key, value, kv_cache, slot_mapping.value(), runtime);
+    auto [k_total, v_total] = do_kv_cache_update(layer, dense_key, dense_value, kv_cache, slot_mapping.value(), runtime);
 
     // 2. Compute attention
     auto attn_output = infinilm::runtime::Tensor::empty(
         runtime, {seq_len, num_heads_, head_dim_}, query->dtype());
     if (is_prefill) {
-        const auto prefill_query = pre_transpose && !query->is_contiguous()
-                                       ? query->contiguous(runtime)
-                                       : query;
+        const auto prefill_query = (ascend || pre_transpose) && !query->is_contiguous()
+                                     ? query->contiguous(runtime)
+                                     : query;
         // With a full rectangular prompt every row already has max_sequence_length
         // new tokens. No row can have prior KV, so use the projected K/V directly.
         const auto rows = total_sequence_lengths.value()->size(0);
@@ -87,7 +91,7 @@ infinilm::runtime::Tensor FlashAttentionImpl::forward(const AttentionLayer &laye
         infinilm::execution::submit<infini::ops::FlashAttnVarlenFunc>(
             runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
             infini::ops::Config::Automatic(),
-            prefill_query, direct ? key : k_total, direct ? value : v_total, input_offsets.value(), cu_seqlens.value(),
+            prefill_query, direct ? dense_key : k_total, direct ? dense_value : v_total, input_offsets.value(), cu_seqlens.value(),
             std::optional<infinilm::runtime::Tensor>{},
             direct ? std::optional<infinilm::runtime::Tensor>{} : std::optional<infinilm::runtime::Tensor>{prefill_block_tables},
             static_cast<int64_t>(attn_metadata.max_query_length), static_cast<int64_t>(attn_metadata.max_sequence_length),
@@ -100,7 +104,9 @@ infinilm::runtime::Tensor FlashAttentionImpl::forward(const AttentionLayer &laye
         // In paged-attn mode, seq_len = actual batch_size (one query token per sequence).
         // q_reshaped: [seq_len, num_heads, head_dim] → [seq_len, 1, num_heads, head_dim]
         // k/v cache:  [num_blocks, block_size, num_kv_heads, head_dim]
-        auto q_for_fa = query->view({seq_len, 1, num_heads_, head_dim_});
+        // Keep any QKV slice copy outside the CANN task updated for each decode step.
+        auto decode_query = ascend ? query->contiguous(runtime) : query;
+        auto q_for_fa = decode_query->view({seq_len, 1, num_heads_, head_dim_});
         auto attn_out_4d = attn_output->view({seq_len, 1, num_heads_, head_dim_});
         const auto kv_window = layer.window_size();
         const auto kv_bound = infinilm::layers::attention::detail::check_kvcache(
@@ -116,7 +122,7 @@ infinilm::runtime::Tensor FlashAttentionImpl::forward(const AttentionLayer &laye
             std::optional<infinilm::runtime::Tensor>{total_sequence_lengths.value()}, kv_none, kv_none,
             std::optional<infinilm::runtime::Tensor>{block_tables.value()}, kv_none,
             std::optional<double>{scale_}, true, kv_window, double{0.0}, true,
-            int64_t{seq_len * num_kv_heads_ >= 64 && block_tables.value()->size(1) <= 5
+            int64_t{!ascend && seq_len * num_kv_heads_ >= 64 && block_tables.value()->size(1) <= 5
                         && k_total->size(1) == 256 ? 1 : 0},
             false, attn_out_4d, kv_none);
         INFINILM_TRACE_OP(MhaKVCache, attn_out_4d);

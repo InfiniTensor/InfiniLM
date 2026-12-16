@@ -4,6 +4,7 @@ import os
 
 import numpy as np
 import torch
+from asr_device import backend
 from infinilm import _core as core
 from infinilm.infer_engine import _PagedDecodeMetadataBuffers
 
@@ -20,12 +21,12 @@ def packed(engine, x, ids, limit, budget, shared=0, stop=False):
     batch = core.from_numpy(tables)
     first = []
     kwargs = dict(temperature=1.0, top_k=1, top_p=1.0)
-    torch.cuda.current_stream().synchronize()
+    backend.current_stream().synchronize()
 
     def prefill(start, stop, begin, end):
         width = end - begin
         h = x[start:stop, begin:end].contiguous()
-        torch.cuda.current_stream().synchronize()
+        backend.current_stream().synchronize()
         size = h.shape[0]
         prompt = core.from_blob(
             h.data_ptr(),
@@ -78,6 +79,12 @@ def packed(engine, x, ids, limit, budget, shared=0, stop=False):
                 ):
                     raise ValueError("Expected contiguous BF16 paged KV cache")
 
+                if os.getenv("ASR_DEVICE") == "ascend":
+                    from asr_device import copy_prefix_tail
+
+                    copy_prefix_tail(layer, pages, b, full, tail)
+                    continue
+
                 class CacheView:
                     __cuda_array_interface__ = dict(
                         shape=shape,
@@ -91,7 +98,7 @@ def packed(engine, x, ids, limit, budget, shared=0, stop=False):
                 cache[:, pages + full : b * pages : pages, :tail].copy_(
                     cache[:, full : full + 1, :tail]
                 )
-            torch.cuda.current_stream().synchronize()
+            backend.current_stream().synchronize()
     for start in range(len(first), b, step):
         first.append(prefill(start, start + step, shared, n))
     merged = np.concatenate(first)

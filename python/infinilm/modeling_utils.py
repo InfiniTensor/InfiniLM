@@ -283,6 +283,8 @@ def load_model_state_dict_by_file(
     model: InferEngine,
     model_path: str,
     dtype=infinicore.dtype,
+    *,
+    stage_host_weights: bool = False,
 ) -> Dict[str, infinicore.Tensor]:
     """Load through one publication/tie/finalization transaction."""
     print(" load weights ......")
@@ -533,6 +535,11 @@ def load_model_state_dict_by_file(
         model_param_infini = {}
         for key in model_param:
             tensor = model_param[key]
+            if stage_host_weights and isinstance(tensor, infinicore.Tensor):
+                # Read-only file mappings cannot serve as asynchronous Ascend DMA sources.
+                staged = infinicore.empty(list(tensor.shape), dtype=tensor.dtype, device="cpu")
+                staged.copy_(tensor)
+                tensor = staged
             model_param_infini[key] = _prepare_checkpoint_tensor(
                 tensor, parameter_dtypes.get(key)
             )

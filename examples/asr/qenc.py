@@ -1,6 +1,7 @@
 import os
 
 import torch
+from asr_device import ASCEND, DEVICE
 from encoder_graph import EncoderGraph
 from transformers import WhisperFeatureExtractor
 
@@ -54,7 +55,7 @@ class QEncoder(EncoderGraph):
         )
         self.tower.load_state_dict(d)
         for m in (self.tower, self.proj):
-            m.eval().bfloat16().cuda()
+            m.eval().bfloat16().to(DEVICE)
         self.fe = WhisperFeatureExtractor.from_pretrained(p)
         self.qkv = [
             tuple(
@@ -111,16 +112,21 @@ class QEncoder(EncoderGraph):
             import numpy as np
             import torch.nn.functional as F
 
-            x = torch.from_numpy(np.stack(wavs)).cuda()
+            x = torch.from_numpy(np.stack(wavs)).to(DEVICE)
             length = (x.size(1) + 159) // 160
             if length > 3000:
                 raise ValueError("split audio into <=30 second chunks")
             x = F.pad(x, (0, (-x.size(1)) % 16000))
             if not hasattr(self, "filters"):
                 self.filters = (
-                    torch.from_numpy(self.fe.mel_filters).float().T.contiguous().cuda()
+                    torch.from_numpy(self.fe.mel_filters)
+                    .float()
+                    .T.contiguous()
+                    .to(DEVICE)
                 )
-                self.window = torch.hann_window(400, device="cuda")
+                self.window = torch.hann_window(
+                    400, device="cpu" if ASCEND else DEVICE
+                ).to(DEVICE)
             spectrum = torch.stft(x, 400, 160, window=self.window, return_complex=True)[
                 ..., :-1
             ]
@@ -141,7 +147,9 @@ class QEncoder(EncoderGraph):
             return_attention_mask=True,
             return_tensors="pt",
         )
-        h = self.tower(x.input_features.cuda().bfloat16(), x.attention_mask.cuda())
+        h = self.tower(
+            x.input_features.to(DEVICE).bfloat16(), x.attention_mask.to(DEVICE)
+        )
         return self.proj(h.last_hidden_state).view(len(wavs), -1, 2048)
 
 

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import soundfile as sf
 import torch
+from asr_device import ASCEND, DEVICE, backend
 from bench_grid import grid, trials
 from history import history
 from infinilm import _core as core
@@ -63,7 +64,7 @@ class Speech:
             with safe_open(fn, framework="pt") as d:
                 if "model.embed_tokens.weight" in d.keys():
                     self.embed = (
-                        d.get_tensor("model.embed_tokens.weight").cuda().bfloat16()
+                        d.get_tensor("model.embed_tokens.weight").to(DEVICE).bfloat16()
                     )
         self.cap = cap
         self.engine = InferEngine(
@@ -72,11 +73,13 @@ class Speech:
             cache_config=PagedKVCacheConfig(
                 num_blocks=cap * 17, block_size=256, max_batch_size=cap
             ),
-            enable_graph_compiling=graph,
+            enable_graph_compiling=graph and os.getenv("ASR_EAGER") != "1",
             attention_backend="flash-attn",
             pre_transpose=os.getenv("ASR_TRANSPOSE") == "1",
         )
-        load_model_state_dict_by_file(self.engine, path, dtype=self.engine.dtype)
+        load_model_state_dict_by_file(
+            self.engine, path, dtype=self.engine.dtype, stage_host_weights=ASCEND
+        )
         print("READY", name, self.ids, flush=True)
 
     @torch.inference_mode()
@@ -89,7 +92,7 @@ class Speech:
         pos = ids.index(self.token)
         ids = ids[:pos] + [self.token] * h.shape[1] + ids[pos + 1 :]
         assert (not n or n == len(ids)) and len(ids) + limit <= 4352
-        x = self.embed[torch.tensor(ids, device="cuda")].repeat(b, 1, 1)
+        x = self.embed[torch.tensor(ids, device=DEVICE)].repeat(b, 1, 1)
         x[:, pos : pos + h.shape[1]] = h
         cfg = SimpleNamespace(
             temperature=1.0,
@@ -99,6 +102,8 @@ class Speech:
             stop_on_eos=n is None,
         )
         shared = pos if b > 1 and os.getenv("ASR_SHARE") == "1" else 0
+        if ASCEND and (self.q or shared < 256):
+            shared = shared // 256 * 256
         if shared or (n and b * n > 8192) or (n is None and b > 1):
             from packed import packed
 
@@ -111,7 +116,7 @@ class Speech:
                 shared,
                 stop=n is None,
             )
-        torch.cuda.current_stream().synchronize()
+        backend.current_stream().synchronize()
         prompt = core.from_blob(
             x.data_ptr(),
             [1, b * len(ids), x.shape[-1]],

@@ -3,6 +3,7 @@
 import os
 
 import torch
+from asr_device import ASCEND, backend
 
 
 class EncoderGraph:
@@ -11,14 +12,14 @@ class EncoderGraph:
             return fn(x, *args)
         key = (x.shape, x.dtype, x.device, args)
         if getattr(self, "key", None) != key:
-            stream = torch.cuda.Stream()
-            stream.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(stream):
+            stream = backend.Stream()
+            stream.wait_stream(backend.current_stream())
+            with backend.stream(stream):
                 fn(x, *args)
-            torch.cuda.current_stream().wait_stream(stream)
+            backend.current_stream().wait_stream(stream)
             static = torch.empty_like(x)
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=stream):
+            graph = backend.NPUGraph() if ASCEND else backend.CUDAGraph()
+            with backend.graph(graph, stream=stream):
                 result = fn(static, *args)
             self.key, self.graph, self.static, self.result = key, graph, static, result
         self.static.copy_(x)
