@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -6,7 +7,7 @@ from pathlib import Path
 import torch
 from safetensors.torch import load_file, save_file
 
-root = Path("/data-aisoft/mechdancer/models")
+root = Path(os.getenv("ASR_MODEL_ROOT", "/data-aisoft/mechdancer/models"))
 q = root / "Qwen3-ASR-1.7B"
 f = root / "FireRedASR2-LLM"
 

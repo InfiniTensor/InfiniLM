@@ -3,13 +3,21 @@ import sys
 import time
 
 import soundfile as sf
+from bench_grid import grid, trials
 from history import history
 from vllm import LLM, SamplingParams
 
 
 def main():
     q = sys.argv[1] == "q"
-    model = "/data-aisoft/mechdancer/models/Qwen3-ASR-1.7B" if q else "./fire"
+    model = (
+        os.path.join(
+            os.getenv("ASR_MODEL_ROOT", "/data-aisoft/mechdancer/models"),
+            "Qwen3-ASR-1.7B",
+        )
+        if q
+        else "./fire"
+    )
     llm = LLM(
         profiler_config=dict(
             profiler="torch",
@@ -45,6 +53,8 @@ def main():
             [req], SamplingParams(temperature=0, max_tokens=12), use_tqdm=False
         )
         llm.stop_profile()
+    if "smoke" in sys.argv:
+        return
     tok = llm.get_tokenizer()
     ids = tok.encode(prompt, add_special_tokens=False)
     sp = SamplingParams(temperature=0, max_tokens=32, ignore_eos=True)
@@ -82,8 +92,8 @@ def main():
                 assert len(o.prompt_token_ids) == n
                 print("MIXED", n, i, list(o.outputs[0].token_ids))
         return
-    for b in [1, 8, 32, 64]:
-        for n in [256, 1024, 4096]:
+    for b in grid()[0]:
+        for n in grid()[1]:
             batch = [
                 dict(
                     prompt_token_ids=ids[:3]
@@ -93,7 +103,7 @@ def main():
                 )
                 for i in range(b)
             ]
-            for j in range(3):
+            for j in trials():
                 if os.getenv("ASR_SHARE") == "1":
                     llm.reset_prefix_cache()
                 t = time.perf_counter()
