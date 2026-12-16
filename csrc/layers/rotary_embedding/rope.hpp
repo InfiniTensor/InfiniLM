@@ -81,7 +81,8 @@ public:
      */
     std::pair<Tensor, Tensor> forward(Runtime &runtime, const Tensor &q, const Tensor &k, const Tensor &positions) const;
     std::pair<Tensor, Tensor> forward(Runtime &runtime, Tensor q_out, Tensor k_out,
-                                      const Tensor &q, const Tensor &k, const Tensor &positions) const;
+                                      const Tensor &q, const Tensor &k, const Tensor &positions,
+                                      std::optional<size_t> implementation = std::nullopt) const;
 
     /**
      * @brief Apply MRoPE to q and k into caller-provided outputs.

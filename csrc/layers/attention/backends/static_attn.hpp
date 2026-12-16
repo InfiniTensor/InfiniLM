@@ -59,6 +59,7 @@ private:
         const infinilm::runtime::Runtime *runtime;
         std::vector<int64_t> window_size;
         bool fused;
+        bool dense;
     };
     mutable std::optional<DecodeChoice> decode_choice_;
     bool use_cache_decode_(const infinilm::runtime::Tensor &query,

@@ -79,42 +79,38 @@ Tensor Gemma4UnifiedDecoderLayer::forward(const Tensor &positions,
     h = self_attn_->forward(positions, h, forward_context);
     h = post_attention_layernorm_->forward(runtime, h);
 
-    auto attn_residual = Tensor::empty(runtime, h->shape(), h->dtype());
+    const auto device_type = runtime.device().type();
     infinilm::execution::submit<infini::ops::Add>(
-        runtime, infini::ops::Add::DefaultConfig(runtime.device().type()),
-        h, residual, attn_residual);
-    INFINILM_TRACE_OP(Add, attn_residual);
+        runtime, infini::ops::Add::DefaultConfig(device_type),
+        h, residual, h);
+    INFINILM_TRACE_OP(Add, h);
 
-    residual = attn_residual;
+    residual = h;
     h = pre_feedforward_layernorm_->forward(runtime, residual);
 
     auto gate = gate_proj_->forward(runtime, h);
-    auto activated = Tensor::empty(runtime, gate->shape(), gate->dtype());
     infinilm::execution::submit<infini::ops::Gelu>(
-        runtime, infini::ops::Gelu::DefaultConfig(runtime.device().type()),
-        gate, std::string{"tanh"}, activated);
-    INFINILM_TRACE_OP(Gelu, activated);
+        runtime, infini::ops::Gelu::DefaultConfig(device_type),
+        gate, std::string{"tanh"}, gate);
+    INFINILM_TRACE_OP(Gelu, gate);
     auto up = up_proj_->forward(runtime, h);
-    auto fused = Tensor::empty(runtime, activated->shape(), activated->dtype());
     infinilm::execution::submit<infini::ops::Mul>(
-        runtime, infini::ops::Mul::DefaultConfig(runtime.device().type()),
-        activated, up, fused);
-    INFINILM_TRACE_OP(Mul, fused);
-    h = down_proj_->forward(runtime, fused);
+        runtime, infini::ops::Mul::DefaultConfig(device_type),
+        gate, up, gate);
+    INFINILM_TRACE_OP(Mul, gate);
+    h = down_proj_->forward(runtime, gate);
     h = post_feedforward_layernorm_->forward(runtime, h);
 
-    auto ffn_residual = Tensor::empty(runtime, h->shape(), h->dtype());
     infinilm::execution::submit<infini::ops::Add>(
-        runtime, infini::ops::Add::DefaultConfig(runtime.device().type()),
-        h, residual, ffn_residual);
-    INFINILM_TRACE_OP(Add, ffn_residual);
+        runtime, infini::ops::Add::DefaultConfig(device_type),
+        h, residual, h);
+    INFINILM_TRACE_OP(Add, h);
 
-    auto scaled = Tensor::empty(runtime, ffn_residual->shape(), ffn_residual->dtype());
     infinilm::execution::submit<infini::ops::Mul>(
-        runtime, infini::ops::Mul::DefaultConfig(runtime.device().type()),
-        ffn_residual, layer_scalar_.tensor(), scaled);
-    INFINILM_TRACE_OP(Mul, scaled);
-    return scaled;
+        runtime, infini::ops::Mul::DefaultConfig(device_type),
+        h, layer_scalar_.tensor(), h);
+    INFINILM_TRACE_OP(Mul, h);
+    return h;
 }
 
 Gemma4UnifiedTextModel::Gemma4UnifiedTextModel(

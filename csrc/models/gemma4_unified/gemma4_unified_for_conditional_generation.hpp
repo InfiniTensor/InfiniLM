@@ -53,6 +53,9 @@ private:
     bool has_audio_{false};
     // HF final logit cap: (logits / cap).tanh() * cap, in model dtype.
     double softcap_{0.0};
+    // Device int32 constant -1 used to convert packed prefill end offsets
+    // into the last-token hidden-state positions for lm_head.
+    infinilm::runtime::Tensor last_token_shift_;
 };
 
 } // namespace infinilm::models::gemma4_unified

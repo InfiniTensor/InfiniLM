@@ -4,7 +4,9 @@
 #include "../models_registry.hpp"
 #include "gemma4_unified_linear.hpp"
 
+#include <base/add.h>
 #include <base/div.h>
+#include <base/embedding.h>
 #include <base/tanh.h>
 
 #include <algorithm>
@@ -132,6 +134,13 @@ Gemma4UnifiedForConditionalGeneration::Gemma4UnifiedForConditionalGeneration(
         lm_head_ = this->bind_child(
             "lm_head", make_gemma4_linear(
                            runtime, hidden, vocab, false, dtype));
+        int32_t shift_value = -1;
+        infinilm::runtime::Tensor shift_host = infinilm::runtime::Tensor::from_blob(
+            &shift_value, {1}, infinilm::runtime::DataType::kInt32,
+            infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
+        last_token_shift_ = infinilm::runtime::Tensor::empty(
+            runtime, {1}, infinilm::runtime::DataType::kInt32);
+        last_token_shift_->copy_from(runtime, shift_host);
         if (has_vision_) {
             vision_embedder_ = this->bind_child(
                 "vision_embedder", std::make_shared<Gemma4UnifiedImageProjection>(
@@ -257,7 +266,37 @@ infinilm::InfinilmModel::Output Gemma4UnifiedForConditionalGeneration::forward(
     }
     auto hidden_states = language_model_->forward_embeds(
         inputs_embeds, *input.position_ids, forward_context);
-    auto logits = lm_head_->forward(runtime, hidden_states);
+    auto lm_head_input = hidden_states;
+    if (!input.sample_all_positions && input.input_offsets.has_value()) {
+        const size_t num_requests = input.input_offsets.value()->numel() - 1;
+        const bool is_packed_prefill = hidden_states->ndim() == 3
+                                    && hidden_states->size(0) == 1
+                                    && hidden_states->size(1) > num_requests;
+        if (is_packed_prefill) {
+            auto end_offsets = input.input_offsets.value()->narrow(
+                {{0, 1, num_requests}});
+            auto last_token_positions = infinilm::runtime::Tensor::empty(
+                runtime, end_offsets->shape(), end_offsets->dtype());
+            infinilm::execution::submit<infini::ops::Add>(
+                runtime,
+                infini::ops::Add::DefaultConfig(runtime.device().type()),
+                end_offsets, last_token_shift_, last_token_positions);
+            INFINILM_TRACE_OP(Add, last_token_positions);
+            auto packed_hidden = hidden_states->view(
+                {hidden_states->size(1), hidden_states->size(2)});
+            auto gathered_hidden = infinilm::runtime::Tensor::empty(
+                runtime, {num_requests, hidden_states->size(2)},
+                packed_hidden->dtype());
+            infinilm::execution::submit<infini::ops::Embedding>(
+                runtime,
+                infini::ops::Embedding::DefaultConfig(runtime.device().type()),
+                last_token_positions, packed_hidden, gathered_hidden);
+            INFINILM_TRACE_OP(Embedding, gathered_hidden);
+            lm_head_input = gathered_hidden->view(
+                {1, num_requests, hidden_states->size(2)});
+        }
+    }
+    auto logits = lm_head_->forward(runtime, lm_head_input);
     if (softcap_ > 0.0) {
         // HF rounds each operation to the model dtype. In BF16, the cap can
         // create a tie and change greedy argmax, so it must run for all modes.
