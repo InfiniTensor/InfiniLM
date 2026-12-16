@@ -64,8 +64,6 @@ class DeepseekV4SpeculativeRunner:
 
     def forward(self, scheduler_output, model_input):
         requests = scheduler_output.scheduled_requests
-        ids = model_input["input_ids"].to_numpy().tolist()
-        starts = model_input["past_kv_lengths"].to_numpy().tolist()
         groups = {}
         for index, req in enumerate(requests):
             if scheduler_output.is_prefill:
@@ -94,13 +92,36 @@ class DeepseekV4SpeculativeRunner:
                 )
             )
         outputs = [[] for _ in requests]
+        # Static decode already built all seven host tensors in request
+        # order. Rebuild only when a round splits the batch or lacks row IDs.
+        fields = (
+            "input_ids",
+            "position_ids",
+            "past_kv_lengths",
+            "total_kv_lengths",
+            "input_offsets",
+            "cu_seqlens",
+            "block_tables",
+        )
+        reuse = (
+            len(groups) == 1
+            and not scheduler_output.is_prefill
+            and all(model_input.get(name) is not None for name in fields)
+        )
+        if not reuse:
+            ids = model_input["input_ids"].to_numpy().tolist()
+            starts = model_input["past_kv_lengths"].to_numpy().tolist()
         for (budget, resumed), jobs in groups.items():
             indices = [index for index, _ in jobs]
-            inputs = self._build_batch_input(
-                [ids[i] for i in indices],
-                [starts[i] for i in indices],
-                [scheduler_output.physical_rows[i] for i in indices],
-            )
+            if reuse:
+                inputs = {name: model_input[name] for name in fields}
+                inputs.update(sample_all_positions=False, top_k=1)
+            else:
+                inputs = self._build_batch_input(
+                    [ids[i] for i in indices],
+                    [starts[i] for i in indices],
+                    [scheduler_output.physical_rows[i] for i in indices],
+                )
             tokens, (accepted, proposed) = (
                 self.target_model_engine._forward_speculative(
                     _infinilm.InferEngine._SpeculativeRound(

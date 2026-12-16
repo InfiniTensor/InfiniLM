@@ -30,7 +30,8 @@ public:
                             const layers::moe::ExpertPlacement &placement, int tp_rank, int tp_size);
     runtime::Tensor forward(runtime::Runtime &runtime, const runtime::Tensor &x,
                             const runtime::Tensor &weights, const runtime::Tensor &ids,
-                            const runtime::Tensor &expert_map, const DeepseekV4Expert *shared) const;
+                            const runtime::Tensor &expert_map, const DeepseekV4Expert *shared,
+                            runtime::Tensor bytes, runtime::Tensor scales) const;
 
 private:
     double limit_;
@@ -40,7 +41,7 @@ class DeepseekV4MoE : public weights::ModelWeights {
 public:
     DeepseekV4MoE(runtime::Runtime &runtime, const config::ModelConfig &config, size_t layer,
                   const engine::distributed::RankInfo &rank, const layers::moe::EPConfig &ep);
-    runtime::Tensor forward(runtime::Runtime &runtime, const runtime::Tensor &x, const runtime::Tensor &ids) const;
+    runtime::Tensor forward(runtime::Runtime &runtime, const runtime::Tensor &x, const runtime::Tensor &ids, bool defer_reduce = false) const;
 
 private:
     size_t experts_, topk_;

@@ -951,6 +951,13 @@ void RankWorker::thread_loop() {
                                         effective_args.input_offsets, local_args.cu_seqlens,
                                         effective_args.block_tables, local_args.slot_mapping);
                                 }
+                                // forward_raw does not pass per-request sampling rows.
+                                model_args.greedy_tokens_only = rank_info_.pp_size == 1 && !local_args.sample_all_positions
+                                                             && !local_args.target_hidden_states && local_args.sampling_rows
+                                                             && !local_args.sampling_rows->empty()
+                                                             && std::all_of(local_args.sampling_rows->begin(), local_args.sampling_rows->end(), [](const auto &row) {
+                                                                    return std::get<0>(row) == 0.0f || std::get<1>(row) == 0.0f || std::get<2>(row) == 1;
+                                                                });
                                 auto model_output = model_->forward(model_args, forward_context_);
                                 graph_execution = std::move(model_output.graph_execution);
                                 if (model_output.output_ids) {

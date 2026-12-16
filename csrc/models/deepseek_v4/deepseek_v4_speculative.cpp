@@ -113,13 +113,14 @@ InfinilmModel::Output DeepseekV4ForCausalLM::forward_speculative(const Input &in
         device_limits->copy_from(runtime, host_limits);
     }
 
-    Tensor anchor, seed, draft_hidden;
+    auto candidates = Tensor::empty(runtime, {batch, length}, DataType::kInt64);
+    Tensor draft_hidden;
     if (!resumed) {
         auto args = input;
         args.speculative_round.reset();
         args.sample_all_positions = false;
         auto target = record_execution(forward_impl(args, context, staging, OutputMode::GreedyAllHidden));
-        anchor = target.output_ids;
+        auto anchor = target.output_ids;
         if (!depth) {
             auto tokens = anchor->to(runtime, {runtime::Device::Type::kCpu});
             decode_staging_.used = 0;
@@ -132,19 +133,31 @@ InfinilmModel::Output DeepseekV4ForCausalLM::forward_speculative(const Input &in
         }
         copy(runtime, anchor, shifted->narrow({{1, count - 1, 1}}));
         auto draft = call(shifted, starts, target.hidden_states, false, false);
-        seed = draft.output_ids;
+        copy(runtime, anchor, candidates->narrow({{1, 0, 1}}));
+        copy(runtime, draft.output_ids, candidates->narrow({{1, 1, 1}}));
         draft_hidden = draft.hidden_states;
     } else {
-        std::vector<Tensor> anchors, seeds, hiddens;
-        for (auto row : physical_rows) {
-            const auto &state = cache_rows[row];
-            anchors.push_back(state->next_token);
-            seeds.push_back(state->draft_token);
-            hiddens.push_back(state->draft_hidden);
+        // Gather directly into verification order, including after row compaction.
+        // Only a second draft step needs the previous hidden states.
+        std::vector<Tensor> sources, targets, hiddens;
+        sources.reserve(batch * 2);
+        targets.reserve(batch * 2);
+        for (size_t i = 0; i < batch; ++i) {
+            const auto &state = cache_rows[physical_rows[i]];
+            sources.push_back(state->next_token);
+            targets.push_back(candidates->narrow({{0, i, 1}, {1, 0, 1}}));
+            if (depth) {
+                sources.push_back(state->draft_token);
+                targets.push_back(candidates->narrow({{0, i, 1}, {1, 1, 1}}));
+            }
+            if (depth > 1) {
+                hiddens.push_back(state->draft_hidden);
+            }
         }
-        anchor = execution::cat_alloc(runtime, anchors, 0);
-        seed = execution::cat_alloc(runtime, seeds, 0);
-        draft_hidden = execution::cat_alloc(runtime, hiddens, 0);
+        execution::submit<infini::ops::CopyBatch>(runtime, infini::ops::CopyBatch::DefaultConfig(type), sources, targets);
+        if (depth > 1) {
+            draft_hidden = execution::cat_alloc(runtime, std::move(hiddens), 0);
+        }
     }
 
     std::vector<cache::DeepseekV4Cache *> states;
@@ -153,11 +166,13 @@ InfinilmModel::Output DeepseekV4ForCausalLM::forward_speculative(const Input &in
         starts[i] = state->next_position;
         states.push_back(state);
     }
-    cache::DeepseekV4Cache::save(runtime, states, length);
-    auto candidates = Tensor::empty(runtime, {batch, length}, DataType::kInt64);
-    copy(runtime, anchor, candidates->narrow({{1, 0, 1}}));
-    if (depth) {
-        copy(runtime, seed, candidates->narrow({{1, 1, 1}}));
+    // With no EOS list, a resumed one-draft round commits at least the
+    // anchor, even when the remaining output budget is just one token.
+    const bool overlap = resumed && depth == 1 && limit_width == 2 && type == runtime::Device::Type::kMoore;
+    if (overlap) {
+        cache::DeepseekV4Cache::save_overlap(runtime, states);
+    } else {
+        cache::DeepseekV4Cache::save(runtime, states, length);
     }
     for (size_t step = 1; step < depth; ++step) {
         auto positions = starts;
@@ -165,16 +180,23 @@ InfinilmModel::Output DeepseekV4ForCausalLM::forward_speculative(const Input &in
             p += step - 1;
         }
         auto draft = call(candidates->narrow({{1, step, 1}}), positions, draft_hidden, false, false);
-        seed = draft.output_ids;
         draft_hidden = draft.hidden_states;
-        copy(runtime, seed, candidates->narrow({{1, step + 1, 1}}));
+        copy(runtime, draft.output_ids, candidates->narrow({{1, step + 1, 1}}));
     }
     auto verified = call(candidates, starts, {}, true, true);
     auto verified_tokens = verified.output_ids;
     auto accepted = Tensor::empty(runtime, {batch, length + 3}, DataType::kInt64);
     execution::submit<infini::ops::SpeculativeAcceptInfinilm>(runtime, infini::ops::SpeculativeAcceptInfinilm::DefaultConfig(type),
                                                               candidates, verified_tokens, device_limits, accepted);
-    cache::DeepseekV4Cache::restore(runtime, states, accepted);
+    if (overlap) {
+        // Commit uses only the independent MTP ring. Wait for the existing
+        // result transfer before deciding which target histories to restore.
+        for (size_t i = 0; i < batch; ++i) {
+            states[i]->next_position = starts[i];
+        }
+    } else {
+        cache::DeepseekV4Cache::restore(runtime, states, accepted);
+    }
     // Columns are [committed count, matched count, anchor, following tokens].
     // Fixed-width commit is causal. The device count selects the last valid
     // MTP seed and hidden state.
@@ -198,6 +220,9 @@ InfinilmModel::Output DeepseekV4ForCausalLM::forward_speculative(const Input &in
     decode_staging_.used = 0;
     const auto *values = reinterpret_cast<const int64_t *>(completed->data());
     std::vector<int64_t> tokens(batch * (length + 1), -1);
+    if (overlap) {
+        cache::DeepseekV4Cache::restore_overlap(runtime, states, values, length + 3);
+    }
     size_t accepted_total = 0;
     for (size_t i = 0; i < batch; ++i) {
         const auto *row = values + i * (length + 3);

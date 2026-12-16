@@ -32,6 +32,59 @@ void DeepseekV4Cache::prepare_save(runtime::Runtime &runtime) {
     }
 }
 
+void DeepseekV4Cache::save_overlap(runtime::Runtime &runtime, const std::vector<DeepseekV4Cache *> &states) {
+    std::vector<runtime::Tensor> live, saved;
+    for (auto *state : states) {
+        // At offset 3 the anchor itself completes the group. A rejected
+        // second token only writes a future slot, also true for ratio 128.
+        if (state->next_position % 4 != 2) {
+            continue;
+        }
+        state->prepare_save(runtime);
+        for (size_t i = 0; i < state->layers.size(); ++i) {
+            if (state->storage->ratios[i] == 4) {
+                const auto &[src, dst] = state->pool_snapshots_[i];
+                live.push_back(src);
+                saved.push_back(dst);
+            }
+        }
+    }
+    if (!live.empty()) {
+        execution::submit<infini::ops::CopyBatch>(runtime, infini::ops::CopyBatch::DefaultConfig(runtime.device().type()), live, saved);
+    }
+}
+
+void DeepseekV4Cache::restore_overlap(runtime::Runtime &runtime, const std::vector<DeepseekV4Cache *> &states,
+                                      const int64_t *accepted, size_t stride) {
+    std::vector<runtime::Tensor> saved, live;
+    for (size_t i = 0; i < states.size(); ++i) {
+        auto *state = states[i];
+        if (state->next_position % 4 != 2 || accepted[i * stride] == 2) {
+            continue;
+        }
+        // Roll back the four history rows shifted by the rejected draft.
+        // Keep the current group including its anchor at offset 2. The next
+        // input replaces offset 3 before pooling, just as for partial groups.
+        for (size_t l = 0; l < state->layers.size(); ++l) {
+            if (state->storage->ratios[l] != 4) {
+                continue;
+            }
+            auto &layer = state->layers[l];
+            for (const auto *pool : {&layer.compressor, &layer.index_compressor}) {
+                if (pool->kv) {
+                    saved.push_back(pool->saved_kv->narrow({{0, 0, 4}}));
+                    saved.push_back(pool->saved_score->narrow({{0, 0, 4}}));
+                    live.push_back(pool->kv->narrow({{0, 0, 4}}));
+                    live.push_back(pool->score->narrow({{0, 0, 4}}));
+                }
+            }
+        }
+    }
+    if (!saved.empty()) {
+        execution::submit<infini::ops::CopyBatch>(runtime, infini::ops::CopyBatch::DefaultConfig(runtime.device().type()), saved, live);
+    }
+}
+
 void DeepseekV4Cache::save(runtime::Runtime &runtime, const std::vector<DeepseekV4Cache *> &states, size_t verify_tokens) {
     // Both raw rings hold 256 slots. At most 127 history tokens and 128
     // verification tokens coexist. Causal reads cannot see a rejected suffix
@@ -48,8 +101,12 @@ void DeepseekV4Cache::save(runtime::Runtime &runtime, const std::vector<Deepseek
             // Non-overlapping groups consume future slots only when the group
             // completes. Within one group, rejected slots are overwritten first.
             const bool crossing = state->next_position / ratio != (state->next_position + verify_tokens - 1) / ratio;
-            layer.compressor.checkpointed = ratio == 4 || crossing;
-            layer.index_compressor.checkpointed = ratio == 4;
+            // Overlapping groups shift their history on completion. An
+            // incomplete group writes only future slots, which a subsequent
+            // call overwrites before reading them, even on a zero-token commit.
+            const bool shift = ratio == 4 && state->next_position % ratio + verify_tokens >= ratio;
+            layer.compressor.checkpointed = shift || crossing;
+            layer.index_compressor.checkpointed = shift;
             if (layer.compressor.checkpointed) {
                 const auto &[source, target] = state->pool_snapshots_[i];
                 live.push_back(source);

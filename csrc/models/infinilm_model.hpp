@@ -85,6 +85,7 @@ public:
         size_t logical_kv_upper_bound{0};
         /// Optional round executed by a model that manages its own speculative state.
         std::optional<SpeculativeRound> speculative_round;
+        bool greedy_tokens_only{false};
     };
 
     struct Output {
