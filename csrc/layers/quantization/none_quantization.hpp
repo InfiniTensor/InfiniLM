@@ -10,8 +10,10 @@ namespace infinilm::quantization {
 class NoneQuantization : public BaseQuantization {
 public:
     explicit NoneQuantization(const nlohmann::json &quant_config,
-                              std::optional<infinilm::runtime::DataType> output_dtype = std::nullopt)
-        : BaseQuantization(quant_config), output_dtype_(output_dtype) {};
+                              std::optional<infinilm::runtime::DataType> output_dtype = std::nullopt,
+                              std::optional<size_t> gemm_implementation = std::nullopt)
+        : BaseQuantization(quant_config), output_dtype_(output_dtype),
+          gemm_implementation_(gemm_implementation){};
 
     NoneQuantization();
 
@@ -65,6 +67,7 @@ private:
         const infinilm::runtime::Tensor &weight) const;
 
     const std::optional<infinilm::runtime::DataType> output_dtype_;
+    const std::optional<size_t> gemm_implementation_;
     mutable std::mutex weight_layouts_mutex_;
     mutable std::unordered_map<const infinilm::runtime::TensorImpl *, WeightLayout>
         weight_layouts_;

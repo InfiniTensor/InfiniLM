@@ -28,6 +28,7 @@ local MUSA_ROOT =
     or os.getenv("MUSA_HOME")
     or os.getenv("MUSA_PATH")
     or "/usr/local/musa"
+local HPCC_ROOT = os.getenv("HPCC_PATH")
 local TORCH_LIB = os.getenv("TORCH_LIB")
 set_toolchains("gcc")
 
@@ -43,6 +44,12 @@ option("cxx11-abi")
     set_showmenu(true)
     set_description("Set _GLIBCXX_USE_CXX11_ABI to match PyTorch and the installed Infini stack")
     set_values("0", "1")
+option_end()
+
+option("gemma4-cuda-bonus")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Build the Gemma 4 CUDA bonus model target")
 option_end()
 
 local cxx11_abi = os.getenv("INFINILM_CXX11_ABI")
@@ -79,6 +86,11 @@ end
 if os.isdir(MUSA_ROOT .. "/include") then
     add_includedirs(MUSA_ROOT .. "/include")
     add_linkdirs(MUSA_ROOT .. "/lib", MUSA_ROOT .. "/lib64")
+end
+if HPCC_ROOT and os.isdir(HPCC_ROOT .. "/include") then
+    add_defines("WITH_MARS=1")
+    add_includedirs(HPCC_ROOT .. "/include", HPCC_ROOT .. "/tools/cu-bridge/include")
+    add_linkdirs(HPCC_ROOT .. "/lib", HPCC_ROOT .. "/htgpu_llvm/lib")
 end
 
 target("infinilm_runtime")
@@ -144,8 +156,19 @@ target("_infinilm")
     add_includedirs(INFINI_ROOT .. "/include")
     add_includedirs(INFINI_ROOT .. "/include/infiniccl")
 
-    add_files("csrc/**.cpp|runtime/**.cpp")
-    add_files("csrc/**.cc|runtime/**.cc|execution/graph/graph.cc|execution/trace/op_trace.cc")
+    if has_config("gemma4-cuda-bonus") then
+        -- The bonus target needs only Gemma 4 and common model plumbing; the
+        -- full registry also includes models with platform-only operators.
+        add_files("csrc/**.cpp|runtime/**.cpp|models/**.cpp")
+        add_files("csrc/**.cc|runtime/**.cc|execution/graph/graph.cc|execution/trace/op_trace.cc|models/**.cc")
+        add_files("csrc/models/infinilm_model.cpp",
+                  "csrc/models/model_factory.cpp",
+                  "csrc/models/models_registry.cpp",
+                  "csrc/models/gemma4_unified/*.cpp")
+    else
+        add_files("csrc/**.cpp|runtime/**.cpp")
+        add_files("csrc/**.cc|runtime/**.cc|execution/graph/graph.cc|execution/trace/op_trace.cc")
+    end
 
     set_installdir("python")
     on_install(function (target)

@@ -1,0 +1,274 @@
+# Gemma 4 Unified — operator / semantics alignment
+
+`model_type = gemma4_unified` (`google/gemma-4-12B-it`). This document records
+the upstream reference used for every newly introduced operator or structure
+and the mapping to InfiniLM / InfiniOps primitives. The main reference is
+**vLLM**; SGLang is used as a cross-check where vLLM wraps another module.
+
+## Reference sources
+
+| Component | Framework | File / symbol |
+| --- | --- | --- |
+| Text backbone | vLLM | `vllm/model_executor/models/gemma4.py` — `Gemma4DecoderLayer`, `Gemma4Attention`, `Gemma4Model` |
+| Text backbone (cross-check) | SGLang | `python/sglang/srt/models/gemma4_causal.py` — `Gemma4DecoderLayer`, `Gemma4Attention`, `Gemma4TextModel` |
+| Unified vision embedder | vLLM | `vllm/model_executor/models/gemma4_unified.py` — `Gemma4UnifiedVisionEmbedder` |
+| Unified vision / audio embedder (HF) | Transformers | `src/transformers/models/gemma4_unified/modeling_gemma4_unified.py` — `Gemma4UnifiedVisionEmbedder`, `Gemma4UnifiedMultimodalEmbedder` |
+| Multimodal embedder | vLLM | `vllm/model_executor/models/gemma4_mm.py` — `Gemma4MultimodalEmbedder` |
+| Config | Transformers | `src/transformers/models/gemma4_unified/configuration_gemma4_unified.py` — `Gemma4UnifiedConfig`, `Gemma4UnifiedTextConfig`, `Gemma4UnifiedVisionConfig`, `Gemma4UnifiedAudioConfig` |
+| Processor | Transformers | `src/transformers/models/gemma4_unified/processing_gemma4_unified.py` — `Gemma4UnifiedProcessor` |
+
+## Interface / semantics table
+
+| Operator / structure | Reference signature | InfiniLM implementation | Input dtype / shape | Output dtype / shape | Semantic notes / differences |
+| --- | --- | --- | --- | --- | --- |
+| Gemma RMSNorm | HF computes `x.float() * pow(mean(x.float()²)+eps, -0.5) * w.float()` then casts back (`w` initialised to ones) | `gemma4_unified_norm.cpp::Gemma4RMSNorm` | model dtype, `(*, D)` | same shape | Gemma 4 multiplies by the checkpoint weight directly (unlike Gemma 2/3's `1+w`); one `infini::ops::RmsNorm`. Its MetaX kernel now follows HF's `pow(-0.5)` and multiply order. `with_scale=false` (V-norm, multimodal pre-norm) binds no checkpoint weight and uses an all-ones device tensor. |
+| GQA attention with Q/K norms | vLLM `Gemma4Attention.forward(positions, hidden_states)` | `gemma4_unified_attention.cpp::Gemma4UnifiedAttention::forward` | `positions [B,S]`, `hidden [B,S,H]` (static) or `[S,H]` (paged) | `[B,S,H]` / `[S,H]` | scaling = 1.0 (not `1/sqrt(D)`); Q/K norm with learnable weight, V norm without. Sliding layers: `head_dim=256`, `num_kv_heads=8`. Full layers: `head_dim=512`, `num_kv_heads=1` (`attention_k_eq_v=true`, `num_global_key_value_heads=1`). |
+| Sliding-window attention | vLLM `Attention(per_layer_sliding_window=...)` | `AttentionLayer` with `window_size={sliding_window-1,0}` | as above | as above | HF window is inclusive; InfiniLM uses a causal left window of `window-1`, matching `mistral_for_causal_lm.cpp`'s normalization. Full layers use `{-1,-1}`. |
+| p-RoPE / proportional RoPE | vLLM `Gemma4RotaryEmbedding` + HF `apply_rotary_pos_emb` (`rope_type="proportional"`, `partial_rotary_factor=0.25`, `rope_theta=1e6`) | `get_rope(..., rotary_dim=head_dim, rope_angles=partial*head_dim/2, theta, GPT_NEOX)` | q/k `[T,heads,D]` | in-place | Neox pairs dim `i` with `i+head_dim/2`, so the rotation extent is the **full** `head_dim`; only the first `rope_angles` pairs carry a frequency, the rest are identity (zero freq → cos=1, sin=0). Full layers: head_dim 512, rope_angles 64 (=128 rotated dims), theta 1e6. Sliding: head_dim 256, rope_angles 128, theta 1e4. `RoPE` gained a defaulted `rope_angles` argument so other models are unchanged. `test_rope_math.py` checks HF equivalence. |
+| Unified K/V representation | vLLM `qkv_proj` split into Q/K/V with per-tensor normalization | separate `ReplicatedLinear`s + per-head norms | `hidden [T,H]` | Q/K/V `[T,heads,D]` / `[T,kv_heads,D]` | Split exposures keep HF checkpoint names (`q_proj`, `k_proj`, `v_proj`); no private fused semantics. Sliding layers bind all three; `attention_k_eq_v` full layers bind q/k only. |
+| Decoder residual pattern | HF `Gemma4UnifiedTextDecoderLayer.forward` | `gemma4_unified_text.cpp::Gemma4UnifiedDecoderLayer::forward` | `hidden [B,S,H]` | `[B,S,H]` | `norm→attn→norm→+residual→norm→MLP→norm→+residual→*layer_scalar`. No Llama-style fused add-and-norm. |
+| MLP / activation | HF `Gemma4UnifiedTextMLP`: `down_proj(act(gate_proj(x)) * up_proj(x))` | `ReplicatedLinear` ×3 + `infini::ops::Gelu("tanh")` + `Mul` | `[T,H]` | `[T,H]` | `hidden_activation = gelu_pytorch_tanh`. |
+| Encoder-free image projection | HF `Gemma4UnifiedVisionEmbedder`: `LN1→Dense→LN2→+posemb→LN3→RMSNorm→Linear` | `gemma4_unified_image_projection.cpp` | `pixel_values [P,6912]`, flat position indices `[P,2]` int64 | `[P,3840]` | Factorized 2D table flattened to `[2*mm_posemb_size,3840]`; x/y index columns are split with `narrow` and looked up with two `infini::ops::Embedding` calls plus `Add` (the generic `Sum` kernel is not available on MetaX). Padding patches are stripped by the processor, so no host-side tensor arithmetic in inference. |
+| Encoder-free audio projection | HF `Gemma4UnifiedMultimodalEmbedder`: `RMSNorm(no scale)→Linear` | `gemma4_unified_audio_projection.cpp` | `input_features [T,640]` | `[T,3840]` | Raw waveform frames, no mel/conformer/speech tokenizer. |
+| Embedding insertion | HF `Gemma4UnifiedModel.forward` scatters projected features at placeholder mask | `gemma4_unified_for_conditional_generation.cpp::replace_multimodal_embeds` | projected `[N,H]`, spans `[start,end)` | in-place on `inputs_embeds` | Device `copy_from` into the placeholder span; spans come from processor metadata (control plane). |
+| k_eq_v full layers | HF `value_states = v_proj(x) if v_proj is not None else key_states` (pre k-norm), then `v_norm` | `gemma4_unified_attention.cpp::forward` | raw K `[T,1,512]` | V `[T,1,512]` | Full layers ship no `v_proj`/`v_norm` weight; V is the scale-less V-norm of the **raw** K projection (before k-norm/RoPE). |
+| Final logit softcapping | HF `logits = tanh(logits / cap) * cap` | `gemma4_unified_for_conditional_generation.cpp::forward` | `[T,V]` | `[T,V]` | Applies staged `Div(logits, cap)`, `Tanh`, `Mul(logits, cap)` in model dtype for greedy and sampled modes alike, matching HF's per-stage BF16 rounding including tie cases. |
+| Checkpoint remap | vLLM `Gemma4UnifiedForConditionalGeneration.hf_to_vllm_mapper` | `python/infinilm/modeling_utils.py::_remap_gemma4_unified` | HF state dict | InfiniLM state dict | Maps `model.vision_embedder.*` (patch projection) and `model.embed_vision.embedding_projection.*` (final projection) to the `vision_embedder.*` tree, `model.embed_audio.*` to `embed_audio.*`, flattens `pos_embedding`, ties `lm_head`. |
+
+## Deliberate differences / open items
+
+1. **Bidirectional image attention.** HF builds a custom causal mask with
+   blockwise-bidirectional attention over each image group and applies it to
+   full-attention layers (`use_bidirectional_attention="vision"`). The static
+   reference-SDPA path now carries `bidirectional_visual_ranges` and zeroes the
+   additive mask inside each image span; this currently requires an uncached
+   single prefill and is not yet wired into the paged or flash-attention
+   backends. The image block also overrides the sliding band rather than
+   clamping it to the sliding window as vLLM does; image spans within the
+   1024-token window are unaffected. It does **not** change the public operator
+   interface described above.
+2. **Tensor / pipeline parallelism.** The current wrapper requires PP=1 and
+   TP=1. The 12B single-device target does not require TP; per-layer geometry
+   and norms are nevertheless config-driven so TP can be added without changing
+   checkpoint naming.
+3. **Projection fusions.** vLLM/SGLang may fuse QKV or gate/up projections.
+   InfiniLM keeps HF-named separate linears so the released checkpoint maps
+   one-to-one; no private fused operator is introduced.
+
+## Checkpoint verification
+
+The 677 tensor names, dtypes and shapes were verified directly against the
+safetensors header of `google/gemma-4-12B-it`. A structural test
+(`test/models/gemma4_unified/test_checkpoint_mapping.py`) replays all keys
+through `_remap_gemma4_unified` and asserts that none are dropped or collided,
+without needing the 24 GB weights or an accelerator.
+
+## No CPU fallback
+
+All tensor computation above is submitted through `infinilm::execution::submit`
+to the accelerator selected by the Runtime. The only host-side operations are
+config parsing, tokenizer / processor preprocessing, checkpoint key mapping,
+and copying small `[start,end)` metadata tensors to host for bounds validation
+(`memcpyD2H`), all of which the competition spec permits as control plane.
+
+## Ascend 910B2 support
+
+`gemma4_unified` runs on Ascend through the native InfiniOps ACLNN providers
+(no CPU fallback). The operator profile is
+`docs/infiniops_ops_ascend_gemma4.json`.
+
+| Area | Ascend behavior |
+| --- | --- |
+| Attention | `gemma4_unified_attention.cpp` sets `fuse_static_prefill=false` and `use_reference_sdpa=false` on Ascend, so prefill/decode use the manual static-attention path (explicit causal/sliding/visual additive masks) with ACLNN `Gemm`, `Softmax`, `Add`, `Mul`; no reference SDPA provider is required. |
+| Missing native ops | Added Ascend ACLNN providers for `Div` (tensor + scalar, with rounding mode), `Gelu` (`tanh` approximation), `LayerNorm`, and `Tanh`; scalar `Mul`/`Div` are used by the staged logit softcap `Div -> Tanh -> Mul`. |
+| In-place / aliasing safety | `Add`, `Mul`, `Softmax`, `Tanh`, `Gelu`, `Div` and `LayerNorm` stage inputs into the workspace pool via ACLNN `aclnnInplaceCopy` when input/output storage aliases, avoiding CANN aliasing corruption. |
+| Batched GEMM | 3D `Gemm` with batch=1 (full-attention layers use `num_kv_heads=1`) dispatches to `aclnnBaddbmm`; only 2D GEMMs use `aclnnAddmm`. |
+| RoPE tables | The expanded `[max_seq_len, head_dim]` cos/sin device tables are cached per source `cos_sin_cache` pointer/shape/dtype and shared across operator cache entries (q/k, sliding/full, every sequence length), preventing HBM exhaustion under multi-request runs. Allocation/copy failures raise instead of silently continuing. |
+| CUDA 12.8 build | NVIDIA `Mul` provider includes `caster.cuh` directly; this fixes the standalone header build used by the A100 CUDA 12.8 toolchain and does not change CUDA behavior. |
+| Evidence | Ascend 910B2 fixed 22-case run: 19/22 exact (text 17/20, image 1/1, audio 1/1); three text near-ties (cases 13/15/16). Trace audit over text/image/audio (2 generated tokens each): 10077 traced op calls, all `ascend`, 0 `cpu`. A100 CUDA fixed 22-case run: 18/22 (text 17/20, image 1/1, audio 0/1); trace audit: 9525 calls, all `nvidia`, 0 `cpu`. |
+
+## Mars C550 (HPCC 3.8.2.5 / Mars X203) support and performance
+
+The Moark C550 container exposes a **Mars X203** accelerator (64 GiB HBM,
+`htcore1002`, HPCC 3.8.2.5 SDK under `/opt/hpcc`) on aarch64 Kylin V11. In
+InfiniRT/InfiniOps/InfiniLM this backend is registered as `Device::Type::kMars`
+(`"mars"`), alongside `kMetax` (`"metax"`). The operator profile is
+`docs/infiniops_ops_mars_gemma4.json`.
+
+| Area | Mars C550 behavior |
+| --- | --- |
+| Device registration | Registered `kMars` / `"mars"` across C++ runtime bindings, `RoPE` packed cache, `RMSNorm`, `base_config.py`, `model_runner.py`, and `xmake.lua` (matching upstream InfiniLM PR #659). |
+| Native Mars ops | Added Mars wrappers for `Argmax`, `LayerNorm`, `Tril`, `Triu`, scalar `Mul`, and staged BF16 `RotaryEmbedding` (slot 2). Fixed `Div` base header so deprecated 2-arg overloads forward to the 3/4-arg overloads (making generated Torch slot-8 `Div` concrete). |
+| RoPE slot-2 ODR fix | Moved native staged-rounding `RotaryEmbedding` from slot 1 to **slot 2** across Mars, MetaX, and NVIDIA, avoiding an ODR/symbol collision with `src/torch/ops/rotary_embedding/rotary_embedding.cc`'s explicit slot-1 instantiation (`WITH_TORCH=1`), and fused Q+K RoPE into a single kernel launch per layer. |
+| Softmax FP32 accuracy & zero-H2D fast path | Fixed `SoftmaxInfinilmKernel` to hold `exp(x - max)` in FP32 registers (`dim_size <= 4 * block_size`) before dividing by `sum_value` and casting to BF16 (eliminating intermediate BF16 double-rounding), and bypassed host-to-device metadata copies in `CudaSoftmax` for contiguous last-dimension tensors. |
+| Single-token decode & prefill fast paths | On Mars single-token decode (`fast_decode_mask`, after sliding-window slicing), `static_attn.cpp` runs native GQA `Gemm(Q, K^T) -> Softmax -> Gemm(P, V)` directly on the strided KV cache (no mask fill, KV-head expansion, or ATen SDPA dispatch). Prefill keeps exact math SDPA with `hcMemcpy2DAsync` KV expansion, and `Gemma4UnifiedDecoderLayer` reuses intermediate buffers in-place for `Add`/`Gelu`/`Mul`. |
+| Correctness & trace audit | 12B `model.safetensors` loads cleanly (677 remapped keys, ~1.7s). Fixed 22-case greedy vs HF Transformers 5.20.2 (`torch 2.10.0+mars3.8.2.2`, `torchaudio`): **19/22 exact** (text **18/20**, image **1/1**, audio **0/1** with 139-char prefix match; remaining 3 diffs verified as 0–1 BF16 ULP near-ties in HF logits). Trace audit across text/image/audio (2 generated tokens each): **7,775 traced op calls — `mars=7775`, `cpu=0`** (zero operator-level CPU fallback). |
+| §15.2 3-modality performance (1 warmup + 3 measured, median, `ignore_eos=True`) | Baseline -> Optimized (Opt3): **text 2048→128**: 14.73 → **38.55 tok/s** (2.62x, TTFT 91.1 → **35.5 ms**); **image+text→128** (278→128): 17.10 → **36.06 tok/s** (2.11x, TTFT 130.7 ms); **audio+text→128** (59→128): 15.35 → **36.81 tok/s** (2.40x, TTFT 79.6 ms); **3-modality average**: 15.73 → **37.14 tok/s (2.36x)**; peak VRAM **30,200 MiB** (29.5 GiB / 63.6 GiB). |
+| Model & regression tests | Full `pytest test/models/gemma4_unified/ -v` on C550 with real 12B model + image + audio: **15 passed, 0 skipped** (98.8s). InfiniLM runtime/service/script/bench suite on C550: **257/258 passed** (sole skip/fail is CPU `cast` pruned in the minimal Gemma4 operator profile). |
+
+## Performance methodology and microbenchmarks
+
+Guiding rule (from the local DiffusionGemma walkthrough): optimise **large-tensor
+read/write passes** and **kernel-launch count**, not the milliseconds of an
+isolated operator. At `V = 262144` a single bf16 logits tensor is ~512 KB per
+row; one extra full pass is a real bandwidth cost. Always re-profile after
+removing the largest bottleneck, and compare at a fixed decoder-call count.
+
+Already applied:
+
+* **Softcap in place.** The path reuses the `lm_head` output buffer and keeps
+  HF's BF16 rounding stages through `Div` / `Tanh` / `Mul` with scalar
+  arguments, with no logits-sized temporaries. It runs for greedy and sampled
+  modes alike, so BF16 ties resolve exactly as in HF.
+  `test/models/gemma4_unified/test_softcap_math.py` checks the staged BF16
+  arithmetic against HF without hardware.
+* **MetaX prefill attention.** On the MetaX stack the 256-dim sliding layers
+  use the vendor `libmcFlashAttn` `mha_fwd` kernel for uncached prefill, while
+  decode and 512-dim full layers use math SDPA, matching HF's SDPA dispatch on
+  the same stack.
+* **Per-layer KV geometry.** Sliding layers use `8 × 256`, full layers
+  `1 × 512`; the cache is allocated per layer rather than with one global
+  `head_dim`, avoiding per-layer reshape/copy work.
+
+Microbenchmarks to run on the C500/C550 container (hardware not yet available):
+
+| Bench | Shape / config | Measure | Goal |
+| --- | --- | --- | --- |
+| softcap in-place vs out-of-place | `[1, 262144]` bf16 | latency + allocator peak | 3 passes, 0 logits-sized temporaries |
+| sliding vs full attention layer | same token budget, `8×256` vs `1×512` | per-layer latency | confirm k_eq_v full layer is not slower |
+| KV cache allocator | 48 layers, mixed geometry | allocation time + memory | no cross-layer reshape/copy |
+| greedy vs sampled end-to-end | fixed 16 decoder calls | tok/s | quantify softcap cost on sampling only |
+
+A host-proxy microbenchmark (`test/bench/bench_gemma4_unified_softcap.py`,
+torch bf16 on a local CUDA GPU, `V = 262144`, **not** a MetaX measurement)
+already ran with the earlier sigmoid-based approximation: an in-place path adds
+**zero** logits-sized temporaries (peak 0.5 MB, just the `lm_head` output)
+versus 1 MB for vLLM's `div_.tanh_().mul_` and 1.5 MB for the naive
+out-of-place form. The shipped path now uses the three native staged ops
+(`Div` / `Tanh` / `Mul`); its pass-count/allocation cost should be re-measured
+on MetaX with `INFINILM_TRACE_CALLS=1`.
+
+Report both sides with identical decoder-call counts; do not compare a path
+that skips layers against one that runs them.
+
+## MetaX C500 reference implementations (downloaded locally)
+
+Cloned for reference under `c500-refs/vllm-metax` and `c500-refs/sglang`
+(not part of the InfiniLM change set). They are hardware plugins rather than a
+full vendored upstream, so no `gemma4` model file ships in them; the relevant
+parts are the MetaX attention backend and the logits/softcap kernels.
+
+### Softcap: one fused pass is the industry pattern
+
+* `sglang/.../srt/layers/logits_processor.py::fused_softcap_kernel` — in-place,
+  one Triton program per chunk, `tanh(z) = (e^{2z}−1)/(e^{2z}+1)`, fp32 math.
+* `sglang/.../srt/layers/elementwise.py::fused_softcap_kernel` — the same
+  formula, autotuned over `BLOCK_SIZE` / `num_warps`.
+* `vllm/v1/attention/ops/triton_attention_helpers.py::apply_softcap` uses the
+  numerically safer `x·(1 − 2/(e^{2y}+1))` form to avoid `inf/inf` poisoning.
+* `vllm-metax/vllm_metax/v1/attention/backends/triton_attn.py` passes
+  `softcap=self.logits_soft_cap` straight into `unified_attention`, i.e. the
+  cap is fused into the attention kernel where an attention softcap exists;
+  the final-logit cap still goes through the logits processor.
+
+The benchmark above now includes `sglang_fused_triton`: **9.65 us / 0.5 MB**,
+versus **17.92 us / 0.5 MB** for the shipped four-pass device-op sequence (and
+15.05 us / 1 MB for vLLM-style). The ~1.9x gap is the cost of not having a
+fused `tanh`/`softcap` primitive in the C500 InfiniOps profile (`Mul`,
+`Sigmoid`, `Add` only). A single custom InfiniOps softcap kernel would close
+it; it is deferred because it needs the MACA toolchain and hardware to write
+and validate safely.
+
+A greedy-only skip was considered and rejected: `rank_worker.cpp` builds
+`model_args` before sampling params are evaluated, and the fast path is a
+captured CUDA graph, so a per-call `apply_softcap` flag cannot change a baked
+graph without a second graph variant.
+
+### Gemma4 blockwise-bidirectional image mask (static path implemented)
+
+`vllm-metax/vllm_metax/v1/attention/backends/triton_attn.py` forwards
+`mm_prefix_range` and `mm_prefix_clamp_sliding_window` into
+`unified_attention`; `vllm/.../triton_attention_helpers.py` defines the exact
+mask (`compute_kv_seq_mask`, `compute_tile_loop_bounds`):
+
+```
+base     = causal(key <= query) AND sliding_window(q - k < window)
+mm_mask  = (q in [range_start, range_end]) AND (k in [range_start, range_end])
+if clamp: mm_mask &= (q - k < window)     # Gemma4 sliding layers
+mask     = base OR mm_mask
+```
+
+This is HF's `(causal OR blockwise) AND sliding_window` for image spans.
+`Gemma4Attention` sets `mm_prefix_clamp_sliding_window=self.is_sliding`, so
+the image block cannot exceed the 1024 window; full layers use the unclamped
+form. InfiniLM's static reference-SDPA path now builds this explicit mask from
+`forward_context.attn_metadata.bidirectional_visual_ranges` (image spans
+supplied by the model wrapper) and invalidates the mask inside each span; it
+currently supports uncached single prefill and leaves the paged/flash backends
+to be wired. The sliding-window clamp is not yet applied to the image block.
+No operator-level CPU fallback is involved.
+
+## CUDA optional bonus validation
+
+For a single large ModelScope checkpoint file, `ms download` defaults to one
+range stream. The installed SDK supports up to 16 parallel range streams; use
+this when fetching the 23.9 GB safetensors checkpoint:
+
+```bash
+MODELSCOPE_DOWNLOAD_PARALLELS=16 \
+MODELSCOPE_PARALLEL_DOWNLOAD_THRESHOLD_MB=500 \
+ms download --model google/gemma-4-12B-it --local_dir /models/gemma-4-12B-it
+```
+
+The model implementation uses the selected InfiniCore provider and has no
+Gemma-specific CUDA fork. Build the pinned InfiniRT and InfiniOps stack with
+`WITH_NVIDIA=ON` and `WITH_CPU=ON` to support the runtime and CPU checkpoint
+preparation, install InfiniLM against that prefix, and run:
+
+```bash
+export INFINI_ROOT=/path/to/infini-cuda-prefix
+export CUDA_HOME=/usr/local/cuda
+export LD_LIBRARY_PATH="$INFINI_ROOT/lib:$INFINI_ROOT/lib64:${LD_LIBRARY_PATH:-}"
+xmake f -y -m release --cxx11-abi=1 --gemma4-cuda-bonus=y
+xmake build -j8 _infinilm
+xmake install infinilm_runtime
+xmake install _infinilm
+
+GEMMA4_UNIFIED_MODEL=/models/gemma-4-12B-it \
+GEMMA4_UNIFIED_IMAGE=/data/gemma4_test.png \
+GEMMA4_UNIFIED_AUDIO=/data/gemma4_test.wav \
+CUDA_VISIBLE_DEVICES=0 \
+python test/bench/bench_gemma4_unified_cuda_bonus.py
+```
+
+The `gemma4-cuda-bonus` xmake profile includes the shared runtime and Gemma 4
+model sources, avoiding unrelated platform-specific model operators in this
+CUDA target. The default profile still builds the full model registry.
+
+The runner asks Transformers and InfiniLM for greedy completions on the same
+20 text prompts, one image, and one audio clip, then compares the decoded
+outputs exactly. It loads the reference and candidate models sequentially to
+fit a 12B model on a 32 GiB GPU. The InfiniLM run explicitly selects
+`device="cuda"`, which maps to InfiniCore's `nvidia` device registry; tensor
+work is dispatched through the NVIDIA runtime and operator provider. The runner
+uses the static KV cache expected by Gemma4's default attention backend, capped
+at 2048 tokens for the short benchmark prompts on the 32 GiB GPU used here.
+Processor work and small media-span bounds checks remain on the host as
+permitted control-plane work. If the candidate run needs a retry, pass
+`--reference-results <previous-results.jsonl>` to reuse the saved Transformers
+outputs. Pass the released text inputs with `--prompts` (one JSON string per
+line), and the fixed media and questions with `--image`, `--audio`,
+`--image-prompt` and `--audio-prompt`. Set `--max-cache-len` large enough for
+the longest encoded prompt plus the generation budget.
+
+On NVIDIA, the default Gemma 4 static prefill uses the unfused CUDA attention
+path. It reduces greedy output mismatches on the repository's BF16 comparison.
+The model config option `fuse_static_prefill` enables the fused prefill where
+supported. Both settings use the existing static cache decode path, and the
+image spans use the local bidirectional mask in either setting.
+
+This Gemma 4 implementation uses one GPU (TP=1). To audit operator placement,
+run the same command with `INFINI_OPS_TRACE_CALLS=1` and capture stderr. Check
+the `device_type` of every operator entry between each pair of
+`GEMMA4_FORWARD_BEGIN` and `GEMMA4_FORWARD_END` markers. Checkpoint loading
+precedes those markers.

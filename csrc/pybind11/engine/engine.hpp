@@ -131,7 +131,8 @@ inline void bind_infer_engine(py::module &m) {
             return state_dict_tp_all;
         })
         .def("process_weights_after_loading", &InferEngine::process_weights_after_loading, py::call_guard<py::gil_scoped_release>(), "Process the weights after loading on all workers (e.g., for quantization)")
-        .def("forward", [](InferEngine &self, const InferEngine::Input &input) -> InferEngine::Output {
+        .def(
+            "forward", [](InferEngine &self, const InferEngine::Input &input) -> InferEngine::Output {
                 // IMPORTANT: Release the GIL before calling forward() to allow other Python threads
                 // to run concurrently during inference (which may block for a long time).
                 // Do NOT remove this — without it, the GIL is held throughout inference and will
@@ -139,10 +140,12 @@ inline void bind_infer_engine(py::module &m) {
                 const auto frozen_input = input; // copy native values/properties while GIL still held
                 py::gil_scoped_release release;
                 return self.forward(frozen_input); }, "Run inference on all ranks with arbitrary arguments")
-        .def("reset_cache", [](InferEngine &self, std::shared_ptr<cache::CacheConfig> cfg) { self.reset_cache(cfg ? cfg.get() : nullptr); }, py::arg("cache_config") = py::none(), py::call_guard<py::gil_scoped_release>())
+        .def(
+            "reset_cache", [](InferEngine &self, std::shared_ptr<cache::CacheConfig> cfg) { self.reset_cache(cfg ? cfg.get() : nullptr); }, py::arg("cache_config") = py::none(), py::call_guard<py::gil_scoped_release>())
         .def("get_kv_cache", &InferEngine::get_kv_cache, py::call_guard<py::gil_scoped_release>(), "Get per-rank kv cache list")
         .def("copy_mamba_state", &InferEngine::copy_mamba_state, py::call_guard<py::gil_scoped_release>(), "Copy one mamba state pool row to another on every rank")
-        .def("get_nsa_pool_epoch", [](InferEngine &self) {
+        .def(
+            "get_nsa_pool_epoch", [](InferEngine &self) {
             py::gil_scoped_release release;
             return self.get_nsa_pool_epoch(); }, "Readonly native VideoNSA raw-pool lifetime stamp")
         .def("get_cache_config", [](const InferEngine &self) -> std::shared_ptr<cache::CacheConfig> {
@@ -193,6 +196,9 @@ inline void bind_infer_engine(py::module &m) {
                          std::optional<infinilm::runtime::Tensor> mamba_final_state_indices,
                          std::optional<std::vector<infinilm::runtime::Tensor>> pixel_values,
                          std::optional<std::vector<infinilm::runtime::Tensor>> image_bound,
+                         std::optional<std::vector<infinilm::runtime::Tensor>> pixel_position_ids,
+                         std::optional<std::vector<infinilm::runtime::Tensor>> audio_features,
+                         std::optional<std::vector<infinilm::runtime::Tensor>> audio_bound,
                          std::optional<std::vector<infinilm::runtime::Tensor>> tgt_sizes,
                          std::optional<std::vector<infinilm::runtime::Tensor>> image_grid_thw,
                          std::optional<std::vector<size_t>> image_req_ids,
@@ -213,6 +219,9 @@ inline void bind_infer_engine(py::module &m) {
                     std::move(mamba_final_state_indices),
                     std::move(pixel_values),
                     std::move(image_bound),
+                    std::move(pixel_position_ids),
+                    std::move(audio_features),
+                    std::move(audio_bound),
                     std::move(tgt_sizes),
                     std::move(image_grid_thw),
                     std::move(image_req_ids),
@@ -280,6 +289,9 @@ inline void bind_infer_engine(py::module &m) {
             py::arg("mamba_final_state_indices") = std::nullopt,
             py::arg("pixel_values") = std::nullopt,
             py::arg("image_bound") = std::nullopt,
+            py::arg("pixel_position_ids") = std::nullopt,
+            py::arg("audio_features") = std::nullopt,
+            py::arg("audio_bound") = std::nullopt,
             py::arg("tgt_sizes") = std::nullopt,
             py::arg("image_grid_thw") = std::nullopt,
             py::arg("image_req_ids") = std::nullopt,
@@ -298,6 +310,9 @@ inline void bind_infer_engine(py::module &m) {
         .def_readwrite("mamba_final_state_indices", &InferEngine::Input::mamba_final_state_indices)
         .def_readwrite("pixel_values", &InferEngine::Input::pixel_values)
         .def_readwrite("image_bound", &InferEngine::Input::image_bound)
+        .def_readwrite("pixel_position_ids", &InferEngine::Input::pixel_position_ids)
+        .def_readwrite("audio_features", &InferEngine::Input::audio_features)
+        .def_readwrite("audio_bound", &InferEngine::Input::audio_bound)
         .def_readwrite("tgt_sizes", &InferEngine::Input::tgt_sizes)
         .def_readwrite("image_grid_thw", &InferEngine::Input::image_grid_thw)
         .def_readwrite("image_req_ids", &InferEngine::Input::image_req_ids)
