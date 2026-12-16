@@ -80,4 +80,19 @@ def run_modality(modality, timeout=1500):
         )
     std_text = match.group(2)
     std = float(std_text) if std_text.lower() != "nan" else float("nan")
+    # Device assertion (competition gate 16.3): the harness must report where
+    # the forward ran.  Set GEMMA4_EXPECT_DEVICE (e.g. "mars") to also pin the
+    # backend, so a silent CPU run cannot pass the smoke test.
+    device_match = re.search(r"\bdevice=([A-Za-z][A-Za-z0-9_]*):(\d+)\b", output)
+    if not device_match:
+        raise AssertionError(
+            "harness output has no device=<backend>:<index> line; "
+            "cannot confirm which backend executed the forward"
+        )
+    backend = device_match.group(1)
+    expected = os.environ.get("GEMMA4_EXPECT_DEVICE")
+    if expected and backend.lower() != expected.lower():
+        raise AssertionError(
+            f"harness ran on backend {backend!r}, expected {expected!r}"
+        )
     return match.group(1) == "PASS", std
