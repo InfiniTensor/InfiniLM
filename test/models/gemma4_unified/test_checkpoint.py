@@ -40,9 +40,7 @@ class ClassifyKeyTest(unittest.TestCase):
             self.assertEqual(remap.classify_key(key), "w1", key)
 
     def test_embeddings_are_classified_scale_emb(self):
-        self.assertEqual(
-            remap.classify_key("model.embed_tokens.weight"), "scale_emb"
-        )
+        self.assertEqual(remap.classify_key("model.embed_tokens.weight"), "scale_emb")
         self.assertEqual(
             remap.classify_key("model.language_model.embed_tokens.weight"),
             "scale_emb",
@@ -110,8 +108,10 @@ class KeySetValidationTest(unittest.TestCase):
         }
         checkpoint_keys = {f"{prefix}layers.0.self_attn.q_proj.weight"}
         missing, unexpected = remap.validate_key_set(
-            model_keys, checkpoint_keys,
-            kv_shared_layers=(5,), k_eq_v_layers=(11,),
+            model_keys,
+            checkpoint_keys,
+            kv_shared_layers=(5,),
+            k_eq_v_layers=(11,),
         )
         self.assertEqual(missing, [])
         self.assertEqual(unexpected, [])

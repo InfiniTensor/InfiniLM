@@ -81,6 +81,7 @@ infinilm::runtime::Tensor PagedAttentionImpl::forward(const AttentionLayer &laye
         const auto kv_bound = infinilm::layers::attention::detail::check_kvcache(
             runtime, kv_output, kv_query, k_total, v_total, total_sequence_lengths.value(), block_tables.value(),
             std::nullopt, attn_metadata.logical_kv_upper_bound);
+        #if defined(INFINI_OPS_HAS_FLASH_ATTN_WITH_KVCACHE)
         infini::ops::FlashAttnWithKvcacheConfig kv_config(kv_bound);
         kv_config.set_implementation_index(infini::ops::Config::kAutomaticImplementation);
         const std::optional<infinilm::runtime::Tensor> kv_none;
@@ -92,6 +93,13 @@ infinilm::runtime::Tensor PagedAttentionImpl::forward(const AttentionLayer &laye
             std::optional<double>{scale_}, true, kv_window, double{0.0}, true,
             int64_t{0}, false, kv_output, kv_none);
         INFINILM_TRACE_OP(MhaKVCache, kv_output);
+        #else
+        (void)kv_bound;
+        (void)kv_query;
+        (void)kv_output;
+        (void)kv_window;
+        throw std::runtime_error("FlashAttnWithKvcache is not available in this InfiniOps build");
+        #endif
     }
     attn_output = attn_output->view({1, seq_len, num_heads_ * value_head_dim});
     return attn_output;

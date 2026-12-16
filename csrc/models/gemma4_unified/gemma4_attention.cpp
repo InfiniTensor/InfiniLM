@@ -5,10 +5,10 @@
 #include "../../layers/attention/attention.hpp"
 #include "../../models/models_registry.hpp"
 #include "../../utils.hpp"
-#include <cmath>
-#include <limits>
 #include <algorithm>
+#include <cmath>
 #include <exception>
+#include <limits>
 #include <tuple>
 
 namespace infinilm::models::gemma4_unified {
@@ -31,8 +31,8 @@ Gemma4Attention::Gemma4Attention(infinilm::runtime::Runtime &runtime,
         cfg_sliding_window_ = cfg.sliding_window();
         num_attention_heads_ = cfg.num_heads() / static_cast<size_t>(rank_info.tp_size);
         num_key_value_heads_ = geom.num_kv_heads < static_cast<size_t>(rank_info.tp_size)
-                                   ? 1
-                                   : geom.num_kv_heads / static_cast<size_t>(rank_info.tp_size);
+                                 ? 1
+                                 : geom.num_kv_heads / static_cast<size_t>(rank_info.tp_size);
         const size_t q_dim = num_attention_heads_ * head_dim_;
         const size_t kv_dim = num_key_value_heads_ * head_dim_;
         const auto dtype = model_config->get_dtype();
@@ -46,7 +46,9 @@ Gemma4Attention::Gemma4Attention(infinilm::runtime::Runtime &runtime,
         // slice geometry for v and skip binding the synthetic v weight. The
         // forward pass reuses k as v, matching HF's attention_k_eq_v.
         auto register_fn = [this](const std::string &n, infinilm::weights::Weight w) {
-            if (k_eq_v_ && n == "v_proj.weight") { return; }
+            if (k_eq_v_ && n == "v_proj.weight") {
+                return;
+            }
             this->bind_weight(n, std::move(w));
         };
         // QKVParallelLinear takes a PER-HEAD dimension (q_dim/k_dim/v_dim)
@@ -92,8 +94,8 @@ Gemma4Attention::Gemma4Attention(infinilm::runtime::Runtime &runtime,
         // The framework encodes that as {W, 0} (left window, zero right
         // context); {W, W} is rejected by AttentionLayer validation.
         std::vector<int64_t> window = sliding_
-            ? std::vector<int64_t>{static_cast<int64_t>(cfg.sliding_window()), 0}
-            : std::vector<int64_t>{-1, -1};
+                                        ? std::vector<int64_t>{static_cast<int64_t>(cfg.sliding_window()), 0}
+                                        : std::vector<int64_t>{-1, -1};
         attn_ = std::make_shared<infinilm::layers::attention::AttentionLayer>(
             num_attention_heads_, head_dim_, scaling, num_key_value_heads_,
             layer_idx_, infinilm::runtime::Tensor(), infinilm::runtime::Tensor(),
@@ -104,7 +106,9 @@ Gemma4Attention::Gemma4Attention(infinilm::runtime::Runtime &runtime,
         }
     } catch (...) {
         if (runtime.device().type() != infinilm::runtime::Device::Type::kCpu) {
-            try { runtime.syncStream(); } catch (...) { std::terminate(); }
+            try {
+                runtime.syncStream();
+            } catch (...) { std::terminate(); }
         }
         throw;
     }
@@ -125,7 +129,9 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
     auto hidden_mutable = hidden_states;
     auto [q, k, v] = qkv_proj_->forward_split(runtime, hidden_mutable);
     // k_eq_v: v from QKV is empty; reuse k as v (matches HF).
-    if (k_eq_v_) { v = k; }
+    if (k_eq_v_) {
+        v = k;
+    }
 
     q = q_norm_->forward(runtime, q->view({tokens, num_attention_heads_, head_dim_}));
     k = k_norm_->forward(runtime, k->view({tokens, num_key_value_heads_, head_dim_}));
@@ -139,7 +145,9 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
     if (pos_shape.size() == 2) {
         pos_ids = positions->contiguous(runtime);
     } else if (pos_shape.size() == 1) {
-        if (batch != 1) throw std::runtime_error("Gemma4Attention: 1-D positions need batch=1");
+        if (batch != 1) {
+            throw std::runtime_error("Gemma4Attention: 1-D positions need batch=1");
+        }
         pos_ids = positions->contiguous(runtime)->view({1, seq});
     } else {
         throw std::runtime_error("Gemma4Attention: unexpected position_ids shape");
@@ -174,9 +182,9 @@ infinilm::runtime::Tensor Gemma4Attention::forward_custom_attention(
     const infinilm::runtime::Tensor &v_reshaped,
     infinilm::global_state::ForwardContext & /*fc*/) const {
     using namespace infinilm::runtime;
-    using infinilm::execution::submit;
     using infinilm::execution::RecordingPolicy;
-    const auto qs = q_reshaped->shape();  // [batch, seq, n_heads, head_dim]
+    using infinilm::execution::submit;
+    const auto qs = q_reshaped->shape(); // [batch, seq, n_heads, head_dim]
     const size_t batch = qs[0], seq = qs[1];
     const size_t nq = num_attention_heads_, nkv = num_key_value_heads_;
     const size_t ng = nq / nkv;
@@ -195,8 +203,8 @@ infinilm::runtime::Tensor Gemma4Attention::forward_custom_attention(
     infini::ops::GemmConfig gcfg;
     gcfg.set_implementation_index(infini::ops::Gemm::DefaultConfig(dev).implementation_index());
     submit<infini::ops::Gemm>(runtime, pol, gcfg, Q, KT,
-        std::optional<Tensor>{}, std::optional<float>{1.0f},
-        std::optional<float>{0.0f}, std::optional<int>{}, std::optional<int>{}, score);
+                              std::optional<Tensor>{}, std::optional<float>{1.0f},
+                              std::optional<float>{0.0f}, std::optional<int>{}, std::optional<int>{}, score);
     runtime.syncStream();
 
     // Reinterpret as [batch*nq, seq, seq] for the 2-D mask add and softmax.
@@ -205,12 +213,12 @@ infinilm::runtime::Tensor Gemma4Attention::forward_custom_attention(
     // causal mask: -inf where j > i. Triu(fill(-inf), 1) keeps -inf on j-i>=1.
     auto mask = Tensor::empty(runtime, {seq, seq}, dtype);
     submit<infini::ops::Fill>(runtime, pol, infini::ops::Fill::DefaultConfig(dev),
-        mask, -std::numeric_limits<double>::infinity(), mask);
+                              mask, -std::numeric_limits<double>::infinity(), mask);
     auto causal = Tensor::empty(runtime, {seq, seq}, dtype);
     submit<infini::ops::Triu>(runtime, pol, infini::ops::Triu::DefaultConfig(dev),
-        mask, int64_t{1}, causal);
+                              mask, int64_t{1}, causal);
     submit<infini::ops::Add>(runtime, pol, infini::ops::Add::DefaultConfig(dev),
-        sc, causal, sc);
+                             sc, causal, sc);
 
     // sliding window: -inf where j < i-(W-1), i.e. j-i <= -W.
     // Tril(fill(-inf), -W) keeps -inf where j-i <= -W.
@@ -218,29 +226,31 @@ infinilm::runtime::Tensor Gemma4Attention::forward_custom_attention(
         int64_t W = static_cast<int64_t>(cfg_sliding_window_);
         auto wmask = Tensor::empty(runtime, {seq, seq}, dtype);
         submit<infini::ops::Fill>(runtime, pol, infini::ops::Fill::DefaultConfig(dev),
-            wmask, -std::numeric_limits<double>::infinity(), wmask);
+                                  wmask, -std::numeric_limits<double>::infinity(), wmask);
         auto wtril = Tensor::empty(runtime, {seq, seq}, dtype);
         submit<infini::ops::Tril>(runtime, pol, infini::ops::Tril::DefaultConfig(dev),
-            wmask, static_cast<int64_t>(-W), wtril);
+                                  wmask, static_cast<int64_t>(-W), wtril);
         submit<infini::ops::Add>(runtime, pol, infini::ops::Add::DefaultConfig(dev),
-            sc, wtril, sc);
+                                 sc, wtril, sc);
     }
     runtime.syncStream();
 
     submit<infini::ops::Softmax>(runtime, pol, infini::ops::Softmax::DefaultConfig(dev),
-        sc, int64_t{-1}, std::optional<infini::ops::DataType>{}, sc);
+                                 sc, int64_t{-1}, std::optional<infini::ops::DataType>{}, sc);
     runtime.syncStream();
 
     // P @ V: use the original [batch*nkv, ng*seq, seq] view with V.
     auto out = Tensor::empty(runtime, {batch * nkv, ng * seq, hd}, dtype);
     submit<infini::ops::Gemm>(runtime, pol, gcfg, score, V,
-        std::optional<Tensor>{}, std::optional<float>{1.0f},
-        std::optional<float>{0.0f}, std::optional<int>{}, std::optional<int>{}, out);
+                              std::optional<Tensor>{}, std::optional<float>{1.0f},
+                              std::optional<float>{0.0f}, std::optional<int>{}, std::optional<int>{}, out);
     runtime.syncStream();
 
     return out->view({batch, nkv, ng, seq, hd})
-        ->permute({0, 1, 3, 2, 4})->contiguous(runtime)->view({batch, seq, nq * hd});
+        ->permute({0, 1, 3, 2, 4})
+        ->contiguous(runtime)
+        ->view({batch, seq, nq * hd});
 }
-#endif  // GEMMA4_CUSTOM_ATTN
+#endif // GEMMA4_CUSTOM_ATTN
 
 } // namespace infinilm::models::gemma4_unified

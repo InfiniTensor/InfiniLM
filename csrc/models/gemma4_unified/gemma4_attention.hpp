@@ -4,14 +4,14 @@
 // q/k RMSNorm and optional k_eq_v.  Modelled after qwen3_attention.hpp but
 // deliberately custom: TextDecoderLayer cannot express these differences.
 
-#include "gemma4_config.hpp"
 #include "../../config/model_config.hpp"
-#include "../../layers/linear/linear.hpp"
+#include "../../layers/attention/backends/attention_layer.hpp"
 #include "../../layers/linear/fused_linear.hpp"
+#include "../../layers/linear/linear.hpp"
 #include "../../layers/normalization/rmsnorm.hpp"
 #include "../../layers/rotary_embedding/rope.hpp"
-#include "../../layers/attention/backends/attention_layer.hpp"
 #include "../../weights/weights.hpp"
+#include "gemma4_config.hpp"
 
 namespace infinilm::models::gemma4_unified {
 

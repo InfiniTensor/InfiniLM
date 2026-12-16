@@ -23,7 +23,8 @@ def _fixture_config():
             "vocab_size": 262144,
             "num_hidden_layers": 48,
             "layer_types": [
-                "full_attention" if i in (5, 11, 17, 23, 29, 35, 41, 47)
+                "full_attention"
+                if i in (5, 11, 17, 23, 29, 35, 41, 47)
                 else "sliding_attention"
                 for i in range(48)
             ],
@@ -52,7 +53,8 @@ class ConfigContractTest(unittest.TestCase):
         config = _fixture_config()
         self.assertEqual(remap.expected_hidden_size(config), 3840)
         full = [
-            i for i, kind in enumerate(config["text_config"]["layer_types"])
+            i
+            for i, kind in enumerate(config["text_config"]["layer_types"])
             if kind == "full_attention"
         ]
         self.assertEqual(full, [5, 11, 17, 23, 29, 35, 41, 47])

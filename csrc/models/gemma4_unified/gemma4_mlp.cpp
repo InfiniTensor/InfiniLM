@@ -1,15 +1,15 @@
 #include "gemma4_mlp.hpp"
 
-#include "gemma4_config.hpp"
 #include "../../execution/submit.hpp"
 #include "../../models/models_registry.hpp"
-#include <base/gelu.h>   // infini::ops::Gelu (not in generated instantiations header)
+#include "gemma4_config.hpp"
+#include <base/gelu.h> // infini::ops::Gelu (not in generated instantiations header)
 #include <base/mul.h>
-#include <string>
-#include <cstdlib>
 #include <cmath>
-#include <vector>
+#include <cstdlib>
 #include <infini/rt.h>
+#include <string>
+#include <vector>
 
 namespace infinilm::models::gemma4_unified {
 

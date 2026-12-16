@@ -1,8 +1,5 @@
 """Internal checks for _infer_support parsing logic (not part of the 5 gates)."""
 
-import os
-import stat
-import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch

@@ -204,6 +204,7 @@ PreparedW4 prepare_w4_marlin(Runtime &runtime, const ParamsMap &raw, const nlohm
         packed = Tensor::empty(runtime, {k / 16, n * 2}, DataType::kInt32);
         reordered_scales = Tensor::empty(runtime, {groups, n}, scales->dtype());
         reordered_zeros = scheme == 0 ? Tensor::empty(runtime, {groups, n / 8}, DataType::kInt32) : empty;
+        #if defined(INFINI_OPS_HAS_W4_MARLIN_REPACK) && defined(INFINI_OPS_HAS_W4_MARLIN_PARAMETERS)
         infinilm::execution::submit<infini::ops::W4MarlinRepack>(
             runtime, infinilm::execution::RecordingPolicy::HostOnly,
             infini::ops::Config::Automatic(), qw, perm,
@@ -214,6 +215,9 @@ PreparedW4 prepare_w4_marlin(Runtime &runtime, const ParamsMap &raw, const nlohm
             static_cast<int64_t>(scheme), static_cast<int64_t>(k),
             static_cast<int64_t>(n), static_cast<int64_t>(group),
             reordered_scales, reordered_zeros);
+        #else
+        throw std::runtime_error("W4 Marlin weight preparation is not available in this InfiniOps build");
+        #endif
         if (raw.count("bias")) {
             bias = w4_detail::contiguous(runtime, raw.at("bias"));
         }

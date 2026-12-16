@@ -80,12 +80,18 @@ using infinilm::runtime::Tensor;
 static Tensor vision_ln(Runtime &runtime, const Tensor &x,
                         const Tensor &w, const Tensor &b) {
     auto y = Tensor::empty(runtime, x->shape(), x->dtype());
+#if defined(INFINI_OPS_HAS_LAYER_NORM)
     if (runtime.device().type() != Device::Type::kCpu) {
         infinilm::execution::submit<infini::ops::LayerNorm>(
             runtime, infini::ops::LayerNorm::DefaultConfig(runtime.device().type()),
             x, w, std::optional<Tensor>{b}, 1e-5f, y);
         return y;
     }
+#else
+    if (runtime.device().type() != Device::Type::kCpu) {
+        throw std::runtime_error("LayerNorm is not available for this device in this InfiniOps build");
+    }
+#endif
     // CPU fallback: standard LayerNorm, float accumulation, eps=1e-5.
     const size_t n = x->size(x->ndim() - 1);
     const size_t rows = x->numel() / n;
