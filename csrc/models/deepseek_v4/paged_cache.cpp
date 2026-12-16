@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <string_view>
 #include <exception>
 #include <limits>
 #include <stdexcept>
@@ -32,7 +34,12 @@ size_t align(size_t x, size_t multiple) {
 
 runtime::Tensor zeros(runtime::Runtime &rt, size_t rows, size_t width, runtime::DataType type) {
     const auto bytes = product(product(rows, width), runtime::dsize(type));
-    auto result = runtime::Tensor::empty(rt, {rows, width}, type);
+    // These buffers are resident for the lifetime of all decode graphs.
+    // Use the same exact-size storage as weights to avoid pool class padding.
+    const auto *exact = std::getenv("INFINILM_DSV4_EXACT_CACHE");
+    auto result = rt.device().type() == runtime::Device::Type::kHygon && exact && std::string_view(exact) == "1"
+                    ? runtime::Tensor::empty_parameter(rt, {rows, width}, type)
+                    : runtime::Tensor::empty(rt, {rows, width}, type);
     rt.setDeviceMemory(result->data(), 0, bytes);
     return result;
 }

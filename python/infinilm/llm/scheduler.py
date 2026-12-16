@@ -412,8 +412,19 @@ class Scheduler:
         # cannot starve decode work already in the running queue.
 
         # Bound the waiting time for existing requests, even for a stream of new arrivals.
-        self._mtp_burst_limit = 8 if (self.max_batch_size == 16 and not self.chunked_prefill_size
-            and os.getenv("INFINILM_MTP_GRAPH_C8") == "1" and os.getenv("IND03_BURST") == "1") else 1
+        self._mtp_burst_limit = 1
+        if (
+            self.max_batch_size == 16
+            and not self.chunked_prefill_size
+            and os.getenv("INFINILM_MTP_GRAPH_C8") == "1"
+        ):
+            # The full TP8 batch can reuse a single padded verification graph.
+            # Preserve the original eight-prefill cap for existing deployments.
+            burst = os.getenv("IND03_BURST")
+            if burst == "1":
+                self._mtp_burst_limit = 8
+            elif burst == "16" and self.enable_deepseek_v4_mtp:
+                self._mtp_burst_limit = self.max_batch_size
         self._mtp_prefills = 0
         # Alternate prefill and decode when both phases have runnable work.
         self._last_batch_was_prefill = False

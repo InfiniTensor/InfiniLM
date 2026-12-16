@@ -653,14 +653,16 @@ BatchMetadata make_batch(Runtime &rt, const InfinilmModel::Input &input,
                       : fresh(reinterpret_cast<const int32_t *>(positions->data()));
     }
     const bool optimize_prefill = fresh_mtp || (hygon && !packed_decode && !classic_mtp_target && !is_mtp);
-    const bool bucket_pages = ordinary_graph && hygon && packed_decode && rows <= 8 && !classic_mtp_target && !is_mtp && env_enabled("INFINILM_DSV4_GRAPH_PAGE_BUCKET");
+    const bool bucket_pages = ordinary_graph && hygon && packed_decode && !classic_mtp_target && !is_mtp
+                           && (rows <= 8 || (rows <= 16 && env_enabled("INFINILM_DSV4_WIDE_GRAPH")))
+                           && env_enabled("INFINILM_DSV4_GRAPH_PAGE_BUCKET");
     const bool draft_meta = hygon && is_mtp && !ordinary_graph
                          && input.target_hidden_states && !input.mtp_draft_cache_only && !input.sample_all_positions
                          && !input.rollback_v4_cache && !input.mtp_scratch_step
                          && short_verify_layout(query_offsets, rows, 1, 4, kMtpWideOwners)
                          && env_enabled("IND03_DRAFT_META");
     const auto graph_page_table = (verify_meta || draft_meta) ? bucket_decode_page_table(metadata.page_table, true)
-                                : bucket_pages                ? bucket_decode_page_table(metadata.page_table)
+                                : bucket_pages                ? bucket_decode_page_table(metadata.page_table, rows > 8)
                                                               : metadata.page_table;
 
     const bool compact_prefill = fresh_mtp || (optimize_prefill && rows >= 128 && env_enabled("INFINILM_DSV4_COMPACT_PREFILL_STORE"));
@@ -1925,6 +1927,18 @@ public:
             throw std::invalid_argument("DeepSeek V4 requires initialized paged cache and eager input preparation");
         }
         auto ids = (*input.input_ids)->view({(*input.input_ids)->numel()});
+        // Large prefill temporaries and pinned verify plans need not coexist.
+        // Trim once on transition, never inside recording or a replay loop.
+        if ((cfg_.classic_mtp_target || cfg_.is_mtp) && rt.device().type() == runtime::Device::Type::kHygon
+            && env_enabled("INFINILM_DSV4_TRIM_PREFILL")) {
+            if (ids->numel() >= 1024) {
+                prefill_workspace_pending_ = true;
+            } else if (prefill_workspace_pending_ && ctx.mtp_graph_barrier && !rt.isGraphRecording()) {
+                rt.syncStream();
+                rt.trimMemory();
+                prefill_workspace_pending_ = false;
+            }
+        }
         PagedCacheWriteSet writes;
         auto batch = make_batch(rt, input, cfg_.classic_mtp_target, cfg_.is_mtp, ctx.model_decode_barrier != nullptr,
                                 input.rollback_v4_cache ? &writes : nullptr,
@@ -2010,8 +2024,32 @@ public:
                 && env_enabled("INFINILM_DSV4_DECODE_C128_STATE_ONLY")) {
                 batch.c128_state_only = ctx.model_decode_barrier->common_decode_slots(batch.c128_no_store ? 1u : 0u) != 0;
             }
+            // Preserve request-local attention lengths and split wide decode
+            // into independent schedules supported by the Hygon MLA kernels.
+            const bool wide_decode = !cfg_.classic_mtp_target && batch.packed_decode_collectives
+                                  && ids->numel() > 8 && ids->numel() <= 16
+                                  && cfg_.heads / kV4TensorParallelSize == 8
+                                  && env_enabled("INFINILM_DSV4_WIDE_GRAPH");
+            if (wide_decode) {
+                // The existing C4 selector can score two independent queries
+                // per TP rank without changing index projection arithmetic.
+                batch.c4_decode_score_shard = ids->numel() == 16 && !batch.c4_sequential
+                                           && batch.c4_query_begin == 0
+                                           && env_enabled("INFINILM_DSV4_C4_DECODE_ROW_SHARD");
+                if (env_enabled("IND03_MLA16") && env_enabled("INFINIOPS_DSV4_FLASHMLA_H16")) {
+                    batch.verify_mla_tile = 16;
+                }
+                batch.grouped_verify_mla = batch.swa_indices->size(1) == 128
+                                        && batch.c128_indices->size(1) <= 512
+                                        && env_enabled("INFINIOPS_DSV4_MLA_ALL_SPLITS")
+                                        && env_enabled("INFINIOPS_DSV4_MLA_INDEPENDENT_SPLITS");
+                batch.batch_decode_wo_a = true;
+                batch.draft_span_mhc = true;
+                batch.joined_decode_qkv = qkv_epilogue_supported && env_enabled("INFINILM_DSV4_GRAPH_QKV_JOIN");
+                batch.fuse_c4_index_key = env_enabled("INFINILM_DSV4_FUSED_C4_INDEX_KEY");
+            }
             const bool fused_greedy = ctx.model_decode_greedy
-                                   && (ids->numel() == 1 || (ordinary_hygon && env_enabled("INFINILM_DSV4_GRAPH_BATCH_GREEDY")));
+                                   && (ids->numel() == 1 || ((ordinary_hygon || wide_decode) && env_enabled("INFINILM_DSV4_GRAPH_BATCH_GREEDY")));
             return decode(rt, std::move(ids), std::move(batch), *ctx.model_decode_barrier,
                           fused_greedy);
         }
@@ -2699,6 +2737,7 @@ private:
     bool reuse_snapshot_buffer_ = false;
     bool packed_shared_constants_prepared_ = false;
     bool draft_seed_constants_prepared_ = false;
+    mutable bool prefill_workspace_pending_ = false;
     bool k1_graph_seed_ = false;
     // The rank worker serializes verify calls; rollback synchronizes before
     // the next request can reuse or resize this device buffer.
