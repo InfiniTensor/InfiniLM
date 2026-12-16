@@ -10,10 +10,13 @@
 #include "request_sampling.hpp"
 #include "runtime/runtime.hpp"
 #include <algorithm>
+#include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <spdlog/spdlog.h>
 #include <stdexcept>
+#include <string>
 
 namespace infinilm::engine {
 
@@ -53,6 +56,82 @@ void freeze_nsa_cpu(RankWorker::Input &a) {
     a.input_ids = clone_nsa_cpu(a.input_ids, D::kInt64, 2);
     // Text MRoPE is the actual processor's [3, tokens] CPU tensor.
     a.position_ids = clone_nsa_cpu(a.position_ids, D::kInt64, 2);
+}
+
+// INFINILM_STEP_TRACE=1: one line per RUN with the raw metadata and a checksum
+// of the final logits. Emitted with a single write so the TP workers cannot
+// interleave it.
+std::uint64_t step_trace_hash(const void *data, std::size_t bytes) {
+    const auto *p = static_cast<const unsigned char *>(data);
+    std::uint64_t h = 1469598103934665603ull;
+    for (std::size_t i = 0; i < bytes; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+infinilm::runtime::Tensor step_trace_host(const infinilm::runtime::Tensor &t,
+                                          infinilm::runtime::Runtime &runtime) {
+    if (t->device().type() == infinilm::runtime::Device::Type::kCpu) {
+        return t;
+    }
+    return t->to(runtime, infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
+}
+
+std::string step_trace_ints(const std::optional<infinilm::runtime::Tensor> &t,
+                            infinilm::runtime::Runtime &runtime, std::size_t limit) {
+    if (!t || !t.value() || t.value()->numel() == 0) {
+        return "-";
+    }
+    auto host = step_trace_host(t.value(), runtime);
+    const bool wide = host->dtype() == infinilm::runtime::DataType::kInt64;
+    const auto *v32 = static_cast<const std::int32_t *>(static_cast<const void *>(host->data()));
+    const auto *v64 = static_cast<const std::int64_t *>(static_cast<const void *>(host->data()));
+    std::string out = "[";
+    const std::size_t count = std::min(host->numel(), limit);
+    for (std::size_t i = 0; i < count; ++i) {
+        if (i) {
+            out += ",";
+        }
+        out += std::to_string(wide ? v64[i] : v32[i]);
+    }
+    return out + (host->numel() > limit ? ",...]" : "]");
+}
+
+std::string step_trace_digest(const infinilm::runtime::Tensor &t,
+                              infinilm::runtime::Runtime &runtime) {
+    if (!t) {
+        return "-";
+    }
+    auto host = step_trace_host(t, runtime);
+    char buffer[32];
+    std::snprintf(buffer, sizeof(buffer), "%016llx",
+                  static_cast<unsigned long long>(step_trace_hash(host->data(), host->nbytes())));
+    return buffer;
+}
+
+void step_trace(const RankWorker::Input &args, const infinilm::runtime::Tensor &logits,
+                infinilm::runtime::Runtime &runtime, int rank) {
+    static const bool enabled = std::getenv("INFINILM_STEP_TRACE") != nullptr;
+    if (!enabled) {
+        return;
+    }
+    static thread_local std::size_t index = 0;
+    std::string line = "[StepTrace] rank=" + std::to_string(rank)
+                     + " step=" + std::to_string(index++)
+                     + " ids=" + step_trace_ints(args.input_ids, runtime, 6)
+                     + " pos=" + step_trace_ints(args.position_ids, runtime, 6)
+                     + " past=" + step_trace_ints(args.past_sequence_lengths, runtime, 4)
+                     + " len=" + step_trace_ints(args.total_sequence_lengths, runtime, 4)
+                     + " bt=" + step_trace_ints(args.block_tables, runtime, 6)
+                     + " slot=" + step_trace_ints(args.slot_mapping, runtime, 3)
+                     + " mi=" + step_trace_ints(args.mamba_init_state_indices, runtime, 4)
+                     + " mf=" + step_trace_ints(args.mamba_final_state_indices, runtime, 4)
+                     + " logits=" + step_trace_digest(logits, runtime);
+    line.push_back('\n');
+    std::fwrite(line.data(), 1, line.size(), stderr);
+    std::fflush(stderr);
 }
 } // namespace
 
@@ -983,6 +1062,8 @@ void RankWorker::thread_loop() {
                                 cv_.notify_all();
                                 continue;
                             }
+
+                            step_trace(effective_args, logits, *runtime_, rank_info_.tp_rank);
 
                             // Random sampling (rank 0 only)
                             if (rank_info_.tp_rank == 0) {

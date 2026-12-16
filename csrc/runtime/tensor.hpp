@@ -205,7 +205,7 @@ public:
     // destination belongs to runtime for same-device/H2D; for D2H the GPU
     // source belongs to runtime and destination is CPU. Host data is consumed
     // or produced before this call returns. D2H is refused while recording.
-    void copy_from(Runtime &runtime, Tensor src);
+    void copy_from(Runtime &runtime, Tensor src, bool async = false);
     // Explicit completed-source handoff. Allocation identity is not a last writer;
     // external/other-stream writers must be completed by the caller before entry.
     void copy_from(Runtime &destination_runtime, Runtime &source_runtime, Tensor src);

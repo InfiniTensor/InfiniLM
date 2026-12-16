@@ -13,10 +13,19 @@ from .recurrent_inputs import append_recurrent_state_inputs
 class Qwen35Processor(BasicLLMProcessor):
     def __init__(self, model_dir_path: str):
         self.pixel_values_dtype = None
+        self.image_min_pixels = 3136
         config_path = os.path.join(model_dir_path, "config.json")
         if os.path.exists(config_path):
             with open(config_path, "r") as f:
                 config_json = json.load(f)
+            if config_json.get("model_type") == "qwen4_moe":
+                self.image_min_pixels = int(
+                    os.getenv("INFINILM_QWEN4_MIN_PIXELS", "3136")
+                )
+                if not 0 < self.image_min_pixels <= 2000000:
+                    raise ValueError(
+                        "INFINILM_QWEN4_MIN_PIXELS must be in [1, 2000000]"
+                    )
             dtype_name = (
                 config_json.get("torch_dtype")
                 or config_json.get("dtype")
@@ -38,10 +47,27 @@ class Qwen35Processor(BasicLLMProcessor):
             )
             self.tokenizer = self.processor.tokenizer
         except Exception:
-            self.processor = None
-            self.tokenizer = AutoTokenizer.from_pretrained(
-                model_dir_path, trust_remote_code=True
-            )
+            # AutoProcessor may not recognize qwen3_5_moe model type.
+            # Fall back to Qwen3VL processor which shares the same structure.
+            try:
+                from transformers import AutoTokenizer as _AT
+                from transformers.models.qwen3_vl.processing_qwen3_vl import (
+                    Qwen3VLProcessor,
+                )
+
+                self.tokenizer = _AT.from_pretrained(
+                    model_dir_path, trust_remote_code=True
+                )
+                self.processor = Qwen3VLProcessor.from_pretrained(
+                    model_dir_path, trust_remote_code=True
+                )
+                if self.processor.tokenizer is None:
+                    self.processor.tokenizer = self.tokenizer
+            except Exception:
+                self.processor = None
+                self.tokenizer = AutoTokenizer.from_pretrained(
+                    model_dir_path, trust_remote_code=True
+                )
 
     @override
     def __call__(
@@ -66,7 +92,7 @@ class Qwen35Processor(BasicLLMProcessor):
             media_kwargs["images"] = images
             images_kwargs = dict(kwargs.pop("images_kwargs", {}) or {})
             image_size = dict(images_kwargs.get("size", {}) or {})
-            image_size.setdefault("shortest_edge", 3136)
+            image_size.setdefault("shortest_edge", self.image_min_pixels)
             image_size.setdefault("longest_edge", 2000000)
             images_kwargs["size"] = image_size
             kwargs["images_kwargs"] = images_kwargs
@@ -377,23 +403,30 @@ class Qwen35Processor(BasicLLMProcessor):
 
         from .. import _core as infinicore
 
+        if not scheduler_output.is_prefill:
+            # All three M-RoPE axes advance together after the visual prefix.
+            positions = [
+                req.get_total_length() - 1 + self._mrope_delta(req)
+                for req in scheduler_output.scheduled_requests
+            ]
+            if positions:
+                model_inputs["position_ids"] = infinicore.from_list(
+                    [positions] * 3, dtype=infinicore.int64
+                )
+            return
+
         position_chunks = []
         for req in scheduler_output.scheduled_requests:
-            if scheduler_output.is_prefill:
-                self._update_request_mrope_delta(req)
-                num_cached = req.num_local_cached_tokens
-                compute_len = (
-                    req.num_scheduled_tokens
-                    if req.num_scheduled_tokens is not None
-                    else len(req.get_input_tokens()) - num_cached
-                )
-                position_chunks.append(
-                    self._build_mrope_position_ids(req, num_cached, compute_len)
-                )
-            else:
-                current_position = req.get_total_length() - 1 + self._mrope_delta(req)
-                pos = torch.tensor([current_position], dtype=torch.int64)
-                position_chunks.append(pos.view(1, 1).expand(3, -1))
+            self._update_request_mrope_delta(req)
+            num_cached = req.num_local_cached_tokens
+            compute_len = (
+                req.num_scheduled_tokens
+                if req.num_scheduled_tokens is not None
+                else len(req.get_input_tokens()) - num_cached
+            )
+            position_chunks.append(
+                self._build_mrope_position_ids(req, num_cached, compute_len)
+            )
 
         if position_chunks:
             model_inputs["position_ids"] = infinicore.from_torch(

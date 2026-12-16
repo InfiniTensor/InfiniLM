@@ -29,6 +29,7 @@ local MUSA_ROOT =
     or os.getenv("MUSA_PATH")
     or "/usr/local/musa"
 local TORCH_LIB = os.getenv("TORCH_LIB")
+local CUDA_ARCHS = os.getenv("INFINILM_CUDA_ARCHS")
 set_toolchains("gcc")
 
 -- A build configured with `-m release` does not gain optimization unless the
@@ -111,6 +112,31 @@ target("infinilm_runtime")
     add_files("csrc/execution/trace/op_trace.cc")
     add_files("csrc/execution/graph/graph.cc")
 
+    set_installdir("python/infinilm/_lib")
+    on_install(function (target)
+        os.mkdir(target:installdir())
+        os.cp(target:targetfile(), target:installdir())
+    end)
+target_end()
+
+-- One-shot NVLink P2P AllReduce for two local NVIDIA ranks. The runtime
+-- loader in communication_group.cpp dlopens this library, so its absence only
+-- disables the fast path. Built only where a CUDA toolchain is present.
+target("infinilm_p2p_ar")
+    set_default(false)
+    set_kind("shared")
+    set_languages("cxx17", "cuda")
+    add_rules("cuda")
+    if is_plat("linux") then
+        add_cxflags("-fPIC")
+    end
+    add_cuflags("-O3")
+    if CUDA_ARCHS then
+        add_cuflags(CUDA_ARCHS)
+    else
+        add_cugencodes("sm_80")
+    end
+    add_files("csrc/engine/distributed/p2p_allreduce_cuda.cu")
     set_installdir("python/infinilm/_lib")
     on_install(function (target)
         os.mkdir(target:installdir())

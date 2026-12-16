@@ -76,7 +76,21 @@ public:
 
             model_ = this->bind_child("model", std::make_shared<Model>(runtime, model_config, rank_info, attention_backend, ep_config));
             if (is_last_pp_stage()) {
-                lm_head_ = this->bind_child("lm_head", std::make_shared<infinilm::layers::linear::ReplicatedLinear>(runtime, hidden_size, vocab_size, false, dtype, head_output_dtype));
+                const bool want_parallel_lm_head = model_config->get_or<bool>("tp_parallel_lm_head", false)
+                                                && rank_info.tp_size > 1 && rank_info.comm != nullptr
+                                                && vocab_size % static_cast<size_t>(rank_info.tp_size) == 0
+                                                && (!head_output_dtype.has_value() || *head_output_dtype == dtype);
+                if (want_parallel_lm_head) {
+                    tp_size_ = static_cast<size_t>(rank_info.tp_size);
+                    tp_comm_ = rank_info.comm;
+                    lm_head_parallel_ = this->bind_child(
+                        "lm_head",
+                        std::make_shared<infinilm::layers::linear::ColumnParallelLinear>(
+                            runtime, hidden_size, vocab_size, false, dtype,
+                            rank_info.tp_rank, rank_info.tp_size));
+                } else {
+                    lm_head_ = this->bind_child("lm_head", std::make_shared<infinilm::layers::linear::ReplicatedLinear>(runtime, hidden_size, vocab_size, false, dtype, head_output_dtype));
+                }
                 shift_host = infinilm::runtime::Tensor::from_blob(&shift_value, {1}, infinilm::runtime::DataType::kInt32,
                                                                   infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
                 last_token_shift_ = infinilm::runtime::Tensor::empty(runtime, {1}, infinilm::runtime::DataType::kInt32);
@@ -134,7 +148,7 @@ public:
             }
         }
 
-        auto logits = lm_head_->forward(*forward_context.runtime, lm_head_input);
+        auto logits = compute_logits(*forward_context.runtime, lm_head_input);
         return {logits, hidden_states};
     }
 
@@ -144,18 +158,55 @@ public:
 
     infinilm::runtime::Tensor logits_from_hidden(infinilm::runtime::Runtime &runtime,
                                                  const infinilm::runtime::Tensor &hidden_states) const {
-        if (!lm_head_) {
+        if (!lm_head_ && !lm_head_parallel_) {
             throw std::runtime_error("TextCausalLM::logits_from_hidden called on a non-last pipeline stage");
         }
         auto lm_head_input = hidden_states;
-        return lm_head_->forward(runtime, lm_head_input);
+        return compute_logits(runtime, lm_head_input);
     }
 
     Model &model() { return *model_; }
+    const Model &model() const { return *model_; }
 
 protected:
     std::shared_ptr<Model> model_;
+    infinilm::runtime::Tensor compute_logits(infinilm::runtime::Runtime &runtime,
+                                             infinilm::runtime::Tensor &lm_head_input) const {
+        if (!lm_head_parallel_) {
+            return lm_head_->forward(runtime, lm_head_input);
+        }
+        auto local_logits = lm_head_parallel_->forward(runtime, lm_head_input);
+        const auto &shape = local_logits->shape();
+        const size_t local_vocab = shape.back();
+        const size_t full_vocab = local_vocab * tp_size_;
+        const size_t leading = local_logits->numel() / local_vocab;
+        auto out_shape = shape;
+        out_shape.back() = full_vocab;
+        if (leading == 1) {
+            auto full_logits = infinilm::runtime::Tensor::empty(runtime, out_shape, local_logits->dtype());
+            infinilm::engine::distributed::allgather_(runtime, full_logits, local_logits, tp_comm_);
+            return full_logits;
+        }
+        auto gathered = infinilm::runtime::Tensor::empty(
+            runtime, {tp_size_, leading, local_vocab}, local_logits->dtype());
+        infinilm::engine::distributed::allgather_(
+            runtime, gathered, local_logits->view({leading, local_vocab}), tp_comm_);
+        auto full_2d = infinilm::runtime::Tensor::empty(
+            runtime, {leading, full_vocab}, local_logits->dtype());
+        for (size_t r = 0; r < tp_size_; ++r) {
+            auto src_r = gathered->narrow({{0, r, 1}})->view({leading, local_vocab});
+            auto dst_r = full_2d->narrow({{1, r * local_vocab, local_vocab}});
+            infinilm::execution::submit<infini::ops::Copy>(
+                runtime, infini::ops::Copy::DefaultConfig(runtime.device().type()),
+                src_r, false, dst_r);
+        }
+        return full_2d->view(out_shape);
+    }
+
     std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> lm_head_;
+    std::shared_ptr<infinilm::layers::linear::ColumnParallelLinear> lm_head_parallel_;
+    size_t tp_size_ = 1;
+    infinicclComm_t tp_comm_ = nullptr;
 
 private:
     bool is_last_pp_stage() const { return pp_stage_ + 1 == pp_size_; }

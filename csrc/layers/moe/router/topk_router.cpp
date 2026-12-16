@@ -3,6 +3,7 @@
 #include "../../../weights/weights.hpp"
 #include "../../linear/dense.hpp"
 #include <base/topk_softmax.h>
+#include <base/topk_softmax_shared_route.h>
 
 #include "runtime/runtime.hpp"
 
@@ -111,12 +112,43 @@ TopKRouter::TopKRouter(infinilm::runtime::Runtime &runtime,
     }
 }
 
+std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor,
+           infinilm::runtime::Tensor>
+TopKRouter::route_logits_shared(
+    infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &router_logits,
+    const infinilm::runtime::Tensor &shared_logit, int64_t shared_expert) const {
+    ASSERT(router_logits->ndim() == 2 && shared_logit->ndim() == 2);
+    const size_t ntoken = router_logits->shape()[0];
+    const size_t width = num_experts_per_tok_ + 1;
+    auto weights = infinilm::runtime::Tensor::empty(
+        runtime, {ntoken, width}, infinilm::runtime::DataType::kFloat32);
+    auto ids = infinilm::runtime::Tensor::empty(
+        runtime, {ntoken, width}, infinilm::runtime::DataType::kInt32);
+    auto token_expert_indices = infinilm::runtime::Tensor::empty(
+        runtime, {ntoken, width}, infinilm::runtime::DataType::kInt32);
+    infini::ops::TopkSoftmaxConfig config{moe_softcapping_, 0.0f};
+    config.set_implementation_index(
+        infini::ops::TopkSoftmaxSharedRoute::DefaultConfig(runtime.device().type())
+            .implementation_index());
+    infinilm::execution::submit<infini::ops::TopkSoftmaxSharedRoute>(
+        runtime, infinilm::execution::RecordingPolicy::AllowHostReplay, config, router_logits,
+        std::optional<infinilm::runtime::Tensor>{}, std::optional<infinilm::runtime::Tensor>{}, shared_logit,
+        norm_topk_prob_, shared_expert, weights, ids, token_expert_indices);
+    INFINILM_TRACE_OP(MoeTopkSoftmax, weights);
+    return std::make_tuple(weights, ids, token_expert_indices);
+}
+
 std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> TopKRouter::forward(
     infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &hidden_states) const {
     ASSERT(hidden_states->ndim() == 2);
-
-    size_t ntoken = hidden_states->shape()[0];
     auto router_logits = infinilm::layers::linear::dense_projection(runtime, hidden_states, weight_.tensor(), std::nullopt, 1.0f);
+    return route_logits(runtime, router_logits);
+}
+
+std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> TopKRouter::route_logits(
+    infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &router_logits) const {
+    ASSERT(router_logits->ndim() == 2);
+    size_t ntoken = router_logits->shape()[0];
 
     auto router_scores = infinilm::runtime::Tensor::empty(runtime, {ntoken, num_experts_per_tok_}, infinilm::runtime::DataType::kFloat32);
     auto router_indices = infinilm::runtime::Tensor::empty(runtime, {ntoken, num_experts_per_tok_}, infinilm::runtime::DataType::kInt32);

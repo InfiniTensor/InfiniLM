@@ -220,7 +220,7 @@ Tensor TensorImpl::contiguous(Runtime &runtime) const {
     return result;
 }
 
-void TensorImpl::copy_from(Runtime &runtime, Tensor src) {
+void TensorImpl::copy_from(Runtime &runtime, Tensor src, bool async) {
     runtime.assertOwnerThread();
     if (!src) {
         throw std::invalid_argument("copy_from requires a source tensor");
@@ -341,7 +341,9 @@ void TensorImpl::copy_from(Runtime &runtime, Tensor src) {
             host_data = gathered.data();
         }
         if (this->is_contiguous()) {
-            runtime.memcpyH2D(this->data(), host_data, this->nbytes(), false);
+            // Only the plain contiguous H2D path may stay async; the gathered
+            // and strided paths read from buffers that die on return.
+            runtime.memcpyH2D(this->data(), host_data, this->nbytes(), async && gathered.empty());
         } else {
             local_src = Tensor::empty(runtime, this->shape(), this->dtype());
             runtime.memcpyH2D(local_src->data(), host_data, this->nbytes(), false);
