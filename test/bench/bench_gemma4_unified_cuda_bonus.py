@@ -165,7 +165,39 @@ def _hf_reference(model_path, cases, max_new_tokens, audio_backend):
     from transformers import (
         Gemma4UnifiedForConditionalGeneration,
         Gemma4UnifiedProcessor,
+        cache_utils,
     )
+
+    # Some vendor Torch builds (e.g. Mars HPCC torch 2.10) reject torch.cat
+    # with negative dim=-2 when the first tensor is a 1-D empty placeholder.
+    try:
+        torch.cat(
+            [
+                torch.tensor([], dtype=torch.bfloat16, device="cuda:0"),
+                torch.empty((1, 8, 10, 256), dtype=torch.bfloat16, device="cuda:0"),
+            ],
+            dim=-2,
+        )
+    except IndexError:
+        dynamic_layer = getattr(cache_utils, "DynamicLayer", None)
+        if dynamic_layer is not None:
+
+            def _lazy_init_4d(self, key_states, value_states):
+                self.dtype, self.device = key_states.dtype, key_states.device
+                self.keys = key_states.new_empty(
+                    (key_states.shape[0], key_states.shape[1], 0, key_states.shape[3])
+                )
+                self.values = value_states.new_empty(
+                    (
+                        value_states.shape[0],
+                        value_states.shape[1],
+                        0,
+                        value_states.shape[3],
+                    )
+                )
+                self.is_initialized = True
+
+            dynamic_layer.lazy_initialization = _lazy_init_4d
 
     processor = Gemma4UnifiedProcessor.from_pretrained(model_path)
     model = Gemma4UnifiedForConditionalGeneration.from_pretrained(

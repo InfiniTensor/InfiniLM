@@ -183,14 +183,15 @@ Tensor Gemma4UnifiedAttention::forward(const Tensor &positions,
     }
 
     // HF rounds each product to the model dtype before the final addition.
-    // Slot 1 is the staged-rounding implementation on CUDA and MetaX.
+    // Slot 2 is the native staged-rounding implementation on CUDA, Mars, and
+    // MetaX (slot 1 is reserved for the Torch reference implementation).
     const auto type = runtime.device().type();
-    const std::optional<size_t> rope_impl = type == infinilm::runtime::Device::Type::kMetax
+    const std::optional<size_t> rope_impl = type == infinilm::runtime::Device::Type::kMars
+                                                 || type == infinilm::runtime::Device::Type::kMetax
                                                  || type == infinilm::runtime::Device::Type::kNvidia
-                                              ? std::optional<size_t>{1}
+                                              ? std::optional<size_t>{2}
                                               : std::nullopt;
-    rotary_emb_->forward(runtime, q_attn, position_ids, true, rope_impl);
-    rotary_emb_->forward(runtime, k_attn, position_ids, true, rope_impl);
+    rotary_emb_->forward(runtime, q_attn, k_attn, q_attn, k_attn, position_ids, rope_impl);
 
     auto attn_output = attn_->forward(q_attn, k_attn, v_attn, forward_context);
     return o_proj_->forward(runtime, attn_output);

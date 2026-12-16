@@ -87,6 +87,25 @@ and copying small `[start,end)` metadata tensors to host for bounds validation
 | CUDA 12.8 build | NVIDIA `Mul` provider includes `caster.cuh` directly; this fixes the standalone header build used by the A100 CUDA 12.8 toolchain and does not change CUDA behavior. |
 | Evidence | Ascend 910B2 fixed 22-case run: 19/22 exact (text 17/20, image 1/1, audio 1/1); three text near-ties (cases 13/15/16). Trace audit over text/image/audio (2 generated tokens each): 10077 traced op calls, all `ascend`, 0 `cpu`. A100 CUDA fixed 22-case run: 18/22 (text 17/20, image 1/1, audio 0/1); trace audit: 9525 calls, all `nvidia`, 0 `cpu`. |
 
+## Mars C550 (HPCC 3.8.2.5 / Mars X203) support and performance
+
+The Moark C550 container exposes a **Mars X203** accelerator (64 GiB HBM,
+`htcore1002`, HPCC 3.8.2.5 SDK under `/opt/hpcc`) on aarch64 Kylin V11. In
+InfiniRT/InfiniOps/InfiniLM this backend is registered as `Device::Type::kMars`
+(`"mars"`), alongside `kMetax` (`"metax"`). The operator profile is
+`docs/infiniops_ops_mars_gemma4.json`.
+
+| Area | Mars C550 behavior |
+| --- | --- |
+| Device registration | Registered `kMars` / `"mars"` across C++ runtime bindings, `RoPE` packed cache, `RMSNorm`, `base_config.py`, `model_runner.py`, and `xmake.lua` (matching upstream InfiniLM PR #659). |
+| Native Mars ops | Added Mars wrappers for `Argmax`, `LayerNorm`, `Tril`, `Triu`, scalar `Mul`, and staged BF16 `RotaryEmbedding` (slot 2). Fixed `Div` base header so deprecated 2-arg overloads forward to the 3/4-arg overloads (making generated Torch slot-8 `Div` concrete). |
+| RoPE slot-2 ODR fix | Moved native staged-rounding `RotaryEmbedding` from slot 1 to **slot 2** across Mars, MetaX, and NVIDIA, avoiding an ODR/symbol collision with `src/torch/ops/rotary_embedding/rotary_embedding.cc`'s explicit slot-1 instantiation (`WITH_TORCH=1`), and fused Q+K RoPE into a single kernel launch per layer. |
+| Softmax FP32 accuracy & zero-H2D fast path | Fixed `SoftmaxInfinilmKernel` to hold `exp(x - max)` in FP32 registers (`dim_size <= 4 * block_size`) before dividing by `sum_value` and casting to BF16 (eliminating intermediate BF16 double-rounding), and bypassed host-to-device metadata copies in `CudaSoftmax` for contiguous last-dimension tensors. |
+| Single-token decode & prefill fast paths | On Mars single-token decode (`fast_decode_mask`, after sliding-window slicing), `static_attn.cpp` runs native GQA `Gemm(Q, K^T) -> Softmax -> Gemm(P, V)` directly on the strided KV cache (no mask fill, KV-head expansion, or ATen SDPA dispatch). Prefill keeps exact math SDPA with `hcMemcpy2DAsync` KV expansion, and `Gemma4UnifiedDecoderLayer` reuses intermediate buffers in-place for `Add`/`Gelu`/`Mul`. |
+| Correctness & trace audit | 12B `model.safetensors` loads cleanly (677 remapped keys, ~1.7s). Fixed 22-case greedy vs HF Transformers 5.20.2 (`torch 2.10.0+mars3.8.2.2`, `torchaudio`): **19/22 exact** (text **18/20**, image **1/1**, audio **0/1** with 139-char prefix match; remaining 3 diffs verified as 0–1 BF16 ULP near-ties in HF logits). Trace audit across text/image/audio (2 generated tokens each): **7,775 traced op calls — `mars=7775`, `cpu=0`** (zero operator-level CPU fallback). |
+| §15.2 3-modality performance (1 warmup + 3 measured, median, `ignore_eos=True`) | Baseline -> Optimized (Opt3): **text 2048→128**: 14.73 → **38.55 tok/s** (2.62x, TTFT 91.1 → **35.5 ms**); **image+text→128** (278→128): 17.10 → **36.06 tok/s** (2.11x, TTFT 130.7 ms); **audio+text→128** (59→128): 15.35 → **36.81 tok/s** (2.40x, TTFT 79.6 ms); **3-modality average**: 15.73 → **37.14 tok/s (2.36x)**; peak VRAM **30,200 MiB** (29.5 GiB / 63.6 GiB). |
+| Model & regression tests | Full `pytest test/models/gemma4_unified/ -v` on C550 with real 12B model + image + audio: **15 passed, 0 skipped** (98.8s). InfiniLM runtime/service/script/bench suite on C550: **257/258 passed** (sole skip/fail is CPU `cast` pruned in the minimal Gemma4 operator profile). |
+
 ## Performance methodology and microbenchmarks
 
 Guiding rule (from the local DiffusionGemma walkthrough): optimise **large-tensor

@@ -119,6 +119,7 @@ void RoPE::initialize_cache(Runtime &runtime) {
     Tensor cos_sin_cache_next;
 
     if ((device_.type() == Device::Type::kNvidia
+         || device_.type() == Device::Type::kMars
          || device_.type() == Device::Type::kMetax
          || device_.type() == Device::Type::kIluvatar
          || device_.type() == Device::Type::kMoore
@@ -352,7 +353,8 @@ std::pair<Tensor, Tensor> RoPE::forward(Runtime &runtime, Tensor q_out,
                                         Tensor k_out,
                                         const Tensor &q,
                                         const Tensor &k,
-                                        const Tensor &positions) const {
+                                        const Tensor &positions,
+                                        std::optional<size_t> implementation) const {
     runtime.assertOwnerThread();
     if (cache_runtime_owner_.get() != &runtime) {
         throw std::invalid_argument("RoPE cache belongs to another Runtime owner");
@@ -370,9 +372,13 @@ std::pair<Tensor, Tensor> RoPE::forward(Runtime &runtime, Tensor q_out,
             if (k_out->data() != k->data()) {
                 k_out->copy_from(runtime, k);
             }
+            auto config = infini::ops::RotaryEmbedding::DefaultConfig(runtime.device().type());
+            if (implementation) {
+                config.set_implementation_index(*implementation);
+            }
             execution::submit<infini::ops::RotaryEmbedding>(
                 runtime, execution::RecordingPolicy::AllowHostReplay,
-                infini::ops::RotaryEmbedding::DefaultConfig(runtime.device().type()),
+                config,
                 positions, q_out, std::optional<Tensor>{k_out}, cos_sin_cache_,
                 static_cast<int64_t>(
                     q_out->ndim() == positions->ndim() + 2

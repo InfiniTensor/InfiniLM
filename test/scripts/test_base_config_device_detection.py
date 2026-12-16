@@ -50,6 +50,7 @@ class BaseConfigDeviceDetectionTest(unittest.TestCase):
             "cambricon",
             "ascend",
             "moore",
+            "mars",
             "metax",
             "hygon",
             "iluvatar",
@@ -110,7 +111,7 @@ class BaseConfigDeviceDetectionTest(unittest.TestCase):
             config = self.config()
             self.assertEqual(self.device_string(config), "cpu")
         self.assertEqual(modules, ["infinilm._core"])
-        self.assertEqual(len(names), 7)
+        self.assertEqual(len(names), 8)
 
     def test_native_sdk_error_propagates(self):
         def fail(_device):
@@ -168,7 +169,7 @@ class BaseConfigDeviceDetectionTest(unittest.TestCase):
             self.assertEqual(config.weight_load_mode, "async")
             self.assertEqual(self.device_string(config), "metax")
             self.assertEqual(self.device_string(config), "metax")
-        self.assertEqual(counts, ["cambricon", "ascend", "moore", "metax"])
+        self.assertEqual(counts, ["cambricon", "ascend", "moore", "mars", "metax"])
         load.assert_called_once_with("infinilm._core")
 
     def test_reference_backends_keep_torch_provider_detection(self):

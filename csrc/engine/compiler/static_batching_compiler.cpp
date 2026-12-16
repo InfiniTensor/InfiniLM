@@ -24,7 +24,7 @@ size_t require_static_graph_local_cache(
     size_t cache_capacity,
     const infinilm::global_state::ForwardContext &forward_context,
     infinilm::runtime::DataType expected_dtype,
-    size_t expected_head_dim,
+    const infinilm::config::ModelConfig &model_config,
     size_t expected_page_size) {
     // Model/config eligibility is uniform across ranks. Once eligible, a
     // malformed local cache or recurrent state must fail the worker so its
@@ -36,11 +36,23 @@ size_t require_static_graph_local_cache(
         runtime, forward_context);
     (void)views;
     const auto &kv_cache_vec = forward_context.kv_cache_vec;
-    for (const auto &kv_cache : kv_cache_vec) {
+    const size_t fallback_head_dim = model_config.get_head_dim();
+    std::vector<size_t> expected_head_dims(kv_cache_vec.size(), fallback_head_dim);
+    const auto &config_json = model_config.get_config_json();
+    if (config_json.contains("infinilm_layer_config")
+        && config_json.at("infinilm_layer_config").is_array()
+        && config_json.at("infinilm_layer_config").size() == kv_cache_vec.size()) {
+        const auto &layers = config_json.at("infinilm_layer_config");
+        for (size_t i = 0; i < kv_cache_vec.size(); ++i) {
+            expected_head_dims[i] = layers.at(i).value("head_dim", fallback_head_dim);
+        }
+    }
+    for (size_t i = 0; i < kv_cache_vec.size(); ++i) {
+        const auto &kv_cache = kv_cache_vec[i];
         if (kv_cache->size(1) != cache_capacity
             || kv_cache->size(3) != expected_page_size
             || kv_cache->dtype() != expected_dtype
-            || kv_cache->size(4) != expected_head_dim) {
+            || kv_cache->size(4) != expected_head_dims[i]) {
             throw std::invalid_argument("static graph requires matching local KV layouts");
         }
     }
@@ -71,7 +83,7 @@ void StaticBatchingCompiler::compile() {
     }
     const size_t cache_page_size = require_static_graph_local_cache(
         runtime_, cache_capacity, forward_context_, model_config->get_kv_cache_dtype(),
-        model_config->get_head_dim(),
+        *model_config,
         static_graph_configured_page_size(*static_config, *model_config));
     const bool uses_target_hidden_states = model_config
                                         && model_config->get_or<std::string>("model_type", "") == "minicpm_eagle";
@@ -82,6 +94,7 @@ void StaticBatchingCompiler::compile() {
     }
     for (size_t b : batches) {
         bool recordable = true;
+        auto total_sequence_lengths_vec = std::make_shared<std::vector<int32_t>>(b, 1);
         PrepareStateGuard prepare_state{
             runtime_, forward_context_, static_prepare_views(runtime_, forward_context_)};
         InfinilmModel::Input input;
@@ -93,8 +106,7 @@ void StaticBatchingCompiler::compile() {
             runtime_.setDeviceMemory(input.input_ids.value()->data(), 0, input.input_ids.value()->nbytes());
             runtime_.setDeviceMemory(input.position_ids.value()->data(), 0, input.position_ids.value()->nbytes());
             runtime_.setDeviceMemory(input.past_sequence_lengths.value()->data(), 0, input.past_sequence_lengths.value()->nbytes());
-            std::vector<int32_t> total_sequence_lengths_vec(b, 1);
-            runtime_.memcpyH2D(input.total_sequence_lengths.value()->data(), total_sequence_lengths_vec.data(), b * sizeof(int32_t), false);
+            runtime_.memcpyH2D(input.total_sequence_lengths.value()->data(), total_sequence_lengths_vec->data(), b * sizeof(int32_t), false);
             StaticDecodeMetadata metadata;
             metadata.prepare(runtime_, b, cache_capacity, cache_page_size);
             input.block_tables = metadata.block_tables();
@@ -136,14 +148,28 @@ void StaticBatchingCompiler::compile() {
 
             GraphRecordingGuard recording{runtime_};
             auto output = model_->forward(input, forward_context_);
-            auto graph = recording.finish();
+            const auto device_lengths = input.total_sequence_lengths.value()->view();
+            std::shared_ptr<std::vector<int32_t>> bound_lengths;
+            auto graph = recording.finish(
+                [&](const infini::ops::Tensor &tensor) -> std::shared_ptr<const void> {
+                    if (tensor.data() != device_lengths.data()
+                        || tensor.device() != device_lengths.device()
+                        || tensor.dtype() != device_lengths.dtype()
+                        || tensor.shape() != device_lengths.shape()
+                        || tensor.strides() != device_lengths.strides()) {
+                        return {};
+                    }
+                    bound_lengths = total_sequence_lengths_vec;
+                    return {total_sequence_lengths_vec, total_sequence_lengths_vec->data()};
+                });
             barrier_->wait();
 
             auto shared_output = snapshot_output(output);
 
             prepare_state.restore();
             candidate[std::make_tuple(b, 1)] = CompiledResult{
-                std::move(input), std::make_tuple(graph, shared_output), std::move(metadata)};
+                std::move(input), std::make_tuple(graph, shared_output), std::move(metadata),
+                std::move(bound_lengths)};
         } catch (...) {
             try {
                 runtime_.syncStream();
@@ -217,6 +243,18 @@ StaticBatchingCompiler::Compiled StaticBatchingCompiler::get_compiled(
             result->second.metadata.update(
                 runtime_, *input.past_sequence_lengths, *input.total_sequence_lengths,
                 input.block_tables, input.slot_mapping);
+            if (result->second.host_sequence_lengths) {
+                runtime_.assertOwnerThread();
+                const auto &total_lengths = input.total_sequence_lengths.value();
+                if (total_lengths->device().type() != infinilm::runtime::Device::Type::kCpu
+                    || total_lengths->dtype() != infinilm::runtime::DataType::kInt32
+                    || total_lengths->ndim() != 1 || total_lengths->size(0) != batch_size
+                    || !total_lengths->is_contiguous()) {
+                    return std::make_tuple(nullptr, nullptr);
+                }
+                std::copy_n(reinterpret_cast<const int32_t *>(total_lengths->data()),
+                            batch_size, result->second.host_sequence_lengths->begin());
+            }
             graph_input.input_ids.value()->copy_from(runtime_, input.input_ids.value());
             graph_input.position_ids.value()->copy_from(runtime_, input.position_ids.value());
             graph_input.past_sequence_lengths.value()->copy_from(runtime_, input.past_sequence_lengths.value());
