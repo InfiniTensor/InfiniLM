@@ -41,6 +41,10 @@ public:
         std::optional<infinilm::runtime::Tensor> cu_seqlens;
         /// Block ids for each request `[batch, max_block_table_length]`. Used for paged cache.
         std::optional<infinilm::runtime::Tensor> block_tables;
+        std::optional<infinilm::runtime::Tensor> ratio4_block_tables;
+        std::optional<infinilm::runtime::Tensor> ratio128_block_tables;
+        std::optional<infinilm::runtime::Tensor> state4_block_tables;
+        std::optional<infinilm::runtime::Tensor> state128_block_tables;
         /// Slot ids for each token `[seq]`. Used for paged cache.
         std::optional<infinilm::runtime::Tensor> slot_mapping;
         /// Mamba state cache indices read at the start of each request forward, of shape `[num_requests]`.
@@ -67,12 +71,15 @@ public:
         /// Preserve logits for every packed position for speculative/MTP callers.
         bool sample_all_positions{false};
         size_t logical_kv_upper_bound{0};
+        /// Optional device indices of draft tokens that need vocabulary logits.
+        std::optional<infinilm::runtime::Tensor> draft_logits_indices;
+        bool return_all_hidden_states{false};
     };
 
     struct Output {
         /// Logits.
         infinilm::runtime::Tensor logits;
-        /// Optional final hidden states, used by MTP/Eagle draft models.
+        /// Optional final hidden states, used for MTP/Eagle draft models.
         infinilm::runtime::Tensor hidden_states;
     };
 

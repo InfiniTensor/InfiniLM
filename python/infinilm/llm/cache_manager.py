@@ -35,7 +35,14 @@ class Block:
 class BlockManager:
     """Manage physical paged-cache blocks and published prefix hashes."""
 
-    def __init__(self, num_blocks: int, block_size: int, *, nsa_owner_clock=None):
+    def __init__(
+        self,
+        num_blocks: int,
+        block_size: int,
+        *,
+        nsa_owner_clock=None,
+        reserve_null_block: bool = False,
+    ):
         if num_blocks <= 0 or block_size <= 0:
             raise ValueError("num_blocks and block_size must be positive")
         self.num_blocks = num_blocks
@@ -44,7 +51,11 @@ class BlockManager:
 
         self.blocks: List[Block] = [Block(i) for i in range(num_blocks)]
         self.hash_to_block_ids: Dict[BlockHash, Set[int]] = {}
-        self.free_block_ids: deque[int] = deque(range(num_blocks))
+        if reserve_null_block and num_blocks < 2:
+            raise ValueError("KV pool needs a page in addition to its null page")
+        self.free_block_ids: deque[int] = deque(
+            range(int(reserve_null_block), num_blocks)
+        )
         self.used_block_ids: Set[int] = set()
         # Set by the scheduler when mamba snapshots are active: called with
         # a block hash whose last KV block was just evicted.
@@ -135,6 +146,8 @@ class BlockManager:
         num_new_tokens: int,
         num_computed_tokens: int = 0,
         cached_block_table: List[int] | None = None,
+        *,
+        allow_partial_last_block: bool = False,
     ) -> tuple[List[int], List[int]] | None:
         """Allocate physical blocks without publishing prefix hashes."""
         if num_new_tokens < 0 or num_computed_tokens < 0:
@@ -142,7 +155,14 @@ class BlockManager:
         cached_block_table = cached_block_table or []
         block_table = list(cached_block_table)
         cached_tokens = len(block_table) * self.block_size
-        if num_computed_tokens < cached_tokens:
+        # DeepSeek V4 compression pages span multiple base prefill chunks.
+        # An existing table can therefore own the partially filled last page.
+        minimum_computed = (
+            max(cached_tokens - self.block_size + 1, 0)
+            if allow_partial_last_block
+            else cached_tokens
+        )
+        if num_computed_tokens < minimum_computed:
             raise ValueError(
                 "num_computed_tokens cannot precede the cached block boundary"
             )
@@ -258,7 +278,8 @@ class BlockManager:
                     f"retained partial block {retained_block_id} must not be published"
                 )
 
-        return list(block_table[:keep_blocks]), discarded_block_ids
+        # Reservation validation does not need a copy of the retained prefix.
+        return keep_blocks, discarded_block_ids
 
     def truncate_blocks_many(self, block_tables, keep_lengths):
         """Validate the whole verification batch before releasing any page."""
@@ -268,16 +289,24 @@ class BlockManager:
             self._validate_truncate_blocks(table, length)
             for table, length in zip(block_tables, keep_lengths)
         ]
+        # Keep publication independent of the speculative tables. Slicing a
+        # list already makes a private snapshot, including for an empty tail.
+        retained = [
+            table[:keep] if type(table) is list else list(table[:keep])
+            for table, (keep, _) in zip(block_tables, plans)
+        ]
         discarded = [page for _, pages in plans for page in pages]
-        if len(discarded) != len(set(discarded)):
+        if not discarded:
+            return retained
+        retired = set(discarded)
+        if len(discarded) != len(retired):
             raise RuntimeError("verification reservations overlap discarded pages")
-        retained = {page for table, _ in plans for page in table}
-        if retained.intersection(discarded):
+        if any(not retired.isdisjoint(table) for table in retained):
             raise RuntimeError("verification would release another row's retained page")
         for block_id in discarded:
             self.blocks[block_id].ref_count = 0
             self._deallocate_block(block_id)
-        return [table for table, _ in plans]
+        return retained
 
     def publish_computed_blocks(
         self,
@@ -398,6 +427,18 @@ class BlockManager:
         last_block_id = block_table[-1]
         offset = (num_tokens - 1) % self.block_size
         return block_table, last_block_id * self.block_size + offset
+
+    def release_provisional_blocks(self, block_ids: Sequence[int]) -> None:
+        """Release unpublished pages that were never submitted to the device."""
+        for block_id in block_ids:
+            block = self.blocks[block_id]
+            if block.ref_count != 1 or block.hash != EMPTY_BLOCK_HASH:
+                raise RuntimeError(
+                    "provisional page must be privately owned and unpublished"
+                )
+        for block_id in block_ids:
+            self.blocks[block_id].ref_count = 0
+            self._deallocate_block(block_id)
 
     def free_blocks(self, block_table: Sequence[int]) -> None:
         """Release request references while retaining computed blocks for reuse."""

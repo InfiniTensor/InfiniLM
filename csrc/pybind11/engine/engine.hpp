@@ -188,6 +188,10 @@ inline void bind_infer_engine(py::module &m) {
                          std::optional<infinilm::runtime::Tensor> input_offsets,
                          std::optional<infinilm::runtime::Tensor> cu_seqlens,
                          std::optional<infinilm::runtime::Tensor> block_tables,
+                         std::optional<infinilm::runtime::Tensor> ratio4_block_tables,
+                         std::optional<infinilm::runtime::Tensor> ratio128_block_tables,
+                         std::optional<infinilm::runtime::Tensor> state4_block_tables,
+                         std::optional<infinilm::runtime::Tensor> state128_block_tables,
                          std::optional<infinilm::runtime::Tensor> slot_mapping,
                          std::optional<infinilm::runtime::Tensor> mamba_init_state_indices,
                          std::optional<infinilm::runtime::Tensor> mamba_final_state_indices,
@@ -208,6 +212,10 @@ inline void bind_infer_engine(py::module &m) {
                     std::move(input_offsets),
                     std::move(cu_seqlens),
                     std::move(block_tables),
+                    std::move(ratio4_block_tables),
+                    std::move(ratio128_block_tables),
+                    std::move(state4_block_tables),
+                    std::move(state128_block_tables),
                     std::move(slot_mapping),
                     std::move(mamba_init_state_indices),
                     std::move(mamba_final_state_indices),
@@ -234,6 +242,11 @@ inline void bind_infer_engine(py::module &m) {
                     "random_values",
                     "sampling_rows",
                     "nsa_owner_snapshot",
+                    "fuse_mtp_draft",
+                    "mtp_prefill_next_tokens",
+                    "fuse_mtp_refresh",
+                    "fuse_packed_mtp_proposal",
+                    "packed_proposal_input",
                 };
 
                 for (auto &item : kwargs) {
@@ -263,6 +276,17 @@ inline void bind_infer_engine(py::module &m) {
                         if (!item.second.is_none()) {
                             input.sampling_rows = py::cast<std::vector<std::tuple<float, float, int>>>(item.second);
                         }
+                    } else if (key == "fuse_mtp_draft") {
+                        input.fuse_mtp_draft = py::cast<bool>(item.second);
+                    } else if (key == "mtp_prefill_next_tokens" && !item.second.is_none()) {
+                        input.mtp_prefill_next_tokens = py::cast<std::vector<int64_t>>(item.second);
+                    } else if (key == "fuse_mtp_refresh") {
+                        input.fuse_mtp_refresh = py::cast<bool>(item.second);
+                    } else if (key == "fuse_packed_mtp_proposal") {
+                        input.fuse_packed_mtp_proposal = py::cast<bool>(item.second);
+                    } else if (key == "packed_proposal_input" && !item.second.is_none()) {
+                        input.packed_proposal_input = std::make_shared<InferEngine::Input>(
+                            py::cast<const InferEngine::Input &>(item.second));
                     }
                 }
 
@@ -275,6 +299,10 @@ inline void bind_infer_engine(py::module &m) {
             py::arg("input_offsets") = std::nullopt,
             py::arg("cu_seqlens") = std::nullopt,
             py::arg("block_tables") = std::nullopt,
+            py::arg("ratio4_block_tables") = std::nullopt,
+            py::arg("ratio128_block_tables") = std::nullopt,
+            py::arg("state4_block_tables") = std::nullopt,
+            py::arg("state128_block_tables") = std::nullopt,
             py::arg("slot_mapping") = std::nullopt,
             py::arg("mamba_init_state_indices") = std::nullopt,
             py::arg("mamba_final_state_indices") = std::nullopt,
@@ -293,6 +321,10 @@ inline void bind_infer_engine(py::module &m) {
         .def_readwrite("input_offsets", &InferEngine::Input::input_offsets)
         .def_readwrite("cu_seqlens", &InferEngine::Input::cu_seqlens)
         .def_readwrite("block_tables", &InferEngine::Input::block_tables)
+        .def_readwrite("ratio4_block_tables", &InferEngine::Input::ratio4_block_tables)
+        .def_readwrite("ratio128_block_tables", &InferEngine::Input::ratio128_block_tables)
+        .def_readwrite("state4_block_tables", &InferEngine::Input::state4_block_tables)
+        .def_readwrite("state128_block_tables", &InferEngine::Input::state128_block_tables)
         .def_readwrite("slot_mapping", &InferEngine::Input::slot_mapping)
         .def_readwrite("mamba_init_state_indices", &InferEngine::Input::mamba_init_state_indices)
         .def_readwrite("mamba_final_state_indices", &InferEngine::Input::mamba_final_state_indices)
@@ -303,6 +335,9 @@ inline void bind_infer_engine(py::module &m) {
         .def_readwrite("image_req_ids", &InferEngine::Input::image_req_ids)
         .def_readwrite("visual_token_ranges", &InferEngine::Input::visual_token_ranges)
         .def_readwrite("target_hidden_states", &InferEngine::Input::target_hidden_states)
+        .def_readwrite("fuse_mtp_draft", &InferEngine::Input::fuse_mtp_draft)
+        .def_readwrite("fuse_mtp_refresh", &InferEngine::Input::fuse_mtp_refresh)
+        .def_readwrite("fuse_packed_mtp_proposal", &InferEngine::Input::fuse_packed_mtp_proposal)
         .def_readwrite("sample_all_positions", &InferEngine::Input::sample_all_positions)
         .def_readwrite("temperature", &InferEngine::Input::temperature)
         .def_readwrite("top_k", &InferEngine::Input::top_k)
@@ -314,6 +349,7 @@ inline void bind_infer_engine(py::module &m) {
         .def_readwrite("output_ids", &InferEngine::Output::output_ids, "Sampled token IDs")
         .def_readwrite("logits", &InferEngine::Output::logits, "Raw logits tensor")
         .def_readwrite("hidden_states", &InferEngine::Output::hidden_states, "Raw hidden states tensor")
+        .def_readwrite("draft_ids", &InferEngine::Output::draft_ids, "Fused MTP draft token IDs")
         .def_property_readonly("execution_report", [](const InferEngine::Output &output) {
             py::dict result;
             const auto *graph = output.graph_execution ? &*output.graph_execution : nullptr;

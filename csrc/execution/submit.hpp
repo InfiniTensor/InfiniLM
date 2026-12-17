@@ -165,6 +165,11 @@ void submit(infinilm::runtime::Runtime &runtime, RecordingPolicy policy,
     const auto bytes = instance->workspace_size_in_bytes();
     auto workspace = bytes ? runtime.allocateMemory(bytes) : std::shared_ptr<infinilm::runtime::Memory>{};
     auto recorded = std::make_tuple(detail::snapshot(runtime, args)...);
+    const auto submission_stream = runtime.graphSubmissionStream();
+    const bool parallel_region = runtime.recordingParallelRegion();
+    if (parallel_region && policy == RecordingPolicy::HostOnly) {
+        throw std::logic_error("parallel graph branches require capture-safe operators");
+    }
     const bool capture_safe = policy != RecordingPolicy::HostOnly && instance->capture_safe();
     std::function<bool(const infini::ops::HostInputLookup &)> prepare_capture;
     if (!capture_safe && policy != RecordingPolicy::HostOnly) {
@@ -176,10 +181,10 @@ void submit(infinilm::runtime::Runtime &runtime, RecordingPolicy policy,
     }
     runtime.addGraphOperator(std::make_shared<infinilm::execution::graph::RecordedCall>(
         [recorded = std::move(recorded), instance = std::move(instance),
-         workspace = std::move(workspace), owner = runtime.shared_from_this()](infini::ops::Handle &handle) mutable {
+         workspace = std::move(workspace), owner = runtime.shared_from_this(), submission_stream](infini::ops::Handle &handle) mutable {
             owner->assertOwnerThread();
             infini::rt::DeviceGuard guard{owner->device().type(), owner->device().index(), true};
-            handle.set_stream(owner->stream());
+            handle.set_stream(submission_stream);
             if (workspace) {
                 handle.set_workspace(workspace->data());
                 handle.set_workspace_size_in_bytes(workspace->size());
@@ -190,7 +195,7 @@ void submit(infinilm::runtime::Runtime &runtime, RecordingPolicy policy,
                                            recorded);
             std::apply([&](const auto &...args) { (*instance)(handle, args...); }, values);
         },
-        capture_safe, policy != RecordingPolicy::DeviceOnly, std::move(prepare_capture)));
+        capture_safe, !parallel_region && policy != RecordingPolicy::DeviceOnly, std::move(prepare_capture)));
 }
 
 template <class OpsKey, class... Args>
