@@ -70,6 +70,7 @@ class DsparkModel final : public InfinilmModel {
     size_t remaining=0;
     std::map<std::pair<size_t,bool>,Replay> graphs;
     Replay *recording=nullptr;
+    Replay *active=nullptr;
 
     template<class Op,class... A> void run(A... a){
         Op::Call(handle,infini::ops::Config{},arg(a)...);
@@ -119,6 +120,83 @@ class DsparkModel final : public InfinilmModel {
         }
         return state;
     }
+    void validate_weights() const {
+        auto expect=[](const W &w,const std::string &key,D dtype,runtime::Shape shape){
+            const auto &t=w.at(key);
+            if(t->dtype()!=dtype || t->shape()!=shape)
+                throw std::invalid_argument("invalid DSpark tensor: "+key);
+        };
+        auto head=[&](const W &w){
+            expect(w,"hc_head_fn",fp,{4,16384});
+            expect(w,"hc_head_scale",fp,{1});
+            expect(w,"hc_head_base",fp,{4});
+            expect(w,"norm.weight",bf,{4096});
+        };
+        expect(global,"embed.weight",bf,{vocab,4096});
+        expect(global,"head.weight",bf,{vocab/8,4096});
+        head(global);
+        bool packed=model_config_->get<std::string>("expert_dtype")=="int4";
+        if(k){
+            auto &first=draft.front();
+            auto &last=draft.back();
+            expect(first,"main_proj",bf,{4096,12288});
+            expect(first,"main_norm",bf,{4096});
+            expect(last,"markov1",bf,{vocab,256});
+            expect(last,"markov2",bf,{vocab/8,256});
+            if(packed){
+                expect(first,"draft_embed",bf,{vocab,4096});
+                expect(last,"draft_head",bf,{vocab/8,4096});
+            }
+            head(last);
+        }
+        for(size_t i=0;i<layers.size()+draft.size();++i){
+            bool proposal=i>=layers.size();
+            auto &w=proposal?draft.at(i-layers.size()):layers.at(i);
+            for(std::string h:{"attn","ffn"}){
+                expect(w,h+"0",fp,{24,16384});
+                expect(w,h+"1",fp,{3});
+                expect(w,h+"2",fp,{24});
+                expect(w,h+"3",bf,{4096});
+            }
+            auto matrix=[&](std::string key,size_t rows,size_t cols){
+                expect(w,key+"0",D::kInt8,{rows,cols});
+                expect(w,key+"1",fp,{rows,1});
+            };
+            matrix("qkv",1536,4096);
+            matrix("qb",4096,1024);
+            matrix("ob",4096,1024);
+            matrix("shared",4096,4096);
+            matrix("shared_down",4096,2048);
+            expect(w,"qn",bf,{1024});
+            expect(w,"kn",bf,{512});
+            expect(w,"sink",fp,{8});
+            expect(w,"oa",bf,{1024,4096});
+            expect(w,"gate",bf,{256,4096});
+            if(i<3)expect(w,"route",i64,{vocab,6});
+            else expect(w,"route",fp,{256});
+            auto expert=[&](std::string key,size_t rows,size_t cols){
+                expect(w,key+"0",packed?D::kInt32:D::kInt8,{256,rows,packed?cols/8:cols});
+                expect(w,key+"1",fp,packed?runtime::Shape{256,1,rows}:runtime::Shape{256,rows,1});
+            };
+            expert("up",512,4096);
+            expert("down",4096,256);
+            if(proposal || i<2)continue;
+            size_t ratio=ratios.at(i);
+            auto compress=[&](std::string key,size_t dim){
+                size_t depth=ratio==4?2*dim:dim;
+                expect(w,key+"0",bf,{2*depth,4096});
+                expect(w,key+"1",fp,{ratio,depth});
+                expect(w,key+"2",bf,{dim});
+            };
+            compress("compress",512);
+            if(ratio==4){
+                compress("index",128);
+                matrix("iq",8192,1024);
+                expect(w,"iw",bf,{64,4096});
+            }
+        }
+    }
+
     void load(const W& shard){
         check(global.empty(),"DSpark weights already loaded");
         layers.resize(43);draft.resize(k?3:0);
@@ -131,6 +209,7 @@ class DsparkModel final : public InfinilmModel {
                 group.at(std::stoul(name.substr(1,sep-1))).emplace(name.substr(sep+1),t);
             }
         }
+        validate_weights();
         std::vector<I> ids(8200);
         std::iota(ids.begin(),ids.end(),0);
         positions=upload(ids,{8200});
@@ -193,6 +272,7 @@ class DsparkModel final : public InfinilmModel {
         check(b<=16 && s && req.budget>0 && s+req.budget<=8192,"invalid batch");
         compact=s+req.budget<=2048;
         remaining=req.budget-1;
+        active=nullptr;
         V first,tails;
         for(size_t off=0,step=8192/s;off<b;off+=step){
             size_t m=std::min(b-off,step);
@@ -239,6 +319,14 @@ class DsparkModel final : public InfinilmModel {
         check(to->nbytes()==from->nbytes(),"graph copy mismatch");
         r.memcpyD2D(to->data(),from->data(),to->nbytes());
     }
+    void advance(T anchor,T position,T out){
+        if(k){
+            run<DsparkCommit>(out->narrow({{1,1,k+1}}),out->narrow({{1,0,1}})->view({anchor->size(0)}),anchor,position);
+        }else{
+            copy(anchor,out);
+            run<DsparkIncrement>(one,position);
+        }
+    }
     T replay(){
         auto b=token->size(0);
         auto [it,fresh]=graphs.try_emplace({b,compact});
@@ -251,7 +339,10 @@ class DsparkModel final : public InfinilmModel {
             g.workspace=reserve_dspark_workspace(r.device().index(),r.stream());
             check(rt::StreamBeginCapture(r.stream(),rt::StreamCaptureMode::kStreamCaptureModeRelaxed)==rt::kSuccess,"graph capture");
             recording=&g;
-            try{g.output=block(g.token,g.start);}
+            try{
+                g.output=block(g.token,g.start);
+                advance(g.token,g.start,g.output);
+            }
             catch(...){
                 recording=nullptr;
                 rt::StreamEndCapture(r.stream(),&g.graph);
@@ -265,19 +356,18 @@ class DsparkModel final : public InfinilmModel {
             check(rt::GraphInstantiate(&g.exec,g.graph)==rt::kSuccess,"graph instantiate");
             if(!local)std::cerr<<"Captured "<<(k?"DSpark":"decode")<<" Graph batch="<<b<<" short="<<(compact?"True":"False")<<" k="<<k<<" native=RankWorker"<<std::endl;
         }
-        copy(g.token,token);copy(g.start,start);
+        if(active!=&g){
+            copy(g.token,token);copy(g.start,start);
+            token=g.token;start=g.start;active=&g;
+        }
         check(rt::GraphLaunch(g.exec,r.stream())==rt::kSuccess,"graph replay");
         return g.output;
     }
     T decode(bool graph){
         check(bool(token),"missing prefill");
-        auto out=graph?replay():block(token,start);
-        if(k){
-            run<DsparkCommit>(out->narrow({{1,1,k+1}}),out->narrow({{1,0,1}})->view({token->size(0)}),token,start);
-        }else{
-            token=out;
-            run<DsparkIncrement>(one,start);
-        }
+        if(graph)return replay();
+        auto out=block(token,start);
+        advance(token,start,out);
         return out;
     }
     Output execute(const DSparkRequest &req){
@@ -294,13 +384,13 @@ class DsparkModel final : public InfinilmModel {
             V emitted;
             for(size_t i=0;i<steps;i++){
                 auto next=decode(req.graph);
-                if(i+1<steps){
+                if(local==0 && i+1<steps){
                     auto stable=alloc(next->shape(),i64);
                     copy(stable,next);
                     emitted.push_back(stable);
                 }else emitted.push_back(next);
             }
-            t=join(emitted,1);
+            if(local==0)t=join(emitted,1);
             remaining-=steps;
         }
         Output result{};
@@ -318,6 +408,8 @@ class DsparkModel final : public InfinilmModel {
         :r(runtime),comm(rank.comm),local(rank.tp_rank),k(cfg->get<size_t>("dspark_steps")),noise(cfg->get<size_t>("dspark_noise_token_id")),vocab(cfg->get<size_t>("vocab_size")),ratios(cfg->get<std::vector<int>>("compress_ratios")){
         validate_runtime_construction(cfg,r,rank);
         check(r.device().type()==runtime::Device::Type::kMars && comm && rank.tp_size==8 && rank.pp_size==1 && k<=4 && ratios.size()>=43 && vocab%8==0,"unsupported DSpark configuration");
+        check(vocab==129280 && noise<vocab,"invalid DSpark vocabulary");
+        for(size_t i=0;i<43;i++)check(ratios[i]==(i<2?0:i%2?128:4),"invalid DSpark compression");
         model_config_=std::move(cfg);
         handle.comm=comm;
         handle.set_stream(r.stream());
