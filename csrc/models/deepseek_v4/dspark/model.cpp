@@ -45,7 +45,7 @@ static auto arg(V tensors){
 static double arg(double x){return x;}
 template<class A> static I arg(A n){return I(n);}
 struct Replay {
-    T token,start,output;
+    T token,start,output,features;
     V retained;
     std::unique_ptr<DsparkWorkspace> workspace;
     rt::Graph graph=nullptr;
@@ -71,6 +71,8 @@ class DsparkModel final : public InfinilmModel {
     std::map<std::pair<size_t,bool>,Replay> graphs;
     Replay *recording=nullptr;
     Replay *active=nullptr;
+    bool prefill_compact=false;
+    std::unique_ptr<Replay> prefill_graph;
 
     template<class Op,class... A> void run(A... a){
         Op::Call(handle,infini::ops::Config{},arg(a)...);
@@ -267,14 +269,77 @@ class DsparkModel final : public InfinilmModel {
         }
         run<DsparkUpdate>(features,pos,tables[0],w,accepted,kv);
     }
+    template<class Body> void capture(Replay &g,Body body){
+        r.syncStream();
+        g.workspace=reserve_dspark_workspace(r.device().index(),r.stream());
+        check(rt::StreamBeginCapture(r.stream(),rt::StreamCaptureMode::kStreamCaptureModeRelaxed)==rt::kSuccess,"graph capture");
+        recording=&g;
+        try{body();}
+        catch(...){
+            recording=nullptr;
+            rt::StreamEndCapture(r.stream(),&g.graph);
+            g.workspace->finish();
+            throw;
+        }
+        recording=nullptr;
+        auto status=rt::StreamEndCapture(r.stream(),&g.graph);
+        g.workspace->finish();
+        check(status==rt::kSuccess && g.graph,"graph end");
+        check(rt::GraphInstantiate(&g.exec,g.graph)==rt::kSuccess,"graph instantiate");
+    }
+    // Keep a single prefill shape. All full microbatches replay into the
+    // leading rows. Reverse order lets us copy their cache to disjoint slots
+    // without ever overwriting a completed request.
+    std::pair<T,T> prompt(T ids,T pos,size_t off,bool graph){
+        const auto m=ids->size(0),s=ids->size(1);
+        if(!graph || s%128 || ids->numel()<1024)return project(ids,pos,true,off);
+        if(!prefill_graph || prefill_graph->token->shape()!=ids->shape() || compact!=prefill_compact){
+            if(prefill_graph){
+                r.syncStream();
+                prefill_graph.reset();
+                r.trimMemory();
+            }
+            prefill_compact=compact;
+            prefill_graph=std::make_unique<Replay>();
+            auto &g=*prefill_graph;
+            g.token=alloc({m,s},i64);
+            copy(g.token,ids);
+            auto first=project(g.token,pos,true,0);
+            capture(g,[&]{
+                auto pair=project(g.token,pos,true,0);
+                g.output=pair.first;
+                g.features=pair.second;
+            });
+            if(!local)std::cerr<<"Captured prefill Graph batch="<<m<<" length="<<s<<std::endl;
+            if(!off)return first;
+        }
+        auto &g=*prefill_graph;
+        copy(g.token,ids);
+        check(rt::GraphLaunch(g.exec,r.stream())==rt::kSuccess,"prefill graph replay");
+        if(off){
+            for(auto &layer:caches)for(auto &cache:layer){
+                auto src=cache->narrow({{0,0,m}});
+                copy(cache->narrow({{0,off,m}}),src);
+            }
+        }
+        auto snapshot=[&](T t){
+            T out=alloc(t->shape(),t->dtype());
+            copy(out,t);
+            return out;
+        };
+        return {snapshot(g.output),k?snapshot(g.features):T{}};
+    }
+
     T prefill(const DSparkRequest& req){
         size_t b=req.prompts.size(),s=req.prompts.at(0).size();
         check(b<=16 && s && req.budget>0 && s+req.budget<=8192,"invalid batch");
         compact=s+req.budget<=2048;
         remaining=req.budget-1;
         active=nullptr;
-        V first,tails;
-        for(size_t off=0,step=8192/s;off<b;off+=step){
+        size_t step=8192/s,groups=(b+step-1)/step;
+        V first(groups),tails(groups);
+        for(size_t group=groups;group-->0;){
+            size_t off=group*step;
             size_t m=std::min(b-off,step);
             std::vector<I> host;
             for(size_t j=off;j<off+m;j++){
@@ -284,9 +349,9 @@ class DsparkModel final : public InfinilmModel {
                     host.push_back(id);
                 }
             }
-            auto result=project(upload(host,{m,s}),positions->narrow({{0,0,s}}),true,off);
-            first.push_back(result.first);
-            if(k)tails.push_back(result.second);
+            auto result=prompt(upload(host,{m,s}),positions->narrow({{0,0,s}}),off,req.graph && (!off || m==step));
+            first[group]=result.first;
+            if(k)tails[group]=result.second;
         }
         token=join(first,0);
         start=upload(std::vector<I>(b,s),{b});
@@ -335,25 +400,10 @@ class DsparkModel final : public InfinilmModel {
             g.token=alloc({b,1},i64);g.start=alloc({b},i64);
             copy(g.token,token);copy(g.start,start);
             for(int j=0;j<2;j++)block(g.token,g.start);
-            r.syncStream();
-            g.workspace=reserve_dspark_workspace(r.device().index(),r.stream());
-            check(rt::StreamBeginCapture(r.stream(),rt::StreamCaptureMode::kStreamCaptureModeRelaxed)==rt::kSuccess,"graph capture");
-            recording=&g;
-            try{
+            capture(g,[&]{
                 g.output=block(g.token,g.start);
                 advance(g.token,g.start,g.output);
-            }
-            catch(...){
-                recording=nullptr;
-                rt::StreamEndCapture(r.stream(),&g.graph);
-                g.workspace->finish();
-                throw;
-            }
-            recording=nullptr;
-            auto status=rt::StreamEndCapture(r.stream(),&g.graph);
-            g.workspace->finish();
-            check(status==rt::kSuccess && g.graph,"graph end");
-            check(rt::GraphInstantiate(&g.exec,g.graph)==rt::kSuccess,"graph instantiate");
+            });
             if(!local)std::cerr<<"Captured "<<(k?"DSpark":"decode")<<" Graph batch="<<b<<" short="<<(compact?"True":"False")<<" k="<<k<<" native=RankWorker"<<std::endl;
         }
         if(active!=&g){
