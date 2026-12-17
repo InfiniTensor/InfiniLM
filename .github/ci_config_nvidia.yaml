@@ -37,6 +37,10 @@ platforms:
           shm_size: 64g
           timeout: 3600
         stages:
+          - name: tensor_cpu
+            run: xmake run -P InfiniLM test_tensor_empty_view
+          - name: tensor_cuda
+            run: xmake run -P InfiniLM test_tensor_empty_view --cuda
           - name: test
             run: python InfiniLM/examples/test_infer.py --device nvidia --model=/data-aisoft/mechdancer/models/9g_8b_thinking/
       gpu_benchtest:

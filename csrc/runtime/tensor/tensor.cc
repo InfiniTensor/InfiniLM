@@ -180,7 +180,10 @@ TensorImpl::TensorImpl(const Shape &shape, const DataType &dtype)
     : meta_(TensorMetaData(shape, calculate_contiguous_strides(shape), dtype)) {}
 
 TensorImpl::TensorImpl(const Shape &shape, const Strides &strides, const DataType &dtype)
-    : meta_(TensorMetaData(shape, strides, dtype)) {}
+    : meta_(TensorMetaData(shape, strides, dtype)) {
+    // Broadcast strides can make a huge logical tensor fit in one element.
+    (void)numel();
+}
 
 std::byte *TensorImpl::data() {
     return data_.memory->data() + data_.offset;
@@ -222,7 +225,12 @@ size_t TensorImpl::element_size() const {
 }
 
 size_t TensorImpl::nbytes() const {
-    return numel() * element_size();
+    const Size count = numel();
+    const Size bytes = element_size();
+    if (bytes != 0 && count > std::numeric_limits<Size>::max() / bytes) {
+        throw std::length_error("tensor byte count overflows");
+    }
+    return count * bytes;
 }
 
 Size TensorImpl::size(size_t dim) const {
