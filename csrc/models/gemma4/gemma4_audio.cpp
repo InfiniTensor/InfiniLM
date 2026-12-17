@@ -1,0 +1,553 @@
+#include "gemma4_audio.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace infinilm::models::gemma4 {
+
+namespace {
+
+std::vector<bool> mask_tensor_to_host(infinilm::runtime::Runtime &runtime,
+                                      const infinilm::runtime::Tensor &mask) {
+    if (mask->ndim() != 1) {
+        throw std::invalid_argument("Gemma4 audio mask must be 1D");
+    }
+    const size_t n = mask->numel();
+    auto bytes = download_contiguous(runtime, mask);
+    std::vector<bool> result(n, false);
+    const size_t elem = bytes.size() / std::max<size_t>(1, n);
+    for (size_t i = 0; i < n; ++i) {
+        if (mask->dtype() == infinilm::runtime::DataType::kBFloat16 && elem >= 2) {
+            uint16_t bits = 0;
+            std::memcpy(&bits, bytes.data() + i * elem, sizeof(bits));
+            result[i] = bits != 0;
+        } else if (mask->dtype() == infinilm::runtime::DataType::kFloat32 && elem >= 4) {
+            float value = 0.0f;
+            std::memcpy(&value, bytes.data() + i * elem, sizeof(value));
+            result[i] = value != 0.0f;
+        } else if (elem >= 1) {
+            result[i] = bytes[i * elem] != 0;
+        }
+    }
+    return result;
+}
+
+} // namespace
+
+Gemma4AudioSubSample::Gemma4AudioSubSample(
+    infinilm::runtime::Runtime &runtime,
+    const Gemma4AudioSpec &spec,
+    const infinilm::runtime::DataType &dtype)
+    : hidden_size_(spec.hidden_size),
+      conv_channels_0_(spec.subsampling_conv_channels_0),
+      conv_channels_1_(spec.subsampling_conv_channels_1),
+      rms_norm_eps_(spec.rms_norm_eps) {
+    runtime.assertOwnerThread();
+    try {
+        const size_t proj_input_dim = (conv_channels_0_ / 4) * conv_channels_1_;
+        input_proj_linear_ = this->bind_child(
+            "input_proj_linear",
+            std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
+                runtime, proj_input_dim, hidden_size_, false, dtype));
+        layer0_conv_weight_ = this->bind_weight(
+            "layer0.conv.weight",
+            infinilm::weights::Weight(
+                runtime, {conv_channels_0_, 1, 3, 3}, dtype));
+        layer0_norm_weight_ = this->bind_weight(
+            "layer0.norm.weight",
+            infinilm::weights::Weight(runtime, {conv_channels_0_}, dtype));
+        layer1_conv_weight_ = this->bind_weight(
+            "layer1.conv.weight",
+            infinilm::weights::Weight(
+                runtime, {conv_channels_1_, conv_channels_0_, 3, 3}, dtype));
+        layer1_norm_weight_ = this->bind_weight(
+            "layer1.norm.weight",
+            infinilm::weights::Weight(runtime, {conv_channels_1_}, dtype));
+        if (runtime.device().type() != infinilm::runtime::Device::Type::kCpu) {
+            runtime.syncStream();
+        }
+    } catch (...) {
+        try {
+            runtime.syncStream();
+        } catch (...) { std::terminate(); }
+        throw;
+    }
+}
+
+std::pair<infinilm::runtime::Tensor, std::vector<bool>> Gemma4AudioSubSample::forward(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &input_features,
+    const std::vector<bool> &input_mask) const {
+    const size_t time = input_features->size(0);
+    if (input_features->size(1) != 128) {
+        throw std::invalid_argument("Gemma4 audio input_features must have 128 mel bins");
+    }
+    if (input_mask.size() != time) {
+        throw std::invalid_argument("Gemma4 audio mask length mismatch");
+    }
+    std::vector<float> mask_values(time);
+    for (size_t i = 0; i < time; ++i) {
+        mask_values[i] = input_mask[i] ? 1.0f : 0.0f;
+    }
+    auto mask_tensor = upload_bf16(runtime, mask_values, {1, 1, time, 1});
+    auto x = input_features->view({1, 1, time, 128});
+    x = gemma4_mul_tensor(runtime, x, mask_tensor);
+
+    // Layer0: Conv2d(k=3,s=2,p=1) -> LayerNorm(C) -> ReLU.
+    auto conv0 = gemma4_conv2d(runtime, x, layer0_conv_weight_);
+    const size_t t0 = conv0->size(2);
+    const size_t w0 = conv0->size(3);
+    auto norm0_in = conv0->permute({0, 2, 3, 1})->contiguous(runtime)
+                        ->view({t0 * w0, conv_channels_0_});
+    auto norm0 = gemma4_layer_norm(
+        runtime, norm0_in, layer0_norm_weight_, static_cast<float>(rms_norm_eps_));
+    auto act0 = gemma4_relu(runtime, norm0);
+    auto h0 = act0->view({1, t0, w0, conv_channels_0_})
+                  ->permute({0, 3, 1, 2})
+                  ->contiguous(runtime);
+
+    // Layer1.
+    auto conv1 = gemma4_conv2d(runtime, h0, layer1_conv_weight_);
+    const size_t t1 = conv1->size(2);
+    const size_t w1 = conv1->size(3);
+    auto norm1_in = conv1->permute({0, 2, 3, 1})->contiguous(runtime)
+                        ->view({t1 * w1, conv_channels_1_});
+    auto norm1 = gemma4_layer_norm(
+        runtime, norm1_in, layer1_norm_weight_, static_cast<float>(rms_norm_eps_));
+    auto act1 = gemma4_relu(runtime, norm1);
+    auto h1 = act1->view({1, t1, w1, conv_channels_1_})
+                  ->permute({0, 3, 1, 2})
+                  ->contiguous(runtime);
+
+    std::vector<bool> mask0(t0, false);
+    for (size_t i = 0; i < t0; ++i) {
+        const size_t src = i * 2;
+        mask0[i] = src < time ? input_mask[src] : false;
+    }
+    std::vector<bool> mask1(t1, false);
+    for (size_t i = 0; i < t1; ++i) {
+        const size_t src = i * 2;
+        mask1[i] = src < t0 ? mask0[src] : false;
+    }
+
+    auto merged = h1->view({1, t1, w1, conv_channels_1_})
+                      ->permute({0, 2, 3, 1})
+                      ->contiguous(runtime)
+                      ->view({t1, w1 * conv_channels_1_});
+    auto projected = input_proj_linear_->forward(runtime, merged);
+    return {projected, mask1};
+}
+
+Gemma4AudioFeedForward::Gemma4AudioFeedForward(
+    infinilm::runtime::Runtime &runtime,
+    const Gemma4AudioSpec &spec,
+    const infinilm::runtime::DataType &dtype)
+    : residual_weight_(spec.residual_weight),
+      gradient_clipping_(spec.gradient_clipping) {
+    runtime.assertOwnerThread();
+    try {
+        ffw_layer_1_ = this->bind_child(
+            "ffw_layer_1",
+            std::make_shared<Gemma4ClippableLinear>(
+                runtime, spec.hidden_size, spec.hidden_size * 4, dtype,
+                spec.use_clipped_linears));
+        ffw_layer_2_ = this->bind_child(
+            "ffw_layer_2",
+            std::make_shared<Gemma4ClippableLinear>(
+                runtime, spec.hidden_size * 4, spec.hidden_size, dtype,
+                spec.use_clipped_linears));
+        pre_layer_norm_ = this->bind_child(
+            "pre_layer_norm",
+            std::make_shared<infinilm::layers::RMSNorm>(
+                runtime, spec.hidden_size, spec.rms_norm_eps, dtype));
+        post_layer_norm_ = this->bind_child(
+            "post_layer_norm",
+            std::make_shared<infinilm::layers::RMSNorm>(
+                runtime, spec.hidden_size, spec.rms_norm_eps, dtype));
+        if (runtime.device().type() != infinilm::runtime::Device::Type::kCpu) {
+            runtime.syncStream();
+        }
+    } catch (...) {
+        try {
+            runtime.syncStream();
+        } catch (...) { std::terminate(); }
+        throw;
+    }
+}
+
+infinilm::runtime::Tensor Gemma4AudioFeedForward::forward(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &hidden_states) const {
+    auto residual = hidden_states;
+    const double clip = std::min(
+        gradient_clipping_,
+        static_cast<double>(std::numeric_limits<float>::max()));
+    auto x = gemma4_clamp_scalar(runtime, residual, -clip, clip);
+    x = pre_layer_norm_->forward(runtime, x);
+    x = ffw_layer_1_->forward(runtime, x);
+    x = gemma4_silu(runtime, x);
+    x = ffw_layer_2_->forward(runtime, x);
+    x = gemma4_clamp_scalar(runtime, x, -clip, clip);
+    x = post_layer_norm_->forward(runtime, x);
+    x = gemma4_mul_scalar(runtime, x, residual_weight_);
+    return gemma4_add(runtime, residual, x);
+}
+
+Gemma4AudioAttention::Gemma4AudioAttention(
+    infinilm::runtime::Runtime &runtime,
+    const Gemma4AudioSpec &spec,
+    const infinilm::runtime::DataType &dtype)
+    : num_heads_(spec.num_heads),
+      head_dim_(spec.head_dim),
+      hidden_size_(spec.hidden_size),
+      attention_logit_cap_(spec.attention_logit_cap) {
+    runtime.assertOwnerThread();
+    try {
+        q_proj_ = this->bind_child(
+            "q_proj",
+            std::make_shared<Gemma4ClippableLinear>(
+                runtime, spec.hidden_size, spec.hidden_size, dtype,
+                spec.use_clipped_linears));
+        k_proj_ = this->bind_child(
+            "k_proj",
+            std::make_shared<Gemma4ClippableLinear>(
+                runtime, spec.hidden_size, spec.hidden_size, dtype,
+                spec.use_clipped_linears));
+        v_proj_ = this->bind_child(
+            "v_proj",
+            std::make_shared<Gemma4ClippableLinear>(
+                runtime, spec.hidden_size, spec.hidden_size, dtype,
+                spec.use_clipped_linears));
+        post_ = this->bind_child(
+            "post",
+            std::make_shared<Gemma4ClippableLinear>(
+                runtime, spec.hidden_size, spec.hidden_size, dtype,
+                spec.use_clipped_linears));
+        relative_k_proj_ = this->bind_child(
+            "relative_k_proj",
+            std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
+                runtime, spec.hidden_size, spec.hidden_size, false, dtype));
+        per_dim_scale_ = this->bind_weight(
+            "per_dim_scale",
+            infinilm::weights::Weight(runtime, {spec.head_dim}, dtype));
+        if (runtime.device().type() != infinilm::runtime::Device::Type::kCpu) {
+            runtime.syncStream();
+        }
+    } catch (...) {
+        try {
+            runtime.syncStream();
+        } catch (...) { std::terminate(); }
+        throw;
+    }
+}
+
+infinilm::runtime::Tensor Gemma4AudioAttention::forward(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &hidden_states,
+    const infinilm::runtime::Tensor &pos_embed,
+    const infinilm::runtime::Tensor &rel_index,
+    const infinilm::runtime::Tensor &attn_mask) const {
+    const size_t time = hidden_states->size(0);
+    auto q = q_proj_->forward(runtime, hidden_states)->view({time, num_heads_, head_dim_});
+    auto k = k_proj_->forward(runtime, hidden_states)->view({time, num_heads_, head_dim_});
+    auto v = v_proj_->forward(runtime, hidden_states)->view({time, num_heads_, head_dim_});
+
+    const double q_scale = std::pow(static_cast<double>(head_dim_), -0.5) / std::log(2.0);
+    const double k_scale = std::log(1.0 + std::exp(1.0)) / std::log(2.0);
+    auto dim_scale = gemma4_softplus(runtime, per_dim_scale_);
+    dim_scale = gemma4_mul_scalar(runtime, dim_scale, q_scale);
+    q = gemma4_mul_tensor(runtime, q, dim_scale->view({1, 1, head_dim_}));
+    k = gemma4_mul_scalar(runtime, k, k_scale);
+
+    auto q_h = q->permute({1, 0, 2})->contiguous(runtime);
+    auto k_h = k->permute({1, 0, 2})->contiguous(runtime);
+    auto v_h = v->permute({1, 0, 2})->contiguous(runtime);
+    auto k_t = k_h->permute({0, 2, 1});
+    auto scores = gemma4_gemm(runtime, q_h, k_t, 1.0f);
+
+    auto pos_input = pos_embed;
+    auto rel_keys = relative_k_proj_->forward(runtime, pos_input)
+                        ->view({pos_embed->size(0), num_heads_, head_dim_});
+    auto rel_t = rel_keys->permute({1, 2, 0})->contiguous(runtime);
+    auto rel_scores = gemma4_gemm(runtime, q_h, rel_t, 1.0f)->view(
+        {num_heads_, time, pos_embed->size(0)});
+    auto zero_col = gemma4_make_zeros(
+        runtime, {num_heads_, time, 1}, scores->dtype());
+    auto rel_padded = gemma4_cat(runtime, {rel_scores, zero_col}, 2);
+    auto bias = infinilm::runtime::Tensor::empty(
+        runtime, {num_heads_, time, time}, scores->dtype());
+    for (size_t h = 0; h < num_heads_; ++h) {
+        auto rel_h = rel_padded->narrow({{0, h, 1}})->squeeze(0)->contiguous(runtime);
+        auto gathered = gemma4_gather(runtime, rel_h, rel_index, 1);
+        bias->narrow({{0, h, 1}})->squeeze(0)->copy_from(runtime, gathered);
+    }
+    scores = gemma4_add(runtime, scores, bias);
+    scores = gemma4_mul_scalar(runtime, scores, 1.0 / attention_logit_cap_);
+    scores = gemma4_tanh(runtime, scores);
+    scores = gemma4_mul_scalar(runtime, scores, attention_logit_cap_);
+    scores = gemma4_add(runtime, scores, attn_mask);
+    scores = gemma4_softmax(runtime, scores, -1);
+    auto out_h = gemma4_gemm(runtime, scores, v_h, 1.0f);
+    auto merged = out_h->permute({1, 0, 2})->contiguous(runtime)
+                      ->view({time, hidden_size_});
+    return post_->forward(runtime, merged);
+}
+
+Gemma4AudioLightConv::Gemma4AudioLightConv(
+    infinilm::runtime::Runtime &runtime,
+    const Gemma4AudioSpec &spec,
+    const infinilm::runtime::DataType &dtype)
+    : hidden_size_(spec.hidden_size),
+      gradient_clipping_(spec.gradient_clipping) {
+    runtime.assertOwnerThread();
+    try {
+        linear_start_ = this->bind_child(
+            "linear_start",
+            std::make_shared<Gemma4ClippableLinear>(
+                runtime, spec.hidden_size, spec.hidden_size * 2, dtype,
+                spec.use_clipped_linears));
+        linear_end_ = this->bind_child(
+            "linear_end",
+            std::make_shared<Gemma4ClippableLinear>(
+                runtime, spec.hidden_size, spec.hidden_size, dtype,
+                spec.use_clipped_linears));
+        pre_layer_norm_ = this->bind_child(
+            "pre_layer_norm",
+            std::make_shared<infinilm::layers::RMSNorm>(
+                runtime, spec.hidden_size, spec.rms_norm_eps, dtype));
+        conv_norm_ = this->bind_child(
+            "conv_norm",
+            std::make_shared<infinilm::layers::RMSNorm>(
+                runtime, spec.hidden_size, spec.rms_norm_eps, dtype));
+        depthwise_conv_weight_ = this->bind_weight(
+            "depthwise_conv1d.weight",
+            infinilm::weights::Weight(
+                runtime, {spec.hidden_size, 1, spec.conv_kernel_size}, dtype));
+        if (runtime.device().type() != infinilm::runtime::Device::Type::kCpu) {
+            runtime.syncStream();
+        }
+    } catch (...) {
+        try {
+            runtime.syncStream();
+        } catch (...) { std::terminate(); }
+        throw;
+    }
+}
+
+infinilm::runtime::Tensor Gemma4AudioLightConv::forward(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &hidden_states) const {
+    const size_t time = hidden_states->size(0);
+    auto residual = hidden_states;
+    auto x = pre_layer_norm_->forward(runtime, hidden_states);
+    x = linear_start_->forward(runtime, x);
+    x = gemma4_glu(runtime, x);
+    auto x3 = x->view({1, time, hidden_size_})
+                  ->permute({0, 2, 1})
+                  ->contiguous(runtime);
+    const size_t pad = depthwise_conv_weight_->size(2) - 1;
+    auto zeros = gemma4_make_zeros(runtime, {1, hidden_size_, pad}, x3->dtype());
+    auto padded = gemma4_cat(runtime, {zeros, x3}, 2);
+    auto conv = gemma4_conv1d(
+        runtime, padded, depthwise_conv_weight_,
+        static_cast<int64_t>(hidden_size_));
+    auto conv2 = conv->permute({0, 2, 1})->contiguous(runtime)
+                     ->view({time, hidden_size_});
+    const double clip = std::min(
+        gradient_clipping_,
+        static_cast<double>(std::numeric_limits<float>::max()));
+    conv2 = gemma4_clamp_scalar(runtime, conv2, -clip, clip);
+    conv2 = conv_norm_->forward(runtime, conv2);
+    conv2 = gemma4_silu(runtime, conv2);
+    conv2 = linear_end_->forward(runtime, conv2);
+    return gemma4_add(runtime, residual, conv2);
+}
+
+Gemma4AudioLayer::Gemma4AudioLayer(
+    infinilm::runtime::Runtime &runtime,
+    const Gemma4AudioSpec &spec,
+    const infinilm::runtime::DataType &dtype)
+    : gradient_clipping_(spec.gradient_clipping) {
+    runtime.assertOwnerThread();
+    try {
+        feed_forward1_ = this->bind_child(
+            "feed_forward1",
+            std::make_shared<Gemma4AudioFeedForward>(runtime, spec, dtype));
+        feed_forward2_ = this->bind_child(
+            "feed_forward2",
+            std::make_shared<Gemma4AudioFeedForward>(runtime, spec, dtype));
+        self_attn_ = this->bind_child(
+            "self_attn",
+            std::make_shared<Gemma4AudioAttention>(runtime, spec, dtype));
+        lconv1d_ = this->bind_child(
+            "lconv1d",
+            std::make_shared<Gemma4AudioLightConv>(runtime, spec, dtype));
+        norm_pre_attn_ = this->bind_child(
+            "norm_pre_attn",
+            std::make_shared<infinilm::layers::RMSNorm>(
+                runtime, spec.hidden_size, spec.rms_norm_eps, dtype));
+        norm_post_attn_ = this->bind_child(
+            "norm_post_attn",
+            std::make_shared<infinilm::layers::RMSNorm>(
+                runtime, spec.hidden_size, spec.rms_norm_eps, dtype));
+        norm_out_ = this->bind_child(
+            "norm_out",
+            std::make_shared<infinilm::layers::RMSNorm>(
+                runtime, spec.hidden_size, spec.rms_norm_eps, dtype));
+        if (runtime.device().type() != infinilm::runtime::Device::Type::kCpu) {
+            runtime.syncStream();
+        }
+    } catch (...) {
+        try {
+            runtime.syncStream();
+        } catch (...) { std::terminate(); }
+        throw;
+    }
+}
+
+infinilm::runtime::Tensor Gemma4AudioLayer::forward(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &hidden_states,
+    const infinilm::runtime::Tensor &pos_embed,
+    const infinilm::runtime::Tensor &rel_index,
+    const infinilm::runtime::Tensor &attn_mask) const {
+    const double clip = std::min(
+        gradient_clipping_,
+        static_cast<double>(std::numeric_limits<float>::max()));
+    auto x = feed_forward1_->forward(runtime, hidden_states);
+    auto residual = x;
+    x = gemma4_clamp_scalar(runtime, x, -clip, clip);
+    x = norm_pre_attn_->forward(runtime, x);
+    x = self_attn_->forward(runtime, x, pos_embed, rel_index, attn_mask);
+    x = gemma4_clamp_scalar(runtime, x, -clip, clip);
+    x = norm_post_attn_->forward(runtime, x);
+    x = gemma4_add(runtime, x, residual);
+    x = lconv1d_->forward(runtime, x);
+    x = feed_forward2_->forward(runtime, x);
+    x = gemma4_clamp_scalar(runtime, x, -clip, clip);
+    return norm_out_->forward(runtime, x);
+}
+
+Gemma4AudioTower::Gemma4AudioTower(
+    infinilm::runtime::Runtime &runtime,
+    const Gemma4AudioSpec &spec,
+    const infinilm::runtime::DataType &dtype)
+    : spec_(spec) {
+    runtime.assertOwnerThread();
+    try {
+        subsample_ = this->bind_child(
+            "subsample_conv_projection",
+            std::make_shared<Gemma4AudioSubSample>(runtime, spec, dtype));
+        layers_.reserve(spec.num_layers);
+        for (size_t i = 0; i < spec.num_layers; ++i) {
+            layers_.push_back(this->bind_child(
+                "layers." + std::to_string(i),
+                std::make_shared<Gemma4AudioLayer>(runtime, spec, dtype)));
+        }
+        output_proj_ = this->bind_child(
+            "output_proj",
+            std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
+                runtime, spec.hidden_size, spec.output_proj_dims, true, dtype));
+        const size_t context_size = spec.attention_chunk_size
+                                  + (spec.attention_context_left > 0 ? spec.attention_context_left - 1 : 0)
+                                  + spec.attention_context_right;
+        const size_t num_pos = context_size / 2 + 1;
+        const size_t num_timescales = spec.hidden_size / 2;
+        std::vector<float> pos_vals(num_pos * spec.hidden_size, 0.0f);
+        std::vector<double> inv(num_timescales);
+        const double log_inc = std::log(10000.0)
+                             / std::max<double>(1.0, static_cast<double>(num_timescales - 1));
+        for (size_t j = 0; j < num_timescales; ++j) {
+            inv[j] = std::exp(-static_cast<double>(j) * log_inc);
+        }
+        for (size_t r = 0; r < num_pos; ++r) {
+            const double pos = static_cast<double>(context_size / 2) - static_cast<double>(r);
+            for (size_t j = 0; j < num_timescales; ++j) {
+                const double angle = pos * inv[j];
+                pos_vals[r * spec.hidden_size + j] = static_cast<float>(std::sin(angle));
+                pos_vals[r * spec.hidden_size + num_timescales + j] =
+                    static_cast<float>(std::cos(angle));
+            }
+        }
+        pos_embed_ = upload_bf16(runtime, pos_vals, {num_pos, spec.hidden_size});
+        if (runtime.device().type() != infinilm::runtime::Device::Type::kCpu) {
+            runtime.syncStream();
+        }
+    } catch (...) {
+        try {
+            runtime.syncStream();
+        } catch (...) { std::terminate(); }
+        throw;
+    }
+}
+
+infinilm::runtime::Tensor Gemma4AudioTower::forward(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &input_features,
+    const infinilm::runtime::Tensor &input_mask) const {
+    if (!spec_.present) {
+        throw std::runtime_error("Gemma4 audio tower is not configured");
+    }
+    auto mask_host = mask_tensor_to_host(runtime, input_mask);
+    auto [hidden, mask_out] = subsample_->forward(runtime, input_features, mask_host);
+    const size_t time = hidden->size(0);
+    const size_t num_heads = spec_.num_heads;
+    const size_t num_pos = pos_embed_->size(0);
+    const int64_t left_window = spec_.attention_context_left > 0
+                                    ? static_cast<int64_t>(spec_.attention_context_left - 1)
+                                    : 0;
+    const int64_t right_window = static_cast<int64_t>(spec_.attention_context_right);
+
+    std::vector<int64_t> rel_idx(time * time, static_cast<int64_t>(num_pos));
+    std::vector<uint8_t> mask_bytes(static_cast<size_t>(num_heads) * time * time);
+    for (size_t p = 0; p < time; ++p) {
+        for (size_t k = 0; k < time; ++k) {
+            const int64_t dist = static_cast<int64_t>(p) - static_cast<int64_t>(k);
+            const bool in_window = (dist >= 0 && dist < left_window)
+                                || (dist < 0 && -dist < right_window);
+            const bool valid = mask_out[p] && mask_out[k] && in_window;
+            if (valid) {
+                rel_idx[p * time + k] = left_window - dist;
+            }
+        }
+    }
+    auto rel_index_dev = upload_i64(runtime, rel_idx, {time, time});
+    std::vector<float> mask_vals(static_cast<size_t>(num_heads) * time * time, -1e9f);
+    for (size_t h = 0; h < num_heads; ++h) {
+        for (size_t p = 0; p < time; ++p) {
+            for (size_t k = 0; k < time; ++k) {
+                const int64_t dist = static_cast<int64_t>(p) - static_cast<int64_t>(k);
+                const bool in_window = (dist >= 0 && dist < left_window)
+                                    || (dist < 0 && -dist < right_window);
+                const bool valid = mask_out[p] && mask_out[k] && in_window;
+                mask_vals[(h * time + p) * time + k] = valid ? 0.0f : -1e9f;
+            }
+        }
+    }
+    auto attn_mask_dev = upload_bf16(runtime, mask_vals, {num_heads, time, time});
+
+    for (const auto &layer : layers_) {
+        hidden = layer->forward(runtime, hidden, pos_embed_, rel_index_dev, attn_mask_dev);
+    }
+    auto output = output_proj_->forward(runtime, hidden);
+    std::vector<int64_t> valid_rows;
+    for (size_t i = 0; i < mask_out.size(); ++i) {
+        if (mask_out[i]) {
+            valid_rows.push_back(static_cast<int64_t>(i));
+        }
+    }
+    if (valid_rows.size() == mask_out.size()) {
+        return output;
+    }
+    auto row_idx = upload_i64(runtime, valid_rows, {valid_rows.size()});
+    return gemma4_embedding(runtime, row_idx, output)
+        ->view({valid_rows.size(), spec_.output_proj_dims});
+}
+
+} // namespace infinilm::models::gemma4

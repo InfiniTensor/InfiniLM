@@ -36,7 +36,14 @@ def has_multimodal_inputs(messages: Union[List[dict], dict]) -> bool:
             return False
 
         for item in content:
-            if item.get("type") in ["image_url", "video_url", "audio_url"]:
+            if item.get("type") in [
+                "image_url",
+                "video_url",
+                "audio_url",
+                "audio",
+                "image",
+                "video",
+            ]:
                 return True
 
     return False
@@ -75,8 +82,27 @@ def resolve_multimodal_inputs(messages: Union[List[dict], dict]):
                     video_urls.append(
                         f"predecoded_video:{len(video_urls)}:{len(video)}"
                     )
-            else:  # TODO support audio
-                raise NotImplementedError("Only image/video input is supported for now")
+            elif item.get("type") in ("audio_url", "audio"):
+                if item.get("type") == "audio_url":
+                    audio_value = item["audio_url"]["url"]
+                else:
+                    audio_value = item.get("audio")
+                if isinstance(audio_value, str) and audio_value.startswith("data:audio/"):
+                    _, encoded = audio_value.split(",", 1)
+                    raw = base64.b64decode(encoded, validate=True)
+                    audio_id = f"data:audio:{hashlib.sha256(raw).hexdigest()}"
+                    audios.append(raw)
+                else:
+                    audios.append(audio_value)
+                    if isinstance(audio_value, str):
+                        audio_id = audio_value
+                    else:
+                        audio_id = f"audio:{len(audio_urls)}:{type(audio_value).__name__}"
+                audio_urls.append(audio_id)
+            else:
+                raise NotImplementedError(
+                    f"Unsupported multimodal content type: {item.get('type')}"
+                )
 
     return {
         "images": images,

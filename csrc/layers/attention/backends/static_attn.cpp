@@ -64,7 +64,8 @@ infinilm::runtime::Tensor StaticAttentionImpl::forward(const AttentionLayer &lay
                                                        infinilm::runtime::Tensor &v_reshaped,
                                                        infinilm::runtime::Tensor &kv_cache,
                                                        const infinilm::global_state::AttentionMetadata &attn_metadata,
-                                                       infinilm::runtime::Runtime &runtime) const {
+                                                       infinilm::runtime::Runtime &runtime,
+                                                       bool update_kv_cache) const {
     runtime.assertOwnerThread();
     if (runtime.device() != q_rope->device() || runtime.device() != kv_cache->device()) {
         throw std::invalid_argument("Static Attention Runtime and tensor devices differ");
@@ -72,7 +73,7 @@ infinilm::runtime::Tensor StaticAttentionImpl::forward(const AttentionLayer &lay
 
     auto k_scale = layer.get_k_scale();
     auto v_scale = layer.get_v_scale();
-    if (infinilm::quantization::KVQuantAlgo::NONE != this->kv_quant_scheme_) {
+    if (update_kv_cache && infinilm::quantization::KVQuantAlgo::NONE != this->kv_quant_scheme_) {
         infinilm::KVQuantUtils::quantize(
             runtime, k_reshaped, v_reshaped,
             this->kv_quant_scheme_,
@@ -81,14 +82,18 @@ infinilm::runtime::Tensor StaticAttentionImpl::forward(const AttentionLayer &lay
     }
 
     auto q_reshaped = q_rope->permute({0, 2, 1, 3});     // [bs, n_q_head, seq_len, head_dim]
-    auto k_permuted = k_reshaped->permute({0, 2, 1, 3}); // [bs, n_kv_head, seq_len, head_dim]
-    auto v_permuted = v_reshaped->permute({0, 2, 1, 3}); // [bs, n_kv_head, seq_len, head_dim]
+    infinilm::runtime::Tensor k_permuted;
+    infinilm::runtime::Tensor v_permuted;
+    if (update_kv_cache) {
+        k_permuted = k_reshaped->permute({0, 2, 1, 3}); // [bs, n_kv_head, seq_len, head_dim]
+        v_permuted = v_reshaped->permute({0, 2, 1, 3}); // [bs, n_kv_head, seq_len, head_dim]
+    }
 
     //  Prepare Attn
     auto shape = q_reshaped->shape();
     size_t batch_size = shape[0];
     size_t seq_len = shape[2];
-    size_t value_head_dim = v_reshaped->size(3);
+    size_t value_head_dim = update_kv_cache ? v_reshaped->size(3) : shape[3];
 
     const auto &prefill = attn_metadata.static_prefill_host;
     const auto &window_size = layer.window_size();
@@ -121,14 +126,14 @@ infinilm::runtime::Tensor StaticAttentionImpl::forward(const AttentionLayer &lay
     }
 
     if (seq_len == 1) {
-        if (kv_quant_scheme_ == infinilm::quantization::KVQuantAlgo::NONE
+        if (update_kv_cache && kv_quant_scheme_ == infinilm::quantization::KVQuantAlgo::NONE
             && use_cache_decode_(q_reshaped, k_permuted, v_permuted, kv_cache, attn_metadata, runtime, window_size)) {
             return forward_decode_(q_reshaped, k_permuted, v_permuted, kv_cache, attn_metadata, runtime, window_size);
         }
         if (attn_metadata.static_decode_recordable) {
             *attn_metadata.static_decode_recordable = false;
         }
-        if (finite_window) {
+        if (finite_window && update_kv_cache) {
             throw std::invalid_argument("Static finite window decode has no supported cache provider; global fallback is forbidden");
         }
         const auto &host = attn_metadata.static_decode_host;
@@ -160,10 +165,20 @@ infinilm::runtime::Tensor StaticAttentionImpl::forward(const AttentionLayer &lay
     auto cache_for_update = prefill && batch_size == 1
                               ? kv_cache->narrow({{1, prefill->physical_row, 1}})
                               : kv_cache;
-    auto [k_total, v_total] = do_kv_cache_update(
-        layer, k_permuted, v_permuted, cache_for_update, cache_pos, runtime);
+    infinilm::runtime::Tensor k_total;
+    infinilm::runtime::Tensor v_total;
+    if (update_kv_cache) {
+        auto updated = do_kv_cache_update(
+            layer, k_permuted, v_permuted, cache_for_update, cache_pos, runtime);
+        k_total = std::get<0>(updated);
+        v_total = std::get<1>(updated);
+    } else {
+        k_total = cache_for_update->narrow({{0, 0, 1}})->squeeze(0);
+        v_total = cache_for_update->narrow({{0, 1, 1}})->squeeze(0);
+        v_total = v_total->narrow({{3, 0, value_head_dim}});
+    }
 
-    if (infinilm::quantization::KVQuantAlgo::NONE != this->kv_quant_scheme_) {
+    if (update_kv_cache && infinilm::quantization::KVQuantAlgo::NONE != this->kv_quant_scheme_) {
         infinilm::KVQuantUtils::dequantize(
             runtime, k_total, v_total,
             this->kv_quant_scheme_,

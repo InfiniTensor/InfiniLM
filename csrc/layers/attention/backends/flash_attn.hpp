@@ -39,7 +39,8 @@ public:
                                       infinilm::runtime::Tensor &kv_cache,
                                       const infinilm::global_state::AttentionMetadata &attn_metadata,
                                       infinilm::runtime::Runtime &runtime,
-                                      bool pre_transpose = false) const;
+                                      bool pre_transpose = false,
+                                      bool update_kv_cache = true) const;
 
     std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> do_kv_cache_update(const AttentionLayer &layer,
                                                                                         const infinilm::runtime::Tensor key,

@@ -33,9 +33,10 @@ infinilm::runtime::Tensor FlashAttentionImpl::forward(const AttentionLayer &laye
                                                       infinilm::runtime::Tensor &kv_cache,
                                                       const infinilm::global_state::AttentionMetadata &attn_metadata,
                                                       infinilm::runtime::Runtime &runtime,
-                                                      bool pre_transpose) const {
+                                                      bool pre_transpose,
+                                                      bool update_kv_cache) const {
     runtime.assertOwnerThread();
-    if (!query || !key || !value || !kv_cache) {
+    if (!query || !kv_cache || (update_kv_cache && (!key || !value))) {
         throw std::invalid_argument("Flash Attention requires non-null Q/K/V and KV cache tensors");
     }
     if (runtime.device() != query->device() || runtime.device() != kv_cache->device()) {
@@ -64,8 +65,17 @@ infinilm::runtime::Tensor FlashAttentionImpl::forward(const AttentionLayer &laye
         throw std::invalid_argument("Flash Attention prefill requires offsets and positive batch maximum lengths");
     }
 
-    // 1. update paged kv cache
-    auto [k_total, v_total] = do_kv_cache_update(layer, key, value, kv_cache, slot_mapping.value(), runtime);
+    // 1. update paged kv cache (or reuse a producer layer's cache read-only)
+    infinilm::runtime::Tensor k_total;
+    infinilm::runtime::Tensor v_total;
+    if (update_kv_cache) {
+        auto updated = do_kv_cache_update(layer, key, value, kv_cache, slot_mapping.value(), runtime);
+        k_total = std::get<0>(updated);
+        v_total = std::get<1>(updated);
+    } else {
+        k_total = kv_cache->narrow({{0, 0, 1}})->squeeze(0);
+        v_total = kv_cache->narrow({{0, 1, 1}})->squeeze(0);
+    }
 
     // 2. Compute attention
     auto attn_output = infinilm::runtime::Tensor::empty(

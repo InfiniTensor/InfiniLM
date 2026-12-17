@@ -330,6 +330,7 @@ def load_model_state_dict_by_file(
                 _remap_qwen3_5_moe,
                 _remap_clover_moe,
                 _remap_kimi_k3,
+                _remap_gemma4,
             )
             or (
                 remapper is _remap_baichuan
@@ -1249,6 +1250,71 @@ def _remap_qwen3_next(state_dict, config):
     return state_dict
 
 
+def _remap_gemma4(state_dict, config=None):
+    """Adapt Gemma 4 multimodal checkpoints to InfiniLM's Gemma4 model.
+
+    Language-model tensors are renamed from ``model.language_model.*`` to
+    ``model.*``. Vision/audio tower tensors keep their ``model.*`` paths;
+    setting INFINILM_GEMMA4_DISABLE_VISION or INFINILM_GEMMA4_DISABLE_AUDIO
+    skips loading those towers to save device memory for text-only runs.
+    Shared-KV decoder layers do not create k/v projections or k norms; the
+    checkpoint still contains unused copies, which HuggingFace ignores as well.
+    """
+    text_config = (config or {}).get("text_config", config or {})
+    num_layers = int(text_config.get("num_hidden_layers", 0))
+    num_shared = int(text_config.get("num_kv_shared_layers", 0) or 0)
+    first_shared = num_layers - num_shared
+    shared_layers = (
+        set(range(first_shared, num_layers)) if num_shared > 0 else set()
+    )
+
+    def _env_disabled(name):
+        import os
+
+        value = str(os.environ.get(name, "")).strip().lower()
+        return value in ("1", "true", "on", "yes")
+
+    disable_vision = _env_disabled("INFINILM_GEMMA4_DISABLE_VISION")
+    disable_audio = _env_disabled("INFINILM_GEMMA4_DISABLE_AUDIO")
+    remapped = {}
+    for key, tensor in state_dict.items():
+        prefix = "model.language_model."
+        if key.startswith(prefix):
+            new_key = "model." + key[len(prefix):]
+        elif key.startswith(("model.vision_tower.", "model.embed_vision.")):
+            if disable_vision:
+                continue
+            new_key = key
+            if new_key.endswith(
+                (".input_min", ".input_max", ".output_min", ".output_max")
+            ):
+                tensor = tensor.view([1])
+        elif key.startswith(("model.audio_tower.", "model.embed_audio.")):
+            if disable_audio:
+                continue
+            new_key = key
+            if new_key.endswith(
+                (".input_min", ".input_max", ".output_min", ".output_max")
+            ):
+                tensor = tensor.view([1])
+        else:
+            continue
+        parts = new_key.split(".")
+        if (
+            len(parts) >= 5
+            and parts[1] == "layers"
+            and parts[2].isdigit()
+            and int(parts[2]) in shared_layers
+            and parts[3] == "self_attn"
+            and parts[4] in ("k_proj", "v_proj", "k_norm", "v_norm")
+        ):
+            continue
+        if new_key in remapped:
+            raise ValueError(f"Gemma4 weight remap collision: {new_key}")
+        remapped[new_key] = tensor
+    return remapped
+
+
 def _remap_qwen3_5_moe(state_dict, config, *, defer_tie=False):
     """Adapt packed Qwen3.5-MoE experts to InfiniLM expert parameter names."""
     state_dict = _remap_qwen3_5(state_dict, config, defer_tie=defer_tie)
@@ -1336,6 +1402,7 @@ def _remap_clover_moe(state_dict, config, *, defer_tie=False):
 
 
 _WEIGHT_REMAPPER = {
+    "gemma4": _remap_gemma4,
     "glm4": _remap_glm4,
     "chatglm": _remap_chatglm,
     "baichuan": _remap_baichuan,

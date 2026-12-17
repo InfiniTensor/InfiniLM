@@ -33,7 +33,8 @@ public:
                                       infinilm::runtime::Tensor &v_permuted, // value
                                       infinilm::runtime::Tensor &kv_cache,
                                       const infinilm::global_state::AttentionMetadata &attn_metadata,
-                                      infinilm::runtime::Runtime &runtime) const;
+                                      infinilm::runtime::Runtime &runtime,
+                                      bool update_kv_cache = true) const;
 
     std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> do_kv_cache_update(const AttentionLayer &layer,
                                                                                         const infinilm::runtime::Tensor key,

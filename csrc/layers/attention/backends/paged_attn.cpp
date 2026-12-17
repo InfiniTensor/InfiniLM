@@ -32,7 +32,8 @@ infinilm::runtime::Tensor PagedAttentionImpl::forward(const AttentionLayer &laye
                                                       const infinilm::runtime::Tensor &value,
                                                       infinilm::runtime::Tensor &kv_cache,
                                                       const infinilm::global_state::AttentionMetadata &attn_metadata,
-                                                      infinilm::runtime::Runtime &runtime) const {
+                                                      infinilm::runtime::Runtime &runtime,
+                                                      bool update_kv_cache) const {
     runtime.assertOwnerThread();
     if (runtime.device() != query->device() || runtime.device() != kv_cache->device()) {
         throw std::invalid_argument("Paged Attention Runtime and tensor devices differ");
@@ -45,14 +46,25 @@ infinilm::runtime::Tensor PagedAttentionImpl::forward(const AttentionLayer &laye
     ASSERT(block_tables.has_value());
     ASSERT(slot_mapping.has_value());
 
-    // 1. update paged kv cache
-    auto [k_total, v_total] = do_kv_cache_update(layer, key, value, kv_cache, slot_mapping.value(), runtime);
+    // 1. update paged kv cache (or reuse a producer layer's cache read-only)
+    infinilm::runtime::Tensor k_total;
+    infinilm::runtime::Tensor v_total;
+    if (update_kv_cache) {
+        auto updated = do_kv_cache_update(layer, key, value, kv_cache, slot_mapping.value(), runtime);
+        k_total = std::get<0>(updated);
+        v_total = std::get<1>(updated);
+    } else {
+        k_total = kv_cache->narrow({{0, 0, 1}})->squeeze(0);
+        v_total = kv_cache->narrow({{0, 1, 1}})->squeeze(0);
+        v_total = v_total->narrow({{3, 0, query->size(query->ndim() - 1)}});
+    }
 
     size_t seq_len = query->shape()[0];
     bool is_prefill = (seq_len != total_sequence_lengths.value()->shape()[0]);
 
     // 2. Compute attention
-    const size_t value_head_dim = value->size(value->ndim() - 1);
+    const size_t value_head_dim = update_kv_cache ? value->size(value->ndim() - 1)
+                                                  : query->size(query->ndim() - 1);
     infinilm::runtime::Tensor attn_output = infinilm::runtime::Tensor::empty(runtime, {seq_len, num_heads_, value_head_dim}, query->dtype());
     if (is_prefill) {
         ASSERT(input_offsets.has_value());
