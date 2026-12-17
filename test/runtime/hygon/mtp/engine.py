@@ -185,21 +185,8 @@ def create_engine(model, shape):
             print("reserve LLC", sorted(reserved))
         os.sched_setaffinity(0, allowed - reserved)
         print("reserve CPU for submitter", driver_core)
-    os.environ.pop("IND03_PEER_READY", None)
+    os.environ["INFINICCL_TP8"] = os.environ.get("IND03_PEER", "0")
     peer = None
-    if os.environ.get("IND03_PEER") == "1":
-        import ctypes
-
-        filename = "tp8_short.so" if shapes == ["16x128"] else "tp8.so"
-        peer = ctypes.CDLL(
-            str((Path(os.environ.get("INF_EXT", ".")) / filename).resolve()),
-            mode=ctypes.RTLD_GLOBAL,
-        )
-        print("TP8 library", filename, os.getenv("INF_EXT"))
-        if peer.ind03_init() != 0:
-            raise RuntimeError("TP8 peer initialization failed")
-        os.environ["IND03_PEER_READY"] = "1"
-        print("TP8 peer reduction enabled")
     from infinilm.llm.llm import LLM
 
     print("InfiniLM start", time.strftime("%T"), model)

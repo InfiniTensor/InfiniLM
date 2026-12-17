@@ -8,10 +8,8 @@
 
 #include "engine/deepseek_v4_metadata.hpp"
 #include "engine/rank_barrier.hpp"
-namespace infinilm::engine::distributed {
-bool try_peer_bf16(runtime::Runtime &, runtime::Tensor, const runtime::Tensor &, bool, infinicclComm_t);
-}
 #include "base/deepseek_v4_q_lora_quant.h"
+#include "base/deepseek_v4_pack_experts.h"
 #include "base/i8_gemm.h"
 #include "base/per_channel_quant_i8.h"
 #include "engine/distributed/communication_group.hpp"
@@ -140,15 +138,13 @@ static Tensor prefill_sum(Runtime &rt, Tensor input, infinicclComm_t comm, bool 
 }
 
 Tensor reduce_tp(Runtime &rt, const Tensor &local, infinicclComm_t comm,
-                 const std::vector<size_t> &query_offsets, bool packed_collectives, bool ffn = false) {
+                 const std::vector<size_t> &query_offsets, bool packed_collectives) {
     if (packed_collectives && rt.isGraphRecording()
         && local->dtype() == DataType::kBFloat16 && local->ndim() == 2 && local->size(1) == 4096
-        && local->size(0) >= 4 && local->size(0) <= 64 && local->is_contiguous()
-        && env_enabled("IND03_PEER_READY")) {
+        && local->size(0) >= 4 && local->size(0) <= 64 && local->is_contiguous()) {
         auto result = Tensor::empty(rt, local->shape(), local->dtype());
-        if (engine::distributed::try_peer_bf16(rt, result, local, ffn, comm)) {
-            return result;
-        }
+        engine::distributed::allreduce_(rt, result, local, infinicclSum, comm);
+        return result;
     }
     return reduce_tp_rounded(rt, cast(rt, local, DataType::kFloat32), local->dtype(), comm,
                              query_offsets, packed_collectives);
@@ -1515,7 +1511,6 @@ RoutedExperts make_shared_expert_route(Runtime &rt, size_t rows) {
     return {std::move(weights), std::move(indices)};
 }
 
-extern "C" int ind03_pack16_v1(int, const void *, const void *, void *, void *) __attribute__((weak));
 class FeedForward final : public weights::ModelWeights {
 public:
     FeedForward(Runtime &rt, const V4Config &c, const Rank &rank, size_t layer)
@@ -1551,16 +1546,13 @@ public:
                                                    rt, 1, c.hidden, c.intermediate, rank.tp_rank, rank.tp_size, true));
     }
 
-    // One 8 MiB panel per loading worker. No extra resident weights.
-    bool ind03_prepared_ = false;
-    ~FeedForward() override {
-        if (ind03_prepared_) {
-            (void)ind03_pack16_v1(2, experts_->gate_up()->data(), experts_->down()->data(), nullptr, nullptr);
-        }
-    }
+    using Pack = infini::ops::DeepseekV4PackExperts;
+    std::unique_ptr<infini::ops::Operator<Pack>> pack_;
 
     void process_weights_after_loading(Runtime &rt, bool) override {
-        if (!ind03_pack16_v1 || !env_enabled("IND03_FULL_ROUTED") || ind03_prepared_ || topk_ != 6 || std::getenv("IND03_DISABLE_PACK16")) {
+        if (pack_ || !env_enabled("IND03_FULL_ROUTED") || topk_ != 6 ||
+            std::getenv("IND03_DISABLE_PACK16") ||
+            Pack::active_implementation_indices(rt.device().type()).empty()) {
             return;
         }
         const auto gate = experts_->gate_up(), down = experts_->down();
@@ -1569,12 +1561,18 @@ public:
             || !gate->is_contiguous() || !down->is_contiguous()) {
             return;
         }
-        auto scratch = Tensor::empty(rt, {8 * 1024 * 1024}, DataType::kInt8);
-        const auto rc = ind03_pack16_v1(1, gate->data(), down->data(), scratch->data(), rt.stream());
-        if (rc != 0) {
-            throw std::runtime_error("IND03 expert panel packing failed " + std::to_string(rc));
-        }
-        ind03_prepared_ = true;
+        rt.assertOwnerThread();
+        infini::rt::DeviceGuard guard{rt.device().type(), rt.device().index(), true};
+        auto gate_view = execution::detail::view(gate);
+        auto down_view = execution::detail::view(down);
+        auto op = Pack::Make(Pack::DefaultConfig(rt.device().type()), gate_view, down_view);
+        auto scratch = rt.allocateMemory(op->workspace_size_in_bytes());
+        infini::ops::Handle handle;
+        handle.set_stream(rt.stream());
+        handle.set_workspace(scratch->data());
+        handle.set_workspace_size_in_bytes(scratch->size());
+        (*op)(handle, gate_view, down_view);
+        pack_ = std::move(op);
     }
 
     Tensor forward(Runtime &rt, Tensor x, const Tensor &tokens, const BatchMetadata &batch) const {
@@ -1609,7 +1607,7 @@ public:
             return prefill_sum(rt, sum, comm_, env_enabled("IND03_FFN_BF16"));
         }
         return reduce_tp(rt, sum, comm_, batch.query_offsets,
-                         batch.fresh_short_reduce || batch.packed_decode_collectives || batch.packed_collectives, true);
+                         batch.fresh_short_reduce || batch.packed_decode_collectives || batch.packed_collectives);
     }
 
 private:

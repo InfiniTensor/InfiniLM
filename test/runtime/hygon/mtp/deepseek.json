@@ -44,6 +44,7 @@
   "deepseek_v4_c4_index_sequential": {
     "implementations": "all"
   },
+  "deepseek_v4_pack_experts": { "implementations": "all" },
   "deepseek_v4_cast_rz": {
     "implementations": "all"
   },

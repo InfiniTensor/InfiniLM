@@ -8,10 +8,6 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
-#if defined(INFINILM_V4_CHANNEL_INT8)
-#include <array>
-#include <atomic>
-#endif
 #include <condition_variable>
 #include <cstdlib>
 #include <limits>
@@ -25,14 +21,6 @@
 
 namespace infinilm::engine::distributed {
 namespace {
-#if defined(INFINILM_V4_CHANNEL_INT8)
-
-// Peer kernels address physical devices by rank. Only a single local
-// 0..7 group may own their shared buffers at a time.
-std::array<std::atomic<infinicclComm_t>, 8> peer_group{};
-std::mutex peer_group_mutex;
-#endif
-
 using infinilm::runtime::Runtime;
 using infinilm::runtime::Tensor;
 
@@ -354,33 +342,6 @@ void allreduce_mhc_post_(runtime::Runtime &runtime, runtime::Tensor output, cons
 #endif
 }
 
-#elif defined(INFINILM_V4_CHANNEL_INT8)
-extern "C" int ind03_peer(int, const void *, void *, int, void *, int) __attribute__((weak));
-extern "C" int ind03_ar(int, const void *, void *, int, void *) __attribute__((weak));
-
-// Worker startup selects one TP8 library. Only the precision-specific ABI
-// distinguishes attention and FFN. Never change reduction after submission.
-bool try_peer_bf16(Runtime &runtime, Tensor output, const Tensor &input, bool ffn, infinicclComm_t comm) {
-    if ((!ind03_peer && !ind03_ar) || !runtime.isGraphRecording()
-        || runtime.device().type() != infinilm::runtime::Device::Type::kHygon
-        || unsigned(runtime.device().index()) >= 8 || !comm || peer_group[runtime.device().index()].load() != comm
-        || input->shape() != output->shape()
-        || input->ndim() != 2 || input->size(1) != 4096
-        || input->size(0) < 4 || input->size(0) > 64 || !input->is_contiguous()
-        || !output->is_contiguous()) {
-        return false;
-    }
-    validatePair(runtime, output, input, "TP8PeerSum");
-    const int me = runtime.device().index(), rows = input->size(0);
-    submitCollective(runtime, output, input, true, [me, rows, ffn](const void *in, void *out, void *stream) {
-        const int rc = ind03_peer ? ind03_peer(me, in, out, rows, stream, int(ffn))
-                                  : ind03_ar(me, in, out, rows, stream);
-        if (rc) throw std::runtime_error("TP8 peer reduction failed");
-        return infinicclSuccess;
-    });
-    return true;
-}
-
 #endif
 void allreduce_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor output,
                 const infinilm::runtime::Tensor &input, infinicclRedOp_t op,
@@ -675,17 +636,6 @@ CommunicationGroup::CommunicationGroup(const DistConfig &dist_config,
                 local_tp_size,
                 pp_world_size);
         }
-#if defined(INFINILM_V4_CHANNEL_INT8)
-        if (device_type_ == infinilm::runtime::Device::Type::kHygon && tp_size == 8
-            && dist_config_.pp_size == 1) {
-            std::lock_guard<std::mutex> lock(peer_group_mutex);
-            bool eligible = !peer_group[0].load();
-            for (int i = 0; i < 8; ++i)
-                eligible &= dist_config_.tp_device_ids[i] == i && communicators_[i] != nullptr;
-            if (eligible)
-                for (int i = 0; i < 8; ++i) peer_group[i].store(communicators_[i]);
-        }
-#endif
     } catch (...) {
         destroyCommunicators(
             device_type_, dist_config_.tp_device_ids, world_communicators_);
@@ -719,13 +669,6 @@ int CommunicationGroup::tp_size() const {
 }
 
 CommunicationGroup::~CommunicationGroup() {
-#if defined(INFINILM_V4_CHANNEL_INT8)
-    if (communicators_.size() == 8) {
-        std::lock_guard<std::mutex> lock(peer_group_mutex);
-        if (peer_group[0].load() == communicators_[0])
-            for (auto &comm : peer_group) comm.store(nullptr);
-    }
-#endif
     destroyCommunicators(device_type_, dist_config_.tp_device_ids, world_communicators_);
     destroyCommunicators(device_type_, dist_config_.tp_device_ids, communicators_);
 }
