@@ -458,7 +458,13 @@ std::vector<infinilm::runtime::Tensor> RankWorker::get_kv_cache() {
         throw std::runtime_error("RankWorker stopped; cannot get_cache_vec");
     }
 
+#if defined(INFINILM_V4_BLOCK_FP8)
+    if (forward_context_.kv_cache_vec.empty()) {
+        throw std::invalid_argument("Model does not expose ordinary KV tensors");
+    }
+#else
     ASSERT(forward_context_.kv_cache_vec.size() > 0 && "RankWorker::get_kv_cache(): kv_cache_vec is empty");
+#endif
 
     return forward_context_.kv_cache_vec;
 }
@@ -950,6 +956,19 @@ void RankWorker::thread_loop() {
                                         effective_args.block_tables, local_args.slot_mapping);
                                 }
                                 auto model_output = model_->forward(model_args, forward_context_);
+#if defined(INFINILM_V4_BLOCK_FP8)
+                                graph_execution = std::move(model_output.graph_execution);
+                                if (model_output.output_ids) {
+                                    output_ = Output{};
+                                    output_.output_ids = model_output.output_ids;
+                                    output_.graph_execution = std::move(graph_execution);
+                                    output_.eager_reason = eager_reason;
+                                    output_.speculative_counts = model_output.speculative_counts;
+                                    job_done_ = true;
+                                    cv_.notify_all();
+                                    continue;
+                                }
+#endif
                                 logits = model_output.logits;
                                 hidden_states = model_output.hidden_states;
                             }
@@ -1193,9 +1212,18 @@ void RankWorker::thread_loop() {
                     }
                     if (enable_graph_compiling_ && rank_info_.pp_size == 1) {
                         compiler_.reset();
+#if defined(INFINILM_V4_BLOCK_FP8)
+                        const bool model_graphs = model_->prepare_graphs(forward_context_);
+                        if (!model_graphs && dynamic_cast<const cache::StaticKVCacheConfig *>(model_->get_cache_config())) {
+#else
                         if (dynamic_cast<const cache::StaticKVCacheConfig *>(model_->get_cache_config())) {
+#endif
                             compiler_ = std::make_unique<StaticBatchingCompiler>(model_, barrier_, *runtime_, forward_context_);
+#if defined(INFINILM_V4_BLOCK_FP8)
+                        } else if (!model_graphs && dynamic_cast<const cache::PagedKVCacheConfig *>(model_->get_cache_config())) {
+#else
                         } else if (dynamic_cast<const cache::PagedKVCacheConfig *>(model_->get_cache_config())) {
+#endif
                             compiler_ = std::make_unique<PagedCompiler>(
                                 model_, barrier_, *runtime_, forward_context_,
                                 PagedGraphConfig{attention_backend_, rank_info_.tp_size, rank_info_.tp_rank, rank_info_.pp_size});
@@ -1220,6 +1248,12 @@ void RankWorker::thread_loop() {
             }
         } // while
         // Some clean up should be done before exiting the thread
+#if defined(INFINILM_V4_BLOCK_FP8)
+        if (forward_context_.model_cache) {
+            runtime_->syncStream();
+            forward_context_.model_cache.reset();
+        }
+#endif
         if (runtime_ && model_config_->get<std::string>("model_type") == "kimi_k3") {
             runtime_->syncStream();
         }

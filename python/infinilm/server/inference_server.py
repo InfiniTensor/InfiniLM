@@ -1,6 +1,8 @@
 """
 Inference Server - HTTP API server for LLM inference.
 """
+from infinilm._v4_profile import PROFILE as _v4_profile
+
 
 import asyncio
 import json
@@ -117,44 +119,159 @@ def completion_json(
 
 class InferenceServer:
     """HTTP server for LLM inference."""
+    if _v4_profile == "block_fp8":
 
-    def __init__(
-        self,
-        model_path: str,
-        device: str = "cuda",
-        dtype: str = "float16",
-        tensor_parallel_size: int = 1,
-        pipeline_parallel_size: int = 1,
-        pipeline_parallel_stage: int = 0,
-        master_addr: str = "127.0.0.1",
-        master_port: int = 29500,
-        moe_ep_backend: str = "disabled",
-        moe_ep_size: int = 1,
-        cache_type: str = "paged",
-        max_tokens: int = 4096,
-        max_batch_size: int = 16,
-        num_blocks: int = 512,
-        block_size: int = 256,
-        max_cache_len: int = 4096,
-        temperature: float = 1.0,
-        top_p: float = 0.8,
-        top_k: int = 1,
-        host: str = "0.0.0.0",
-        port: int = 8000,
-        enable_graph: bool = False,
-        attn_backend: str = "default",
-        use_mla: bool = False,
-        skip_load: bool = False,
-        weight_load_mode: str = "async",
-        ignore_eos: bool = False,
-        kv_transfer_config: Optional[KVTransferConfig] = None,
-        enable_prefix_caching: bool = True,
-        pre_transpose: bool = False,
-        tool_call_parser: str = "none",
-        chunked_prefill_size: int = 0,
-        enable_mixed_batching: bool = False,
-    ):
-        """Initialize inference server.
+        def __init__(
+            self,
+            model_path: str,
+            device: str = "cuda",
+            dtype: str = "float16",
+            tensor_parallel_size: int = 1,
+            pipeline_parallel_size: int = 1,
+            pipeline_parallel_stage: int = 0,
+            master_addr: str = "127.0.0.1",
+            master_port: int = 29500,
+            moe_ep_backend: str = "disabled",
+            moe_ep_size: int = 1,
+            cache_type: str = "paged",
+            max_tokens: int = 4096,
+            max_batch_size: int = 16,
+            num_blocks: int = 512,
+            block_size: int = 256,
+            max_cache_len: int = 4096,
+            temperature: float = 1.0,
+            top_p: float = 0.8,
+            top_k: int = 1,
+            host: str = "0.0.0.0",
+            port: int = 8000,
+            enable_graph: bool = False,
+            attn_backend: str = "default",
+            use_mla: bool = False,
+            skip_load: bool = False,
+            weight_load_mode: str = "async",
+            ignore_eos: bool = False,
+            kv_transfer_config: Optional[KVTransferConfig] = None,
+            enable_prefix_caching: bool = True,
+            pre_transpose: bool = False,
+            tool_call_parser: str = "none",
+            chunked_prefill_size: int = 0,
+            enable_mixed_batching: bool = False,
+            draft_model_path: Optional[str] = None,
+            num_draft_tokens: int = 4,
+        ):
+            """Initialize inference server.
+
+        Args:
+            model_path: Path to the model directory.
+            draft_model_path: Optional Eagle/MTP draft model directory.
+            num_draft_tokens: Number of draft tokens to verify per step.
+            device: Device type ('cpu', 'cuda', 'mlu', 'moore').
+            dtype: Data type ('float16', 'bfloat16', 'float32').
+            tensor_parallel_size: Number of devices for tensor parallelism.
+            moe_ep_backend: MoE expert-parallel backend.
+            moe_ep_size: MoE expert-parallel size.
+            cache_type: Cache type ('paged' or 'static').
+            max_tokens: Default maximum tokens to generate.
+            max_batch_size: Maximum batch size for inference (only for paged cache).
+            num_blocks: Number of KV cache blocks (only for paged cache).
+            block_size: Size of each KV cache block (only for paged cache).
+            max_cache_len: Maximum sequence length (only for static cache).
+            temperature: Default sampling temperature.
+            top_p: Default top-p sampling parameter.
+            top_k: Default top-k sampling parameter.
+            host: Server host address.
+            port: Server port number.
+            enable_graph: Whether to enable graph compiling.
+            attn_backend: Attention backend to use ('default', 'flash-attn').
+            use_mla: Whether to use DeepSeek V2 MLA attention when supported.
+            skip_load: Whether to skip loading model weights.
+            weight_load_mode: Weight loading mode across tensor-parallel workers.
+            ignore_eos: Whether to ignore EOS tokens during generation.
+            kv_transfer_config: Optional configuration for the KV transfer mechanism.
+        """
+            self.model_path = model_path
+            # vLLM-like served model id: directory name of model_path
+            self.model_id = os.path.basename(os.path.normpath(model_path)) or "model"
+            self.device = device
+            self.dtype = dtype
+            self.tensor_parallel_size = tensor_parallel_size
+            self.pipeline_parallel_size = pipeline_parallel_size
+            self.pipeline_parallel_stage = pipeline_parallel_stage
+            self.master_addr = master_addr
+            self.master_port = master_port
+            self.moe_ep_backend = moe_ep_backend
+            self.moe_ep_size = moe_ep_size
+            self.cache_type = cache_type
+            self.max_tokens = max_tokens
+            self.max_batch_size = max_batch_size
+            self.num_blocks = num_blocks
+            self.block_size = block_size
+            self.max_cache_len = max_cache_len
+            self.temperature = temperature
+            self.top_p = top_p
+            self.top_k = top_k
+            self.host = host
+            self.port = port
+            self.enable_graph = enable_graph
+            self.attn_backend = attn_backend
+            self.use_mla = use_mla
+            self.skip_load = skip_load
+            self.weight_load_mode = weight_load_mode
+            self.ignore_eos = ignore_eos
+            self.kv_transfer_config = kv_transfer_config
+            self.enable_prefix_caching = enable_prefix_caching
+            self.pre_transpose = pre_transpose
+            if tool_call_parser != "none" and tool_call_parser not in TOOL_CALL_FORMATS:
+                raise ValueError("Unsupported tool call parser")
+            self.tool_call_parser = tool_call_parser
+            self.chunked_prefill_size = chunked_prefill_size
+            self.enable_mixed_batching = enable_mixed_batching
+            self.draft_model_path = draft_model_path
+            self.num_draft_tokens = num_draft_tokens
+
+            self.engine: AsyncLLMEngine = None
+            # Set during lifespan after the engine (and its tokenizer) is up;
+            # None until then, which makes prepare_agent_request use its fallback.
+            self.template_variables: Optional[frozenset] = None
+    else:
+
+        def __init__(
+            self,
+            model_path: str,
+            device: str = "cuda",
+            dtype: str = "float16",
+            tensor_parallel_size: int = 1,
+            pipeline_parallel_size: int = 1,
+            pipeline_parallel_stage: int = 0,
+            master_addr: str = "127.0.0.1",
+            master_port: int = 29500,
+            moe_ep_backend: str = "disabled",
+            moe_ep_size: int = 1,
+            cache_type: str = "paged",
+            max_tokens: int = 4096,
+            max_batch_size: int = 16,
+            num_blocks: int = 512,
+            block_size: int = 256,
+            max_cache_len: int = 4096,
+            temperature: float = 1.0,
+            top_p: float = 0.8,
+            top_k: int = 1,
+            host: str = "0.0.0.0",
+            port: int = 8000,
+            enable_graph: bool = False,
+            attn_backend: str = "default",
+            use_mla: bool = False,
+            skip_load: bool = False,
+            weight_load_mode: str = "async",
+            ignore_eos: bool = False,
+            kv_transfer_config: Optional[KVTransferConfig] = None,
+            enable_prefix_caching: bool = True,
+            pre_transpose: bool = False,
+            tool_call_parser: str = "none",
+            chunked_prefill_size: int = 0,
+            enable_mixed_batching: bool = False,
+        ):
+            """Initialize inference server.
 
         Args:
             model_path: Path to the model directory.
@@ -182,48 +299,48 @@ class InferenceServer:
             ignore_eos: Whether to ignore EOS tokens during generation.
             kv_transfer_config: Optional configuration for the KV transfer mechanism.
         """
-        self.model_path = model_path
-        # vLLM-like served model id: directory name of model_path
-        self.model_id = os.path.basename(os.path.normpath(model_path)) or "model"
-        self.device = device
-        self.dtype = dtype
-        self.tensor_parallel_size = tensor_parallel_size
-        self.pipeline_parallel_size = pipeline_parallel_size
-        self.pipeline_parallel_stage = pipeline_parallel_stage
-        self.master_addr = master_addr
-        self.master_port = master_port
-        self.moe_ep_backend = moe_ep_backend
-        self.moe_ep_size = moe_ep_size
-        self.cache_type = cache_type
-        self.max_tokens = max_tokens
-        self.max_batch_size = max_batch_size
-        self.num_blocks = num_blocks
-        self.block_size = block_size
-        self.max_cache_len = max_cache_len
-        self.temperature = temperature
-        self.top_p = top_p
-        self.top_k = top_k
-        self.host = host
-        self.port = port
-        self.enable_graph = enable_graph
-        self.attn_backend = attn_backend
-        self.use_mla = use_mla
-        self.skip_load = skip_load
-        self.weight_load_mode = weight_load_mode
-        self.ignore_eos = ignore_eos
-        self.kv_transfer_config = kv_transfer_config
-        self.enable_prefix_caching = enable_prefix_caching
-        self.pre_transpose = pre_transpose
-        if tool_call_parser != "none" and tool_call_parser not in TOOL_CALL_FORMATS:
-            raise ValueError("Unsupported tool call parser")
-        self.tool_call_parser = tool_call_parser
-        self.chunked_prefill_size = chunked_prefill_size
-        self.enable_mixed_batching = enable_mixed_batching
+            self.model_path = model_path
+            # vLLM-like served model id: directory name of model_path
+            self.model_id = os.path.basename(os.path.normpath(model_path)) or "model"
+            self.device = device
+            self.dtype = dtype
+            self.tensor_parallel_size = tensor_parallel_size
+            self.pipeline_parallel_size = pipeline_parallel_size
+            self.pipeline_parallel_stage = pipeline_parallel_stage
+            self.master_addr = master_addr
+            self.master_port = master_port
+            self.moe_ep_backend = moe_ep_backend
+            self.moe_ep_size = moe_ep_size
+            self.cache_type = cache_type
+            self.max_tokens = max_tokens
+            self.max_batch_size = max_batch_size
+            self.num_blocks = num_blocks
+            self.block_size = block_size
+            self.max_cache_len = max_cache_len
+            self.temperature = temperature
+            self.top_p = top_p
+            self.top_k = top_k
+            self.host = host
+            self.port = port
+            self.enable_graph = enable_graph
+            self.attn_backend = attn_backend
+            self.use_mla = use_mla
+            self.skip_load = skip_load
+            self.weight_load_mode = weight_load_mode
+            self.ignore_eos = ignore_eos
+            self.kv_transfer_config = kv_transfer_config
+            self.enable_prefix_caching = enable_prefix_caching
+            self.pre_transpose = pre_transpose
+            if tool_call_parser != "none" and tool_call_parser not in TOOL_CALL_FORMATS:
+                raise ValueError("Unsupported tool call parser")
+            self.tool_call_parser = tool_call_parser
+            self.chunked_prefill_size = chunked_prefill_size
+            self.enable_mixed_batching = enable_mixed_batching
 
-        self.engine: AsyncLLMEngine = None
-        # Set during lifespan after the engine (and its tokenizer) is up;
-        # None until then, which makes prepare_agent_request use its fallback.
-        self.template_variables: Optional[frozenset] = None
+            self.engine: AsyncLLMEngine = None
+            # Set during lifespan after the engine (and its tokenizer) is up;
+            # None until then, which makes prepare_agent_request use its fallback.
+            self.template_variables: Optional[frozenset] = None
 
     def start(self):
         """Start the HTTP server."""
@@ -237,37 +354,72 @@ class InferenceServer:
 
         @asynccontextmanager
         async def lifespan(app: FastAPI):
-            self.engine = AsyncLLMEngine(
-                model_path=self.model_path,
-                device=self.device,
-                dtype=self.dtype,
-                tensor_parallel_size=self.tensor_parallel_size,
-                pipeline_parallel_size=self.pipeline_parallel_size,
-                pipeline_parallel_stage=self.pipeline_parallel_stage,
-                master_addr=self.master_addr,
-                master_port=self.master_port,
-                moe_ep_backend=self.moe_ep_backend,
-                moe_ep_size=self.moe_ep_size,
-                cache_type=self.cache_type,
-                max_batch_size=self.max_batch_size,
-                max_tokens=self.max_tokens,
-                num_blocks=self.num_blocks,
-                block_size=self.block_size,
-                max_cache_len=self.max_cache_len,
-                temperature=self.temperature,
-                top_p=self.top_p,
-                top_k=self.top_k,
-                enable_graph=self.enable_graph,
-                attn_backend=self.attn_backend,
-                use_mla=self.use_mla,
-                skip_load=self.skip_load,
-                weight_load_mode=self.weight_load_mode,
-                kv_transfer_config=self.kv_transfer_config,
-                enable_prefix_caching=self.enable_prefix_caching,
-                pre_transpose=self.pre_transpose,
-                chunked_prefill_size=self.chunked_prefill_size,
-                enable_mixed_batching=self.enable_mixed_batching,
-            )
+            if _v4_profile == "block_fp8":
+                self.engine = AsyncLLMEngine(
+                    model_path=self.model_path,
+                    draft_model_path=self.draft_model_path,
+                    num_draft_tokens=self.num_draft_tokens,
+                    device=self.device,
+                    dtype=self.dtype,
+                    tensor_parallel_size=self.tensor_parallel_size,
+                    pipeline_parallel_size=self.pipeline_parallel_size,
+                    pipeline_parallel_stage=self.pipeline_parallel_stage,
+                    master_addr=self.master_addr,
+                    master_port=self.master_port,
+                    moe_ep_backend=self.moe_ep_backend,
+                    moe_ep_size=self.moe_ep_size,
+                    cache_type=self.cache_type,
+                    max_batch_size=self.max_batch_size,
+                    max_tokens=self.max_tokens,
+                    num_blocks=self.num_blocks,
+                    block_size=self.block_size,
+                    max_cache_len=self.max_cache_len,
+                    temperature=self.temperature,
+                    top_p=self.top_p,
+                    top_k=self.top_k,
+                    enable_graph=self.enable_graph,
+                    attn_backend=self.attn_backend,
+                    use_mla=self.use_mla,
+                    skip_load=self.skip_load,
+                    weight_load_mode=self.weight_load_mode,
+                    kv_transfer_config=self.kv_transfer_config,
+                    enable_prefix_caching=self.enable_prefix_caching,
+                    pre_transpose=self.pre_transpose,
+                    chunked_prefill_size=self.chunked_prefill_size,
+                    enable_mixed_batching=self.enable_mixed_batching,
+                )
+            else:
+                self.engine = AsyncLLMEngine(
+                    model_path=self.model_path,
+                    device=self.device,
+                    dtype=self.dtype,
+                    tensor_parallel_size=self.tensor_parallel_size,
+                    pipeline_parallel_size=self.pipeline_parallel_size,
+                    pipeline_parallel_stage=self.pipeline_parallel_stage,
+                    master_addr=self.master_addr,
+                    master_port=self.master_port,
+                    moe_ep_backend=self.moe_ep_backend,
+                    moe_ep_size=self.moe_ep_size,
+                    cache_type=self.cache_type,
+                    max_batch_size=self.max_batch_size,
+                    max_tokens=self.max_tokens,
+                    num_blocks=self.num_blocks,
+                    block_size=self.block_size,
+                    max_cache_len=self.max_cache_len,
+                    temperature=self.temperature,
+                    top_p=self.top_p,
+                    top_k=self.top_k,
+                    enable_graph=self.enable_graph,
+                    attn_backend=self.attn_backend,
+                    use_mla=self.use_mla,
+                    skip_load=self.skip_load,
+                    weight_load_mode=self.weight_load_mode,
+                    kv_transfer_config=self.kv_transfer_config,
+                    enable_prefix_caching=self.enable_prefix_caching,
+                    pre_transpose=self.pre_transpose,
+                    chunked_prefill_size=self.chunked_prefill_size,
+                    enable_mixed_batching=self.enable_mixed_batching,
+                )
             self.engine.start()
             # Discover which thinking switch (if any) the model's chat template
             # references, so protocol translation injects only what the
@@ -966,42 +1118,82 @@ def main():
         cfg.dp,
         ep,
     )
+    if _v4_profile == "block_fp8":
 
-    server = InferenceServer(
-        model_path=cfg.model,
-        device=device,
-        dtype=cfg.dtype,
-        tensor_parallel_size=cfg.tp,
-        pipeline_parallel_size=cfg.pp,
-        pipeline_parallel_stage=cfg.node_rank,
-        master_addr=cfg.master_addr,
-        master_port=cfg.master_port,
-        moe_ep_backend=moe_ep_backend,
-        moe_ep_size=ep,
-        cache_type="paged" if cfg.enable_paged_attn else "static",
-        max_tokens=cfg.max_new_tokens,
-        max_batch_size=cfg.max_batch_size,
-        num_blocks=cfg.num_blocks,
-        block_size=cfg.block_size,
-        max_cache_len=cfg.max_cache_len,
-        temperature=cfg.temperature,
-        top_p=cfg.top_p,
-        top_k=cfg.top_k,
-        host=cfg.host,
-        port=cfg.port,
-        enable_graph=cfg.enable_graph,
-        attn_backend=cfg.attn,
-        use_mla=cfg.use_mla,
-        skip_load=cfg.skip_load,
-        weight_load_mode=cfg.weight_load_mode,
-        ignore_eos=cfg.ignore_eos,
-        kv_transfer_config=kv_transfer_config,
-        enable_prefix_caching=cfg.enable_prefix_caching,
-        pre_transpose=cfg.pre_transpose,
-        tool_call_parser=cfg.tool_call_parser,
-        chunked_prefill_size=cfg.chunked_prefill_size,
-        enable_mixed_batching=cfg.enable_mixed_batching,
-    )
+        server = InferenceServer(
+            model_path=cfg.model,
+            device=device,
+            dtype=cfg.dtype,
+            tensor_parallel_size=cfg.tp,
+            pipeline_parallel_size=cfg.pp,
+            pipeline_parallel_stage=cfg.node_rank,
+            master_addr=cfg.master_addr,
+            master_port=cfg.master_port,
+            moe_ep_backend=moe_ep_backend,
+            moe_ep_size=ep,
+            cache_type="paged" if cfg.enable_paged_attn else "static",
+            max_tokens=cfg.max_new_tokens,
+            max_batch_size=cfg.max_batch_size,
+            num_blocks=cfg.num_blocks,
+            block_size=cfg.block_size,
+            max_cache_len=cfg.max_cache_len,
+            temperature=cfg.temperature,
+            top_p=cfg.top_p,
+            top_k=cfg.top_k,
+            host=cfg.host,
+            port=cfg.port,
+            enable_graph=cfg.enable_graph,
+            attn_backend=cfg.attn,
+            use_mla=cfg.use_mla,
+            skip_load=cfg.skip_load,
+            weight_load_mode=cfg.weight_load_mode,
+            ignore_eos=cfg.ignore_eos,
+            kv_transfer_config=kv_transfer_config,
+            enable_prefix_caching=cfg.enable_prefix_caching,
+            pre_transpose=cfg.pre_transpose,
+            tool_call_parser=cfg.tool_call_parser,
+            chunked_prefill_size=cfg.chunked_prefill_size,
+            enable_mixed_batching=cfg.enable_mixed_batching,
+            draft_model_path=cfg.draft_model,
+            num_draft_tokens=cfg.num_draft_tokens,
+        )
+    else:
+
+        server = InferenceServer(
+            model_path=cfg.model,
+            device=device,
+            dtype=cfg.dtype,
+            tensor_parallel_size=cfg.tp,
+            pipeline_parallel_size=cfg.pp,
+            pipeline_parallel_stage=cfg.node_rank,
+            master_addr=cfg.master_addr,
+            master_port=cfg.master_port,
+            moe_ep_backend=moe_ep_backend,
+            moe_ep_size=ep,
+            cache_type="paged" if cfg.enable_paged_attn else "static",
+            max_tokens=cfg.max_new_tokens,
+            max_batch_size=cfg.max_batch_size,
+            num_blocks=cfg.num_blocks,
+            block_size=cfg.block_size,
+            max_cache_len=cfg.max_cache_len,
+            temperature=cfg.temperature,
+            top_p=cfg.top_p,
+            top_k=cfg.top_k,
+            host=cfg.host,
+            port=cfg.port,
+            enable_graph=cfg.enable_graph,
+            attn_backend=cfg.attn,
+            use_mla=cfg.use_mla,
+            skip_load=cfg.skip_load,
+            weight_load_mode=cfg.weight_load_mode,
+            ignore_eos=cfg.ignore_eos,
+            kv_transfer_config=kv_transfer_config,
+            enable_prefix_caching=cfg.enable_prefix_caching,
+            pre_transpose=cfg.pre_transpose,
+            tool_call_parser=cfg.tool_call_parser,
+            chunked_prefill_size=cfg.chunked_prefill_size,
+            enable_mixed_batching=cfg.enable_mixed_batching,
+        )
     server.start()
 
 

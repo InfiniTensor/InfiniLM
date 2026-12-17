@@ -1,3 +1,13 @@
+local v4_profile = os.getenv("INFINILM_V4_PROFILE") or ""
+local v4_profiles = {
+    block_fp8 = true, full_int8 = true, channel_int8 = true,
+    dynamic_offset = true, dspark = true, packed_int4 = true,
+}
+if v4_profile ~= "" then
+    assert(v4_profiles[v4_profile], "Invalid DeepSeek V4 profile")
+    add_defines("INFINILM_V4_" .. string.upper(v4_profile) .. "=1")
+end
+
 -- Explicit include inputs let a provisioned environment supply system or pip
 -- installed pybind11 headers without re-downloading the pinned xrepo package.
 -- Leaving PYBIND11_INCLUDE unset preserves the default managed-package path.
@@ -145,6 +155,10 @@ target("_infinilm")
     add_includedirs(INFINI_ROOT .. "/include/infiniccl")
 
     add_files("csrc/**.cpp|runtime/**.cpp")
+    if v4_profile == "block_fp8" then
+        add_defines("INFINILM_ENABLE_BLOCK_FP8")
+        add_links("musart")
+    end
     add_files("csrc/**.cc|runtime/**.cc|execution/graph/graph.cc|execution/trace/op_trace.cc")
 
     set_installdir("python")

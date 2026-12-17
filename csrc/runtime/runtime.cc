@@ -439,7 +439,11 @@ void Runtime::addGraphOperator(std::shared_ptr<::infinilm::execution::graph::Rec
     return graph_manager_->add_operator(op);
 }
 
+#if defined(INFINILM_V4_BLOCK_FP8)
+std::shared_ptr<::infinilm::execution::graph::Graph> Runtime::stopGraphRecording(const infini::ops::HostInputLookup &host_input, bool retain_intermediates) {
+#else
 std::shared_ptr<::infinilm::execution::graph::Graph> Runtime::stopGraphRecording(const infini::ops::HostInputLookup &host_input) {
+#endif
     if (!graph_manager_->is_recording()) {
         return graph_manager_->stop_recording();
     }
@@ -460,6 +464,11 @@ std::shared_ptr<::infinilm::execution::graph::Graph> Runtime::stopGraphRecording
     std::shared_ptr<infini::rt::ReusableMemoryPool::PinLease> allocation_lease;
     try {
         allocation_lease = device_memory_allocator_->commit_pin_mode();
+#if defined(INFINILM_V4_BLOCK_FP8)
+        if (retain_intermediates) {
+            allocation_lease->retain_allocations();
+        }
+#endif
     } catch (...) {
         const auto original_error = std::current_exception();
         try {

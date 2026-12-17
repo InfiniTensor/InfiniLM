@@ -100,6 +100,10 @@ public:
 
         std::optional<nsa::Snapshot> nsa_owner_snapshot;
 
+#if defined(INFINILM_V4_BLOCK_FP8)
+        std::optional<InfinilmModel::SpeculativeRound> speculative_round;
+
+#endif
         infinilm::InfinilmModel::Input to_model_input(
             infinilm::runtime::Device device,
             ForwardContext &forward_context,
@@ -116,6 +120,9 @@ public:
         // Present only after this forward actually submitted the selected plan.
         std::optional<infinilm::execution::graph::Graph::ExecutionReport> graph_execution;
         const char *eager_reason = "graphs_disabled";
+#if defined(INFINILM_V4_BLOCK_FP8)
+        InfinilmModel::SpeculativeCounts speculative_counts;
+#endif
     };
 
     RankWorker(std::shared_ptr<infinilm::global_state::InfinilmConfig> infinilm_config,
