@@ -1,4 +1,6 @@
 """Paged KV cache allocation and source-agnostic prefix lookup."""
+from infinilm._v4_profile import PROFILE as _v4_profile
+
 
 from collections import OrderedDict, deque
 from collections.abc import Sequence
@@ -183,6 +185,12 @@ class BlockManager:
         max_num_tokens = start_num_tokens + num_slots - 1
         required_blocks = (max_num_tokens + self.block_size - 1) // self.block_size
         additional_blocks = max(required_blocks - len(block_table), 0)
+        if _v4_profile == "channel_int8":
+            if additional_blocks == 0:
+                first, offset = divmod(start_num_tokens - 1, self.block_size)
+                if offset + num_slots <= self.block_size:
+                    start = block_table[first] * self.block_size + offset
+                    return block_table, list(range(start, start + num_slots))
         if not self.can_allocate(additional_blocks) and not self.try_free_blocks(
             additional_blocks
         ):
@@ -212,6 +220,37 @@ class BlockManager:
             del block_table[original_size:]
             raise
         return block_table, slots
+    if _v4_profile == "channel_int8":
+
+        def allocate_private_blocks(self, count: int) -> list[int]:
+            """Allocate unpublished pages for an isolated verification."""
+            if not self.can_allocate(count) and not self.try_free_blocks(count):
+                raise RuntimeError("No available cache blocks for packed NextN branches")
+            pages = [0] * count
+            allocated = 0
+            try:
+                for index in range(count):
+                    pages[index] = self._allocate_block().block_id
+                    allocated += 1
+            except BaseException:
+                self.release_private_blocks(pages[:allocated])
+                raise
+            return pages
+
+        def has_private_unpublished_pages(self, pages: Sequence[int]) -> bool:
+            return len(pages) == len(set(pages)) and all(
+                page in self.used_block_ids
+                and self.blocks[page].ref_count == 1
+                and self.blocks[page].hash == EMPTY_BLOCK_HASH
+                for page in pages
+            )
+
+        def release_private_blocks(self, pages: Sequence[int]) -> None:
+            if not self.has_private_unpublished_pages(pages):
+                raise RuntimeError("packed NextN scratch pages must be privately owned")
+            for page in pages:
+                self.blocks[page].ref_count = 0
+                self._deallocate_block(page)
 
     def _validate_truncate_blocks(self, block_table, keep_num_tokens):
         if keep_num_tokens <= 0:
@@ -268,6 +307,9 @@ class BlockManager:
             for table, length in zip(block_tables, keep_lengths)
         ]
         discarded = [page for _, pages in plans for page in pages]
+        if _v4_profile == "channel_int8":
+            if not discarded:
+                return [table for table, _ in plans]
         if len(discarded) != len(set(discarded)):
             raise RuntimeError("verification reservations overlap discarded pages")
         retained = {page for table, _ in plans for page in table}

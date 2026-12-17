@@ -35,6 +35,14 @@ void InfinilmModel::reset_cache(const cache::CacheConfig *cache_config,
                                 backends::AttentionBackend attention_backend,
                                 const engine::distributed::RankInfo &rank) {
     reset_default_cache(cache_config, forward_context, attention_backend, rank);
+#if defined(INFINILM_V4_CHANNEL_INT8)
+}
+
+void InfinilmModel::clone_v4_cache_pages(
+    const std::vector<std::pair<size_t, size_t>> &,
+    global_state::ForwardContext &, engine::RankBarrier &) const {
+    throw std::invalid_argument("V4 cache page cloning requires a DeepSeek V4 Target");
+#endif
 }
 
 void InfinilmModel::reset_default_cache(

@@ -147,6 +147,11 @@ public:
         std::string fallback_reason;
 #if defined(INFINILM_V4_BLOCK_FP8)
         size_t eager_model_steps = 0;
+#elif defined(INFINILM_V4_CHANNEL_INT8)
+        const char *mtp_graph_plan = nullptr;
+        size_t mtp_packed_mhc_calls = 0;
+        bool mtp_c128_state_only = false;
+        size_t mtp_flashmla_schedules_prepared = 0;
 #endif
     };
 

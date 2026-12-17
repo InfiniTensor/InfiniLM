@@ -54,6 +54,8 @@ class ModelRunner:
         self.config = config
         self._closed = False
         self._nsa_scheduler = None
+        if _v4_profile == "channel_int8":
+            self.deepseek_v4_mtp_runner = None
         self.kv_transfer_config = config.kv_transfer_config
         logger.info(f"kv_transfer_config: {self.kv_transfer_config}")
         if _v4_profile == "block_fp8":
@@ -63,6 +65,24 @@ class ModelRunner:
             self._nsa_paged_owner = (
                 config.cache_type == "paged" and model_type == "videonsa"
             )
+        elif _v4_profile == "channel_int8":
+
+            model_type = (
+                read_hf_config(config.model_path).get("model_type")
+                if config.cache_type == "paged"
+                else None
+            )
+            self._nsa_paged_owner = model_type == "videonsa"
+            if config.enable_deepseek_v4_mtp:
+                if model_type != "deepseek_v4":
+                    raise ValueError("classic NextN requires a DeepSeek V4 Target")
+                from .deepseek_v4_mtp_runner import DeepSeekV4MTPRunner
+                from .deepseek_v4_mtp_transport import (
+                    create_deepseek_v4_mtp_transport,
+                    require_classic_v4_mtp_abi,
+                )
+
+                require_classic_v4_mtp_abi()
         else:
 
             self._nsa_paged_owner = (
@@ -130,6 +150,31 @@ class ModelRunner:
                 pre_transpose=config.pre_transpose,
                 hf_config=hf_config,
             )
+        elif _v4_profile == "channel_int8":
+
+            # InferEngine creates the per-node TP communicator first. For PP it then
+            # uses the short-lived C++ TCP rendezvous to bootstrap one global
+            # InfiniCCL communicator spanning every (PP stage, TP rank) pair.
+            self.model_engine = InferEngine(
+                model_path=config.model_path,
+                device=self.device,
+                distributed_config=DistConfig(
+                    config.tensor_parallel_size,
+                    moe_ep_backend=config.moe_ep_backend,
+                    moe_ep_size=config.moe_ep_size,
+                    pp_size=config.pipeline_parallel_size,
+                    pp_stage=config.pipeline_parallel_stage,
+                    master_addr=config.master_addr,
+                    master_port=config.master_port,
+                ),
+                cache_config=cache_config,
+                enable_graph_compiling=config.enable_graph,
+                attention_backend=config.attn_backend,
+                use_mla=config.use_mla,
+                weight_load_mode=config.weight_load_mode,
+                pre_transpose=config.pre_transpose,
+                classic_mtp_target=config.enable_deepseek_v4_mtp,
+            )
         else:
 
             # InferEngine creates the per-node TP communicator first. For PP it then
@@ -169,13 +214,30 @@ class ModelRunner:
             )
 
         self.speculative_runner = None
-        if config.draft_model_path is not None:
-            if _v4_profile == "block_fp8":
+        if _v4_profile == "block_fp8":
+            if config.draft_model_path is not None:
                 runner_type = native_runner or SpeculativeRunner
                 self.speculative_runner = runner_type(
                     config, self.model_engine, self.device
                 )
-            else:
+        elif _v4_profile == "channel_int8":
+            if config.enable_deepseek_v4_mtp:
+                self.deepseek_v4_mtp_runner = DeepSeekV4MTPRunner(
+                    self.model_engine,
+                    create_deepseek_v4_mtp_transport(config, self.model_engine, self.device),
+                    config.num_blocks * config.block_size,
+                    num_draft_tokens=config.num_draft_tokens,
+                    branch_draft_lengths=config.nextn_branch_draft_lengths,
+                    branch_execution=config.nextn_branch_execution,
+                    branch_owner_capacity=config.max_batch_size,
+                    allow_stochastic=not config.enable_graph,
+                )
+            elif config.draft_model_path is not None:
+                self.speculative_runner = SpeculativeRunner(
+                    config, self.model_engine, self.device
+                )
+        else:
+            if config.draft_model_path is not None:
                 self.speculative_runner = SpeculativeRunner(
                     config, self.model_engine, self.device
                 )
@@ -337,6 +399,23 @@ class ModelRunner:
                 and all(request.sampling_params.is_greedy for request in requests)
             ):
                 return self._model_forward_with_speculative(scheduler_output, model_input)
+        elif _v4_profile == "channel_int8":
+
+            mtp_runner = getattr(self, "deepseek_v4_mtp_runner", None)
+            if mtp_runner is not None:
+                return mtp_runner.forward(scheduler_output, model_input)
+
+            if (
+                self.speculative_runner is not None
+                and not any(request.chunked_prefill_pending for request in requests)
+                and all(
+                    request.sampling_params.top_k == 1
+                    or request.sampling_params.top_p == 0.0
+                    or request.sampling_params.temperature == 0.0
+                    for request in requests
+                )
+            ):
+                return self._model_forward_with_speculative(scheduler_output, model_input)
         else:
 
             if (
@@ -454,6 +533,15 @@ class ModelRunner:
             except BaseException as error:
                 if first_error is None:
                     first_error = error
+        if _v4_profile == "channel_int8":
+            mtp_runner = getattr(self, "deepseek_v4_mtp_runner", None)
+            if mtp_runner is not None:
+                try:
+                    mtp_runner.close()
+                except BaseException as error:
+                    if first_error is None:
+                        first_error = error
+                self.deepseek_v4_mtp_runner = None
 
         # SpeculativeRunner retains the target engine as well as its draft
         # engine, so release it first.  Do not defer native teardown to Python
