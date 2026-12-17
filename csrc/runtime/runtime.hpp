@@ -69,7 +69,11 @@ public:
     bool isGraphRecording() const;
     void startGraphRecording(bool require_device_graph = false);
     void addGraphOperator(std::shared_ptr<::infinilm::execution::graph::RecordedCall> op);
+#if defined(INFINILM_V4_BLOCK_FP8)
+    std::shared_ptr<::infinilm::execution::graph::Graph> stopGraphRecording(const infini::ops::HostInputLookup &host_input = {}, bool retain_intermediates = false);
+#else
     std::shared_ptr<::infinilm::execution::graph::Graph> stopGraphRecording(const infini::ops::HostInputLookup &host_input = {});
+#endif
     void cancelGraphRecording() noexcept;
 
     friend class ::infinilm::execution::graph::Graph;

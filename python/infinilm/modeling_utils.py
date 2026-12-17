@@ -1,4 +1,6 @@
 from __future__ import annotations
+from infinilm._v4_profile import PROFILE as _v4_profile
+
 
 import glob
 import json
@@ -210,17 +212,31 @@ def _normalize_checkpoint_tensor(tensor, eps=1e-12):
 def _load_checkpoint_shard(file_path, dtype, preserve_fp32_suffixes, *, raw, keys=None):
     """Borrow checkpoint storage; an explicit dtype requests CPU float conversion."""
     if raw:
-        types = {
-            "U8": infinicore.uint8,
-            "I8": infinicore.int8,
-            "I16": infinicore.int16,
-            "I32": infinicore.int32,
-            "I64": infinicore.int64,
-            "F16": infinicore.float16,
-            "BF16": infinicore.bfloat16,
-            "F32": infinicore.float32,
-            "F64": infinicore.float64,
-        }
+        if _v4_profile == "block_fp8":
+            types = {
+                "U8": infinicore.uint8,
+                "I8": infinicore.int8,
+                "I16": infinicore.int16,
+                "I32": infinicore.int32,
+                "I64": infinicore.int64,
+                "F8_E4M3": infinicore.uint8,
+                "F16": infinicore.float16,
+                "BF16": infinicore.bfloat16,
+                "F32": infinicore.float32,
+                "F64": infinicore.float64,
+            }
+        else:
+            types = {
+                "U8": infinicore.uint8,
+                "I8": infinicore.int8,
+                "I16": infinicore.int16,
+                "I32": infinicore.int32,
+                "I64": infinicore.int64,
+                "F16": infinicore.float16,
+                "BF16": infinicore.bfloat16,
+                "F32": infinicore.float32,
+                "F64": infinicore.float64,
+            }
         cast_types = (infinicore.float32, infinicore.float16, infinicore.bfloat16)
         with SafeTensorsMmap(file_path) as shard:
             if shard.metadata is not None and shard.metadata.get("format") not in (
@@ -233,19 +249,35 @@ def _load_checkpoint_shard(file_path, dtype, preserve_fp32_suffixes, *, raw, key
             names = list(shard.tensors) if keys is None else list(keys)
             if not set(names).issubset(shard.tensors):
                 raise KeyError("Selected checkpoint keys are absent from the shard")
-            # Default None retains the whole-shard contract; selected reads only
-            # expose requested keys and keep unrelated tensors out of host memory.
-            compatible = all(
-                info.dtype in types
-                and (
-                    (dtype is None and types[info.dtype] in cast_types)
-                    or not info.dtype.startswith(("F", "BF"))
-                    or name.endswith(preserve_fp32_suffixes)
-                    or types[info.dtype] == dtype
-                    or (types[info.dtype] in cast_types and dtype in cast_types)
+            if _v4_profile == "block_fp8":
+                # Default None retains the whole-shard contract; selected reads only
+                # expose requested keys and keep unrelated tensors out of host memory.
+                compatible = all(
+                    info.dtype in types
+                    and (
+                        (dtype is None and types[info.dtype] in cast_types)
+                        or not info.dtype.startswith(("F", "BF"))
+                        or info.dtype == "F8_E4M3"
+                        or name.endswith(preserve_fp32_suffixes)
+                        or types[info.dtype] == dtype
+                        or (types[info.dtype] in cast_types and dtype in cast_types)
+                    )
+                    for name, info in ((name, shard.tensors[name]) for name in names)
                 )
-                for name, info in ((name, shard.tensors[name]) for name in names)
-            )
+            else:
+                # Default None retains the whole-shard contract; selected reads only
+                # expose requested keys and keep unrelated tensors out of host memory.
+                compatible = all(
+                    info.dtype in types
+                    and (
+                        (dtype is None and types[info.dtype] in cast_types)
+                        or not info.dtype.startswith(("F", "BF"))
+                        or name.endswith(preserve_fp32_suffixes)
+                        or types[info.dtype] == dtype
+                        or (types[info.dtype] in cast_types and dtype in cast_types)
+                    )
+                    for name, info in ((name, shard.tensors[name]) for name in names)
+                )
             if compatible:
                 tensors = {}
                 for name in names:
@@ -300,6 +332,16 @@ def load_model_state_dict_by_file(
     }
     dist_config = getattr(model, "distributed_config", None)
     is_pipeline_parallel = dist_config is not None and dist_config.pp_size > 1
+    if _v4_profile == "block_fp8":
+        load_options = {}
+        if not is_pipeline_parallel:
+            from .processors import get_processor_class
+
+            load_options = get_processor_class(model_type).checkpoint_load_options(
+                model.hf_config
+            )
+        tensor_batch_size = load_options.get("tensor_batch_size")
+        skip_weight_prefixes = load_options.get("skip_weight_prefixes", ())
     scale_emb = _get_scale_emb(model_path)
     already_loaded_keys = []
     embed_tokens_torch_unscaled = None
@@ -433,73 +475,173 @@ def load_model_state_dict_by_file(
                 finally:
                     del params
             return
-        if file_list:
-            for file_path in file_list:
-                shard_raw = raw_checkpoint
-                selection = {}
-                if shard_raw and (
-                    scale_emb != 1.0
-                    or is_baichuan2
-                    or remapper
-                    in (_remap_qwen3_next, _remap_qwen3_5, _remap_qwen3_5_moe)
-                ):
-                    with SafeTensorsMmap(file_path) as shard:
-                        if is_qwen35:
-                            selection["keys"] = sorted(shard.tensors)
-                        if is_baichuan2:
-                            head = shard.tensors.get("lm_head.weight")
-                            if head is not None and (
-                                head.dtype not in ("F16", "BF16", "F32")
-                                or len(head.shape) != 2
-                            ):
-                                shard_raw = False
-                        if scale_emb != 1.0:
-                            embedding = shard.tensors.get("model.embed_tokens.weight")
-                            if embedding is not None and embedding.dtype not in (
-                                "F16",
-                                "BF16",
-                                "F32",
-                            ):
-                                shard_raw = False
-                        shard_raw = shard_raw and all(
-                            info.dtype in ("F16", "BF16", "F32")
-                            for name, info in shard.tensors.items()
-                            if _is_qwen_offset_norm(name)
+        if _v4_profile == "block_fp8":
+            if file_list:
+                for file_path in file_list:
+                    if tensor_batch_size is not None:
+                        if weight_map is None:
+                            with SafeTensorsMmap(file_path) as shard:
+                                names = list(shard.tensors)
+                        else:
+                            names = [
+                                name
+                                for name, filename in weight_map.items()
+                                if os.path.join(model_path, filename) == file_path
+                            ]
+                        names = sorted(
+                            name
+                            for name in names
+                            if not name.startswith(skip_weight_prefixes)
                         )
-                params = _load_checkpoint_shard(
-                    file_path, None, (), raw=shard_raw, **selection
-                )
-                if remapper is not None:
-                    if remapper in (
-                        _remap_mamba,
-                        _remap_gpt2,
-                        _remap_qwen3_5,
-                        _remap_qwen3_5_moe,
+                        for offset in range(0, len(names), tensor_batch_size):
+                            params = _load_checkpoint_shard(
+                                file_path,
+                                None,
+                                (),
+                                raw=True,
+                                keys=names[offset : offset + tensor_batch_size],
+                            )
+                            try:
+                                # Each rank consumes its bindings; finalization checks
+                                # the complete required/expected key union.
+                                yield os.path.basename(file_path), params, False
+                            finally:
+                                params.clear()
+                                del params
+                        continue
+                    shard_raw = raw_checkpoint
+                    selection = {}
+                    if shard_raw and (
+                        scale_emb != 1.0
+                        or is_baichuan2
+                        or remapper
+                        in (_remap_qwen3_next, _remap_qwen3_5, _remap_qwen3_5_moe)
                     ):
-                        params = remapper(
-                            params, config=model.hf_config, defer_tie=True
-                        )
+                        with SafeTensorsMmap(file_path) as shard:
+                            if is_qwen35:
+                                selection["keys"] = sorted(shard.tensors)
+                            if is_baichuan2:
+                                head = shard.tensors.get("lm_head.weight")
+                                if head is not None and (
+                                    head.dtype not in ("F16", "BF16", "F32")
+                                    or len(head.shape) != 2
+                                ):
+                                    shard_raw = False
+                            if scale_emb != 1.0:
+                                embedding = shard.tensors.get("model.embed_tokens.weight")
+                                if embedding is not None and embedding.dtype not in (
+                                    "F16",
+                                    "BF16",
+                                    "F32",
+                                ):
+                                    shard_raw = False
+                            shard_raw = shard_raw and all(
+                                info.dtype in ("F16", "BF16", "F32")
+                                for name, info in shard.tensors.items()
+                                if _is_qwen_offset_norm(name)
+                            )
+                    params = _load_checkpoint_shard(
+                        file_path, None, (), raw=shard_raw, **selection
+                    )
+                    if remapper is not None:
+                        if remapper in (
+                            _remap_mamba,
+                            _remap_gpt2,
+                            _remap_qwen3_5,
+                            _remap_qwen3_5_moe,
+                        ):
+                            params = remapper(
+                                params, config=model.hf_config, defer_tie=True
+                            )
+                        else:
+                            params = remapper(params, config=model.hf_config)
+                    try:
+                        yield os.path.basename(file_path), params, False
+                    finally:
+                        params.clear()
+                        del params
+            elif os.path.exists(os.path.join(model_path, "pytorch_model.bin")):
+                params = _load_pytorch_bin(os.path.join(model_path, "pytorch_model.bin"))
+                if remapper is not None:
+                    if is_qwen35:
+                        params = remapper(params, config=model.hf_config, defer_tie=True)
                     else:
                         params = remapper(params, config=model.hf_config)
                 try:
-                    yield os.path.basename(file_path), params, False
+                    yield "pytorch_model.bin", params, True
                 finally:
                     params.clear()
                     del params
-        elif os.path.exists(os.path.join(model_path, "pytorch_model.bin")):
-            params = _load_pytorch_bin(os.path.join(model_path, "pytorch_model.bin"))
-            if remapper is not None:
-                if is_qwen35:
-                    params = remapper(params, config=model.hf_config, defer_tie=True)
-                else:
-                    params = remapper(params, config=model.hf_config)
-            try:
-                yield "pytorch_model.bin", params, True
-            finally:
-                params.clear()
-                del params
+            else:
+                raise KeyError("Weight file not found.")
         else:
-            raise KeyError("Weight file not found.")
+            if file_list:
+                for file_path in file_list:
+                    shard_raw = raw_checkpoint
+                    selection = {}
+                    if shard_raw and (
+                        scale_emb != 1.0
+                        or is_baichuan2
+                        or remapper
+                        in (_remap_qwen3_next, _remap_qwen3_5, _remap_qwen3_5_moe)
+                    ):
+                        with SafeTensorsMmap(file_path) as shard:
+                            if is_qwen35:
+                                selection["keys"] = sorted(shard.tensors)
+                            if is_baichuan2:
+                                head = shard.tensors.get("lm_head.weight")
+                                if head is not None and (
+                                    head.dtype not in ("F16", "BF16", "F32")
+                                    or len(head.shape) != 2
+                                ):
+                                    shard_raw = False
+                            if scale_emb != 1.0:
+                                embedding = shard.tensors.get("model.embed_tokens.weight")
+                                if embedding is not None and embedding.dtype not in (
+                                    "F16",
+                                    "BF16",
+                                    "F32",
+                                ):
+                                    shard_raw = False
+                            shard_raw = shard_raw and all(
+                                info.dtype in ("F16", "BF16", "F32")
+                                for name, info in shard.tensors.items()
+                                if _is_qwen_offset_norm(name)
+                            )
+                    params = _load_checkpoint_shard(
+                        file_path, None, (), raw=shard_raw, **selection
+                    )
+                    if remapper is not None:
+                        if remapper in (
+                            _remap_mamba,
+                            _remap_gpt2,
+                            _remap_qwen3_5,
+                            _remap_qwen3_5_moe,
+                        ):
+                            params = remapper(
+                                params, config=model.hf_config, defer_tie=True
+                            )
+                        else:
+                            params = remapper(params, config=model.hf_config)
+                    try:
+                        yield os.path.basename(file_path), params, False
+                    finally:
+                        params.clear()
+                        del params
+            elif os.path.exists(os.path.join(model_path, "pytorch_model.bin")):
+                params = _load_pytorch_bin(os.path.join(model_path, "pytorch_model.bin"))
+                if remapper is not None:
+                    if is_qwen35:
+                        params = remapper(params, config=model.hf_config, defer_tie=True)
+                    else:
+                        params = remapper(params, config=model.hf_config)
+                try:
+                    yield "pytorch_model.bin", params, True
+                finally:
+                    params.clear()
+                    del params
+            else:
+                raise KeyError("Weight file not found.")
 
     for label, model_param, strict in tqdm(
         checkpoint_batches(), desc="Processing files"

@@ -1,3 +1,5 @@
+from infinilm._v4_profile import PROFILE as _v4_profile
+
 from dataclasses import dataclass
 from typing import Optional
 
@@ -6,7 +8,43 @@ from infinilm.config.kv_transfer import KVTransferConfig
 
 @dataclass
 class EngineConfig:
-    """Configuration for LLM Engine.
+    if _v4_profile == "block_fp8":
+        """Configuration for LLM Engine.
+
+    Attributes:
+        model_path: Path to the model directory.
+        draft_model_path: Optional Eagle/MTP draft model directory.
+        num_draft_tokens: Number of Eagle draft tokens to verify per step.
+        device: Device type string ('cpu', 'cuda', 'mlu', etc.).
+        dtype: Data type string ('float16', 'bfloat16', 'float32').
+        tensor_parallel_size: Number of devices for tensor parallelism.
+        pipeline_parallel_size: Number of pipeline stages.
+        pipeline_parallel_stage: Pipeline stage index for this engine.
+        master_addr: Address used to bootstrap distributed communication.
+        master_port: TCP port used to bootstrap distributed communication.
+        moe_ep_backend: MoE expert-parallel backend.
+        moe_ep_size: MoE expert-parallel size.
+        cache_type: Cache type ('paged' or 'static').
+        max_batch_size: Maximum batch size for inference (only for paged cache).
+        static_cache_capacity: Number of physical static KV rows.
+        max_tokens: Default maximum tokens to generate.
+        num_blocks: Number of KV cache blocks (only for paged cache).
+        block_size: Size of each KV cache block (only for paged cache).
+        max_cache_len: Maximum sequence length (only for static cache).
+        enable_prefix_caching: Whether to reuse KV cache across requests.
+        temperature: Default sampling temperature.
+        top_p: Default top-p sampling parameter.
+        top_k: Default top-k sampling parameter.
+        enable_graph: Whether to enable graph compiling.
+        compilation_config: Optional graph configuration used with enable_graph. Capture sizes
+            and max_cudagraph_capture_size count query tokens per forward.
+        attn_backend: Attention backend to use ('default', 'flash-attn').
+        use_mla: Whether to use DeepSeek V2 MLA attention when supported.
+        weight_load_mode: Weight loading mode across tensor-parallel workers.
+        skip_load: Whether to skip loading model weights (for testing).
+    """
+    else:
+        """Configuration for LLM Engine.
 
     Attributes:
         model_path: Path to the model directory.
@@ -71,6 +109,8 @@ class EngineConfig:
     static_cache_capacity: int = 1
     chunked_prefill_size: int = 0
     enable_mixed_batching: bool = False
+    if _v4_profile == "block_fp8":
+        compilation_config: Optional[dict] = None
 
     def __post_init__(self) -> None:
         if (

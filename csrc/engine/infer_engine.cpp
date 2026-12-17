@@ -448,6 +448,9 @@ InferEngine::Input::to_model_input(
             : to_device(target_hidden_states),
         sample_all_positions};
     input.logical_kv_upper_bound = logical_kv_upper_bound;
+#if defined(INFINILM_V4_BLOCK_FP8)
+    input.speculative_round = speculative_round;
+#endif
 
     auto &attn_metadata = forward_context.attn_metadata;
     attn_metadata = {
@@ -461,6 +464,12 @@ InferEngine::Input::to_model_input(
         max_sequence_length};
     attn_metadata.first_past_sequence_length = first_past_sequence_length;
     attn_metadata.first_total_sequence_length = first_total_sequence_length;
+#if defined(INFINILM_V4_BLOCK_FP8)
+    if (snapshot_static_sequence_lengths) {
+        attn_metadata.static_host_inputs = global_state::StaticHostInputs{
+            position_ids, past_sequence_lengths, total_sequence_lengths, block_tables};
+    }
+#endif
     attn_metadata.logical_kv_upper_bound = logical_kv_upper_bound;
 
     forward_context.mamba_metadata = {

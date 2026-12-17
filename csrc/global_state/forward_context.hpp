@@ -6,6 +6,12 @@
 
 namespace infinilm::runtime {
 class Runtime;
+#if defined(INFINILM_V4_BLOCK_FP8)
+}
+
+namespace infinilm::cache {
+class Cache;
+#endif
 }
 
 namespace infinilm::global_state {
@@ -28,6 +34,15 @@ struct StaticPrefillHostDescription {
     size_t physical_row{}; // Used only when batch_size == 1.
     size_t past{};
     size_t total{};
+#if defined(INFINILM_V4_BLOCK_FP8)
+};
+
+// Original metadata retained before device transfer for static models that
+// manage per-request state on the host.
+struct StaticHostInputs {
+    std::optional<runtime::Tensor> position_ids, past_sequence_lengths,
+        total_sequence_lengths, block_tables;
+#endif
 };
 
 struct AttentionMetadata {
@@ -59,6 +74,9 @@ struct AttentionMetadata {
     // Compiler-only warmup probe; cleared before recording and restored with metadata.
     bool *static_decode_recordable = nullptr;
     std::optional<StaticPrefillHostDescription> static_prefill_host;
+#if defined(INFINILM_V4_BLOCK_FP8)
+    std::optional<StaticHostInputs> static_host_inputs;
+#endif
 
     AttentionMetadata() = default;
 
@@ -122,6 +140,10 @@ struct ForwardContext {
     AttentionMetadata attn_metadata;
     MambaMetadata mamba_metadata;
     MultiModalMetadata mm_metadata;
+#if defined(INFINILM_V4_BLOCK_FP8)
+    // Cache extension owned by this worker context and released after drain.
+    std::shared_ptr<cache::Cache> model_cache;
+#endif
     std::vector<infinilm::runtime::Tensor> kv_cache_vec;
     std::vector<infinilm::runtime::Tensor> conv_state_vec;
     std::vector<infinilm::runtime::Tensor> ssm_state_vec;
