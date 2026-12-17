@@ -236,7 +236,7 @@ class InferenceServer:
 
         @asynccontextmanager
         async def lifespan(app: FastAPI):
-            self.engine = AsyncLLMEngine(
+            self.engine = getattr(self, "engine_factory", AsyncLLMEngine)(
                 model_path=self.model_path,
                 device=self.device,
                 dtype=self.dtype,
