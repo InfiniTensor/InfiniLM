@@ -1,3 +1,5 @@
+from infinilm._v4_profile import PROFILE as _v4_profile
+
 import json
 import os
 import time
@@ -131,7 +133,7 @@ def model_uses_mamba_cache(config: dict) -> bool:
     )
 
 
-def read_hf_config(model_path, *, tp_parallel_lm_head: bool | None = None):
+def read_hf_config(model_path):
     config_path = os.path.join(model_path, "config.json")
     with open(config_path, "r") as f:
         config_dict = json.load(f)
@@ -162,10 +164,6 @@ def read_hf_config(model_path, *, tp_parallel_lm_head: bool | None = None):
         config_dict.setdefault("tie_word_embeddings", True)
     config_dict = _normalize_videonsa_config(config_dict)
 
-    if tp_parallel_lm_head is not None:
-        if not isinstance(tp_parallel_lm_head, bool):
-            raise TypeError("tp_parallel_lm_head must be a bool or None")
-        config_dict["tp_parallel_lm_head"] = tp_parallel_lm_head
     return config_dict
 
 
@@ -219,69 +217,131 @@ def _infer_position_id_axes(hf_config: dict) -> int:
 
 
 class InferEngine(_infinilm.InferEngine):
-    def __init__(
-        self,
-        model_path,
-        device=None,
-        distributed_config=None,
-        cache_config=None,
-        enable_graph_compiling=False,
-        attention_backend="default",
-        kv_cache_dtype=None,
-        use_mla=False,
-        weight_load_mode="async",
-        moe_ep_backend="disabled",
-        moe_ep_size=1,
-        pre_transpose=False,
-        tp_parallel_lm_head: bool | None = None,
-    ):
-        self.hf_config = read_hf_config(
-            model_path, tp_parallel_lm_head=tp_parallel_lm_head
-        )
-        self.hf_generation_config = read_hf_generation_config(model_path)
-        self.position_id_axes = _infer_position_id_axes(self.hf_config)
-        self.hf_config["position_id_axes"] = self.position_id_axes
-        text_config = self.hf_config.get("text_config")
-        if isinstance(text_config, dict):
-            text_config.setdefault("position_id_axes", self.position_id_axes)
-
-        if device is None:
-            device = infinicore.device()
-        if distributed_config is None:
-            distributed_config = DistConfig(1)
-        self.distributed_config = distributed_config
-        if (
-            moe_ep_backend != "disabled"
-            or moe_ep_size != 1
-            or (
-                distributed_config.moe_ep_backend == "disabled"
-                and distributed_config.moe_ep_size == 1
-            )
+    if _v4_profile == "block_fp8":
+        def __init__(
+            self,
+            model_path,
+            device=None,
+            distributed_config=None,
+            cache_config=None,
+            enable_graph_compiling=False,
+            attention_backend="default",
+            kv_cache_dtype=None,
+            use_mla=False,
+            weight_load_mode="async",
+            moe_ep_backend="disabled",
+            moe_ep_size=1,
+            pre_transpose=False,
+            hf_config=None,
         ):
-            distributed_config.moe_ep_backend = moe_ep_backend
-            distributed_config.moe_ep_size = moe_ep_size
+            self.hf_config = (
+                read_hf_config(model_path) if hf_config is None else hf_config.copy()
+            )
+            self.hf_generation_config = read_hf_generation_config(model_path)
+            self.position_id_axes = _infer_position_id_axes(self.hf_config)
+            self.hf_config["position_id_axes"] = self.position_id_axes
+            text_config = self.hf_config.get("text_config")
+            if isinstance(text_config, dict):
+                text_config.setdefault("position_id_axes", self.position_id_axes)
 
-        hf_config_str = json.dumps(self.hf_config)
-        super().__init__(
-            hf_config_str,
-            distributed_config._underlying,
-            device._underlying.type,
-            cache_config,
-            enable_graph_compiling,
-            attention_backend,
-            (
-                parse_dtype(kv_cache_dtype)._underlying
-                if kv_cache_dtype is not None
-                else None
-            ),
-            use_mla,
-            weight_load_mode,
-            pre_transpose,
-        )
-        self.use_cache = False
+            if device is None:
+                device = infinicore.device()
+            if distributed_config is None:
+                distributed_config = DistConfig(1)
+            self.distributed_config = distributed_config
+            if (
+                moe_ep_backend != "disabled"
+                or moe_ep_size != 1
+                or (
+                    distributed_config.moe_ep_backend == "disabled"
+                    and distributed_config.moe_ep_size == 1
+                )
+            ):
+                distributed_config.moe_ep_backend = moe_ep_backend
+                distributed_config.moe_ep_size = moe_ep_size
 
-        self.enable_paged_attn = isinstance(cache_config, PagedKVCacheConfig)
-        self.has_mamba_cache = model_uses_mamba_cache(self.hf_config)
+            hf_config_str = json.dumps(self.hf_config)
+            super().__init__(
+                hf_config_str,
+                distributed_config._underlying,
+                device._underlying.type,
+                cache_config,
+                enable_graph_compiling,
+                attention_backend,
+                (
+                    parse_dtype(kv_cache_dtype)._underlying
+                    if kv_cache_dtype is not None
+                    else None
+                ),
+                use_mla,
+                weight_load_mode,
+                pre_transpose,
+            )
+            self.use_cache = False
+
+            self.enable_paged_attn = isinstance(cache_config, PagedKVCacheConfig)
+            self.has_mamba_cache = model_uses_mamba_cache(self.hf_config)
+    else:
+        def __init__(
+            self,
+            model_path,
+            device=None,
+            distributed_config=None,
+            cache_config=None,
+            enable_graph_compiling=False,
+            attention_backend="default",
+            kv_cache_dtype=None,
+            use_mla=False,
+            weight_load_mode="async",
+            moe_ep_backend="disabled",
+            moe_ep_size=1,
+            pre_transpose=False,
+        ):
+            self.hf_config = read_hf_config(model_path)
+            self.hf_generation_config = read_hf_generation_config(model_path)
+            self.position_id_axes = _infer_position_id_axes(self.hf_config)
+            self.hf_config["position_id_axes"] = self.position_id_axes
+            text_config = self.hf_config.get("text_config")
+            if isinstance(text_config, dict):
+                text_config.setdefault("position_id_axes", self.position_id_axes)
+
+            if device is None:
+                device = infinicore.device()
+            if distributed_config is None:
+                distributed_config = DistConfig(1)
+            self.distributed_config = distributed_config
+            if (
+                moe_ep_backend != "disabled"
+                or moe_ep_size != 1
+                or (
+                    distributed_config.moe_ep_backend == "disabled"
+                    and distributed_config.moe_ep_size == 1
+                )
+            ):
+                distributed_config.moe_ep_backend = moe_ep_backend
+                distributed_config.moe_ep_size = moe_ep_size
+
+            hf_config_str = json.dumps(self.hf_config)
+            super().__init__(
+                hf_config_str,
+                distributed_config._underlying,
+                device._underlying.type,
+                cache_config,
+                enable_graph_compiling,
+                attention_backend,
+                (
+                    parse_dtype(kv_cache_dtype)._underlying
+                    if kv_cache_dtype is not None
+                    else None
+                ),
+                use_mla,
+                weight_load_mode,
+                pre_transpose,
+            )
+            self.use_cache = False
+
+            self.enable_paged_attn = isinstance(cache_config, PagedKVCacheConfig)
+            self.has_mamba_cache = model_uses_mamba_cache(self.hf_config)
 
     @property
     def dtype(self):
@@ -312,13 +372,21 @@ class InferEngine(_infinilm.InferEngine):
         # InternLM3's config.json has eos_token_id=2, while
         # generation_config.json has eos_token_id=[2, 128131].
         # Following this priority ensures we always get the authoritative value.
-        for config in (self.hf_generation_config, self.hf_config):
-            eos_token_id = config.get("eos_token_id")
-            if isinstance(eos_token_id, int):
-                return [eos_token_id]
-            if eos_token_id:
-                return eos_token_id
-        return []
+        if _v4_profile == "block_fp8":
+            eos_token_id = self.hf_generation_config.get("eos_token_id")
+            if eos_token_id is None:
+                eos_token_id = self.hf_config.get("eos_token_id")
+            if eos_token_id is None:
+                eos_token_id = []
+        else:
+            eos_token_id = (
+                self.hf_generation_config.get("eos_token_id")
+                or self.hf_config.get("eos_token_id")
+                or []
+            )
+        if isinstance(eos_token_id, int):
+            eos_token_id = [eos_token_id]
+        return eos_token_id
 
     def __call__(self, *args, **kwargs):
         return self.forward(*args, **kwargs)
@@ -590,6 +658,17 @@ class InferEngine(_infinilm.InferEngine):
         except BaseException as e:
             handle_oom_and_exit(e)
             raise
+    if _v4_profile == "block_fp8":
+
+        def _forward_speculative(self, round, **model_input):
+            try:
+                model_input = self._build_input(**model_input)
+                model_input._speculative_round = round
+                output = super().forward(model_input)
+                return infinicore.Tensor(output.output_ids), output.speculative_counts
+            except BaseException as e:
+                handle_oom_and_exit(e)
+                raise
 
     def generate(
         self,
