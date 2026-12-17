@@ -1,6 +1,8 @@
 """
 Request and Output - Data structures for inference requests and outputs.
 """
+from infinilm._v4_profile import PROFILE as _v4_profile
+
 
 import asyncio
 import logging
@@ -201,6 +203,11 @@ class InferenceRequest:
         self.generated_text: str = ""  # generated_text == tokenizer.decode(generated_token_ids[:_token_decode_offset])
         self.status: RequestStatus = RequestStatus.WAITING
         self.finish_reason: Optional[FinishReason] = None
+        if _v4_profile == "channel_int8":
+
+            # KV cache state
+            # Upper bound on this owner's parent and private speculative pages during decode.
+            self.speculative_page_budget = 0
 
         # KV cache state
         self.block_table: List[int] = []  # Logical block to physical page ID
