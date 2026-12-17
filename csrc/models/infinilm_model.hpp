@@ -90,6 +90,7 @@ public:
 #if defined(INFINILM_V4_BLOCK_FP8)
         /// Optional round executed by a model that manages its own speculative state.
         std::optional<SpeculativeRound> speculative_round;
+        bool greedy_tokens_only{false};
 #endif
         bool diffusion_preview{false};
         bool diffusion_expert_budget{false};
