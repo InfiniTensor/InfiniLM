@@ -1,3 +1,13 @@
+local profile = os.getenv("INFINILM_V4_PROFILE") or ""
+if profile == "dspark" then
+    if not os.getenv("HPCC_PATH") then
+        raise("DSpark requires HPCC_PATH")
+    end
+    add_defines("INFINILM_V4_DSPARK=1", "INFINI_INTERNAL_V4=1")
+elseif profile ~= "" then
+    raise("Unsupported DeepSeek V4 profile")
+end
+
 -- Explicit include inputs let a provisioned environment supply system or pip
 -- installed pybind11 headers without re-downloading the pinned xrepo package.
 -- Leaving PYBIND11_INCLUDE unset preserves the default managed-package path.
@@ -28,6 +38,7 @@ local MUSA_ROOT =
     or os.getenv("MUSA_HOME")
     or os.getenv("MUSA_PATH")
     or "/usr/local/musa"
+local HPCC_ROOT = os.getenv("HPCC_PATH")
 local TORCH_LIB = os.getenv("TORCH_LIB")
 set_toolchains("gcc")
 
@@ -79,6 +90,11 @@ end
 if os.isdir(MUSA_ROOT .. "/include") then
     add_includedirs(MUSA_ROOT .. "/include")
     add_linkdirs(MUSA_ROOT .. "/lib", MUSA_ROOT .. "/lib64")
+end
+if HPCC_ROOT and os.isdir(HPCC_ROOT .. "/include") then
+    add_defines("WITH_MARS=1")
+    add_includedirs(HPCC_ROOT .. "/include", HPCC_ROOT .. "/tools/cu-bridge/include")
+    add_linkdirs(HPCC_ROOT .. "/lib", HPCC_ROOT .. "/htgpu_llvm/lib")
 end
 
 target("infinilm_runtime")

@@ -17,6 +17,9 @@ _TYPE_ALIASES = {
     "hygon": (_infinicore.Device.Type.HYGON, "hygon"),
 }
 
+if hasattr(_infinicore.Device.Type, "MARS"):
+    _TYPE_ALIASES["mars"] = (_infinicore.Device.Type.MARS, "mars")
+
 _NATIVE_TO_NAME = {native: name for native, name in set(_TYPE_ALIASES.values())}
 
 
