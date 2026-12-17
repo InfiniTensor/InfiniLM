@@ -1,7 +1,8 @@
 import os
 
 import torch
-from infinilm.llm.model_runner.mars_v4 import attention, weights
+from infinilm.llm.model_runner.mars_v4 import weights
+from reference import attention
 
 torch.manual_seed(23)
 root = os.environ["M"]

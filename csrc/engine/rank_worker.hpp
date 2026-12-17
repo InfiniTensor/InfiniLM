@@ -28,6 +28,9 @@
 #endif
 #include <vector>
 
+#if defined(INFINILM_V4_DSPARK) && defined(WITH_MARS)
+#include "models/deepseek_v4/dspark/session.hpp"
+#endif
 namespace infinilm::engine {
 
 using ForwardContext = infinilm::global_state::ForwardContext;
@@ -166,6 +169,9 @@ public:
 #else
             std::shared_ptr<const nsa::Proof> nsa_owner = {}) const;
 #endif
+#if defined(INFINILM_V4_DSPARK) && defined(WITH_MARS)
+        DSparkRequest dspark;
+#endif
     };
 
     struct Output {
@@ -188,6 +194,9 @@ public:
         bool mtp_last_logits_used{false};
         std::vector<infinilm::execution::graph::Graph::ExecutionReport> mtp_graph_direct_rank_reports;
         std::optional<InfinilmModel::EagerPackedTargetModes> mtp_eager_target_receipt{};
+#endif
+#if defined(INFINILM_V4_DSPARK) && defined(WITH_MARS)
+        DSparkRows dspark_rows;
 #endif
     };
 

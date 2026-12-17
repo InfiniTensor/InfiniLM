@@ -878,6 +878,22 @@ void RankWorker::thread_loop() {
                 cv_.notify_all();
             } else if (local_cmd == Command::RUN) {
                 try {
+#if defined(INFINILM_V4_DSPARK) && defined(WITH_MARS)
+                    if (local_args.dspark.active) {
+                        if (model_config_->get<std::string>("model_type") != "deepseek_v4")
+                            throw std::invalid_argument("DSpark request on incompatible model");
+                        InfinilmModel::Input request{};
+                        request.dspark = local_args.dspark;
+                        auto result = model_->forward(request, forward_context_);
+                        {
+                            std::lock_guard<std::mutex> lk(mutex_);
+                            output_.dspark_rows = std::move(result.dspark_rows);
+                            job_done_ = true;
+                        }
+                        cv_.notify_all();
+                        continue;
+                    }
+#endif
                     if (nsa_pool_epoch_) {
                         nsa_drain_required_ = true;
                     }

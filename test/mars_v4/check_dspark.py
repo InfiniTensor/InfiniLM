@@ -3,7 +3,8 @@
 import os
 
 import torch
-from infinilm.llm.model_runner.mars_v4 import attention, dspark, weights
+from infinilm.llm.model_runner.mars_v4 import weights
+from reference import attention, dspark
 
 
 def check_lengths():

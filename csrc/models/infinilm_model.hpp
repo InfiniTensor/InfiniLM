@@ -20,6 +20,9 @@
 #endif
 #include <vector>
 
+#if defined(INFINILM_V4_DSPARK) && defined(WITH_MARS)
+#include "models/deepseek_v4/dspark/session.hpp"
+#endif
 namespace infinilm {
 namespace engine::distributed {
 struct RankInfo;
@@ -141,6 +144,9 @@ public:
         std::optional<infinilm::runtime::Tensor> draft_logits_indices;
         bool return_all_hidden_states{false};
 #endif
+#if defined(INFINILM_V4_DSPARK) && defined(WITH_MARS)
+        DSparkRequest dspark;
+#endif
     };
 
     struct Output {
@@ -164,6 +170,9 @@ public:
         bool mtp_draft_cache_only_used{false};
         bool mtp_last_logits_used{false};
         std::optional<EagerPackedTargetModes> mtp_eager_target_receipt{};
+#endif
+#if defined(INFINILM_V4_DSPARK) && defined(WITH_MARS)
+        DSparkRows dspark_rows;
 #endif
     };
 

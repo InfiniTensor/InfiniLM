@@ -1,6 +1,34 @@
 # DeepSeek V4 Flash 0731 W8A8 and W4A8 on Mars X203
 
-This runner targets the 43-layer metax-tech 0731 W8A8 and W4A8 checkpoints and eight 64 GiB X203 devices. It uses InfiniLM HTTP routes, request state and streaming, an equal-length batch queue, PyTorch distributed over HPCC HCCL, hcoplib, hctlassEx, FlashMLA and private Triton kernels. The runtime image supplies the Python dependencies. There is no vLLM scheduler, cache manager, model or worker in the server.
+Both metax-tech 0731 checkpoints run on eight 64 GiB X203 devices. One HTTP service submits batches to the native InferEngine. Each RankWorker executes the registered DsparkModel on its own InfiniRT stream. The target and the three draft layers dispatch internal InfiniOps providers. InfiniCCL handles TP reductions. A single greedy provider combines local maxima, score and token exchange and final selection. The linked provider uses the HPCC PyTorch C++ ABI for local kernels and scratch storage.
+
+## Build
+
+Select the profile from the real checkpoint before configuring the SDK and InfiniLM.
+
+```bash
+export INFINILM_V4_PROFILE=$(python3 scripts/deepseek_v4_profile.py "$V4_MODEL")
+test "$INFINILM_V4_PROFILE" = dspark
+```
+
+Install the Mars InfiniRT and HCCL InfiniCCL libraries into the same prefix. Configure InfiniOps with the Mars compiler and the following options in the HPCC 3.9.0.8 environment containing Torch 2.10, hctlassEx 0.1.1 and hcoplib. The provider needs the matching wheel binaries during both build and execution.
+
+```bash
+cmake -S "$OPS" -B "$BUILD/ops" -G Ninja \
+  -DCMAKE_INSTALL_PREFIX="$INFINI_ROOT" -DINFINI_RT_ROOT="$INFINI_ROOT" \
+  -DCMAKE_C_COMPILER="$OPS/scripts/htcc_wrapper.sh" \
+  -DCMAKE_CXX_COMPILER="$OPS/scripts/htcc_wrapper.sh" \
+  -DWITH_MARS=ON -DWITH_TORCH=ON -DWITH_LINKED=OFF -DWITH_CPU=ON \
+  -DGENERATE_OPERATOR_CALL_INSTANTIATIONS=ON -DGENERATE_PYTHON_BINDINGS=OFF \
+  -DINFINI_OPS_TORCH_OPS=argmax -DPython_EXECUTABLE="$(command -v python3)" \
+  -DINFINI_OPS_OPS="$OPS/scripts/configs/infiniops_ops_mars_dspark.json"
+cmake --build "$BUILD/ops" --target infiniops
+cmake --install "$BUILD/ops"
+xmake f -y -m release
+xmake _infinilm
+```
+
+Keep the host C++ ABI consistent across all four SDK libraries and InfiniLM. The linked provider builds separately with the wheel ABI. Install the SDK libraries including _infiniops_dspark.so together under infinilm/_lib in the native extension directory. Include that directory on the Python module search path.
 
 The launch script looks for Mars native extensions under `/opt/infinilm/python` by default. Set INFINILM_NATIVE_DIR to the directory containing the matching _infinilm extension on another installation. Use the host shell in the checkout root after confirming all devices are free.
 
@@ -20,7 +48,7 @@ V4_MTP=4 bash scripts/serve_mars_v4.bash
 
 The runner selects the routed expert kernel once from config.json. For W4A8 the target and DSpark layers both keep signed INT4 weights packed eight input channels per INT32 word. TP8 slices the gate and up projections by output channel and the down projection by input word. The hctlassEx GEMMs consume packed weights, per-channel scales and dynamically quantized INT8 activations. Shared experts and attention use the same linear kernels as W8A8. DSpark uses the separate draft embedding and output projection supplied with W4A8. Set V4_MTP=0 to skip loading the draft. Leave V4_EAGER unset for decode graph capture and replay.
 
-For INT8 experts, prefill and batches smaller than eight requests keep the existing Triton implementation. Other INT8 decode batches with up to 80 token rows use the fused hctlassEx implementation. The choice is fixed at graph capture. Both kernels use the checkpoint's per-channel scales. Small rounding differences in expert outputs can change greedy ties and the number of verification rounds.
+Both expert formats use hctlassEx. With prediction disabled, one synchronization can return up to four sequential target tokens. Every step consumes the previous target argmax.
 
 The service binds to loopback. It supports greedy text completions and simple text chat with streaming chat responses. The prompt and generation budget together must fit 8192 tokens. The queue coalesces up to 16 requests with matching prompt lengths. A running group keeps its slots until all sequences finish. The static runner does not support sampling beyond greedy, tools, logprobs, stop strings, prompt reuse or continuous admission. The chat renderer uses the checkpoint's special tokens. No external chat template is executed.
 
@@ -31,7 +59,7 @@ WARMUP=1 pepe 'python scripts/bench_mars_v4.py 18223'
 
 The benchmark issues one simultaneous request per slot. It verifies prompt and completion counts with EOS ignored. It reports generated tokens divided by elapsed wall time, including prefill. WARMUP performs a three-token request per slot before each shape. To select a subset use CASES=16x128,4x1024. The same client accepts a reference port.
 
-Standalone checks run with the server stopped. Set the working directory to the repository root.
+The standalone checks use test-only reference kernels. They do not validate service dispatch. Run the service checks separately with the native engine and compare decoded responses and graph logs.
 
 ```bash
 export PYTHONPATH="$PWD/python:/opt/infinilm/python"
@@ -44,11 +72,11 @@ pepe 'python test/mars_v4/check_attention.py'
 pepe 'python test/mars_v4/check_index.py'
 ```
 
-Each rank owns one eighth of the vocabulary projection and contributes its local best token and score for global greedy selection. Each rank loads a column slice of query and expert gate/up weights and the corresponding input slice of the output and expert down projections. Each rank overlaps the replicated shared expert with routing. For large aligned prefills the ranks exchange heads for token shards so FlashMLA sees 64 real heads per query. Activations use dynamic token scales and the stored per-channel weight scales are expanded to FP32. The cache uses a 128-token ring, BF16 compressed keys, and FP32 compressor state. For total lengths at most 2048 all valid C4 keys fit the 512-entry budget. Longer batches compute BF16 index logits with FP32 aggregation. This can change selected keys relative to a quantized indexer.
+Each rank owns one eighth of the vocabulary projection. The routed experts use dynamic token scales and per-channel weight scales. The cache contains a 128-token ring, BF16 compressed keys and FP32 compressor state.
 
 ## Long sequences
 
-For long prefill the first 2048 positions still use all causal C4 keys. For later positions the eight workers divide the queries by sequence position when the suffix can be split evenly into sufficiently large chunks. Each worker projects its own query slice and the workers gather the selected indices in sequence order. During long decode, one stream computes the C4 index while the main stream updates the window and compressed cache. The main stream waits before it gathers the selected keys. Neither path changes the 512-key budget.
+When the combined length is at most 2048, all valid C4 keys fit the 512-entry budget. Longer batches maintain an index cache and select up to 512 compressed keys per query.
 
 ## Reference
 

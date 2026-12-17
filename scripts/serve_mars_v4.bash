@@ -16,18 +16,7 @@ export V4_MTP=${V4_MTP:-0}
 export V4_EAGER=${V4_EAGER:-}
 echo "Worker logs in $V4_LOGS"
 exec pepe '
-pids=()
-cleanup() {
-    for pid in "${pids[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
-    wait
-}
-trap cleanup EXIT
-trap "exit 143" TERM INT
-for i in {0..7}; do
-    export RANK=$i LOCAL_RANK=$i
-    "$ROOT/lib64/ld-linux-x86-64.so.2" --library-path "$LIBS" "$ROOT/opt/conda/bin/python" -u -m infinilm.llm.model_runner.mars_v4.serve "$V4_MODEL" --port "$V4_PORT" --mtp "$V4_MTP" ${V4_EAGER:+--eager} >"$V4_LOGS/$i.log" 2>&1 &
-    pids+=($!)
-    echo $! >"$V4_LOGS/$i.pid"
-done
-wait -n
+site="$ROOT/opt/conda/lib/python3.10/site-packages"
+echo $$ >"$V4_LOGS/0.pid"
+exec "$ROOT/lib64/ld-linux-x86-64.so.2" --library-path "$LIBS:$site/hctlassEx:$site/hcoplib:$INFINILM_NATIVE_DIR/infinilm/_lib" "$ROOT/opt/conda/bin/python" -u -m infinilm.llm.model_runner.mars_v4.serve "$V4_MODEL" --port "$V4_PORT" --mtp "$V4_MTP" ${V4_EAGER:+--eager} >"$V4_LOGS/0.log" 2>&1
 '

@@ -4,7 +4,8 @@ import os
 from unittest.mock import patch
 
 import torch
-from infinilm.llm.model_runner.mars_v4 import attention, weights
+from infinilm.llm.model_runner.mars_v4 import weights
+from reference import attention
 
 
 @torch.inference_mode()

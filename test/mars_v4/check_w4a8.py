@@ -4,7 +4,8 @@ import os
 
 import torch
 import torch.nn.functional as F
-from infinilm.llm.model_runner.mars_v4 import fused_experts, ops, weights
+from infinilm.llm.model_runner.mars_v4 import weights
+from reference import fused_experts, ops
 
 
 def reference(pair, expert):

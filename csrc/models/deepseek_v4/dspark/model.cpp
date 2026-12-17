@@ -1,0 +1,340 @@
+#if defined(INFINILM_V4_DSPARK) && defined(WITH_MARS)
+#include "models/models_registry.hpp"
+#include "models/infinilm_model.hpp"
+#include "global_state/forward_context.hpp"
+#include <infini/ops.h>
+#include <common/dspark_workspace.h>
+#include <infiniccl/comm.h>
+#include <map>
+#include <numeric>
+#include <iostream>
+#include <base/dspark_embed.h>
+#include <base/dspark_pre.h>
+#include <base/dspark_post.h>
+#include <base/dspark_feed_forward.h>
+#include <base/dspark_head.h>
+#include <base/dspark_tp_greedy.h>
+#include <base/dspark_markov.h>
+#include <base/dspark_accept.h>
+#include <base/dspark_advance.h>
+#include <base/dspark_commit.h>
+#include <base/dspark_tail.h>
+#include <base/dspark_rope_table.h>
+#include <base/dspark_attention.h>
+#include <base/dspark_update.h>
+#include <base/dspark_concat.h>
+#include <base/dspark_increment.h>
+
+namespace infinilm::models::deepseek_v4 {
+namespace {
+namespace rt = infini::rt::runtime;
+using namespace infini::ops;
+using T = runtime::Tensor;
+using V = std::vector<T>;
+using W = DSparkWeights;
+using D = runtime::DataType;
+constexpr auto bf=D::kBFloat16, fp=D::kFloat32, i64=D::kInt64;
+using I=int64_t;
+static void check(bool ok,const char *why){if(!ok)throw std::runtime_error(why);}
+static auto arg(T t){return t->view();}
+static auto arg(V tensors){
+    std::vector<infini::ops::Tensor> views;
+    for(auto t:tensors)views.push_back(arg(t));
+    return views;
+}
+static double arg(double x){return x;}
+template<class A> static I arg(A n){return I(n);}
+struct Replay {
+    T token,start,output;
+    V retained;
+    std::unique_ptr<DsparkWorkspace> workspace;
+    rt::Graph graph=nullptr;
+    rt::GraphExec exec=nullptr;
+    ~Replay(){
+        if(exec)rt::GraphExecDestroy(exec);
+        if(graph)rt::GraphDestroy(graph);
+    }
+};
+
+class DsparkModel final : public InfinilmModel {
+    runtime::Runtime &r;
+    infinicclComm_t comm;
+    size_t local,k,noise,vocab;
+    std::vector<int> ratios;
+    DsparkTpHandle handle;
+    W global;
+    std::vector<W> layers,draft;
+    std::vector<V> caches,windows;
+    T tables[2],positions,one,token,start;
+    bool compact=false;
+    size_t remaining=0;
+    std::map<std::pair<size_t,bool>,Replay> graphs;
+    Replay *recording=nullptr;
+
+    template<class Op,class... A> void run(A... a){
+        Op::Call(handle,infini::ops::Config{},arg(a)...);
+    }
+    T alloc(runtime::Shape shape,D dtype=bf){
+        auto t=T::empty(r,shape,dtype);
+        if(recording)recording->retained.push_back(t);
+        return t;
+    }
+    T upload(const std::vector<I>& ids,runtime::Shape shape){
+        auto dst=alloc(shape,i64);
+        check(ids.size()==dst->numel(),"invalid host data");
+        r.memcpyH2D(dst->data(),ids.data(),dst->nbytes(),false);
+        return dst;
+    }
+    T zeros(runtime::Shape shape,D dtype=bf){
+        auto t=alloc(shape,dtype);
+        r.setDeviceMemoryAsync(t->data(),0,t->nbytes(),r.stream());
+        return t;
+    }
+    T join(V tensors,size_t axis){
+        if(tensors.size()==1)return tensors[0];
+        auto shape=tensors.at(0)->shape();
+        shape.at(axis)=0;
+        for(auto t:tensors)shape[axis]+=t->size(axis);
+        auto out=alloc(shape,tensors[0]->dtype());
+        run<DsparkConcat>(tensors,axis,out);
+        return out;
+    }
+    void reduce(T t){
+        check(t->dtype()==bf && t->is_contiguous(),"invalid TP partial");
+        check(infinicclAllReduce(t->data(),t->data(),t->numel(),infinicclBFloat16,infinicclSum,comm,r.stream())==infinicclSuccess,"TP reduction");
+    }
+    T greedy(T logits,size_t b){
+        auto n=logits->size(0);
+        auto out=alloc({b,n/b},i64);
+        run<DsparkTpGreedy>(logits,local,out);
+        return out;
+    }
+    V cache(int ratio){
+        size_t slack=k?8:0;
+        V state{zeros({16,128+slack+(ratio>0?(8192+slack)/ratio:0),512})};
+        if(ratio>0)state.push_back(zeros({16,(ratio==4?8:ratio)+slack,ratio==4?2048u:1024u},fp));
+        if(ratio==4){
+            state.push_back(zeros({16,2048+slack/4,128}));
+            state.push_back(zeros({16,8+slack,512},fp));
+        }
+        return state;
+    }
+    void load(const W& shard){
+        check(global.empty(),"DSpark weights already loaded");
+        layers.resize(43);draft.resize(k?3:0);
+        for(auto &[name,t]:shard){
+            check(t && t->device()==r.device() && t->is_contiguous(),"invalid DSpark shard");
+            auto sep=name.find('/');
+            if(sep==std::string::npos)global.emplace(name,t);
+            else{
+                auto &group=name.front()=='d'?draft:layers;
+                group.at(std::stoul(name.substr(1,sep-1))).emplace(name.substr(sep+1),t);
+            }
+        }
+        std::vector<I> ids(8200);
+        std::iota(ids.begin(),ids.end(),0);
+        positions=upload(ids,{8200});
+        one=upload({1},{1});
+        for(size_t i=0;i<2;++i){
+            tables[i]=alloc({8200,32,2},fp);
+            run<DsparkRopeTable>(global.at("embed.weight"),i,tables[i]);
+        }
+        for(size_t i=0;i<43;++i)caches.push_back(cache(ratios.at(i)));
+        for(size_t i=0;i<draft.size();++i)windows.push_back(cache(-1));
+        r.syncStream();
+        if(!local)std::cerr<<"InferEngine RankWorker DsparkModel TP8 k="<<k<<" expert="<<model_config_->get<std::string>("expert_dtype")<<std::endl;
+    }
+    std::pair<T,T> project(T ids,T pos,bool pre=false,size_t off=0,bool proposal=false){
+        size_t b=ids->size(0),s=ids->size(1),n=b*s;
+        auto &blocks=proposal?draft:layers;
+        auto &state=proposal?windows:caches;
+        auto x=alloc({n,4,4096});
+        run<DsparkEmbed>(ids,proposal && blocks.front().count("draft_embed")?blocks.front().at("draft_embed"):global.at("embed.weight"),x);
+        V tails;
+        auto h=alloc({n,4096}),alpha=alloc({n,4},fp),beta=alloc({n,16},fp);
+        auto y=alloc({n,4096}),shared=alloc({n,4096}),residual=alloc({n,4,4096});
+        for(size_t i=0;i<blocks.size();++i){
+            auto &w=blocks[i];
+            int ratio=proposal?-1:ratios[i];
+            V a;
+            for(auto key:{"qkv0","qkv1","qn","kn","qb0","qb1","sink","oa","ob0","ob1"})a.push_back(w.at(key));
+            if(ratio>0)for(auto key:{"compress0","compress1","compress2"})a.push_back(w.at(key));
+            if(ratio==4)for(auto key:{"index0","index1","index2","iq0","iq1","iw"})a.push_back(w.at(key));
+            run<DsparkPre>(x,w.at("attn0"),w.at("attn1"),w.at("attn2"),w.at("attn3"),h,alpha,beta);
+            run<DsparkAttention>(h,tables[!proposal&&i>=2],pos,a,ratio,k?136:128,pre,off,b,s,compact,y,state[i]);
+            reduce(y);
+            run<DsparkPost>(x,alpha,beta,y,residual);
+            run<DsparkPre>(residual,w.at("ffn0"),w.at("ffn1"),w.at("ffn2"),w.at("ffn3"),h,alpha,beta);
+            run<DsparkFeedForward>(h,ids,w.at("gate"),w.at("route"),w.at("up0"),w.at("up1"),w.at("down0"),w.at("down1"),w.at("shared0"),w.at("shared1"),w.at("shared_down0"),w.at("shared_down1"),!proposal&&i<3,y,shared);
+            reduce(y);
+            run<Add>(y,shared,1.0,y);
+            run<DsparkPost>(residual,alpha,beta,y,x);
+            if(k && !proposal && i>=40){
+                tails.push_back(alloc({b,std::min<size_t>(s,128),4096}));
+                run<DsparkTail>(x,b,s,tails.back());
+            }
+        }
+        auto &p=proposal?blocks.back():global;
+        auto logits=alloc({pre?b:n,vocab/8});
+        run<DsparkHead>(x,p.at("hc_head_fn"),p.at("hc_head_scale"),p.at("hc_head_base"),p.at("norm.weight"),p.count("draft_head")?p.at("draft_head"):global.at("head.weight"),b,s,pre,logits);
+        if(proposal)return {logits,{}};
+        return {greedy(logits,b),k?join(tails,2):T{}};
+    }
+    void update(T features,T pos,V accepted){
+        V w{draft[0].at("main_proj"),draft[0].at("main_norm")},kv;
+        for(size_t i=0;i<3;i++){
+            for(auto key:{"qkv0","qkv1","kn"})w.push_back(draft[i].at(key));
+            kv.push_back(windows[i][0]);
+        }
+        run<DsparkUpdate>(features,pos,tables[0],w,accepted,kv);
+    }
+    T prefill(const DSparkRequest& req){
+        size_t b=req.prompts.size(),s=req.prompts.at(0).size();
+        check(b<=16 && s && req.budget>0 && s+req.budget<=8192,"invalid batch");
+        compact=s+req.budget<=2048;
+        remaining=req.budget-1;
+        V first,tails;
+        for(size_t off=0,step=8192/s;off<b;off+=step){
+            size_t m=std::min(b-off,step);
+            std::vector<I> host;
+            for(size_t j=off;j<off+m;j++){
+                check(req.prompts[j].size()==s,"unequal lengths");
+                for(auto id:req.prompts[j]){
+                    check(id>=0 && size_t(id)<vocab,"invalid token");
+                    host.push_back(id);
+                }
+            }
+            auto result=project(upload(host,{m,s}),positions->narrow({{0,0,s}}),true,off);
+            first.push_back(result.first);
+            if(k)tails.push_back(result.second);
+        }
+        token=join(first,0);
+        start=upload(std::vector<I>(b,s),{b});
+        if(!k)return token;
+        auto features=join(tails,0);
+        size_t n=features->size(1);
+        update(features,positions->narrow({{0,s-n,n}}),{});
+        return join({upload(std::vector<I>(b,1),{b,1}),token},1);
+    }
+    T block(T anchor,T offset){
+        if(!k)return project(anchor,offset).first;
+        auto b=anchor->size(0);
+        auto query=alloc({b,k},i64),pos=alloc({b,k+1},i64),dp=alloc({b,k},i64);
+        run<DsparkAdvance>(anchor,offset,positions,noise,query,pos,dp);
+        auto logits=project(query,dp->view({b*k}),false,0,true).first;
+        V seq{anchor};
+        auto scores=alloc({b,vocab/8},fp);
+        for(size_t j=0;j<k;j++){
+            run<DsparkMarkov>(logits,seq.back(),draft.back().at("markov1"),draft.back().at("markov2"),j,scores);
+            seq.push_back(greedy(scores,b));
+        }
+        auto candidate=join(seq,1);
+        auto [verified,features]=project(candidate,pos->view({b*(k+1)}));
+        auto count=alloc({b},i64);
+        run<DsparkAccept>(candidate,verified,count);
+        update(features,pos,{count});
+        return join({count->view({b,1}),verified},1);
+    }
+    void copy(T to,T from){
+        check(to->nbytes()==from->nbytes(),"graph copy mismatch");
+        r.memcpyD2D(to->data(),from->data(),to->nbytes());
+    }
+    T replay(){
+        auto b=token->size(0);
+        auto [it,fresh]=graphs.try_emplace({b,compact});
+        auto &g=it->second;
+        if(fresh){
+            g.token=alloc({b,1},i64);g.start=alloc({b},i64);
+            copy(g.token,token);copy(g.start,start);
+            for(int j=0;j<2;j++)block(g.token,g.start);
+            r.syncStream();
+            g.workspace=reserve_dspark_workspace(r.device().index(),r.stream());
+            check(rt::StreamBeginCapture(r.stream(),rt::StreamCaptureMode::kStreamCaptureModeRelaxed)==rt::kSuccess,"graph capture");
+            recording=&g;
+            try{g.output=block(g.token,g.start);}
+            catch(...){
+                recording=nullptr;
+                rt::StreamEndCapture(r.stream(),&g.graph);
+                g.workspace->finish();
+                throw;
+            }
+            recording=nullptr;
+            auto status=rt::StreamEndCapture(r.stream(),&g.graph);
+            g.workspace->finish();
+            check(status==rt::kSuccess && g.graph,"graph end");
+            check(rt::GraphInstantiate(&g.exec,g.graph)==rt::kSuccess,"graph instantiate");
+            if(!local)std::cerr<<"Captured "<<(k?"DSpark":"decode")<<" Graph batch="<<b<<" short="<<(compact?"True":"False")<<" k="<<k<<" native=RankWorker"<<std::endl;
+        }
+        copy(g.token,token);copy(g.start,start);
+        check(rt::GraphLaunch(g.exec,r.stream())==rt::kSuccess,"graph replay");
+        return g.output;
+    }
+    T decode(bool graph){
+        check(bool(token),"missing prefill");
+        auto out=graph?replay():block(token,start);
+        if(k){
+            run<DsparkCommit>(out->narrow({{1,1,k+1}}),out->narrow({{1,0,1}})->view({token->size(0)}),token,start);
+        }else{
+            token=out;
+            run<DsparkIncrement>(one,start);
+        }
+        return out;
+    }
+    Output execute(const DSparkRequest &req){
+        if(req.shards)load(req.shards->at(local));
+        check(!global.empty(),"weights missing");
+        T t;
+        if(!req.prompts.empty()) t=prefill(req);
+        else if(k) t=decode(req.graph);
+        else {
+            check(remaining>0,"decode exceeded request budget");
+            // Amortize host synchronization. Each replay consumes only the
+            // previous target argmax, with no proposal or history lookup.
+            size_t steps=req.graph?std::min<size_t>(4,remaining):1;
+            V emitted;
+            for(size_t i=0;i<steps;i++){
+                auto next=decode(req.graph);
+                if(i+1<steps){
+                    auto stable=alloc(next->shape(),i64);
+                    copy(stable,next);
+                    emitted.push_back(stable);
+                }else emitted.push_back(next);
+            }
+            t=join(emitted,1);
+            remaining-=steps;
+        }
+        Output result{};
+        if(local==0){
+            std::vector<I> host(t->numel());
+            r.memcpyD2H(host.data(),t->data(),t->nbytes());
+            size_t n=t->size(1);
+            for(size_t i=0;i<host.size();i+=n)
+                result.dspark_rows.emplace_back(host.begin()+i,host.begin()+i+n);
+        }
+        return result;
+    }
+ public:
+    DsparkModel(runtime::Runtime& runtime,std::shared_ptr<config::ModelConfig> cfg,const engine::distributed::RankInfo &rank, backends::AttentionBackend,const layers::moe::EPConfig &)
+        :r(runtime),comm(rank.comm),local(rank.tp_rank),k(cfg->get<size_t>("dspark_steps")),noise(cfg->get<size_t>("dspark_noise_token_id")),vocab(cfg->get<size_t>("vocab_size")),ratios(cfg->get<std::vector<int>>("compress_ratios")){
+        validate_runtime_construction(cfg,r,rank);
+        check(r.device().type()==runtime::Device::Type::kMars && comm && rank.tp_size==8 && rank.pp_size==1 && k<=4 && ratios.size()>=43 && vocab%8==0,"unsupported DSpark configuration");
+        model_config_=std::move(cfg);
+        handle.comm=comm;
+        handle.set_stream(r.stream());
+    }
+    Output forward(const Input& input,global_state::ForwardContext& ctx) const override{
+        check(ctx.runtime==&r && input.dspark.active,"invalid DSpark forward context");
+        return const_cast<DsparkModel*>(this)->execute(input.dspark);
+    }
+};
+std::shared_ptr<config::ModelConfig> dspark_config(std::shared_ptr<config::ModelConfig> cfg){
+    auto &json=cfg->get_config_json();
+    json["num_experts"]=json.at("n_routed_experts");
+    json["intermediate_size"]=json.at("moe_intermediate_size");
+    cfg->set_rope_algo(layers::RoPE::Algo::GPT_J);
+    return cfg;
+}
+INFINILM_REGISTER_EXPLICIT_CAUSAL_LM_MODEL(deepseek_v4,DsparkModel,dspark_config);
+}
+}
+#endif

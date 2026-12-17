@@ -6,11 +6,8 @@ import queue
 import threading
 import time
 import traceback
-from datetime import timedelta
 
 import janus
-import torch
-import torch.distributed as dist
 from tokenizers import Tokenizer
 from tokenizers.decoders import DecodeStream
 
@@ -105,43 +102,39 @@ class BatchEngine:
     async def prompt_logprobs(self, prompt):
         raise ValueError("Prompt logprobs are not supported")
 
-    @torch.inference_mode()
     def run(self):
         active = []
         waiting = []
         try:
-            torch.cuda.set_device(0)
-            with torch.cuda.stream(torch.cuda.Stream()):
-                while self._running:
-                    if not waiting:
-                        req = self.pending.get()
-                        if req is None:
+            while self._running:
+                if not waiting:
+                    req = self.pending.get()
+                    if req is None:
+                        break
+                    waiting.append(req)
+                    deadline = time.monotonic() + 0.35
+                    while len(waiting) < 16 and time.monotonic() < deadline:
+                        try:
+                            item = self.pending.get(timeout=0.035)
+                        except queue.Empty:
                             break
-                        waiting.append(req)
-                        deadline = time.monotonic() + 0.35
-                        while len(waiting) < 16 and time.monotonic() < deadline:
-                            try:
-                                item = self.pending.get(timeout=0.035)
-                            except queue.Empty:
-                                break
-                            if item is None:
-                                break
-                            waiting.append(item)
-                    while not self.pending.empty():
-                        item = self.pending.get_nowait()
-                        if item is not None:
-                            waiting.append(item)
-                    active = []
-                    remaining = []
-                    shape = waiting[0].get_prompt_length()
-                    for req in waiting:
-                        if len(active) < 16 and req.get_prompt_length() == shape:
-                            active.append(req)
-                        else:
-                            remaining.append(req)
-                    waiting = remaining
-                    self.generate(active)
-                send_header(0, 0, 0)
+                        if item is None:
+                            break
+                        waiting.append(item)
+                while not self.pending.empty():
+                    item = self.pending.get_nowait()
+                    if item is not None:
+                        waiting.append(item)
+                active = []
+                remaining = []
+                shape = waiting[0].get_prompt_length()
+                for req in waiting:
+                    if len(active) < 16 and req.get_prompt_length() == shape:
+                        active.append(req)
+                    else:
+                        remaining.append(req)
+                waiting = remaining
+                self.generate(active)
         except Exception:
             self._running = False
             self._healthy = False
@@ -162,16 +155,13 @@ class BatchEngine:
 
     def generate(self, batch):
         limit = max(req.get_max_tokens() for req in batch)
-        ids = torch.tensor([req.prompt_token_ids for req in batch], device="cuda")
-        b, s = ids.shape
+        ids = [list(req.prompt_token_ids) for req in batch]
+        b, s = len(ids), len(ids[0])
         print(f"Generating batch={b} prompt={s} limit={limit}", flush=True)
-        send_header(b, s, limit)
-        dist.broadcast(ids, 0)
         decoders = [DecodeStream(skip_special_tokens=True) for _ in batch]
         generated = [0] * b
         blocks = proposed = matched = 0
-        for output in steps(self.runner, ids, limit, self.graph):
-            rows = output.tolist()
+        for rows in self.runner.steps(ids, limit, self.graph):
             for i, row in enumerate(rows):
                 if self.runner.mtp:
                     count = row[0]
@@ -202,8 +192,6 @@ class BatchEngine:
                     )
             blocks += 1
             stop = all(req.is_finished() for req in batch)
-            signal = torch.tensor([stop], device="cuda", dtype=torch.int32)
-            dist.broadcast(signal, 0)
             if stop:
                 break
         if self.runner.mtp:
@@ -213,86 +201,31 @@ class BatchEngine:
             )
 
 
-def send_header(b, s, n):
-    dist.broadcast(torch.tensor([b, s, n], device="cuda"), 0)
-
-
-def steps(runner, ids, limit, graph):
-    for _, cache in runner.layers:
-        cache.short = ids.size(1) + limit <= 2048
-    if runner.mtp:
-        yield from runner.draft.generate(runner, ids, graph)
-        return
-    y = runner.prefill(ids)
-    yield y
-    # Each graph still consumes the previous greedy token. Amortize device
-    # synchronization over several serial steps, preserving per-request EOS.
-    width = 4 if graph and limit >= 128 else 1
-    end = ids.size(1) + limit - 1
-    for base in range(ids.size(1), end, width):
-        emitted = []
-        for pos in range(base, min(base + width, end)):
-            y = runner.decode(y, runner.positions[pos : pos + 1], graph)
-            # Graph output storage is reused by the next replay.
-            emitted.append(y.clone() if width > 1 else y)
-        yield torch.cat(emitted, 1) if width > 1 else y
-
-
-@torch.inference_mode()
-def follow(runner, graph):
-    with torch.cuda.stream(torch.cuda.Stream()):
-        header = torch.empty(3, dtype=torch.long, device="cuda")
-        signal = torch.empty(1, dtype=torch.int32, device="cuda")
-        while True:
-            dist.broadcast(header, 0)
-            b, s, n = header.tolist()
-            if not b:
-                return
-            ids = torch.empty((b, s), dtype=torch.long, device="cuda")
-            dist.broadcast(ids, 0)
-            for _ in steps(runner, ids, n, graph):
-                dist.broadcast(signal, 0)
-                if signal.item():
-                    break
-
-
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("model")
     parser.add_argument("--port", type=int, default=18223)
     parser.add_argument("--eager", action="store_true")
-    parser.add_argument("--mtp", type=int, choices=range(8), default=0)
+    parser.add_argument("--mtp", type=int, choices=range(5), default=0)
     args = parser.parse_args()
-    rank = int(os.environ["RANK"])
-    torch.cuda.set_device(rank)
-    dist.init_process_group("nccl", timeout=timedelta(hours=12))
-    from .model import Runner
+    from .native import NativeRunner
 
-    try:
-        with torch.inference_mode():
-            runner = Runner(args.model, rank, mtp=args.mtp)
-            torch.cuda.synchronize()
-            dist.barrier(device_ids=[rank])
-        if rank:
-            follow(runner, not args.eager)
-        else:
-            server = InferenceServer(
-                args.model,
-                device="mars",
-                tensor_parallel_size=8,
-                host="127.0.0.1",
-                port=args.port,
-                max_cache_len=8192,
-                max_tokens=512,
-                temperature=0,
-                enable_graph=not args.eager,
-                enable_prefix_caching=False,
-            )
-            server.engine_factory = lambda **kw: BatchEngine(runner, **kw)
-            server.model_id = "dsv4"
-            server.start()
-    finally:
-        dist.destroy_process_group()
+    runner = NativeRunner(args.model, mtp=args.mtp)
+    server = InferenceServer(
+        args.model,
+        device="mars",
+        tensor_parallel_size=8,
+        host="127.0.0.1",
+        port=args.port,
+        max_cache_len=8192,
+        max_tokens=512,
+        temperature=0,
+        enable_graph=not args.eager,
+        enable_prefix_caching=False,
+    )
+    server.engine_factory = lambda **kw: BatchEngine(runner, **kw)
+    server.model_id = "dsv4"
+    server.start()
 
 
 if __name__ == "__main__":

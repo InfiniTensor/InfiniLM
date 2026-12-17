@@ -444,6 +444,15 @@ inline void bind_infer_engine(py::module &m) {
             py::arg("visual_token_ranges") = std::nullopt,
             py::arg("target_hidden_states") = std::nullopt,
             py::arg("sample_all_positions") = false)
+#if defined(INFINILM_V4_DSPARK) && defined(WITH_MARS)
+        .def("set_dspark", [](InferEngine::Input &input, DSparkRows rows, int budget, bool graph, std::vector<DSparkWeights> shards) {
+            input.dspark = {true, graph, budget, std::move(rows), {}};
+            if (!shards.empty()) {
+                if (shards.size()!=8) throw std::invalid_argument("Expected eight DSpark shards");
+                input.dspark.shards = std::make_shared<const std::vector<DSparkWeights>>(std::move(shards));
+            }
+        })
+#endif
         .def_readwrite("input_ids", &InferEngine::Input::input_ids)
         .def_readwrite("position_ids", &InferEngine::Input::position_ids)
         .def_readwrite("past_sequence_lengths", &InferEngine::Input::past_sequence_lengths)
@@ -485,6 +494,9 @@ inline void bind_infer_engine(py::module &m) {
         .def_readwrite("sampling_rows", &InferEngine::Input::sampling_rows);
 
     py::class_<InferEngine::Output>(infer_engine, "Output")
+#if defined(INFINILM_V4_DSPARK) && defined(WITH_MARS)
+        .def_readonly("dspark_rows", &InferEngine::Output::dspark_rows)
+#endif
         .def_readwrite("output_ids", &InferEngine::Output::output_ids, "Sampled token IDs")
         .def_readwrite("logits", &InferEngine::Output::logits, "Raw logits tensor")
         .def_readwrite("hidden_states", &InferEngine::Output::hidden_states, "Raw hidden states tensor")

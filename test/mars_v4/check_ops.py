@@ -1,8 +1,8 @@
 import torch
 import torch.nn.functional as F
 from flash_mla import flash_mla_sparse_fwd
-from infinilm.llm.model_runner.mars_v4 import fused_experts
-from infinilm.llm.model_runner.mars_v4.ops import (
+from reference import fused_experts
+from reference.ops import (
     activate,
     experts,
     linear,
