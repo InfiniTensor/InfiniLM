@@ -1,6 +1,8 @@
 """
 Sampling Parameters - Configuration for text generation sampling.
 """
+from infinilm._v4_profile import PROFILE as _v4_profile
+
 
 from dataclasses import dataclass
 from typing import List, Optional
@@ -39,3 +41,8 @@ class SamplingParams:
             stop_token_ids=self.stop_token_ids.copy() if self.stop_token_ids else None,
             ignore_eos=self.ignore_eos,
         )
+    if _v4_profile == "block_fp8":
+
+        @property
+        def is_greedy(self) -> bool:
+            return self.top_k == 1 or self.top_p == 0.0 or self.temperature == 0.0

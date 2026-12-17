@@ -16,7 +16,11 @@ namespace infinilm::engine {
 
 class GraphRecordingGuard {
 public:
+#if defined(INFINILM_V4_BLOCK_FP8)
+    explicit GraphRecordingGuard(infinilm::runtime::Runtime &runtime, bool require_device_graph = false)
+#else
     explicit GraphRecordingGuard(infinilm::runtime::Runtime &runtime)
+#endif
         : runtime_(runtime) {
         runtime_.assertOwnerThread();
         if (runtime_.isGraphRecording()) {
@@ -24,7 +28,11 @@ public:
         }
         const char *strict = std::getenv("INFINILM_REQUIRE_DEVICE_GRAPH");
         runtime_.startGraphRecording(
+#if defined(INFINILM_V4_BLOCK_FP8)
+            require_device_graph || (strict != nullptr && std::string_view(strict) == "1"));
+#else
             strict != nullptr && std::string_view(strict) == "1");
+#endif
         active_ = true;
     }
 
@@ -39,9 +47,17 @@ public:
     GraphRecordingGuard(GraphRecordingGuard &&) = delete;
     GraphRecordingGuard &operator=(GraphRecordingGuard &&) = delete;
 
+#if defined(INFINILM_V4_BLOCK_FP8)
+    std::shared_ptr<infinilm::execution::graph::Graph> finish(const infini::ops::HostInputLookup &host_input = {}, bool retain_intermediates = false) {
+#else
     std::shared_ptr<infinilm::execution::graph::Graph> finish(const infini::ops::HostInputLookup &host_input = {}) {
+#endif
         try {
+#if defined(INFINILM_V4_BLOCK_FP8)
+            auto graph = runtime_.stopGraphRecording(host_input, retain_intermediates);
+#else
             auto graph = runtime_.stopGraphRecording(host_input);
+#endif
             active_ = false;
             return graph;
         } catch (...) {

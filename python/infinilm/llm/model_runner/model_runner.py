@@ -1,3 +1,5 @@
+from infinilm._v4_profile import PROFILE as _v4_profile
+
 import logging
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -15,7 +17,10 @@ from infinilm.kv_connector import (
 from infinilm.llm.model_runner.speculative_runner import SpeculativeRunner
 from infinilm.llm.nsa_paged_owner import freeze_model_input
 from infinilm.modeling_utils import load_model_state_dict_by_file
-from infinilm.processors import AutoInfinilmProcessor
+if _v4_profile == "block_fp8":
+    from infinilm.processors import AutoInfinilmProcessor, get_processor_class
+else:
+    from infinilm.processors import AutoInfinilmProcessor
 
 from ... import _core as infinicore
 
@@ -51,11 +56,19 @@ class ModelRunner:
         self._nsa_scheduler = None
         self.kv_transfer_config = config.kv_transfer_config
         logger.info(f"kv_transfer_config: {self.kv_transfer_config}")
+        if _v4_profile == "block_fp8":
 
-        self._nsa_paged_owner = (
-            config.cache_type == "paged"
-            and read_hf_config(config.model_path).get("model_type") == "videonsa"
-        )
+            hf_config = read_hf_config(config.model_path)
+            model_type = hf_config["model_type"]
+            self._nsa_paged_owner = (
+                config.cache_type == "paged" and model_type == "videonsa"
+            )
+        else:
+
+            self._nsa_paged_owner = (
+                config.cache_type == "paged"
+                and read_hf_config(config.model_path).get("model_type") == "videonsa"
+            )
         if self._nsa_paged_owner and (
             config.draft_model_path is not None
             or (
@@ -66,6 +79,12 @@ class ModelRunner:
             raise ValueError(
                 "NSA request ownership does not support speculative decoding or KV transfer"
             )
+        if _v4_profile == "block_fp8":
+            native_runner = None
+            if config.pipeline_parallel_size == 1:
+                native_runner = get_processor_class(model_type).native_speculative_runner()
+                if native_runner is not None:
+                    native_runner.configure_model(config, hf_config)
         self._init_device()
 
         # Initialize KV cache based on cache type
@@ -86,29 +105,55 @@ class ModelRunner:
             logger.info(f"Using Paged KV Cache with num_blocks={config.num_blocks}")
         else:
             raise ValueError(f"Unsupported cache_type: {config.cache_type}")
+        if _v4_profile == "block_fp8":
 
-        # InferEngine creates the per-node TP communicator first. For PP it then
-        # uses the short-lived C++ TCP rendezvous to bootstrap one global
-        # InfiniCCL communicator spanning every (PP stage, TP rank) pair.
-        self.model_engine = InferEngine(
-            model_path=config.model_path,
-            device=self.device,
-            distributed_config=DistConfig(
-                config.tensor_parallel_size,
-                moe_ep_backend=config.moe_ep_backend,
-                moe_ep_size=config.moe_ep_size,
-                pp_size=config.pipeline_parallel_size,
-                pp_stage=config.pipeline_parallel_stage,
-                master_addr=config.master_addr,
-                master_port=config.master_port,
-            ),
-            cache_config=cache_config,
-            enable_graph_compiling=config.enable_graph,
-            attention_backend=config.attn_backend,
-            use_mla=config.use_mla,
-            weight_load_mode=config.weight_load_mode,
-            pre_transpose=config.pre_transpose,
-        )
+            # InferEngine creates the per-node TP communicator first. For PP it then
+            # uses the short-lived C++ TCP rendezvous to bootstrap one global
+            # InfiniCCL communicator spanning every (PP stage, TP rank) pair.
+            self.model_engine = InferEngine(
+                model_path=config.model_path,
+                device=self.device,
+                distributed_config=DistConfig(
+                    config.tensor_parallel_size,
+                    moe_ep_backend=config.moe_ep_backend,
+                    moe_ep_size=config.moe_ep_size,
+                    pp_size=config.pipeline_parallel_size,
+                    pp_stage=config.pipeline_parallel_stage,
+                    master_addr=config.master_addr,
+                    master_port=config.master_port,
+                ),
+                cache_config=cache_config,
+                enable_graph_compiling=config.enable_graph,
+                attention_backend=config.attn_backend,
+                use_mla=config.use_mla,
+                weight_load_mode=config.weight_load_mode,
+                pre_transpose=config.pre_transpose,
+                hf_config=hf_config,
+            )
+        else:
+
+            # InferEngine creates the per-node TP communicator first. For PP it then
+            # uses the short-lived C++ TCP rendezvous to bootstrap one global
+            # InfiniCCL communicator spanning every (PP stage, TP rank) pair.
+            self.model_engine = InferEngine(
+                model_path=config.model_path,
+                device=self.device,
+                distributed_config=DistConfig(
+                    config.tensor_parallel_size,
+                    moe_ep_backend=config.moe_ep_backend,
+                    moe_ep_size=config.moe_ep_size,
+                    pp_size=config.pipeline_parallel_size,
+                    pp_stage=config.pipeline_parallel_stage,
+                    master_addr=config.master_addr,
+                    master_port=config.master_port,
+                ),
+                cache_config=cache_config,
+                enable_graph_compiling=config.enable_graph,
+                attention_backend=config.attn_backend,
+                use_mla=config.use_mla,
+                weight_load_mode=config.weight_load_mode,
+                pre_transpose=config.pre_transpose,
+            )
 
         if self.model_engine.model_type == "minicpm_eagle":
             raise RuntimeError(
@@ -125,9 +170,15 @@ class ModelRunner:
 
         self.speculative_runner = None
         if config.draft_model_path is not None:
-            self.speculative_runner = SpeculativeRunner(
-                config, self.model_engine, self.device
-            )
+            if _v4_profile == "block_fp8":
+                runner_type = native_runner or SpeculativeRunner
+                self.speculative_runner = runner_type(
+                    config, self.model_engine, self.device
+                )
+            else:
+                self.speculative_runner = SpeculativeRunner(
+                    config, self.model_engine, self.device
+                )
 
         self.processor = (
             AutoInfinilmProcessor.from_pretrained(config.model_path)
@@ -278,18 +329,27 @@ class ModelRunner:
 
         if self._nsa_paged_owner:
             freeze_model_input(self.model_engine, nsa_owner, model_input, infinicore)
+        if _v4_profile == "block_fp8":
 
-        if (
-            self.speculative_runner is not None
-            and not any(request.chunked_prefill_pending for request in requests)
-            and all(
-                request.sampling_params.top_k == 1
-                or request.sampling_params.top_p == 0.0
-                or request.sampling_params.temperature == 0.0
-                for request in requests
-            )
-        ):
-            return self._model_forward_with_speculative(scheduler_output, model_input)
+            if (
+                self.speculative_runner is not None
+                and not any(request.chunked_prefill_pending for request in requests)
+                and all(request.sampling_params.is_greedy for request in requests)
+            ):
+                return self._model_forward_with_speculative(scheduler_output, model_input)
+        else:
+
+            if (
+                self.speculative_runner is not None
+                and not any(request.chunked_prefill_pending for request in requests)
+                and all(
+                    request.sampling_params.top_k == 1
+                    or request.sampling_params.top_p == 0.0
+                    or request.sampling_params.temperature == 0.0
+                    for request in requests
+                )
+            ):
+                return self._model_forward_with_speculative(scheduler_output, model_input)
 
         model_input["sampling_rows"] = [
             (

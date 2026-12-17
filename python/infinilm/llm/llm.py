@@ -5,6 +5,8 @@ This module provides:
 - LLM class for batch generation (offline use)
 - AsyncLLM class for asynchronous streaming (server use)
 """
+from infinilm._v4_profile import PROFILE as _v4_profile
+
 
 import asyncio
 import ctypes
@@ -161,100 +163,198 @@ class LLMEngine:
         # Initialize processor
         self.processor = self.model_runner.processor
         self.tokenizer = self.processor.get_tokenizer()
+        if _v4_profile == "block_fp8":
 
-        # Initialize KV cache based on cache type
-        if config.cache_type == "static":
-            if config.chunked_prefill_size:
-                logger.warning(
-                    "chunked_prefill_size requires paged attention; "
-                    "ignoring it with cache_type='static'"
-                )
-            self.scheduler = StaticScheduler(
-                max_cache_len=config.max_cache_len,
-                enable_prefix_caching=config.enable_prefix_caching,
-                cache_capacity=config.static_cache_capacity,
-                on_aborted_request=self._on_static_scheduler_abort,
-            )
-            logger.info(
-                f"Using Static KV Cache with max_cache_len={config.max_cache_len}"
-            )
-        elif config.cache_type == "paged":
-            connector = None
-            if config.kv_transfer_config and config.kv_transfer_config.kv_connector:
-                connector = KVConnectorFactory.create_connector(
-                    connector_name=config.kv_transfer_config.kv_connector,
-                    role=KVConnectorRole.SCHEDULER,
-                    kv_transfer_config=config.kv_transfer_config,
+            # Initialize KV cache based on cache type
+            if config.cache_type == "static":
+                if config.chunked_prefill_size:
+                    logger.warning(
+                        "chunked_prefill_size requires paged attention; "
+                        "ignoring it with cache_type='static'"
+                    )
+                self.scheduler = StaticScheduler(
+                    max_cache_len=config.max_cache_len,
+                    enable_prefix_caching=config.enable_prefix_caching,
+                    cache_capacity=config.static_cache_capacity,
+                    on_aborted_request=self._on_static_scheduler_abort,
+                    speculative=config.draft_model_path is not None,
+                    prefill_batching=self.processor.supports_static_prefill_batching,
                 )
                 logger.info(
-                    f"KV Connector created: {config.kv_transfer_config.kv_connector} "
-                    f"(role={config.kv_transfer_config.kv_role})"
+                    f"Using Static KV Cache with max_cache_len={config.max_cache_len}"
                 )
-            model_engine = self.model_runner.model_engine
-            llm_config = model_engine.hf_config
-            if "text_config" in llm_config:
-                llm_config = llm_config["text_config"]
+            elif config.cache_type == "paged":
+                connector = None
+                if config.kv_transfer_config and config.kv_transfer_config.kv_connector:
+                    connector = KVConnectorFactory.create_connector(
+                        connector_name=config.kv_transfer_config.kv_connector,
+                        role=KVConnectorRole.SCHEDULER,
+                        kv_transfer_config=config.kv_transfer_config,
+                    )
+                    logger.info(
+                        f"KV Connector created: {config.kv_transfer_config.kv_connector} "
+                        f"(role={config.kv_transfer_config.kv_role})"
+                    )
+                model_engine = self.model_runner.model_engine
+                llm_config = model_engine.hf_config
+                if "text_config" in llm_config:
+                    llm_config = llm_config["text_config"]
 
-            max_position_embeddings = llm_config.get(
-                "max_position_embeddings", config.max_cache_len
-            )
-            # Worst-case request budget for admission checks: the paged
-            # pool holds num_blocks * block_size tokens (matches the
-            # scheduler's block accounting), and the model itself caps at
-            # max_position_embeddings. AddRequest rejects early over both.
-            self._max_request_tokens = min(
-                config.num_blocks * config.block_size,
-                int(max_position_embeddings),
-            )
-            num_mamba_cache_blocks = max(2, config.num_blocks // 4)
+                max_position_embeddings = llm_config.get(
+                    "max_position_embeddings", config.max_cache_len
+                )
+                # Worst-case request budget for admission checks: the paged
+                # pool holds num_blocks * block_size tokens (matches the
+                # scheduler's block accounting), and the model itself caps at
+                # max_position_embeddings. AddRequest rejects early over both.
+                self._max_request_tokens = min(
+                    config.num_blocks * config.block_size,
+                    int(max_position_embeddings),
+                )
+                num_mamba_cache_blocks = max(2, config.num_blocks // 4)
 
-            max_num_batched_tokens = int(
-                os.getenv("INFINILM_MAX_NUM_BATCHED_TOKENS", max_position_embeddings)
-            )
-            assert 1024 <= max_num_batched_tokens <= max_position_embeddings
+                max_num_batched_tokens = int(
+                    os.getenv("INFINILM_MAX_NUM_BATCHED_TOKENS", max_position_embeddings)
+                )
+                assert 1024 <= max_num_batched_tokens <= max_position_embeddings
 
-            if (
-                config.enable_mixed_batching
-                and connector is None
-                and (
-                    type(self.processor).build_model_inputs
-                    is not BasicLLMProcessor.build_model_inputs
-                    or self.model_runner.speculative_runner is not None
-                    or config.use_mla
+                if (
+                    config.enable_mixed_batching
+                    and connector is None
+                    and (
+                        type(self.processor).build_model_inputs
+                        is not BasicLLMProcessor.build_model_inputs
+                        or self.model_runner.speculative_runner is not None
+                        or config.use_mla
+                    )
+                ):
+                    raise ValueError(
+                        "mixed batching requires the standard paged text processor and attention path"
+                    )
+                self.scheduler = Scheduler(
+                    max_batch_size=config.max_batch_size,
+                    num_blocks=config.num_blocks,
+                    block_size=config.block_size,
+                    max_num_batched_tokens=max_num_batched_tokens,
+                    connector=connector,
+                    has_mamba_cache=has_mamba_cache,
+                    has_linear_attention_layers=(model_supports_state_snapshots(hf_config)),
+                    num_mamba_cache_blocks=num_mamba_cache_blocks,
+                    enable_prefix_caching=config.enable_prefix_caching,
+                    nsa_owner_pool_epoch=(
+                        model_engine.get_nsa_pool_epoch()
+                        if model_engine.model_type == "videonsa"
+                        else None
+                    ),
+                    chunked_prefill_size=config.chunked_prefill_size,
+                    enable_mixed_batching=config.enable_mixed_batching,
                 )
-            ):
-                raise ValueError(
-                    "mixed batching requires the standard paged text processor and attention path"
-                )
-            self.scheduler = Scheduler(
-                max_batch_size=config.max_batch_size,
-                num_blocks=config.num_blocks,
-                block_size=config.block_size,
-                max_num_batched_tokens=max_num_batched_tokens,
-                connector=connector,
-                has_mamba_cache=has_mamba_cache,
-                has_linear_attention_layers=(model_supports_state_snapshots(hf_config)),
-                num_mamba_cache_blocks=num_mamba_cache_blocks,
-                enable_prefix_caching=config.enable_prefix_caching,
-                nsa_owner_pool_epoch=(
-                    model_engine.get_nsa_pool_epoch()
-                    if model_engine.model_type == "videonsa"
-                    else None
-                ),
-                chunked_prefill_size=config.chunked_prefill_size,
-                enable_mixed_batching=config.enable_mixed_batching,
-            )
-            if model_engine.model_type == "videonsa":
-                self.model_runner.bind_nsa_scheduler(self.scheduler)
-            logger.info(f"Using Paged KV Cache with num_blocks={config.num_blocks}")
-            if has_mamba_cache:
-                logger.info(
-                    "Using Mamba cache with num_blocks=%s, zero_state_index=0",
-                    num_mamba_cache_blocks,
-                )
-                self._bind_mamba_state_copier()
+                if model_engine.model_type == "videonsa":
+                    self.model_runner.bind_nsa_scheduler(self.scheduler)
+                logger.info(f"Using Paged KV Cache with num_blocks={config.num_blocks}")
+                if has_mamba_cache:
+                    logger.info(
+                        "Using Mamba cache with num_blocks=%s, zero_state_index=0",
+                        num_mamba_cache_blocks,
+                    )
+                    self._bind_mamba_state_copier()
+            else:
+                raise ValueError(f"Unsupported cache_type: {config.cache_type}")
         else:
-            raise ValueError(f"Unsupported cache_type: {config.cache_type}")
+
+            # Initialize KV cache based on cache type
+            if config.cache_type == "static":
+                if config.chunked_prefill_size:
+                    logger.warning(
+                        "chunked_prefill_size requires paged attention; "
+                        "ignoring it with cache_type='static'"
+                    )
+                self.scheduler = StaticScheduler(
+                    max_cache_len=config.max_cache_len,
+                    enable_prefix_caching=config.enable_prefix_caching,
+                    cache_capacity=config.static_cache_capacity,
+                    on_aborted_request=self._on_static_scheduler_abort,
+                )
+                logger.info(
+                    f"Using Static KV Cache with max_cache_len={config.max_cache_len}"
+                )
+            elif config.cache_type == "paged":
+                connector = None
+                if config.kv_transfer_config and config.kv_transfer_config.kv_connector:
+                    connector = KVConnectorFactory.create_connector(
+                        connector_name=config.kv_transfer_config.kv_connector,
+                        role=KVConnectorRole.SCHEDULER,
+                        kv_transfer_config=config.kv_transfer_config,
+                    )
+                    logger.info(
+                        f"KV Connector created: {config.kv_transfer_config.kv_connector} "
+                        f"(role={config.kv_transfer_config.kv_role})"
+                    )
+                model_engine = self.model_runner.model_engine
+                llm_config = model_engine.hf_config
+                if "text_config" in llm_config:
+                    llm_config = llm_config["text_config"]
+
+                max_position_embeddings = llm_config.get(
+                    "max_position_embeddings", config.max_cache_len
+                )
+                # Worst-case request budget for admission checks: the paged
+                # pool holds num_blocks * block_size tokens (matches the
+                # scheduler's block accounting), and the model itself caps at
+                # max_position_embeddings. AddRequest rejects early over both.
+                self._max_request_tokens = min(
+                    config.num_blocks * config.block_size,
+                    int(max_position_embeddings),
+                )
+                num_mamba_cache_blocks = max(2, config.num_blocks // 4)
+
+                max_num_batched_tokens = int(
+                    os.getenv("INFINILM_MAX_NUM_BATCHED_TOKENS", max_position_embeddings)
+                )
+                assert 1024 <= max_num_batched_tokens <= max_position_embeddings
+
+                if (
+                    config.enable_mixed_batching
+                    and connector is None
+                    and (
+                        type(self.processor).build_model_inputs
+                        is not BasicLLMProcessor.build_model_inputs
+                        or self.model_runner.speculative_runner is not None
+                        or config.use_mla
+                    )
+                ):
+                    raise ValueError(
+                        "mixed batching requires the standard paged text processor and attention path"
+                    )
+                self.scheduler = Scheduler(
+                    max_batch_size=config.max_batch_size,
+                    num_blocks=config.num_blocks,
+                    block_size=config.block_size,
+                    max_num_batched_tokens=max_num_batched_tokens,
+                    connector=connector,
+                    has_mamba_cache=has_mamba_cache,
+                    has_linear_attention_layers=(model_supports_state_snapshots(hf_config)),
+                    num_mamba_cache_blocks=num_mamba_cache_blocks,
+                    enable_prefix_caching=config.enable_prefix_caching,
+                    nsa_owner_pool_epoch=(
+                        model_engine.get_nsa_pool_epoch()
+                        if model_engine.model_type == "videonsa"
+                        else None
+                    ),
+                    chunked_prefill_size=config.chunked_prefill_size,
+                    enable_mixed_batching=config.enable_mixed_batching,
+                )
+                if model_engine.model_type == "videonsa":
+                    self.model_runner.bind_nsa_scheduler(self.scheduler)
+                logger.info(f"Using Paged KV Cache with num_blocks={config.num_blocks}")
+                if has_mamba_cache:
+                    logger.info(
+                        "Using Mamba cache with num_blocks=%s, zero_state_index=0",
+                        num_mamba_cache_blocks,
+                    )
+                    self._bind_mamba_state_copier()
+            else:
+                raise ValueError(f"Unsupported cache_type: {config.cache_type}")
 
         self.cache_type = config.cache_type
 
@@ -675,42 +775,139 @@ class LLMEngine:
 
 class LLM:
     """High-level LLM interface for batch generation."""
+    if _v4_profile == "block_fp8":
 
-    def __init__(
-        self,
-        model_path: str,
-        draft_model_path: Optional[str] = None,
-        num_draft_tokens: int = 4,
-        device: str = "cuda",
-        dtype: str = "float16",
-        tensor_parallel_size: int = 1,
-        pipeline_parallel_size: int = 1,
-        pipeline_parallel_stage: int = 0,
-        master_addr: str = "127.0.0.1",
-        master_port: int = 29500,
-        moe_ep_backend: str = "disabled",
-        moe_ep_size: int = 1,
-        cache_type: str = "paged",
-        max_batch_size: int = 16,
-        max_tokens: int = 4096,
-        num_blocks: int = 512,
-        block_size: int = 256,
-        max_cache_len: int = 4096,
-        temperature: float = 1.0,
-        top_p: float = 0.8,
-        top_k: int = 1,
-        enable_graph: bool = False,
-        attn_backend: str = "default",
-        use_mla: bool = False,
-        pre_transpose: bool = False,
-        weight_load_mode: str = "async",
-        skip_load: bool = False,
-        enable_prefix_caching: bool = True,
-        static_cache_capacity: int = 1,
-        chunked_prefill_size: int = 0,
-        enable_mixed_batching: bool = False,
-    ):
-        """Initialize LLM.
+        def __init__(
+            self,
+            model_path: str,
+            draft_model_path: Optional[str] = None,
+            num_draft_tokens: int = 4,
+            device: str = "cuda",
+            dtype: str = "float16",
+            tensor_parallel_size: int = 1,
+            pipeline_parallel_size: int = 1,
+            pipeline_parallel_stage: int = 0,
+            master_addr: str = "127.0.0.1",
+            master_port: int = 29500,
+            moe_ep_backend: str = "disabled",
+            moe_ep_size: int = 1,
+            cache_type: str = "paged",
+            max_batch_size: int = 16,
+            max_tokens: int = 4096,
+            num_blocks: int = 512,
+            block_size: int = 256,
+            max_cache_len: int = 4096,
+            temperature: float = 1.0,
+            top_p: float = 0.8,
+            top_k: int = 1,
+            enable_graph: bool = False,
+            attn_backend: str = "default",
+            use_mla: bool = False,
+            pre_transpose: bool = False,
+            weight_load_mode: str = "async",
+            skip_load: bool = False,
+            enable_prefix_caching: bool = True,
+            static_cache_capacity: int = 1,
+            chunked_prefill_size: int = 0,
+            enable_mixed_batching: bool = False,
+            compilation_config: Optional[dict] = None,
+        ):
+            """Initialize LLM.
+
+        Args:
+            model_path: Path to the model directory.
+            device: Device type ('cpu', 'cuda', 'mlu', 'moore').
+            dtype: Data type ('float16', 'bfloat16', 'float32').
+            tensor_parallel_size: Number of devices for tensor parallelism.
+            cache_type: Cache type ('paged' or 'static').
+            max_batch_size: Maximum batch size (only for paged cache).
+            static_cache_capacity: Static KV row capacity; separate prefills and batched decode.
+            max_tokens: Default maximum tokens to generate.
+            num_blocks: Number of KV cache blocks (only for paged cache).
+            block_size: Size of each KV cache block (only for paged cache).
+            max_cache_len: Maximum sequence length (only for static cache).
+            temperature: Default sampling temperature.
+            top_p: Default top-p sampling parameter.
+            top_k: Default top-k sampling parameter.
+            enable_graph: Whether to enable graph compiling.
+            compilation_config: Capture query-token sizes and limit, used with enable_graph.
+            attn_backend: Attention backend to use ('default', 'flash-attn').
+            use_mla: Whether to use DeepSeek V2 MLA attention when supported.
+            weight_load_mode: Weight loading mode across tensor-parallel workers.
+        """
+            config = EngineConfig(
+                model_path=model_path,
+                draft_model_path=draft_model_path,
+                num_draft_tokens=num_draft_tokens,
+                device=device,
+                dtype=dtype,
+                tensor_parallel_size=tensor_parallel_size,
+                pipeline_parallel_size=pipeline_parallel_size,
+                pipeline_parallel_stage=pipeline_parallel_stage,
+                master_addr=master_addr,
+                master_port=master_port,
+                moe_ep_backend=moe_ep_backend,
+                moe_ep_size=moe_ep_size,
+                cache_type=cache_type,
+                max_batch_size=max_batch_size,
+                static_cache_capacity=static_cache_capacity,
+                chunked_prefill_size=chunked_prefill_size,
+                enable_mixed_batching=enable_mixed_batching,
+                compilation_config=compilation_config,
+                max_tokens=max_tokens,
+                num_blocks=num_blocks,
+                block_size=block_size,
+                max_cache_len=max_cache_len,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                enable_graph=enable_graph,
+                attn_backend=attn_backend,
+                use_mla=use_mla,
+                pre_transpose=pre_transpose,
+                weight_load_mode=weight_load_mode,
+                skip_load=skip_load,
+                enable_prefix_caching=enable_prefix_caching,
+            )
+            self.engine = LLMEngine(config)
+            self.config = config
+    else:
+
+        def __init__(
+            self,
+            model_path: str,
+            draft_model_path: Optional[str] = None,
+            num_draft_tokens: int = 4,
+            device: str = "cuda",
+            dtype: str = "float16",
+            tensor_parallel_size: int = 1,
+            pipeline_parallel_size: int = 1,
+            pipeline_parallel_stage: int = 0,
+            master_addr: str = "127.0.0.1",
+            master_port: int = 29500,
+            moe_ep_backend: str = "disabled",
+            moe_ep_size: int = 1,
+            cache_type: str = "paged",
+            max_batch_size: int = 16,
+            max_tokens: int = 4096,
+            num_blocks: int = 512,
+            block_size: int = 256,
+            max_cache_len: int = 4096,
+            temperature: float = 1.0,
+            top_p: float = 0.8,
+            top_k: int = 1,
+            enable_graph: bool = False,
+            attn_backend: str = "default",
+            use_mla: bool = False,
+            pre_transpose: bool = False,
+            weight_load_mode: str = "async",
+            skip_load: bool = False,
+            enable_prefix_caching: bool = True,
+            static_cache_capacity: int = 1,
+            chunked_prefill_size: int = 0,
+            enable_mixed_batching: bool = False,
+        ):
+            """Initialize LLM.
 
         Args:
             model_path: Path to the model directory.
@@ -732,41 +929,41 @@ class LLM:
             use_mla: Whether to use DeepSeek V2 MLA attention when supported.
             weight_load_mode: Weight loading mode across tensor-parallel workers.
         """
-        config = EngineConfig(
-            model_path=model_path,
-            draft_model_path=draft_model_path,
-            num_draft_tokens=num_draft_tokens,
-            device=device,
-            dtype=dtype,
-            tensor_parallel_size=tensor_parallel_size,
-            pipeline_parallel_size=pipeline_parallel_size,
-            pipeline_parallel_stage=pipeline_parallel_stage,
-            master_addr=master_addr,
-            master_port=master_port,
-            moe_ep_backend=moe_ep_backend,
-            moe_ep_size=moe_ep_size,
-            cache_type=cache_type,
-            max_batch_size=max_batch_size,
-            static_cache_capacity=static_cache_capacity,
-            chunked_prefill_size=chunked_prefill_size,
-            enable_mixed_batching=enable_mixed_batching,
-            max_tokens=max_tokens,
-            num_blocks=num_blocks,
-            block_size=block_size,
-            max_cache_len=max_cache_len,
-            temperature=temperature,
-            top_p=top_p,
-            top_k=top_k,
-            enable_graph=enable_graph,
-            attn_backend=attn_backend,
-            use_mla=use_mla,
-            pre_transpose=pre_transpose,
-            weight_load_mode=weight_load_mode,
-            skip_load=skip_load,
-            enable_prefix_caching=enable_prefix_caching,
-        )
-        self.engine = LLMEngine(config)
-        self.config = config
+            config = EngineConfig(
+                model_path=model_path,
+                draft_model_path=draft_model_path,
+                num_draft_tokens=num_draft_tokens,
+                device=device,
+                dtype=dtype,
+                tensor_parallel_size=tensor_parallel_size,
+                pipeline_parallel_size=pipeline_parallel_size,
+                pipeline_parallel_stage=pipeline_parallel_stage,
+                master_addr=master_addr,
+                master_port=master_port,
+                moe_ep_backend=moe_ep_backend,
+                moe_ep_size=moe_ep_size,
+                cache_type=cache_type,
+                max_batch_size=max_batch_size,
+                static_cache_capacity=static_cache_capacity,
+                chunked_prefill_size=chunked_prefill_size,
+                enable_mixed_batching=enable_mixed_batching,
+                max_tokens=max_tokens,
+                num_blocks=num_blocks,
+                block_size=block_size,
+                max_cache_len=max_cache_len,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                enable_graph=enable_graph,
+                attn_backend=attn_backend,
+                use_mla=use_mla,
+                pre_transpose=pre_transpose,
+                weight_load_mode=weight_load_mode,
+                skip_load=skip_load,
+                enable_prefix_caching=enable_prefix_caching,
+            )
+            self.engine = LLMEngine(config)
+            self.config = config
 
     def close(self):
         self.engine.close()
@@ -921,43 +1118,158 @@ class LLM:
 
 class AsyncLLMEngine:
     """Asynchronous LLM engine for server use with streaming support."""
+    if _v4_profile == "block_fp8":
 
-    def __init__(
-        self,
-        model_path: str,
-        draft_model_path: Optional[str] = None,
-        num_draft_tokens: int = 4,
-        device: str = "cuda",
-        dtype: str = "float16",
-        tensor_parallel_size: int = 1,
-        pipeline_parallel_size: int = 1,
-        pipeline_parallel_stage: int = 0,
-        master_addr: str = "127.0.0.1",
-        master_port: int = 29500,
-        moe_ep_backend: str = "disabled",
-        moe_ep_size: int = 1,
-        cache_type: str = "paged",
-        max_batch_size: int = 16,
-        max_tokens: int = 512,
-        num_blocks: int = 512,
-        block_size: int = 256,
-        max_cache_len: int = 4096,
-        temperature: float = 1.0,
-        top_p: float = 0.8,
-        top_k: int = 1,
-        enable_graph: bool = False,
-        attn_backend: str = "default",
-        kv_transfer_config: Optional[KVTransferConfig] = None,
-        use_mla: bool = False,
-        pre_transpose: bool = False,
-        skip_load: bool = False,
-        weight_load_mode: str = "async",
-        enable_prefix_caching: bool = True,
-        static_cache_capacity: int = 1,
-        chunked_prefill_size: int = 0,
-        enable_mixed_batching: bool = False,
-    ):
-        """Initialize AsyncLLMEngine.
+        def __init__(
+            self,
+            model_path: str,
+            draft_model_path: Optional[str] = None,
+            num_draft_tokens: int = 4,
+            device: str = "cuda",
+            dtype: str = "float16",
+            tensor_parallel_size: int = 1,
+            pipeline_parallel_size: int = 1,
+            pipeline_parallel_stage: int = 0,
+            master_addr: str = "127.0.0.1",
+            master_port: int = 29500,
+            moe_ep_backend: str = "disabled",
+            moe_ep_size: int = 1,
+            cache_type: str = "paged",
+            max_batch_size: int = 16,
+            max_tokens: int = 512,
+            num_blocks: int = 512,
+            block_size: int = 256,
+            max_cache_len: int = 4096,
+            temperature: float = 1.0,
+            top_p: float = 0.8,
+            top_k: int = 1,
+            enable_graph: bool = False,
+            attn_backend: str = "default",
+            kv_transfer_config: Optional[KVTransferConfig] = None,
+            use_mla: bool = False,
+            pre_transpose: bool = False,
+            skip_load: bool = False,
+            weight_load_mode: str = "async",
+            enable_prefix_caching: bool = True,
+            static_cache_capacity: int = 1,
+            chunked_prefill_size: int = 0,
+            enable_mixed_batching: bool = False,
+            compilation_config: Optional[dict] = None,
+        ):
+            """Initialize AsyncLLMEngine.
+
+        Args:
+            model_path: Path to the model directory.
+            device: Device type ('cpu', 'cuda', 'mlu', 'moore').
+            dtype: Data type ('float16', 'bfloat16', 'float32').
+            tensor_parallel_size: Number of devices for tensor parallelism.
+            cache_type: Cache type ('paged' or 'static').
+            max_batch_size: Maximum batch size (only for paged cache).
+            static_cache_capacity: Static KV row capacity; separate prefills and batched decode.
+            max_tokens: Default maximum tokens to generate.
+            num_blocks: Number of KV cache blocks (only for paged cache).
+            block_size: Size of each KV cache block (only for paged cache).
+            max_cache_len: Maximum sequence length (only for static cache).
+            temperature: Default sampling temperature.
+            top_p: Default top-p sampling parameter.
+            top_k: Default top-k sampling parameter.
+            enable_graph: Whether to enable graph compiling.
+            compilation_config: Capture query-token sizes and limit, used with enable_graph.
+            attn_backend: Attention backend to use ('default', 'flash-attn').
+            kv_connector: KV connector type ('MooncakeConnector').
+            kv_role: Role in KV connector ('kv_producer' or 'kv_consumer').
+            kv_connector_extra_config: Extra config dict for KV connector.
+            use_mla: Whether to use DeepSeek V2 MLA attention when supported.
+            skip_load: Whether to skip loading model weights.
+            weight_load_mode: Weight loading mode across tensor-parallel workers.
+        """
+            config = EngineConfig(
+                model_path=model_path,
+                draft_model_path=draft_model_path,
+                num_draft_tokens=num_draft_tokens,
+                device=device,
+                dtype=dtype,
+                tensor_parallel_size=tensor_parallel_size,
+                pipeline_parallel_size=pipeline_parallel_size,
+                pipeline_parallel_stage=pipeline_parallel_stage,
+                master_addr=master_addr,
+                master_port=master_port,
+                moe_ep_backend=moe_ep_backend,
+                moe_ep_size=moe_ep_size,
+                cache_type=cache_type,
+                max_batch_size=max_batch_size,
+                static_cache_capacity=static_cache_capacity,
+                chunked_prefill_size=chunked_prefill_size,
+                enable_mixed_batching=enable_mixed_batching,
+                compilation_config=compilation_config,
+                max_tokens=max_tokens,
+                num_blocks=num_blocks,
+                block_size=block_size,
+                max_cache_len=max_cache_len,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                enable_graph=enable_graph,
+                attn_backend=attn_backend,
+                kv_transfer_config=kv_transfer_config,
+                use_mla=use_mla,
+                pre_transpose=pre_transpose,
+                skip_load=skip_load,
+                weight_load_mode=weight_load_mode,
+                enable_prefix_caching=enable_prefix_caching,
+            )
+            self.engine = LLMEngine(config)
+            self.engine._async_abort_owner = True
+            self.config = config
+
+            self._running = False
+            self._step_thread: Optional[threading.Thread] = None
+            self._loop: Optional[asyncio.AbstractEventLoop] = None
+            self._healthy = True
+            self._abort_queue: Optional[janus.Queue] = None
+            self._stopped = False
+            self._stop_lock = threading.Lock()
+            self._stop_requested = False
+            self._stop_drain_complete = False
+            self._stop_drain_error: Optional[str] = None
+    else:
+
+        def __init__(
+            self,
+            model_path: str,
+            draft_model_path: Optional[str] = None,
+            num_draft_tokens: int = 4,
+            device: str = "cuda",
+            dtype: str = "float16",
+            tensor_parallel_size: int = 1,
+            pipeline_parallel_size: int = 1,
+            pipeline_parallel_stage: int = 0,
+            master_addr: str = "127.0.0.1",
+            master_port: int = 29500,
+            moe_ep_backend: str = "disabled",
+            moe_ep_size: int = 1,
+            cache_type: str = "paged",
+            max_batch_size: int = 16,
+            max_tokens: int = 512,
+            num_blocks: int = 512,
+            block_size: int = 256,
+            max_cache_len: int = 4096,
+            temperature: float = 1.0,
+            top_p: float = 0.8,
+            top_k: int = 1,
+            enable_graph: bool = False,
+            attn_backend: str = "default",
+            kv_transfer_config: Optional[KVTransferConfig] = None,
+            use_mla: bool = False,
+            pre_transpose: bool = False,
+            skip_load: bool = False,
+            weight_load_mode: str = "async",
+            enable_prefix_caching: bool = True,
+            static_cache_capacity: int = 1,
+            chunked_prefill_size: int = 0,
+            enable_mixed_batching: bool = False,
+        ):
+            """Initialize AsyncLLMEngine.
 
         Args:
             model_path: Path to the model directory.
@@ -983,54 +1295,54 @@ class AsyncLLMEngine:
             skip_load: Whether to skip loading model weights.
             weight_load_mode: Weight loading mode across tensor-parallel workers.
         """
-        config = EngineConfig(
-            model_path=model_path,
-            draft_model_path=draft_model_path,
-            num_draft_tokens=num_draft_tokens,
-            device=device,
-            dtype=dtype,
-            tensor_parallel_size=tensor_parallel_size,
-            pipeline_parallel_size=pipeline_parallel_size,
-            pipeline_parallel_stage=pipeline_parallel_stage,
-            master_addr=master_addr,
-            master_port=master_port,
-            moe_ep_backend=moe_ep_backend,
-            moe_ep_size=moe_ep_size,
-            cache_type=cache_type,
-            max_batch_size=max_batch_size,
-            static_cache_capacity=static_cache_capacity,
-            chunked_prefill_size=chunked_prefill_size,
-            enable_mixed_batching=enable_mixed_batching,
-            max_tokens=max_tokens,
-            num_blocks=num_blocks,
-            block_size=block_size,
-            max_cache_len=max_cache_len,
-            temperature=temperature,
-            top_p=top_p,
-            top_k=top_k,
-            enable_graph=enable_graph,
-            attn_backend=attn_backend,
-            kv_transfer_config=kv_transfer_config,
-            use_mla=use_mla,
-            pre_transpose=pre_transpose,
-            skip_load=skip_load,
-            weight_load_mode=weight_load_mode,
-            enable_prefix_caching=enable_prefix_caching,
-        )
-        self.engine = LLMEngine(config)
-        self.engine._async_abort_owner = True
-        self.config = config
+            config = EngineConfig(
+                model_path=model_path,
+                draft_model_path=draft_model_path,
+                num_draft_tokens=num_draft_tokens,
+                device=device,
+                dtype=dtype,
+                tensor_parallel_size=tensor_parallel_size,
+                pipeline_parallel_size=pipeline_parallel_size,
+                pipeline_parallel_stage=pipeline_parallel_stage,
+                master_addr=master_addr,
+                master_port=master_port,
+                moe_ep_backend=moe_ep_backend,
+                moe_ep_size=moe_ep_size,
+                cache_type=cache_type,
+                max_batch_size=max_batch_size,
+                static_cache_capacity=static_cache_capacity,
+                chunked_prefill_size=chunked_prefill_size,
+                enable_mixed_batching=enable_mixed_batching,
+                max_tokens=max_tokens,
+                num_blocks=num_blocks,
+                block_size=block_size,
+                max_cache_len=max_cache_len,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                enable_graph=enable_graph,
+                attn_backend=attn_backend,
+                kv_transfer_config=kv_transfer_config,
+                use_mla=use_mla,
+                pre_transpose=pre_transpose,
+                skip_load=skip_load,
+                weight_load_mode=weight_load_mode,
+                enable_prefix_caching=enable_prefix_caching,
+            )
+            self.engine = LLMEngine(config)
+            self.engine._async_abort_owner = True
+            self.config = config
 
-        self._running = False
-        self._step_thread: Optional[threading.Thread] = None
-        self._loop: Optional[asyncio.AbstractEventLoop] = None
-        self._healthy = True
-        self._abort_queue: Optional[janus.Queue] = None
-        self._stopped = False
-        self._stop_lock = threading.Lock()
-        self._stop_requested = False
-        self._stop_drain_complete = False
-        self._stop_drain_error: Optional[str] = None
+            self._running = False
+            self._step_thread: Optional[threading.Thread] = None
+            self._loop: Optional[asyncio.AbstractEventLoop] = None
+            self._healthy = True
+            self._abort_queue: Optional[janus.Queue] = None
+            self._stopped = False
+            self._stop_lock = threading.Lock()
+            self._stop_requested = False
+            self._stop_drain_complete = False
+            self._stop_drain_error: Optional[str] = None
 
     def is_healthy(self) -> bool:
         return bool(self._healthy)

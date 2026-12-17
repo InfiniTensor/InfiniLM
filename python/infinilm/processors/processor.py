@@ -1,3 +1,5 @@
+from infinilm._v4_profile import PROFILE as _v4_profile
+
 import importlib
 
 
@@ -8,6 +10,18 @@ class InfinilmProcessor:
     to return tokenized text-chat inputs directly. The engine uses this optional
     hook only for text conversations; raw prompts and media use ``__call__``.
     """
+    if _v4_profile == "block_fp8":
+
+        supports_static_prefill_batching = False
+
+        @classmethod
+        def native_speculative_runner(cls):
+            return None
+
+        @classmethod
+        def checkpoint_load_options(cls, model_config):
+            """Return any model-specific options for reading checkpoint shards."""
+            return {}
 
     def __init__(self, model_dir_path: str):
         """Initialize the processor with the model directory path."""
@@ -97,6 +111,12 @@ def register_processor(model_type: str):
         return cls
 
     return decorator
+if _v4_profile == "block_fp8":
+
+
+    def has_registered_processor(model_type: str) -> bool:
+        """Check for an explicit processor before resolving a fallback."""
+        return model_type in _PROCESSOR_REGISTRY or model_type in _BUILTIN_PROCESSORS
 
 
 def get_processor_class(model_type: str):
