@@ -11,20 +11,6 @@
 
 namespace infinilm::runtime {
 namespace {
-Size checked_view_numel(const Shape &shape) {
-    if (std::find(shape.begin(), shape.end(), Size{0}) != shape.end()) {
-        return 0;
-    }
-    Size result = 1;
-    for (Size dim : shape) {
-        if (result > std::numeric_limits<Size>::max() / dim) {
-            throw std::length_error("view element count overflows");
-        }
-        result *= dim;
-    }
-    return result;
-}
-
 Stride checked_view_stride(Stride stride, Size factor) {
     if (stride < 0 || (stride != 0 && factor > static_cast<Size>(std::numeric_limits<Stride>::max() / stride))) {
         throw std::length_error("view stride overflows");
@@ -157,8 +143,8 @@ Tensor TensorImpl::permute(const Shape &order) const {
 
 Tensor TensorImpl::view(const Shape &new_shape) const {
     // Step 1: Validate total size
-    const Size numel = checked_view_numel(meta_.shape);
-    const Size new_numel = checked_view_numel(new_shape);
+    const Size numel = this->numel();
+    const Size new_numel = infini::rt::CheckedNumel(new_shape);
     if (numel != new_numel) {
         throw std::invalid_argument(
             incompatible_view_message(meta_.shape, meta_.strides, new_shape));
