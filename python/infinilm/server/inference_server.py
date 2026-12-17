@@ -735,6 +735,38 @@ class InferenceServer:
                     chunked_prefill_size=self.chunked_prefill_size,
                     enable_mixed_batching=self.enable_mixed_batching,
                 )
+            elif _v4_profile == "dspark":
+                self.engine = getattr(self, "engine_factory", AsyncLLMEngine)(
+                    model_path=self.model_path,
+                    device=self.device,
+                    dtype=self.dtype,
+                    tensor_parallel_size=self.tensor_parallel_size,
+                    pipeline_parallel_size=self.pipeline_parallel_size,
+                    pipeline_parallel_stage=self.pipeline_parallel_stage,
+                    master_addr=self.master_addr,
+                    master_port=self.master_port,
+                    moe_ep_backend=self.moe_ep_backend,
+                    moe_ep_size=self.moe_ep_size,
+                    cache_type=self.cache_type,
+                    max_batch_size=self.max_batch_size,
+                    max_tokens=self.max_tokens,
+                    num_blocks=self.num_blocks,
+                    block_size=self.block_size,
+                    max_cache_len=self.max_cache_len,
+                    temperature=self.temperature,
+                    top_p=self.top_p,
+                    top_k=self.top_k,
+                    enable_graph=self.enable_graph,
+                    attn_backend=self.attn_backend,
+                    use_mla=self.use_mla,
+                    skip_load=self.skip_load,
+                    weight_load_mode=self.weight_load_mode,
+                    kv_transfer_config=self.kv_transfer_config,
+                    enable_prefix_caching=self.enable_prefix_caching,
+                    pre_transpose=self.pre_transpose,
+                    chunked_prefill_size=self.chunked_prefill_size,
+                    enable_mixed_batching=self.enable_mixed_batching,
+                )
             else:
                 self.engine = AsyncLLMEngine(
                     model_path=self.model_path,

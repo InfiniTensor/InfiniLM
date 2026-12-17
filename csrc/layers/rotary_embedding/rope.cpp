@@ -141,6 +141,9 @@ void RoPE::initialize_cache(Runtime &runtime) {
 #endif
 
     if ((device_.type() == Device::Type::kNvidia
+#if defined(INFINILM_V4_DSPARK)
+         || device_.type() == Device::Type::kMars
+#endif
          || device_.type() == Device::Type::kMetax
          || device_.type() == Device::Type::kIluvatar
          || device_.type() == Device::Type::kMoore
