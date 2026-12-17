@@ -11,6 +11,11 @@ class Runtime;
 
 namespace infinilm::cache {
 class Cache;
+#elif defined(INFINILM_V4_CHANNEL_INT8)
+}
+
+namespace infinilm::engine {
+class RankBarrier;
 #endif
 }
 
@@ -133,6 +138,12 @@ struct ForwardContext {
     }
     // Worker-owned; the context is used only while that worker is alive.
     infinilm::runtime::Runtime *runtime{nullptr};
+#if defined(INFINILM_V4_CHANNEL_INT8)
+    engine::RankBarrier *model_decode_barrier{nullptr};
+    engine::RankBarrier *mtp_snapshot_barrier{nullptr};
+    engine::RankBarrier *mtp_graph_barrier{nullptr};
+    bool model_decode_greedy{false};
+#endif
     std::shared_ptr<const engine::nsa::Proof> nsa_owner;
     // Dense NZ/packed layouts require contiguous FlashAttention prefill inputs.
     // Keep the layout policy explicit instead of inferring it from the device.

@@ -36,6 +36,14 @@ class AutoInfinilmProcessor:
 
                 config = AutoConfig.from_pretrained(model_dir_path, trust_remote_code=True)
                 model_type = config.model_type.lower()
+        elif _v4_profile == "channel_int8":
+            if raw_model_type in {"qwen3_5", "qwen3_5_moe", "deepseek_v4"}:
+                model_type = raw_model_type
+            else:
+                from transformers import AutoConfig
+
+                config = AutoConfig.from_pretrained(model_dir_path, trust_remote_code=True)
+                model_type = config.model_type.lower()
         else:
             if raw_model_type in {"qwen3_5", "qwen3_5_moe"}:
                 model_type = raw_model_type
