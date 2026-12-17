@@ -2,6 +2,7 @@
 
 #include "../../models/models_registry.hpp"
 
+#include <base/flash_attn_varlen_func.h>
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -309,15 +310,27 @@ infinilm::runtime::Tensor Gemma4VisionAttention::forward(
     v = gemma4_rms_norm_raw(runtime, v, v_norm_weight_, static_cast<float>(rms_norm_eps_));
     q = apply_vision_rope(runtime, q, cos, sin);
     k = apply_vision_rope(runtime, k, cos, sin);
-    auto q_h = q->permute({1, 0, 2})->contiguous(runtime);
-    auto k_h = k->permute({1, 0, 2})->contiguous(runtime);
-    auto v_h = v->permute({1, 0, 2})->contiguous(runtime);
-    auto k_t = k_h->permute({0, 2, 1});
-    auto scores = gemma4_gemm(runtime, q_h, k_t, 1.0f);
-    scores = gemma4_softmax(runtime, scores, -1);
-    auto attn_out = gemma4_gemm(runtime, scores, v_h, 1.0f);
-    auto merged = attn_out->permute({1, 0, 2})->contiguous(runtime)
-                      ->view({patches, num_heads_ * head_dim_});
+    // Bidirectional vision attention: head_dim is 64 (E2B/E4B) or 72
+    // (26B/31B), both supported by flash-attn's varlen kernel. Flash attention
+    // avoids materializing [heads, patches, patches] score tensors.
+    auto cu_seqlens = upload_i32(
+        runtime, {0, static_cast<int32_t>(patches)}, {2});
+    auto attn_out = infinilm::runtime::Tensor::empty(
+        runtime, {patches, num_heads_, head_dim_}, q->dtype());
+    gemma4_op_checked("VisionFlashAttn", [&] {
+        infinilm::execution::submit<infini::ops::FlashAttnVarlenFunc>(
+            runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+            infini::ops::FlashAttnVarlenFunc::DefaultConfig(runtime.device().type()),
+            q, k, v, cu_seqlens, cu_seqlens,
+            std::optional<infinilm::runtime::Tensor>{},
+            std::optional<infinilm::runtime::Tensor>{},
+            static_cast<int64_t>(patches), static_cast<int64_t>(patches),
+            0.0, std::optional<double>{1.0}, false,
+            std::vector<int64_t>{-1, -1}, 0.0, false, false,
+            attn_out, std::optional<infinilm::runtime::Tensor>{},
+            std::optional<infinilm::runtime::Tensor>{});
+    });
+    auto merged = attn_out->view({patches, num_heads_ * head_dim_});
     return o_proj_->forward(runtime, merged);
 }
 

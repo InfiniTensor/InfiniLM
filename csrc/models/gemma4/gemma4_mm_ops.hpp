@@ -145,6 +145,21 @@ inline infinilm::runtime::Tensor upload_i64(
     return device;
 }
 
+inline infinilm::runtime::Tensor upload_i32(
+    infinilm::runtime::Runtime &runtime,
+    const std::vector<int32_t> &values,
+    const infinilm::runtime::Shape &shape) {
+    const infinilm::runtime::Device cpu_device{infinilm::runtime::Device::Type::kCpu, 0};
+    auto host = infinilm::runtime::Tensor::from_blob(
+        const_cast<int32_t *>(values.data()), shape,
+        infinilm::runtime::DataType::kInt32, cpu_device);
+    auto device = infinilm::runtime::Tensor::empty(
+        runtime, shape, infinilm::runtime::DataType::kInt32);
+    device->copy_from(runtime, host);
+    runtime.syncStream();
+    return device;
+}
+
 inline infinilm::runtime::Tensor gemma4_cast(
     infinilm::runtime::Runtime &runtime,
     const infinilm::runtime::Tensor &input,
