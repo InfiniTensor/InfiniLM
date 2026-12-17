@@ -1,17 +1,21 @@
+#include "execution/submit.hpp"
+#include "runtime/runtime.hpp"
 #include "runtime/tensor.hpp"
 
+#include <array>
 #include <cstdio>
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace {
 using namespace infinilm::runtime;
 
-void require(bool condition) {
+void require(bool condition, const char *message = "tensor empty view assertion failed") {
     if (!condition) {
-        throw std::runtime_error("tensor empty view assertion failed");
+        throw std::runtime_error(message);
     }
 }
 
@@ -78,10 +82,62 @@ void run() {
     require(transposed->numel() == 12);
     expect_error<std::runtime_error>([&] { (void)transposed->view({12}); });
 }
+
+void run_borrowed_cuda_view() {
+    const Device device{Device::Type::kNvidia, 0};
+    const auto runtime = Runtime::create(device);
+    constexpr std::array<float, 12> data{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+    constexpr std::array<float, 8> expected{8, 16, 10, 18, 12, 20, 14, 22};
+    auto storage = runtime->allocateParameterMemory(sizeof(data));
+    const std::weak_ptr<Memory> weak_storage = storage;
+    runtime->memcpyH2D(storage->data(), data.data(), sizeof(data), false);
+
+    auto input = Tensor::from_blob(storage->data(), {3, 4}, DataType::kFloat32, device, storage)
+                     ->narrow({{0, 1, 2}})
+                     ->permute({1, 0});
+    const auto view = input->view();
+    require(view.data() == storage->data() + 4 * sizeof(float), "Borrowed CUDA view lost the storage offset.");
+    require(view.shape() == Shape{4, 2} && view.strides() == Strides{1, 4}, "Borrowed CUDA view changed shape or strides.");
+
+    auto output = Tensor::empty(*runtime, {4, 2}, DataType::kFloat32);
+    const auto config = infini::ops::Add::DefaultConfig(device.type());
+    const auto submit_add = [&] {
+        infinilm::execution::submit<infini::ops::Add>(*runtime, config, input, input, output);
+    };
+    const auto check_output = [&](const char *message) {
+        std::array<float, expected.size()> actual{};
+        runtime->syncStream();
+        runtime->memcpyD2H(actual.data(), output->data(), sizeof(actual));
+        require(actual == expected, message);
+    };
+
+    submit_add();
+    check_output("Eager CUDA add read the wrong borrowed elements.");
+
+    runtime->startGraphRecording(/*require_device_graph=*/true);
+    submit_add();
+    auto graph = runtime->stopGraphRecording();
+    require(graph->execution_report().device_graph_segments == 1, "Expected one captured CUDA graph segment.");
+    input.reset();
+    storage.reset();
+    require(!weak_storage.expired(), "CUDA graph dropped the borrowed allocation before replay.");
+
+    runtime->setDeviceMemory(output->data(), 0, output->nbytes());
+    graph->run();
+    check_output("CUDA graph replay read the wrong borrowed elements.");
+    graph.reset();
+    require(weak_storage.expired(), "Borrowed allocation outlived the CUDA graph.");
+}
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
     try {
+        if (argc == 2 && std::string_view{argv[1]} == "--cuda") {
+            run_borrowed_cuda_view();
+            std::puts("tensor_empty_view_test --cuda: PASS");
+            return 0;
+        }
+        require(argc == 1, "Usage: tensor_empty_view_test [--cuda]");
         run();
     } catch (const std::exception &error) {
         std::fprintf(stderr, "tensor_empty_view_test: %s\n", error.what());
