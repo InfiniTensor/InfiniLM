@@ -81,8 +81,15 @@ struct V4Config {
         if (!json.contains("quantization_config") || !json.at("quantization_config").is_object() || json.at("quantization_config").value("quant_method", "") != std::string("compressed-tensors")) {
             throw std::invalid_argument("DeepSeek V4 mainline currently requires the channel INT8 W8A8 checkpoint");
         }
-        if (rank.device.type() != runtime::Device::Type::kHygon || rank.tp_size != kV4TensorParallelSize || rank.pp_size != 1 || rank.tp_rank < 0 || rank.tp_rank >= rank.tp_size || !rank.comm || config.get_dtype() != DataType::kBFloat16 || config.get<size_t>("head_dim") != 512 || config.get<size_t>("qk_rope_head_dim") != 64 || config.get<size_t>("num_key_value_heads") != 1 || config.get<size_t>("n_shared_experts") != 1 || config.get<size_t>("index_head_dim") != 128 || config.get<size_t>("index_topk") != 512 || config.get<size_t>("sliding_window") != 128 || config.get<std::string>("scoring_func") != "sqrtsoftplus" || !config.get_or<bool>("norm_topk_prob", true) || !heads || heads % 8 || output_groups != 8 || !intermediate || intermediate % 8 || !hidden || !vocab || !q_rank || !o_rank || !experts || !topk || topk > experts || !index_heads || streams != 4 || !iterations || !max_positions || !layers || ratios.size() < layers || (is_mtp && (layers != 1 || hash_layers != 0 || ratios != std::vector<size_t>{0})) || hash_layers > layers || !std::isfinite(swiglu_limit) || swiglu_limit <= 0) {
+        if (rank.tp_size != kV4TensorParallelSize || rank.pp_size != 1 || rank.tp_rank < 0 || rank.tp_rank >= rank.tp_size || !rank.comm || config.get_dtype() != DataType::kBFloat16 || config.get<size_t>("head_dim") != 512 || config.get<size_t>("qk_rope_head_dim") != 64 || config.get<size_t>("num_key_value_heads") != 1 || config.get<size_t>("n_shared_experts") != 1 || config.get<size_t>("index_head_dim") != 128 || config.get<size_t>("index_topk") != 512 || config.get<size_t>("sliding_window") != 128 || config.get<std::string>("scoring_func") != "sqrtsoftplus" || !config.get_or<bool>("norm_topk_prob", true) || !heads || heads % 8 || output_groups != 8 || !intermediate || intermediate % 8 || !hidden || !vocab || !q_rank || !o_rank || !experts || !topk || topk > experts || !index_heads || streams != 4 || !iterations || !max_positions || !layers || ratios.size() < layers || (is_mtp && (layers != 1 || hash_layers != 0 || ratios != std::vector<size_t>{0})) || hash_layers > layers || !std::isfinite(swiglu_limit) || swiglu_limit <= 0) {
             throw std::invalid_argument("Unsupported DeepSeek V4 Flash W8A8 configuration");
+        }
+        // Resolve the required operator family once, outside graph capture.
+        const auto device = rank.device.type();
+        if (infini::ops::DeepseekV4QueryNormRope::active_implementation_indices(device).empty()
+            || infini::ops::DeepseekV4C4IndexSequential::active_implementation_indices(device).empty()
+            || infini::ops::DeepseekV4CastRz::active_implementation_indices(device).empty()) {
+            throw std::invalid_argument("Missing channel INT8 query, index or reduction operators");
         }
         ratios.resize(layers);
         quant = std::make_shared<Quant>(json.at("quantization_config"));
@@ -134,7 +141,7 @@ static Tensor prefill_sum(Runtime &rt, Tensor input, infinicclComm_t comm, bool 
 
 Tensor reduce_tp(Runtime &rt, const Tensor &local, infinicclComm_t comm,
                  const std::vector<size_t> &query_offsets, bool packed_collectives, bool ffn = false) {
-    if (packed_collectives && rt.isGraphRecording() && rt.device().type() == runtime::Device::Type::kHygon
+    if (packed_collectives && rt.isGraphRecording()
         && local->dtype() == DataType::kBFloat16 && local->ndim() == 2 && local->size(1) == 4096
         && local->size(0) >= 4 && local->size(0) <= 64 && local->is_contiguous()
         && env_enabled("IND03_PEER_READY")) {
@@ -174,7 +181,7 @@ Tensor scatter_gather_attn_prefill(Runtime &rt, const Tensor &sum, infinicclComm
 
 Tensor normalize_query_and_rotate(Runtime &rt, const Tensor &input, const Tensor &weight,
                                   float epsilon, const Tensor &positions, const Tensor &frequencies) {
-    if (rt.device().type() == runtime::Device::Type::kHygon && input->dtype() == DataType::kBFloat16) {
+    if (input->dtype() == DataType::kBFloat16) {
         auto output = Tensor::empty(rt, input->shape(), input->dtype());
         submit<infini::ops::DeepseekV4QueryNormRope>(rt, input, weight, positions,
                                                      frequencies, epsilon, output);
@@ -556,12 +563,10 @@ BatchMetadata make_batch(Runtime &rt, const InfinilmModel::Input &input,
     const auto *c4_lengths = reinterpret_cast<const int32_t *>(metadata.c4_topk_lengths_raw->data());
     const auto rows = positions->numel();
     const auto *c4_end = c4_lengths + rows;
-    const bool hygon = rt.device().type() == runtime::Device::Type::kHygon;
-    const auto *first_scored = hygon ? std::find_if(c4_lengths, c4_end, [](int32_t length) {
+    const auto *first_scored = std::find_if(c4_lengths, c4_end, [](int32_t length) {
         return length > static_cast<int32_t>(C4SequentialIndex::kMaxCandidates);
-    })
-                                     : c4_lengths;
-    const bool c4_sequential = hygon && first_scored == c4_end;
+    });
+    const bool c4_sequential = first_scored == c4_end;
     // A single packed request can omit a contiguous prefix. Keep the GEMM
     // layout for multi-request and small speculative verification batches.
     const size_t c4_query_begin = !c4_sequential && offsets->numel() == 2 && rows >= 16
@@ -574,7 +579,7 @@ BatchMetadata make_batch(Runtime &rt, const InfinilmModel::Input &input,
     };
     // The body specializes request-local projections by their query spans.
     // Only a full batch with one new token per request uses the decode plan.
-    const bool packed_decode = (rows == 1 || hygon) && query_offsets.size() == rows + 1
+    const bool packed_decode = query_offsets.size() == rows + 1
                             && std::adjacent_find(query_offsets.begin(), query_offsets.end(),
                                                   [](size_t left, size_t right) { return right != left + 1; })
                                    == query_offsets.end()
@@ -586,7 +591,7 @@ BatchMetadata make_batch(Runtime &rt, const InfinilmModel::Input &input,
     const bool multi_request = query_offsets.size() > 2;
     const bool long_single_c4 = !multi_request && rows > 8192 && rows <= 32768
                              && c4_query_begin && rows - c4_query_begin >= 8192;
-    const bool shard_candidate = hygon && !c4_sequential && (multi_request ? rows >= 4096 && rows <= 32768 : long_single_c4 || (c4_query_begin && rows >= 3072 && rows <= 8192 && rows - c4_query_begin >= 512));
+    const bool shard_candidate = !c4_sequential && (multi_request ? rows >= 4096 && rows <= 32768 : long_single_c4 || (c4_query_begin && rows >= 3072 && rows <= 8192 && rows - c4_query_begin >= 512));
     bool c4_tp_shard = false;
     if (shard_candidate) {
         const auto *setting = std::getenv(multi_request ? "INFINILM_DSV4_C4_BATCH_TP_SHARD"
@@ -627,17 +632,17 @@ BatchMetadata make_batch(Runtime &rt, const InfinilmModel::Input &input,
     const bool verify_state_only = classic_mtp_target && input.mtp_graph_direct_commit
                                 && (single_state_only || multi_state_only || wide_state_only)
                                 && short_verify_layout(query_offsets, positions->numel(), 2, 4, wide_state_only ? wide_limit : 3);
-    if (hygon && (ordinary_state_only || verify_state_only)) {
+    if (ordinary_state_only || verify_state_only) {
         const auto *slots = reinterpret_cast<const int32_t *>(metadata.c128_out_loc->data());
         c128_no_store = std::all_of(slots, slots + metadata.c128_out_loc->numel(),
                                     [](int32_t slot) { return slot == -1; });
     }
-    const bool verify_meta = hygon && !is_mtp && classic_mtp_target && input.mtp_graph_direct_commit
+    const bool verify_meta = !is_mtp && classic_mtp_target && input.mtp_graph_direct_commit
                           && short_verify_layout(query_offsets, rows, 2, 4, kMtpWideOwners)
                           && env_enabled("IND03_TARGET_META");
     // The specialized prefill is valid only on fresh, whole requests. Do not
     // compact any decode, rollback, cache replay or partial prefill input.
-    bool fresh_mtp = hygon && !is_mtp && classic_mtp_target && !packed_decode
+    bool fresh_mtp = !is_mtp && classic_mtp_target && !packed_decode
                   && !input.rollback_v4_cache && !input.mtp_scratch_step && !input.mtp_graph_direct_commit
                   && rows >= 128 && rows <= 8192 && env_enabled("IND03_TARGET_PREFILL");
     if (fresh_mtp) {
@@ -653,11 +658,11 @@ BatchMetadata make_batch(Runtime &rt, const InfinilmModel::Input &input,
                       ? fresh(reinterpret_cast<const int64_t *>(positions->data()))
                       : fresh(reinterpret_cast<const int32_t *>(positions->data()));
     }
-    const bool optimize_prefill = fresh_mtp || (hygon && !packed_decode && !classic_mtp_target && !is_mtp);
-    const bool bucket_pages = ordinary_graph && hygon && packed_decode && !classic_mtp_target && !is_mtp
+    const bool optimize_prefill = fresh_mtp || (!packed_decode && !classic_mtp_target && !is_mtp);
+    const bool bucket_pages = ordinary_graph && packed_decode && !classic_mtp_target && !is_mtp
                            && (rows <= 8 || (rows <= 16 && env_enabled("INFINILM_DSV4_WIDE_GRAPH")))
                            && env_enabled("INFINILM_DSV4_GRAPH_PAGE_BUCKET");
-    const bool draft_meta = hygon && is_mtp && !ordinary_graph
+    const bool draft_meta = is_mtp && !ordinary_graph
                          && input.target_hidden_states && !input.mtp_draft_cache_only && !input.sample_all_positions
                          && !input.rollback_v4_cache && !input.mtp_scratch_step
                          && short_verify_layout(query_offsets, rows, 1, 4, kMtpWideOwners)
@@ -714,7 +719,7 @@ BatchMetadata make_batch(Runtime &rt, const InfinilmModel::Input &input,
     const bool compact_mtp_metadata = (is_mtp || (classic_mtp_target && input.mtp_graph_direct_commit)) && rows <= kPackedSharedExpertRows && env_enabled("IND03_MTP_METADATA") && std::all_of(fields.begin(), fields.end(), [&](const Tensor &t) {
                                           return t && t->device() == cpu && t->dtype() == DataType::kInt32 && t->is_contiguous();
                                       });
-    if (hygon && (compact_mtp_metadata || (ordinary_graph && packed_decode && !classic_mtp_target && !is_mtp)) && env_enabled("INFINILM_DSV4_PACK_GRAPH_METADATA")) {
+    if ((compact_mtp_metadata || (ordinary_graph && packed_decode && !classic_mtp_target && !is_mtp)) && env_enabled("INFINILM_DSV4_PACK_GRAPH_METADATA")) {
         // Plan-owned views use the same alignment as separate allocations.
         constexpr size_t alignment = 256 / sizeof(int32_t);
         std::array<size_t, 16> offsets{};
@@ -753,7 +758,7 @@ BatchMetadata make_batch(Runtime &rt, const InfinilmModel::Input &input,
         batch.position = device(padded_positions);
     }
     // Positions are the validated host-side metadata (not GPU position IDs).
-    if (is_mtp && hygon && input.mtp_draft_cache_only && !packed_decode
+    if (is_mtp && input.mtp_draft_cache_only && !packed_decode
         && !input.mtp_eager_c3_draft_repair_cache_only
         && env_enabled("IND03_DRAFT_SWA_ONLY") && rows >= 64 && rows <= 8192) {
         const auto fresh = [&](const auto *pos) {
@@ -807,21 +812,21 @@ BatchMetadata make_batch(Runtime &rt, const InfinilmModel::Input &input,
     batch.pack_mhc_prefill = optimize_prefill && multi_request && (fresh_mtp || env_enabled("INFINILM_DSV4_PACK_MHC_PREFILL"));
     batch.scatter_attn_prefill = optimize_prefill && env_enabled("INFINILM_DSV4_ATTN_TP_RSAG");
     batch.widen_wo_b_prefill = optimize_prefill && env_enabled("INFINILM_DSV4_WO_B_WIDEN");
-    batch.fuse_q_lora_quant = hygon && (!classic_mtp_target || fresh_mtp) && !is_mtp && env_enabled("INFINILM_DSV4_FUSE_Q_LORA_QUANT");
-    batch.vector_attention_rms = hygon && (!classic_mtp_target || fresh_mtp) && !is_mtp && env_enabled("INFINILM_DSV4_VECTOR_ATTN_RMS");
+    batch.fuse_q_lora_quant = (!classic_mtp_target || fresh_mtp) && !is_mtp && env_enabled("INFINILM_DSV4_FUSE_Q_LORA_QUANT");
+    batch.vector_attention_rms = (!classic_mtp_target || fresh_mtp) && !is_mtp && env_enabled("INFINILM_DSV4_VECTOR_ATTN_RMS");
     batch.share_prefill_qkv_quant = optimize_prefill && rows >= (fresh_mtp ? 1024 : 4096) && env_enabled("INFINILM_DSV4_SHARE_PREFILL_QKV_QUANT");
     // The reference GEMM chooses its accumulation order from the full prefill batch.
-    if (hygon && !packed_decode && !classic_mtp_target) {
+    if (!packed_decode && !classic_mtp_target) {
         if (multi_request && (env_enabled("INFINILM_DSV4_COMPRESS_PREFILL_REFERENCE") || (optimize_prefill && rows >= 256 && env_enabled("INFINILM_DSV4_PACK_COMPRESS_PREFILL")))) {
             batch.packed_compressor_projection = true;
         }
         batch.fuse_c4_index_key = optimize_prefill && rows >= 128 && env_enabled("INFINILM_DSV4_FUSE_PREFILL_INDEX_KEY");
     }
-    if (hygon && packed_decode && !classic_mtp_target && rows > 1 && rows <= 16) {
+    if (packed_decode && !classic_mtp_target && rows > 1 && rows <= 16) {
         const auto *mode = std::getenv("INFINILM_DSV4_COMPRESS_PROJECTION");
         batch.packed_compressor_projection = mode && std::string_view(mode) == "packed";
     }
-    if (hygon && packed_decode && rows >= 2 && rows <= 8) {
+    if (packed_decode && rows >= 2 && rows <= 8) {
         const auto uniform_positions = [rows](const auto *values) {
             return std::all_of(values + 1, values + rows, [first = values[0]](auto position) { return position == first; });
         };
@@ -875,7 +880,7 @@ BatchMetadata make_batch(Runtime &rt, const InfinilmModel::Input &input,
         batch.packed_compressor_projection = true;
         batch.packed_moe_gate = true;
     }
-    if (classic_mtp_target && !is_mtp && hygon && env_enabled("IND03_TARGET_SHORT_C4")) {
+    if (classic_mtp_target && !is_mtp && env_enabled("IND03_TARGET_SHORT_C4")) {
         // For a dedicated short-context engine the 512 sequential candidates
         // exhaust all C4 entries. Only page IDs and lengths influence the list.
         // Fail before running a scored request against an unmaterialized index.
@@ -918,7 +923,7 @@ public:
 
     void process_weights_after_loading(Runtime &rt, bool) override {
         kv_norm_fp32_ = cast(rt, kv_norm_->weight(), DataType::kFloat32);
-        if (rt.device().type() != runtime::Device::Type::kHygon || !env_enabled("INFINILM_DSV4_GRAPH_QKV_JOIN")) {
+        if (!env_enabled("INFINILM_DSV4_GRAPH_QKV_JOIN")) {
             return;
         }
         const auto q = wq_a_->weight();
@@ -1171,7 +1176,7 @@ public:
         const bool packable_decode_mla = q->dtype() == DataType::kBFloat16 && heads_ == 8 && tp_size_ == 8 && (ratio_ == 0 || ratio_ == 128);
         const auto *prefill_mla_reference = std::getenv("INFINILM_DSV4_PREFILL_MLA_REFERENCE");
         const std::string_view prefill_mla_mode = prefill_mla_reference ? prefill_mla_reference : "";
-        const bool packed_prefill_reference = rt.device().type() == runtime::Device::Type::kHygon && !rt.isGraphRecording() && !batch.packed_decode && q->dtype() == DataType::kBFloat16 && heads_ == 8 && tp_size_ == 8 && batch.query_offsets.size() > 2 && rows <= 8192 && (prefill_mla_mode == "all" || (prefill_mla_mode == "swa" && ratio_ == 0));
+        const bool packed_prefill_reference = !rt.isGraphRecording() && !batch.packed_decode && q->dtype() == DataType::kBFloat16 && heads_ == 8 && tp_size_ == 8 && batch.query_offsets.size() > 2 && rows <= 8192 && (prefill_mla_mode == "all" || (prefill_mla_mode == "swa" && ratio_ == 0));
         if (batch.grouped_verify_mla && rows <= batch.verify_mla_tile) {
             packed_attention = attend({0, rows});
         } else if (batch.grouped_verify_mla) {
@@ -1184,7 +1189,7 @@ public:
             packed_attention = project_requests(rt, groups, attend);
         } else if (packed_prefill_reference || batch.fresh_short_pack || (packable_decode_mla && (batch.packed_decode_mla || batch.packed_all_flashmla)) || (ratio_ == 4 && batch.packed_c4_flashmla)) {
             packed_attention = attend({0, rows});
-        } else if (rt.device().type() == runtime::Device::Type::kHygon && !rt.isGraphRecording()
+        } else if (!rt.isGraphRecording()
                    && !batch.packed_decode && q->dtype() == DataType::kBFloat16 && heads_ == 8 && tp_size_ == 8
                    && batch.query_offsets.size() > 2) {
             // Prefer the wide Hygon kernel once enough prefill rows can share the launch.
@@ -1555,7 +1560,7 @@ public:
     }
 
     void process_weights_after_loading(Runtime &rt, bool) override {
-        if (!ind03_pack16_v1 || !env_enabled("IND03_FULL_ROUTED") || ind03_prepared_ || rt.device().type() != runtime::Device::Type::kHygon || topk_ != 6 || std::getenv("IND03_DISABLE_PACK16")) {
+        if (!ind03_pack16_v1 || !env_enabled("IND03_FULL_ROUTED") || ind03_prepared_ || topk_ != 6 || std::getenv("IND03_DISABLE_PACK16")) {
             return;
         }
         const auto gate = experts_->gate_up(), down = experts_->down();
@@ -1675,7 +1680,7 @@ HyperConnectionMix run_mhc(Runtime &rt, const Tensor &x, const MixWeights &w,
         return out;
     }
     // The large prefill reference selects its MHC split over the entire token batch.
-    if (iterations > 0 && !batch.packed_decode && !rt.isGraphRecording() && rt.device().type() == runtime::Device::Type::kHygon && x->dtype() == DataType::kBFloat16 && x->is_contiguous() && rows >= 8192 && rows <= 65535 && streams == 4 && x->size(2) == 4096 && env_enabled("INFINIOPS_DSV4_MHC_WIDE_PREFILL_REFERENCE")) {
+    if (iterations > 0 && !batch.packed_decode && !rt.isGraphRecording() && x->dtype() == DataType::kBFloat16 && x->is_contiguous() && rows >= 8192 && rows <= 65535 && streams == 4 && x->size(2) == 4096 && env_enabled("INFINIOPS_DSV4_MHC_WIDE_PREFILL_REFERENCE")) {
         submit_mix(x, out.activation, out.post, out.combination);
         return out;
     }
@@ -1705,7 +1710,7 @@ HyperConnectionMix run_mhc(Runtime &rt, const Tensor &x, const MixWeights &w,
     }
     // Each q2–q4 span uses the same Hygon per-row split reduction as the
     // combined batch. The separate q1 reduction is not eligible here.
-    if (batch.packed_mhc_pre && rt.device().type() == runtime::Device::Type::kHygon && x->ndim() == 3 && x->dtype() == DataType::kBFloat16 && x->is_contiguous() && rows >= 6 && rows <= kMtpWideOwners * 4 && streams == 4 && x->size(2) == 4096) {
+    if (batch.packed_mhc_pre && x->ndim() == 3 && x->dtype() == DataType::kBFloat16 && x->is_contiguous() && rows >= 6 && rows <= kMtpWideOwners * 4 && streams == 4 && x->size(2) == 4096) {
         submit_mix(x, out.activation, out.post, out.combination);
         if (packed_mhc_calls) {
             ++*packed_mhc_calls;
@@ -1930,7 +1935,7 @@ public:
         auto ids = (*input.input_ids)->view({(*input.input_ids)->numel()});
         // Large prefill temporaries and pinned verify plans need not coexist.
         // Trim once on transition, never inside recording or a replay loop.
-        if ((cfg_.classic_mtp_target || cfg_.is_mtp) && rt.device().type() == runtime::Device::Type::kHygon
+        if ((cfg_.classic_mtp_target || cfg_.is_mtp)
             && env_enabled("INFINILM_DSV4_TRIM_PREFILL")) {
             if (ids->numel() >= 1024) {
                 prefill_workspace_pending_ = true;
@@ -1962,7 +1967,6 @@ public:
             batch.packed_mhc_pre = modes.packed_mhc_pre;
             const auto table_width = batch.page_table->size(1);
             batch.short_c4_index = modes.short_c4_index
-                                && rt.device().type() == runtime::Device::Type::kHygon
                                 && table_width > 0 && table_width <= kC4IndexMaxUnscoredPages;
             size_t packed_mhc_calls = 0;
             auto output = forward_logits(rt, ids, batch, {}, true, false,
@@ -1990,17 +1994,16 @@ public:
         }
         if (ctx.model_decode_barrier && batch.packed_decode) {
             const auto *packed = std::getenv("INFINILM_DSV4_PACKED_DECODE");
-            batch.packed_decode_collectives = !cfg_.is_mtp && ids->numel() > 1 && rt.device().type() == runtime::Device::Type::kHygon && (!packed || std::string_view(packed) != "0");
-            batch.packed_moe_gate = !cfg_.is_mtp && !cfg_.classic_mtp_target && ids->numel() >= 2 && ids->numel() <= 16 && rt.device().type() == runtime::Device::Type::kHygon && env_enabled("INFINILM_DSV4_PACK_MOE_GATE");
+            batch.packed_decode_collectives = !cfg_.is_mtp && ids->numel() > 1 && (!packed || std::string_view(packed) != "0");
+            batch.packed_moe_gate = !cfg_.is_mtp && !cfg_.classic_mtp_target && ids->numel() >= 2 && ids->numel() <= 16 && env_enabled("INFINILM_DSV4_PACK_MOE_GATE");
             batch.reuse_c4_flashmla_schedule = batch.uniform_decode_positions && !cfg_.is_mtp && ids->numel() >= 2
                                             && ids->numel() <= 8 && cfg_.heads / kV4TensorParallelSize == 8
-                                            && rt.device().type() == runtime::Device::Type::kHygon
                                             && env_enabled("INFINILM_DSV4_C4_FLASHMLA_SCHEDULE")
                                             && std::find(cfg_.ratios.begin(), cfg_.ratios.end(), 4) != cfg_.ratios.end();
             batch.direct_decode_wo_a = batch.packed_decode_collectives && ids->numel() <= 8 && env_enabled("INFINILM_DSV4_DIRECT_WO_A") && (batch.uniform_decode_positions || env_enabled("INFINILM_DSV4_RAGGED_WO_A"));
             batch.batched_decode_mhc_pre = batch.packed_decode_collectives && ids->numel() <= 8 && env_enabled("INFINILM_DSV4_BATCHED_MHC_PRE") && (batch.uniform_decode_positions || env_enabled("INFINILM_DSV4_RAGGED_MHC_PRE"));
-            const bool ordinary_hygon = !cfg_.is_mtp && !cfg_.classic_mtp_target && rt.device().type() == runtime::Device::Type::kHygon && batch.packed_decode && ids->numel() <= 8;
-            batch.packed_all_flashmla = ordinary_hygon && batch.packed_decode_collectives && batch.swa_indices->size(1) == 128 && batch.c128_indices->size(1) <= 512 && env_enabled("INFINIOPS_DSV4_MLA_ALL_SPLITS");
+            const bool ordinary_decode = !cfg_.is_mtp && !cfg_.classic_mtp_target && batch.packed_decode && ids->numel() <= 8;
+            batch.packed_all_flashmla = ordinary_decode && batch.packed_decode_collectives && batch.swa_indices->size(1) == 128 && batch.c128_indices->size(1) <= 512 && env_enabled("INFINIOPS_DSV4_MLA_ALL_SPLITS");
             if (batch.packed_all_flashmla && env_enabled("INFINILM_DSV4_STABLE_PACKED_MLA_GRAPH")) {
                 // All-split MLA consumes the entire batch, so the request-local
                 // runs cannot contribute. Key the graph on the executed path.
@@ -2008,20 +2011,20 @@ public:
                 batch.partial_decode_mla_rows = 0;
             }
             batch.packed_c4_flashmla = batch.packed_all_flashmla && batch.reuse_c4_flashmla_schedule;
-            batch.c4_decode_row_shard = ordinary_hygon && batch.packed_decode_collectives && !batch.c4_sequential && batch.c4_query_begin == 0 && env_enabled("INFINILM_DSV4_C4_DECODE_ROW_SHARD");
-            batch.fuse_c4_index_key = ordinary_hygon && env_enabled("INFINILM_DSV4_FUSED_C4_INDEX_KEY");
-            batch.batch_decode_wo_a = ordinary_hygon && env_enabled("INFINILM_DSV4_WO_A_BATCH");
+            batch.c4_decode_row_shard = ordinary_decode && batch.packed_decode_collectives && !batch.c4_sequential && batch.c4_query_begin == 0 && env_enabled("INFINILM_DSV4_C4_DECODE_ROW_SHARD");
+            batch.fuse_c4_index_key = ordinary_decode && env_enabled("INFINILM_DSV4_FUSED_C4_INDEX_KEY");
+            batch.batch_decode_wo_a = ordinary_decode && env_enabled("INFINILM_DSV4_WO_A_BATCH");
             const auto qkv_rows = ids->numel();
             const bool q_scale_first = env_enabled("INFINIOPS_DSV4_WQA_DECODE_SCALE_FIRST");
             const bool kv_scale_first = env_enabled("INFINIOPS_DSV4_WKV_DECODE_SCALE_FIRST");
             const bool qkv_epilogue_supported = qkv_rows == 1 ? q_scale_first == kv_scale_first : qkv_rows <= 16 && env_enabled("INFINIOPS_DSV4_I8_DECODE_TILE");
-            batch.joined_decode_qkv = ordinary_hygon && qkv_epilogue_supported && env_enabled("INFINILM_DSV4_GRAPH_QKV_JOIN");
+            batch.joined_decode_qkv = ordinary_decode && qkv_epilogue_supported && env_enabled("INFINILM_DSV4_GRAPH_QKV_JOIN");
             batch.joined_qkv_scale_first = batch.joined_decode_qkv && qkv_rows == 1 && q_scale_first;
             const bool small_attention_matrix = qkv_rows >= 2
                                              && env_enabled("INFINILM_DSV4_SMALL_BATCH_ATTN_MATRIX");
-            batch.matrix_wq_b = ordinary_hygon && (qkv_rows >= 4 || small_attention_matrix) && env_enabled("INFINILM_DSV4_WQ_B_MATRIX");
-            batch.native_attention_matrix = ordinary_hygon && (qkv_rows >= 4 || small_attention_matrix) && env_enabled("INFINILM_DSV4_NATIVE_ATTN_MATRIX");
-            if (ordinary_hygon && qkv_rows >= 2 && qkv_rows <= 4
+            batch.matrix_wq_b = ordinary_decode && (qkv_rows >= 4 || small_attention_matrix) && env_enabled("INFINILM_DSV4_WQ_B_MATRIX");
+            batch.native_attention_matrix = ordinary_decode && (qkv_rows >= 4 || small_attention_matrix) && env_enabled("INFINILM_DSV4_NATIVE_ATTN_MATRIX");
+            if (ordinary_decode && qkv_rows >= 2 && qkv_rows <= 4
                 && env_enabled("INFINILM_DSV4_DECODE_C128_STATE_ONLY")) {
                 batch.c128_state_only = ctx.model_decode_barrier->common_decode_slots(batch.c128_no_store ? 1u : 0u) != 0;
             }
@@ -2050,7 +2053,7 @@ public:
                 batch.fuse_c4_index_key = env_enabled("INFINILM_DSV4_FUSED_C4_INDEX_KEY");
             }
             const bool fused_greedy = ctx.model_decode_greedy
-                                   && (ids->numel() == 1 || ((ordinary_hygon || wide_decode) && env_enabled("INFINILM_DSV4_GRAPH_BATCH_GREEDY")));
+                                   && (ids->numel() == 1 || ((ordinary_decode || wide_decode) && env_enabled("INFINILM_DSV4_GRAPH_BATCH_GREEDY")));
             return decode(rt, std::move(ids), std::move(batch), *ctx.model_decode_barrier,
                           fused_greedy);
         }
@@ -2133,7 +2136,7 @@ public:
             }
         }
         const auto verify_rows = ids->numel();
-        if (capture_mtp && packed_c8 && verify_rows > 8 && rt.device().type() == runtime::Device::Type::kHygon
+        if (capture_mtp && packed_c8 && verify_rows > 8
             && env_enabled("IND03_MLA16") && env_enabled("INFINIOPS_DSV4_MLA_ALL_SPLITS")) {
             batch.verify_mla_tile = 16;
         }
@@ -2147,11 +2150,10 @@ public:
             batch.verify_mla_tile = 64;
         }
         if (capture_mtp && packed_c8 && packed_draft && batch.packed_collectives
-            && rt.device().type() == runtime::Device::Type::kHygon
             && env_enabled("IND03_DRAFT_HEAD")) {
             batch.packed_logits_matrix = true;
         }
-        if (capture_mtp && packed_c8 && packed_draft && rt.device().type() == runtime::Device::Type::kHygon
+        if (capture_mtp && packed_c8 && packed_draft
             && env_enabled("INFINILM_MTP_GRAPH_C8_PACKED_DRAFT_ATTN")) {
             // Project Draft logits for the whole pack before the rank gather.
             batch.packed_logits_matrix = batch.packed_collectives;
@@ -2169,7 +2171,7 @@ public:
                                        && env_enabled("INFINIOPS_DSV4_I8_DECODE_TILE");
             }
         }
-        if (capture_mtp && packed_c8 && packed_draft && batch.packed_collectives && rt.device().type() == runtime::Device::Type::kHygon && cfg_.ratios.size() == 1 && cfg_.ratios.front() == 0 && cfg_.heads / kV4TensorParallelSize == 8 && verify_rows > 1 && verify_rows <= kPackedSharedExpertRows && batch.swa_indices->size(1) == 128 && env_enabled("INFINIOPS_DSV4_MLA_ALL_SPLITS") && env_enabled("INFINIOPS_DSV4_MLA_INDEPENDENT_SPLITS") && env_enabled("IND03_DRAFT_PACK")) {
+        if (capture_mtp && packed_c8 && packed_draft && batch.packed_collectives && cfg_.ratios.size() == 1 && cfg_.ratios.front() == 0 && cfg_.heads / kV4TensorParallelSize == 8 && verify_rows > 1 && verify_rows <= kPackedSharedExpertRows && batch.swa_indices->size(1) == 128 && env_enabled("INFINIOPS_DSV4_MLA_ALL_SPLITS") && env_enabled("INFINIOPS_DSV4_MLA_INDEPENDENT_SPLITS") && env_enabled("IND03_DRAFT_PACK")) {
             // SWA indices, lengths and output slots remain per row. Slice the
             // device schedule by its actual upper bound for q1 and ragged repair.
             batch.packed_all_flashmla = verify_rows <= 8;
@@ -2190,7 +2192,7 @@ public:
                                     && env_enabled("INFINILM_MTP_GRAPH_C3_TARGET_BATCH");
         const bool c8_batched_verify = packed_c8 && verify_rows <= kMtpWideOwners * 4
                                     && env_enabled("INFINILM_MTP_GRAPH_C8_TARGET_BATCH");
-        if (capture_mtp && direct_hc && rt.device().type() == runtime::Device::Type::kHygon
+        if (capture_mtp && direct_hc
             && verify_rows >= 4 && (c3_batched_verify || c8_batched_verify)) {
             // The verify metadata already carries attention and compression
             // indices for every query row. Group independent projections and
@@ -2272,7 +2274,7 @@ public:
         const auto uniform_span = [&](const auto &offsets) {
             return std::equal(batch.query_offsets.begin(), batch.query_offsets.end(), offsets.begin(), offsets.end());
         };
-        batch.packed_mhc_pre = capture_mtp && direct_hc && rt.device().type() == runtime::Device::Type::kHygon
+        batch.packed_mhc_pre = capture_mtp && direct_hc
                             && ((c8_batched_verify && env_enabled("INFINILM_MTP_GRAPH_C8_PACKED_MHC_PRE"))
                                 || (uniform_span(c3_q4_offsets) && env_enabled("INFINILM_MTP_GRAPH_C3_PACKED_MHC_PRE"))
                                 || (uniform_span(c3_q3_offsets) && env_enabled("INFINILM_MTP_GRAPH_C3_M9_MHC_PRE")));
@@ -2296,8 +2298,8 @@ public:
         }
         if (capture_mtp) {
             const auto table_width = batch.page_table->size(1);
-            batch.short_c4_index = direct_hc && batch.query_offsets.size() == 2 && rt.device().type() == runtime::Device::Type::kHygon && table_width > 0 && table_width <= kC4IndexMaxUnscoredPages && env_enabled("INFINILM_MTP_GRAPH_SHORT_C4_INDEX");
-            batch.share_flashmla_schedule = input.mtp_share_flashmla_schedule && direct_hc && batch.query_offsets.size() == 2 && ids->numel() == 4 && rt.device().type() == runtime::Device::Type::kHygon;
+            batch.short_c4_index = direct_hc && batch.query_offsets.size() == 2 && table_width > 0 && table_width <= kC4IndexMaxUnscoredPages && env_enabled("INFINILM_MTP_GRAPH_SHORT_C4_INDEX");
+            batch.share_flashmla_schedule = input.mtp_share_flashmla_schedule && direct_hc && batch.query_offsets.size() == 2 && ids->numel() == 4;
             const bool packed_target_argmax = packed_c8 && direct_hc
                                            && env_enabled("INFINILM_MTP_GRAPH_C8_TARGET_ARGMAX");
             if (padded_target && !(batch.packed_collectives && batch.packed_mhc_pre && batch.packed_compressor_projection && batch.packed_logits_matrix && batch.grouped_verify_mla)) {
@@ -2370,7 +2372,6 @@ public:
         const auto &scaling = json.at("rope_scaling");
         auto compressed = make_rotary_frequencies(rt, {64, rows, model_config_->get<double>("compress_rope_theta"), scaling.at("original_max_position_embeddings").get<size_t>(), scaling.at("factor").get<double>(), scaling.at("beta_fast").get<double>(), scaling.at("beta_slow").get<double>()}, true);
         const auto owners = cfg_.classic_mtp_target && !cfg_.is_mtp
-                                 && rt.device().type() == runtime::Device::Type::kHygon
                                  && (paged->max_batch_size() == 8 || paged->max_batch_size() == kMtpWideOwners)
                               ? target_bucket_owners(paged->max_batch_size())
                               : 0;
@@ -2540,14 +2541,14 @@ private:
                                                        : short_plans.size();
         auto &recent = plans[0];
         const auto incoming = batch.tensors();
-        const bool m12_hygon = ids->numel() == 12 && rt.device().type() == runtime::Device::Type::kHygon;
+        const bool twelve_rows = ids->numel() == 12;
         const std::array short_kernel_modes{
             env_enabled("INFINIOPS_V4_C128_POOL_SHORT"),
             env_enabled("INFINI_HYGON_MOE_Q4_GROUP"),
             env_enabled("INFINIOPS_V4_I8_PROJECTION_Q4"),
-            m12_hygon && env_enabled("INFINI_HYGON_MOE_M12_GROUP"),
-            m12_hygon && env_enabled("INFINIOPS_V4_I8_PROJECTION_M12"),
-            ids->numel() == 9 && rt.device().type() == runtime::Device::Type::kHygon && env_enabled("INFINI_HYGON_MOE_M9_GROUP"),
+            twelve_rows && env_enabled("INFINI_HYGON_MOE_M12_GROUP"),
+            twelve_rows && env_enabled("INFINIOPS_V4_I8_PROJECTION_M12"),
+            ids->numel() == 9 && env_enabled("INFINI_HYGON_MOE_M9_GROUP"),
         };
         // Captured request-local slices use the full vector of row boundaries.
         auto matches = [&](const std::optional<DecodePlan> &plan) {
