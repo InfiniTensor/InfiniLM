@@ -64,7 +64,11 @@ public:
             if (input.diffusion_expert_budget) {
                 bool refresh = denoise_step_ % 5 == 0 || !previous_budget_;
                 const auto &ids = input.input_ids.value();
-                if (!previous_ids_ || previous_ids_->shape() != ids->shape()) {
+                // The live-mask kernel addresses the snapshot with the current ID
+                // type, so a snapshot narrower than `ids` would be written past its
+                // end: reallocate on a dtype change as well as on a shape change.
+                if (!previous_ids_ || previous_ids_->shape() != ids->shape()
+                    || previous_ids_->dtype() != ids->dtype()) {
                     previous_ids_ = runtime::Tensor::empty(runtime, ids->shape(), ids->dtype());
                     refresh = true;
                 }
