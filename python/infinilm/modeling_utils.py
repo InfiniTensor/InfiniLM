@@ -167,6 +167,56 @@ def _cast_checkpoint_tensor(tensor, dtype):
     if tensor.dtype == dtype:
         return tensor
     from .lib import _infinilm
+    if _v4_profile == "dynamic_offset":
+
+        native_types = (infinicore.float16, infinicore.bfloat16, infinicore.float32)
+        if (
+            tensor.dtype in native_types
+            and dtype in native_types
+            and infinicore.get_device_count("cpu") > 0
+        ):
+            converted = infinicore.empty(tensor.shape, dtype=dtype, device="cpu")
+            _infinilm._cast_checkpoint_tensor_(tensor._underlying, converted._underlying)
+            return converted
+
+        # The Ascend-only runtime may not expose a CPU allocator. Keep the
+        # checkpoint mmap as the source and let Torch own the converted CPU copy.
+        if tensor.dtype in (
+            infinicore.bfloat16,
+            infinicore.float16,
+            infinicore.float32,
+            infinicore.float64,
+        ):
+            import ctypes
+
+            import numpy as np
+            import torch
+
+            if tensor.dtype == infinicore.bfloat16:
+                scalar_type = ctypes.c_uint16
+            elif tensor.dtype == infinicore.float16:
+                scalar_type = ctypes.c_uint16
+            elif tensor.dtype == infinicore.float32:
+                scalar_type = ctypes.c_float
+            else:
+                scalar_type = ctypes.c_double
+            raw_storage = (scalar_type * tensor.numel()).from_address(tensor.data_ptr())
+            raw = np.ctypeslib.as_array(raw_storage).reshape(tensor.shape)
+            converted_torch = torch.from_numpy(raw)
+            if tensor.dtype in (infinicore.bfloat16, infinicore.float16):
+                converted_torch = converted_torch.view(
+                    infinicore.utils.to_torch_dtype(tensor.dtype)
+                )
+            converted_torch = converted_torch.to(
+                dtype=infinicore.utils.to_torch_dtype(dtype)
+            )
+            return infinicore.from_blob(
+                converted_torch.data_ptr(),
+                list(converted_torch.shape),
+                dtype=dtype,
+                device="cpu",
+                owner=converted_torch,
+            )
 
     converted = infinicore.empty(tensor.shape, dtype=dtype, device="cpu")
     _infinilm._cast_checkpoint_tensor_(tensor._underlying, converted._underlying)
@@ -387,6 +437,107 @@ elif _v4_profile == "channel_int8":
             finally:
                 for future in pending:
                     future.cancel()
+elif _v4_profile == "dynamic_offset":
+
+
+    def _load_checkpoint_shard(file_path, dtype, preserve_fp32_suffixes, *, raw, keys=None):
+        """Borrow checkpoint storage; an explicit dtype requests CPU float conversion."""
+        if raw:
+            types = {
+                "U8": infinicore.uint8,
+                "I8": infinicore.int8,
+                "I16": infinicore.int16,
+                "I32": infinicore.int32,
+                "I64": infinicore.int64,
+                "F16": infinicore.float16,
+                "BF16": infinicore.bfloat16,
+                "F32": infinicore.float32,
+                "F64": infinicore.float64,
+            }
+            cast_types = (infinicore.float32, infinicore.float16, infinicore.bfloat16)
+            with SafeTensorsMmap(file_path) as shard:
+                if shard.metadata is not None and shard.metadata.get("format") not in (
+                    "pt",
+                    "tf",
+                    "flax",
+                    "mlx",
+                ):
+                    raise OSError(f"Invalid safetensors metadata at {file_path}")
+                names = list(shard.tensors) if keys is None else list(keys)
+                if not set(names).issubset(shard.tensors):
+                    raise KeyError("Selected checkpoint keys are absent from the shard")
+                # Default None retains the whole-shard contract; selected reads only
+                # expose requested keys and keep unrelated tensors out of host memory.
+                compatible = all(
+                    info.dtype in types
+                    and (
+                        (dtype is None and types[info.dtype] in cast_types)
+                        or not info.dtype.startswith(("F", "BF"))
+                        or name.endswith(preserve_fp32_suffixes)
+                        or types[info.dtype] == dtype
+                        or (types[info.dtype] in cast_types and dtype in cast_types)
+                    )
+                    for name, info in ((name, shard.tensors[name]) for name in names)
+                )
+                if compatible:
+                    tensors = {}
+                    for name in names:
+                        info = shard.tensors[name]
+                        owner = shard.tensor_bytes(name)
+                        tensor = infinicore.from_blob(
+                            owner.ctypes.data,
+                            list(info.shape),
+                            dtype=types[info.dtype],
+                            device="cpu",
+                            owner=owner,
+                        )
+                        if (
+                            dtype is not None
+                            and types[info.dtype] in cast_types
+                            and types[info.dtype] != dtype
+                            and not name.endswith(preserve_fp32_suffixes)
+                        ):
+                            tensor = _cast_checkpoint_tensor(tensor, dtype)
+                        tensors[name] = tensor
+                        del tensor, owner
+                    return tensors
+        _require_torch_checkpoint("unqualified safetensors checkpoint fallback")
+        selection = {} if keys is None else {"keys": keys}
+        return load_state_dict(
+            file_path,
+            device="cpu",
+            dtype=infinicore.utils.to_torch_dtype(dtype) if dtype is not None else None,
+            preserve_fp32_suffixes=preserve_fp32_suffixes,
+            **selection,
+        )
+
+
+    def _remap_deepseek_v4_checkpoint_keys(
+        params: Dict[str, object],
+    ) -> Dict[str, object]:
+        """Map the model's compact checkpoint names to the independent V4 tree."""
+        result = {}
+        for key, tensor in params.items():
+            if key.endswith(".weight_offset"):
+                continue
+            if key == "embed.weight":
+                mapped = "model.embed_tokens.weight"
+            elif key == "head.weight":
+                mapped = "lm_head.weight"
+            elif key == "norm.weight":
+                mapped = "model.norm.weight"
+            elif key == "mtp.0.emb.tok_emb.weight":
+                mapped = "mtp.0.emb.weight"
+            elif key.startswith("hc_head_"):
+                mapped = "model." + key
+            elif key.startswith("layers."):
+                mapped = "model." + key
+            else:
+                mapped = key
+            if mapped in result:
+                raise ValueError(f"DeepSeek V4 checkpoint key collision: {key} -> {mapped}")
+            result[mapped] = tensor
+        return result
 else:
 
 
@@ -497,6 +648,13 @@ def load_model_state_dict_by_file(
         tie_word_embeddings = _declares_tied_embeddings(model.hf_config)
     model_keys = model.state_dict_keyname()
     model_key_set = set(model_keys)
+    if _v4_profile == "dynamic_offset":
+        dump_model_keys = os.environ.get("INFINILM_DUMP_MODEL_KEYS")
+        if dump_model_keys:
+            payload = json.dumps(sorted(model_keys), indent=2)
+            with open(dump_model_keys, "w") as output:
+                output.write(payload)
+            raise SystemExit(f"DeepSeek V4 model keys written to {dump_model_keys}")
     parameter_dtypes = {
         name: infinicore.Tensor(parameter).dtype
         for parameters in model.state_dict()
@@ -572,6 +730,8 @@ def load_model_state_dict_by_file(
                 or dtype in (infinicore.float32, infinicore.float16, infinicore.bfloat16)
             )
         )
+
+        index_file_path = os.path.join(model_path, "model.safetensors.index.json")
     elif _v4_profile == "channel_int8":
         # Ernie uses selected native reads through its single group iterator below.
         raw_checkpoint = (
@@ -604,6 +764,52 @@ def load_model_state_dict_by_file(
                 scale_emb == 1.0
                 or dtype in (infinicore.float32, infinicore.float16, infinicore.bfloat16)
             )
+        )
+
+        index_file_path = os.path.join(model_path, "model.safetensors.index.json")
+    elif _v4_profile == "dynamic_offset":
+        # Ernie uses selected native reads through its single group iterator below.
+        raw_checkpoint = (
+            not is_ernie
+            and (
+                remapper
+                in (
+                    None,
+                    _remap_mamba,
+                    _remap_glm4,
+                    _remap_chatglm,
+                    _remap_videonsa,
+                    _remap_gpt2,
+                    _remap_qwen3_next,
+                    _remap_qwen3_5,
+                    _remap_qwen3_5_moe,
+                    _remap_kimi_k3,
+                )
+                or (
+                    remapper is _remap_baichuan
+                    and (
+                        not is_baichuan2
+                        or dtype
+                        in (infinicore.float32, infinicore.float16, infinicore.bfloat16)
+                    )
+                )
+            )
+            and (
+                scale_emb == 1.0
+                or dtype in (infinicore.float32, infinicore.float16, infinicore.bfloat16)
+            )
+        )
+
+        index_filenames = ["model.safetensors.index.json"]
+        if model_type == "deepseek_v4":
+            index_filenames.insert(0, "quant_model_weights.safetensors.index.json")
+        index_file_path = next(
+            (
+                os.path.join(model_path, filename)
+                for filename in index_filenames
+                if os.path.exists(os.path.join(model_path, filename))
+            ),
+            os.path.join(model_path, index_filenames[0]),
         )
     else:
         # Ernie uses selected native reads through its single group iterator below.
@@ -638,49 +844,126 @@ def load_model_state_dict_by_file(
             )
         )
 
-    index_file_path = os.path.join(model_path, "model.safetensors.index.json")
+        index_file_path = os.path.join(model_path, "model.safetensors.index.json")
     weight_map = None
-    if os.path.exists(index_file_path):
-        print(f"Found index file: {index_file_path}. Loading shards by index.")
-        with open(index_file_path, "r") as f:
-            index_data = (
-                json.load(f, object_pairs_hook=_ernie_unique_index)
-                if is_ernie
-                else json.load(f)
-            )
-        weight_map = index_data.get("weight_map", {})
-        if is_ernie:
-            if (
-                not isinstance(weight_map, dict)
-                or not weight_map
-                or any(
-                    not isinstance(name, str) or not isinstance(filename, str)
-                    for name, filename in weight_map.items()
+    if _v4_profile == "dynamic_offset":
+        if os.path.exists(index_file_path):
+            print(f"Found index file: {index_file_path}. Loading shards by index.")
+            with open(index_file_path, "r") as f:
+                index_data = (
+                    json.load(f, object_pairs_hook=_ernie_unique_index)
+                    if is_ernie
+                    else json.load(f)
                 )
-            ):
-                raise ValueError(
-                    "ERNIE checkpoint index requires a nonempty string weight_map"
-                )
-            root = os.path.realpath(model_path)
-            resolved = {}
-            for name, filename in weight_map.items():
-                file_path = os.path.realpath(os.path.join(root, filename))
+            weight_map = index_data.get("weight_map", {})
+            if is_ernie:
                 if (
-                    os.path.isabs(filename)
-                    or os.path.commonpath((root, file_path)) != root
+                    not isinstance(weight_map, dict)
+                    or not weight_map
+                    or any(
+                        not isinstance(name, str) or not isinstance(filename, str)
+                        for name, filename in weight_map.items()
+                    )
                 ):
                     raise ValueError(
-                        "ERNIE checkpoint shard must stay within the model directory"
+                        "ERNIE checkpoint index requires a nonempty string weight_map"
                     )
-                resolved[name] = file_path
-            weight_map = resolved
-            file_list = sorted(set(weight_map.values()))
+                root = os.path.realpath(model_path)
+                resolved = {}
+                for name, filename in weight_map.items():
+                    file_path = os.path.realpath(os.path.join(root, filename))
+                    if (
+                        os.path.isabs(filename)
+                        or os.path.commonpath((root, file_path)) != root
+                    ):
+                        raise ValueError(
+                            "ERNIE checkpoint shard must stay within the model directory"
+                        )
+                    resolved[name] = file_path
+                weight_map = resolved
+                file_list = sorted(set(weight_map.values()))
+            else:
+                if model_type == "deepseek_v4":
+                    if (
+                        not isinstance(weight_map, dict)
+                        or not weight_map
+                        or any(
+                            not isinstance(name, str)
+                            or not name
+                            or not isinstance(filename, str)
+                            or not filename
+                            for name, filename in weight_map.items()
+                        )
+                    ):
+                        raise ValueError(
+                            "DeepSeek V4 checkpoint index requires a nonempty string weight_map"
+                        )
+                    root = os.path.realpath(model_path)
+                    resolved = {}
+                    for name, filename in weight_map.items():
+                        file_path = os.path.realpath(os.path.join(root, filename))
+                        if (
+                            os.path.isabs(filename)
+                            or os.path.commonpath((root, file_path)) != root
+                            or not file_path.endswith(".safetensors")
+                        ):
+                            raise ValueError(
+                                "DeepSeek V4 checkpoint shard must be a safetensors file "
+                                "within the model directory"
+                            )
+                        resolved[name] = file_path
+                    weight_map = resolved
+                    file_list = sorted(set(weight_map.values()))
+                else:
+                    unique_filenames = sorted(set(weight_map.values()))
+                    file_list = [
+                        os.path.join(model_path, fname) for fname in unique_filenames
+                    ]
         else:
-            unique_filenames = sorted(set(weight_map.values()))
-            file_list = [os.path.join(model_path, fname) for fname in unique_filenames]
+            print("No index file found. Scanning all safetensors files...")
+            file_list = sorted(glob.glob(os.path.join(model_path, "*.safetensors")))
     else:
-        print("No index file found. Scanning all safetensors files...")
-        file_list = sorted(glob.glob(os.path.join(model_path, "*.safetensors")))
+        if os.path.exists(index_file_path):
+            print(f"Found index file: {index_file_path}. Loading shards by index.")
+            with open(index_file_path, "r") as f:
+                index_data = (
+                    json.load(f, object_pairs_hook=_ernie_unique_index)
+                    if is_ernie
+                    else json.load(f)
+                )
+            weight_map = index_data.get("weight_map", {})
+            if is_ernie:
+                if (
+                    not isinstance(weight_map, dict)
+                    or not weight_map
+                    or any(
+                        not isinstance(name, str) or not isinstance(filename, str)
+                        for name, filename in weight_map.items()
+                    )
+                ):
+                    raise ValueError(
+                        "ERNIE checkpoint index requires a nonempty string weight_map"
+                    )
+                root = os.path.realpath(model_path)
+                resolved = {}
+                for name, filename in weight_map.items():
+                    file_path = os.path.realpath(os.path.join(root, filename))
+                    if (
+                        os.path.isabs(filename)
+                        or os.path.commonpath((root, file_path)) != root
+                    ):
+                        raise ValueError(
+                            "ERNIE checkpoint shard must stay within the model directory"
+                        )
+                    resolved[name] = file_path
+                weight_map = resolved
+                file_list = sorted(set(weight_map.values()))
+            else:
+                unique_filenames = sorted(set(weight_map.values()))
+                file_list = [os.path.join(model_path, fname) for fname in unique_filenames]
+        else:
+            print("No index file found. Scanning all safetensors files...")
+            file_list = sorted(glob.glob(os.path.join(model_path, "*.safetensors")))
     is_bin = not file_list
     if _v4_profile == "channel_int8":
 
@@ -1048,6 +1331,16 @@ def load_model_state_dict_by_file(
             if is_bin and not is_qwen35
             else tie_embedding_key
         )
+        if _v4_profile == "dynamic_offset":
+            if model_type == "deepseek_v4":
+                model_param = _remap_deepseek_v4_checkpoint_keys(model_param)
+                if os.environ.get("INFINILM_DISABLE_MTP") == "1":
+                    model_param = {
+                        key: tensor
+                        for key, tensor in model_param.items()
+                        if not key.startswith("mtp.")
+                    }
+                embedding_key = "model.embed_tokens.weight"
         if embedding_key in model_param:
             embed_tokens_torch_unscaled = model_param[embedding_key]
             if (
@@ -1086,9 +1379,26 @@ def load_model_state_dict_by_file(
         model_param_infini = {}
         for key in model_param:
             tensor = model_param[key]
-            model_param_infini[key] = _prepare_checkpoint_tensor(
-                tensor, parameter_dtypes.get(key)
-            )
+            if _v4_profile == "dynamic_offset":
+                try:
+                    model_param_infini[key] = _prepare_checkpoint_tensor(
+                        tensor, parameter_dtypes.get(key)
+                    )
+                except Exception:
+                    print(
+                        "checkpoint prepare failed",
+                        key,
+                        "source",
+                        tensor.dtype,
+                        "target",
+                        parameter_dtypes.get(key),
+                        flush=True,
+                    )
+                    raise
+            else:
+                model_param_infini[key] = _prepare_checkpoint_tensor(
+                    tensor, parameter_dtypes.get(key)
+                )
         if model_param:
             del tensor
         if _v4_profile == "channel_int8":

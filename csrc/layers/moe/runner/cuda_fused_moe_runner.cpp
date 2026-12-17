@@ -15,6 +15,10 @@
 #include <utility>
 
 namespace infinilm::layers::moe {
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+
+#ifdef INFINILM_ENABLE_CUDA_FUSED_MOE
+#endif
 
 CudaFusedMoeRunner::CudaFusedMoeRunner(size_t num_local_experts,
                                        size_t hidden_size,
@@ -250,4 +254,27 @@ CudaFusedMoeRunnerOutput CudaFusedMoeRunner::run_fused_core(infinilm::runtime::R
     };
 }
 
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+#else
+
+CudaFusedMoeRunner::CudaFusedMoeRunner(size_t num_local_experts,
+                                       size_t hidden_size,
+                                       size_t intermediate_size_per_partition,
+                                       size_t align_block_size)
+    : num_local_experts_(num_local_experts),
+      hidden_size_(hidden_size),
+      intermediate_size_per_partition_(intermediate_size_per_partition),
+      align_block_size_(align_block_size) {}
+
+CombineInput CudaFusedMoeRunner::run(infinilm::runtime::Runtime &,
+                                     const DispatchOutput &,
+                                     const MoeWeights &,
+                                     MoeWorkspace &) const {
+    throw std::runtime_error(
+        "CUDA fused MoE requires MoeAlignBlockSize and MoeFusedDense providers in the installed InfiniOps");
+}
+
+#endif
+
+#endif
 } // namespace infinilm::layers::moe

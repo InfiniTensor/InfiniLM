@@ -67,6 +67,13 @@ public:
         std::optional<infinilm::runtime::Tensor> cu_seqlens;
         /// Block ids for each request `[batch, max_block_table_length]`. Used for paged cache.
         std::optional<infinilm::runtime::Tensor> block_tables;
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+        std::optional<infinilm::runtime::Tensor> ratio4_block_tables;
+        // Table signatures are not needed by the stable replay path.
+        std::optional<infinilm::runtime::Tensor> ratio128_block_tables;
+        std::optional<infinilm::runtime::Tensor> state4_block_tables;
+        std::optional<infinilm::runtime::Tensor> state128_block_tables;
+#endif
         /// Slot ids for each token `[seq]`. Used for paged cache.
         std::optional<infinilm::runtime::Tensor> slot_mapping;
         /// Mamba state cache indices read at the start of each request forward.
@@ -89,6 +96,20 @@ public:
         std::optional<infinilm::runtime::Tensor> target_hidden_states;
         /// Sample logits at every packed input position instead of one token per request.
         bool sample_all_positions{false};
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+        /// Run the checkpoint MTP layer on this forward's hidden states with the
+        /// just-sampled tokens and return the greedy draft in Output::draft_ids.
+        bool fuse_mtp_draft{false};
+        std::optional<std::vector<int64_t>> mtp_prefill_next_tokens;
+        /// After sampling, write the MTP KV for this forward's positions by
+        /// running the MTP layer on the shifted sampled tokens.
+        bool fuse_mtp_refresh{false};
+        /// Verify one pending token per request and run the next greedy draft
+        /// in the same rank submission with device-resident sampled IDs.
+        bool fuse_packed_mtp_proposal{false};
+        /// Single-token draft rows bound to the same speculative reservation.
+        std::shared_ptr<const Input> packed_proposal_input;
+#endif
 
         float temperature{1};
 
@@ -139,13 +160,21 @@ public:
             bool snapshot_static_sequence_lengths = false,
             bool preserve_target_hidden_device = false,
             size_t logical_kv_upper_bound = 0,
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+            std::shared_ptr<const nsa::Proof> nsa_owner = {},
+            bool retain_host_graph_inputs = false) const;
+#else
             std::shared_ptr<const nsa::Proof> nsa_owner = {}) const;
+#endif
     };
 
     struct Output {
         infinilm::runtime::Tensor output_ids;
         infinilm::runtime::Tensor logits;
         infinilm::runtime::Tensor hidden_states;
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+        infinilm::runtime::Tensor draft_ids;
+#endif
         // Present only after this forward actually submitted the selected plan.
         std::optional<infinilm::execution::graph::Graph::ExecutionReport> graph_execution;
         const char *eager_reason = "graphs_disabled";

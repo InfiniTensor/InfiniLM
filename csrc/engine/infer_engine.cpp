@@ -14,8 +14,11 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+#include <cstddef>
+#endif
 #include <cstdint>
-#if defined(INFINILM_V4_CHANNEL_INT8)
+#if defined(INFINILM_V4_CHANNEL_INT8) || defined(INFINILM_V4_DYNAMIC_OFFSET)
 #include <cstdlib>
 #endif
 #include <future>
@@ -467,6 +470,10 @@ std::vector<std::string> InferEngine::state_dict_keys() {
 }
 
 //------------------------------------------------------
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+// Block-table signatures were removed from the stable replay path.
+
+#endif
 // forward
 //------------------------------------------------------
 infinilm::InfinilmModel::Input
@@ -476,22 +483,51 @@ InferEngine::Input::to_model_input(
     bool snapshot_static_sequence_lengths,
     bool preserve_target_hidden_device,
     size_t logical_kv_upper_bound,
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+    std::shared_ptr<const nsa::Proof> nsa_owner,
+    bool retain_host_graph_inputs) const {
+#else
     std::shared_ptr<const nsa::Proof> nsa_owner) const {
+#endif
 
     forward_context.nsa_owner = std::move(nsa_owner);
     auto &runtime = forward_context.require_runtime();
     if (device.type() != infinilm::runtime::Device::Type::kCpu && runtime.device() != device) {
         throw std::invalid_argument("input transfer Runtime and target device differ");
     }
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+    const bool batch_host_upload = device.type() == infinilm::runtime::Device::Type::kAscend
+                                && snapshot_static_sequence_lengths
+                                && !runtime.isGraphRecording()
+                                && std::getenv("INFINILM_DSV4_BATCH_METADATA_UPLOAD") != nullptr;
+    std::vector<infinilm::runtime::Runtime::HostUpload> uploads;
+    if (batch_host_upload) {
+        uploads.reserve(12);
+    }
+#endif
     auto to_device = [&](const std::optional<infinilm::runtime::Tensor> &t)
         -> std::optional<infinilm::runtime::Tensor> {
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+        if (!t.has_value() || t.value()->device() == device
+            || (retain_host_graph_inputs
+                && t.value()->device().type() == infinilm::runtime::Device::Type::kCpu)) {
+#else
         if (!t.has_value() || t.value()->device() == device) {
+#endif
             return t;
         }
         if (t.value()->device().type() == infinilm::runtime::Device::Type::kCpu
             && device.type() != infinilm::runtime::Device::Type::kCpu) {
             auto result = infinilm::runtime::Tensor::empty(runtime, t.value()->shape(), t.value()->dtype());
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+            if (batch_host_upload && t.value()->is_contiguous() && result->nbytes() != 0) {
+                uploads.push_back({result->data(), t.value()->data(), result->nbytes()});
+            } else {
+                result->copy_from(runtime, t.value());
+            }
+#else
             result->copy_from(runtime, t.value());
+#endif
             return result;
         }
         auto source = t.value()->allocation_owner();
@@ -539,6 +575,12 @@ InferEngine::Input::to_model_input(
         to_device(input_offsets),
         to_device(cu_seqlens),
         to_device(block_tables),
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+        to_device(ratio4_block_tables),
+        to_device(ratio128_block_tables),
+        to_device(state4_block_tables),
+        to_device(state128_block_tables),
+#endif
         to_device(slot_mapping),
         to_device(mamba_init_state_indices),
         to_device(mamba_final_state_indices),
@@ -567,6 +609,10 @@ InferEngine::Input::to_model_input(
         }
         input.target_hidden_states = std::move(packed);
     }
+#elif defined(INFINILM_V4_DYNAMIC_OFFSET)
+    // Input owns every destination. The original request owns all source
+    // buffers until the stream has consumed the entire batch.
+    runtime.memcpyH2DBatch(uploads);
 #endif
     input.logical_kv_upper_bound = logical_kv_upper_bound;
 #if defined(INFINILM_V4_BLOCK_FP8)
@@ -584,6 +630,8 @@ InferEngine::Input::to_model_input(
     input.mtp_graph_draft_seed = mtp_graph_draft_seed;
     input.mtp_eager_packed_direct_commit = mtp_eager_packed_direct_commit;
     input.mtp_eager_target_modes = mtp_eager_target_modes;
+#elif defined(INFINILM_V4_DYNAMIC_OFFSET)
+    // Graph inputs are refreshed by PagedCompiler on replay.
 #endif
 
     auto &attn_metadata = forward_context.attn_metadata;
@@ -596,6 +644,12 @@ InferEngine::Input::to_model_input(
         input.slot_mapping,
         max_query_length,
         max_sequence_length};
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+    attn_metadata.ratio4_block_tables = input.ratio4_block_tables;
+    attn_metadata.ratio128_block_tables = input.ratio128_block_tables;
+    attn_metadata.state4_block_tables = input.state4_block_tables;
+    attn_metadata.state128_block_tables = input.state128_block_tables;
+#endif
     attn_metadata.first_past_sequence_length = first_past_sequence_length;
     attn_metadata.first_total_sequence_length = first_total_sequence_length;
 #if defined(INFINILM_V4_BLOCK_FP8)
@@ -605,6 +659,24 @@ InferEngine::Input::to_model_input(
     }
 #endif
     attn_metadata.logical_kv_upper_bound = logical_kv_upper_bound;
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+    if (is_prefill && snapshot_static_sequence_lengths) {
+        const auto borrow_cpu_vector = [](const std::optional<infinilm::runtime::Tensor> &source) {
+            using infinilm::runtime::DataType;
+            using infinilm::runtime::Device;
+            using infinilm::runtime::Tensor;
+            if (source && source.value()
+                && source.value()->device().type() == Device::Type::kCpu
+                && source.value()->dtype() == DataType::kInt32
+                && source.value()->ndim() == 1 && source.value()->is_contiguous()) {
+                return source.value();
+            }
+            return Tensor{};
+        };
+        attn_metadata.host_input_offsets = borrow_cpu_vector(input_offsets);
+        attn_metadata.host_total_sequence_lengths = borrow_cpu_vector(total_sequence_lengths);
+    }
+#endif
 
     forward_context.mamba_metadata = {
         input.input_offsets,
@@ -1170,6 +1242,9 @@ InferEngine::Output InferEngine::forward(const InferEngine::Input &input) {
                 keep_hc_worker_runtime ? std::move(hidden) : completed_view(std::move(hidden)));
         }
     }
+#elif defined(INFINILM_V4_DYNAMIC_OFFSET)
+    output.hidden_states = completed_view(output.hidden_states);
+    output.draft_ids = completed_view(output.draft_ids);
 #else
     output.hidden_states = completed_view(output.hidden_states);
 #endif

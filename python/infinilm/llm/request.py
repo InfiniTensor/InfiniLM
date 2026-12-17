@@ -211,6 +211,11 @@ class InferenceRequest:
 
         # KV cache state
         self.block_table: List[int] = []  # Logical block to physical page ID
+        if _v4_profile == "dynamic_offset":
+            self.ratio4_block_table: List[int] = []
+            self.ratio128_block_table: List[int] = []
+            self.state4_block_table: List[int] = []
+            self.state128_block_table: List[int] = []
         self.slot_mapping: List[int] = []
         # Private static-cache row lease token; only the scheduler may update it.
         self._static_cache_lease_generation: Optional[int] = None
@@ -232,6 +237,8 @@ class InferenceRequest:
         # remaining tokens, the historical whole-prompt prefill).
         self.chunked_prefill_pending: bool = False
         self.num_scheduled_tokens: Optional[int] = None
+        if _v4_profile == "dynamic_offset":
+            self.kv_recompute_until: int | None = None
         self.num_blocks: int = 0
         # Incremental hashes for complete logical token blocks.
         self._block_hashes: List[BlockHash] = []
@@ -299,6 +306,19 @@ class InferenceRequest:
 
     def get_input_tokens(self) -> Sequence[int]:
         return self._prompt_token_ids
+    if _v4_profile == "dynamic_offset":
+
+        def get_prefill_length(self) -> int:
+            return (
+                self.prompt_length
+                if self.kv_recompute_until is None
+                else self.kv_recompute_until
+            )
+
+        def get_prefill_tokens(self) -> Sequence[int]:
+            if self.kv_recompute_until is None:
+                return self.get_input_tokens()
+            return self.get_all_token_ids()[: self.kv_recompute_until]
 
     def get_num_generated_tokens(self) -> int:
         return len(self._generated_token_ids)

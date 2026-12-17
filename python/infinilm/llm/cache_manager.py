@@ -36,23 +36,66 @@ class Block:
 
 class BlockManager:
     """Manage physical paged-cache blocks and published prefix hashes."""
+    if _v4_profile == "channel_int8":
 
-    def __init__(self, num_blocks: int, block_size: int, *, nsa_owner_clock=None):
-        if num_blocks <= 0 or block_size <= 0:
-            raise ValueError("num_blocks and block_size must be positive")
-        self.num_blocks = num_blocks
-        self.block_size = block_size
-        self._nsa_owner_clock = nsa_owner_clock
+        def __init__(self, num_blocks: int, block_size: int, *, nsa_owner_clock=None):
+            if num_blocks <= 0 or block_size <= 0:
+                raise ValueError("num_blocks and block_size must be positive")
+            self.num_blocks = num_blocks
+            self.block_size = block_size
+            self._nsa_owner_clock = nsa_owner_clock
 
-        self.blocks: List[Block] = [Block(i) for i in range(num_blocks)]
-        self.hash_to_block_ids: Dict[BlockHash, Set[int]] = {}
-        if _v4_profile == "channel_int8":
+            self.blocks: List[Block] = [Block(i) for i in range(num_blocks)]
+            self.hash_to_block_ids: Dict[BlockHash, Set[int]] = {}
             self._reclaimable_block_ids: Set[int] = set()
-        self.free_block_ids: deque[int] = deque(range(num_blocks))
-        self.used_block_ids: Set[int] = set()
-        # Set by the scheduler when mamba snapshots are active: called with
-        # a block hash whose last KV block was just evicted.
-        self.snapshot_evict_hook = None
+            self.free_block_ids: deque[int] = deque(range(num_blocks))
+            self.used_block_ids: Set[int] = set()
+            # Set by the scheduler when mamba snapshots are active: called with
+            # a block hash whose last KV block was just evicted.
+            self.snapshot_evict_hook = None
+    elif _v4_profile == "dynamic_offset":
+
+        def __init__(
+            self,
+            num_blocks: int,
+            block_size: int,
+            *,
+            nsa_owner_clock=None,
+            reserve_null_block: bool = False,
+        ):
+            if num_blocks <= 0 or block_size <= 0:
+                raise ValueError("num_blocks and block_size must be positive")
+            self.num_blocks = num_blocks
+            self.block_size = block_size
+            self._nsa_owner_clock = nsa_owner_clock
+
+            self.blocks: List[Block] = [Block(i) for i in range(num_blocks)]
+            self.hash_to_block_ids: Dict[BlockHash, Set[int]] = {}
+            if reserve_null_block and num_blocks < 2:
+                raise ValueError("KV pool needs a page in addition to its null page")
+            self.free_block_ids: deque[int] = deque(
+                range(int(reserve_null_block), num_blocks)
+            )
+            self.used_block_ids: Set[int] = set()
+            # Set by the scheduler when mamba snapshots are active: called with
+            # a block hash whose last KV block was just evicted.
+            self.snapshot_evict_hook = None
+    else:
+
+        def __init__(self, num_blocks: int, block_size: int, *, nsa_owner_clock=None):
+            if num_blocks <= 0 or block_size <= 0:
+                raise ValueError("num_blocks and block_size must be positive")
+            self.num_blocks = num_blocks
+            self.block_size = block_size
+            self._nsa_owner_clock = nsa_owner_clock
+
+            self.blocks: List[Block] = [Block(i) for i in range(num_blocks)]
+            self.hash_to_block_ids: Dict[BlockHash, Set[int]] = {}
+            self.free_block_ids: deque[int] = deque(range(num_blocks))
+            self.used_block_ids: Set[int] = set()
+            # Set by the scheduler when mamba snapshots are active: called with
+            # a block hash whose last KV block was just evicted.
+            self.snapshot_evict_hook = None
 
     def __repr__(self) -> str:
         return (
@@ -140,41 +183,87 @@ class BlockManager:
             block.ref_count += 1
             cached_block_table.append(block_id)
         return cached_block_table, len(cached_block_table) * self.block_size
+    if _v4_profile == "dynamic_offset":
 
-    def allocate_slots(
-        self,
-        num_new_tokens: int,
-        num_computed_tokens: int = 0,
-        cached_block_table: List[int] | None = None,
-    ) -> tuple[List[int], List[int]] | None:
-        """Allocate physical blocks without publishing prefix hashes."""
-        if num_new_tokens < 0 or num_computed_tokens < 0:
-            raise ValueError("token counts must be non-negative")
-        cached_block_table = cached_block_table or []
-        block_table = list(cached_block_table)
-        cached_tokens = len(block_table) * self.block_size
-        if num_computed_tokens < cached_tokens:
-            raise ValueError(
-                "num_computed_tokens cannot precede the cached block boundary"
+        def allocate_slots(
+            self,
+            num_new_tokens: int,
+            num_computed_tokens: int = 0,
+            cached_block_table: List[int] | None = None,
+            *,
+            allow_partial_last_block: bool = False,
+        ) -> tuple[List[int], List[int]] | None:
+            """Allocate physical blocks without publishing prefix hashes."""
+            if num_new_tokens < 0 or num_computed_tokens < 0:
+                raise ValueError("token counts must be non-negative")
+            cached_block_table = cached_block_table or []
+            block_table = list(cached_block_table)
+            cached_tokens = len(block_table) * self.block_size
+            # DeepSeek V4 compression pages span multiple base prefill chunks.
+            # An existing table can therefore own the partially filled last page.
+            minimum_computed = (
+                max(cached_tokens - self.block_size + 1, 0)
+                if allow_partial_last_block
+                else cached_tokens
             )
+            if num_computed_tokens < minimum_computed:
+                raise ValueError(
+                    "num_computed_tokens cannot precede the cached block boundary"
+                )
 
-        total_tokens = num_computed_tokens + num_new_tokens
-        total_blocks = (total_tokens + self.block_size - 1) // self.block_size
-        num_blocks_needed = total_blocks - len(block_table)
+            total_tokens = num_computed_tokens + num_new_tokens
+            total_blocks = (total_tokens + self.block_size - 1) // self.block_size
+            num_blocks_needed = total_blocks - len(block_table)
 
-        if not self.can_allocate(num_blocks_needed):
-            if not self.try_free_blocks(num_blocks_needed):
-                return None
+            if not self.can_allocate(num_blocks_needed):
+                if not self.try_free_blocks(num_blocks_needed):
+                    return None
 
-        for _ in range(num_blocks_needed):
-            block_table.append(self._allocate_block().block_id)
+            for _ in range(num_blocks_needed):
+                block_table.append(self._allocate_block().block_id)
 
-        slot_mapping = []
-        for token_idx in range(num_computed_tokens, total_tokens):
-            block_idx = token_idx // self.block_size
-            block_offset = token_idx % self.block_size
-            slot_mapping.append(block_table[block_idx] * self.block_size + block_offset)
-        return block_table, slot_mapping
+            slot_mapping = []
+            for token_idx in range(num_computed_tokens, total_tokens):
+                block_idx = token_idx // self.block_size
+                block_offset = token_idx % self.block_size
+                slot_mapping.append(block_table[block_idx] * self.block_size + block_offset)
+            return block_table, slot_mapping
+    else:
+
+        def allocate_slots(
+            self,
+            num_new_tokens: int,
+            num_computed_tokens: int = 0,
+            cached_block_table: List[int] | None = None,
+        ) -> tuple[List[int], List[int]] | None:
+            """Allocate physical blocks without publishing prefix hashes."""
+            if num_new_tokens < 0 or num_computed_tokens < 0:
+                raise ValueError("token counts must be non-negative")
+            cached_block_table = cached_block_table or []
+            block_table = list(cached_block_table)
+            cached_tokens = len(block_table) * self.block_size
+            if num_computed_tokens < cached_tokens:
+                raise ValueError(
+                    "num_computed_tokens cannot precede the cached block boundary"
+                )
+
+            total_tokens = num_computed_tokens + num_new_tokens
+            total_blocks = (total_tokens + self.block_size - 1) // self.block_size
+            num_blocks_needed = total_blocks - len(block_table)
+
+            if not self.can_allocate(num_blocks_needed):
+                if not self.try_free_blocks(num_blocks_needed):
+                    return None
+
+            for _ in range(num_blocks_needed):
+                block_table.append(self._allocate_block().block_id)
+
+            slot_mapping = []
+            for token_idx in range(num_computed_tokens, total_tokens):
+                block_idx = token_idx // self.block_size
+                block_offset = token_idx % self.block_size
+                slot_mapping.append(block_table[block_idx] * self.block_size + block_offset)
+            return block_table, slot_mapping
 
     def append_slots(
         self, block_table: List[int], start_num_tokens: int, num_slots: int
@@ -305,8 +394,13 @@ class BlockManager:
                 raise RuntimeError(
                     f"retained partial block {retained_block_id} must not be published"
                 )
+        if _v4_profile == "dynamic_offset":
 
-        return list(block_table[:keep_blocks]), discarded_block_ids
+            # Reservation validation does not need a copy of the retained prefix.
+            return keep_blocks, discarded_block_ids
+        else:
+
+            return list(block_table[:keep_blocks]), discarded_block_ids
 
     def truncate_blocks_many(self, block_tables, keep_lengths):
         """Validate the whole verification batch before releasing any page."""
@@ -316,19 +410,43 @@ class BlockManager:
             self._validate_truncate_blocks(table, length)
             for table, length in zip(block_tables, keep_lengths)
         ]
+        if _v4_profile == "dynamic_offset":
+            # Keep publication independent of the speculative tables. Slicing a
+            # list already makes a private snapshot, including for an empty tail.
+            retained = [
+                table[:keep] if type(table) is list else list(table[:keep])
+                for table, (keep, _) in zip(block_tables, plans)
+            ]
         discarded = [page for _, pages in plans for page in pages]
         if _v4_profile == "channel_int8":
             if not discarded:
                 return [table for table, _ in plans]
-        if len(discarded) != len(set(discarded)):
-            raise RuntimeError("verification reservations overlap discarded pages")
-        retained = {page for table, _ in plans for page in table}
-        if retained.intersection(discarded):
-            raise RuntimeError("verification would release another row's retained page")
+            if len(discarded) != len(set(discarded)):
+                raise RuntimeError("verification reservations overlap discarded pages")
+            retained = {page for table, _ in plans for page in table}
+            if retained.intersection(discarded):
+                raise RuntimeError("verification would release another row's retained page")
+        elif _v4_profile == "dynamic_offset":
+            if not discarded:
+                return retained
+            retired = set(discarded)
+            if len(discarded) != len(retired):
+                raise RuntimeError("verification reservations overlap discarded pages")
+            if any(not retired.isdisjoint(table) for table in retained):
+                raise RuntimeError("verification would release another row's retained page")
+        else:
+            if len(discarded) != len(set(discarded)):
+                raise RuntimeError("verification reservations overlap discarded pages")
+            retained = {page for table, _ in plans for page in table}
+            if retained.intersection(discarded):
+                raise RuntimeError("verification would release another row's retained page")
         for block_id in discarded:
             self.blocks[block_id].ref_count = 0
             self._deallocate_block(block_id)
-        return [table for table, _ in plans]
+        if _v4_profile == "dynamic_offset":
+            return retained
+        else:
+            return [table for table, _ in plans]
 
     def publish_computed_blocks(
         self,
@@ -449,6 +567,19 @@ class BlockManager:
         last_block_id = block_table[-1]
         offset = (num_tokens - 1) % self.block_size
         return block_table, last_block_id * self.block_size + offset
+    if _v4_profile == "dynamic_offset":
+
+        def release_provisional_blocks(self, block_ids: Sequence[int]) -> None:
+            """Release unpublished pages that were never submitted to the device."""
+            for block_id in block_ids:
+                block = self.blocks[block_id]
+                if block.ref_count != 1 or block.hash != EMPTY_BLOCK_HASH:
+                    raise RuntimeError(
+                        "provisional page must be privately owned and unpublished"
+                    )
+            for block_id in block_ids:
+                self.blocks[block_id].ref_count = 0
+                self._deallocate_block(block_id)
 
     def free_blocks(self, block_table: Sequence[int]) -> None:
         """Release request references while retaining computed blocks for reuse."""

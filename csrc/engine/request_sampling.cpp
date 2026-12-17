@@ -44,7 +44,7 @@ void sample_request_token(
 #if defined(INFINILM_V4_BLOCK_FP8)
         // Prefer a batched reduction when the provider supports it.
         // Scalar-only providers keep the per-row reduction.
-#elif defined(INFINILM_V4_FULL_INT8)
+#elif defined(INFINILM_V4_FULL_INT8) || defined(INFINILM_V4_DYNAMIC_OFFSET)
 #else
         // Provider Argmax supports the common one-dimensional reduction. Keep
         // each result scalar (including B=1), matching a full-row reduction.
@@ -66,6 +66,14 @@ void sample_request_token(
             return;
         }
         // Other providers may only support reduction of a single row.
+#elif defined(INFINILM_V4_DYNAMIC_OFFSET)
+        if (batched && num_rows <= 32 && device_type == Device::Type::kAscend && logits->is_contiguous() && flat_indices->is_contiguous() && indices->dtype() == DataType::kInt64) {
+            execution::submit<infini::ops::Argmax>(
+                runtime, execution::RecordingPolicy::AllowHostReplay,
+                infini::ops::Argmax::DefaultConfig(device_type),
+                logits, std::optional<int64_t>{1}, false, flat_indices);
+            return;
+        }
 #endif
         for (size_t row = 0; row < num_rows; ++row) {
             auto row_logits = batched

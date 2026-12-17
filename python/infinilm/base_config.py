@@ -195,6 +195,17 @@ class BaseConfig:
                 "--nextn-branch-execution", choices=("serial", "packed", "packed-stepwise"), default="serial",
                 help="verify classic NextN candidates serially, packed once, or packed one row at a time",
             )
+        elif _v4_profile == "dynamic_offset":
+            self.parser.add_argument(
+                "--num-draft-tokens",
+                type=int,
+                default=1,
+                help=(
+                    "number of draft tokens to verify per target step; DeepSeek V4 "
+                    "uses its checkpoint MTP layer when positive, and 0 disables "
+                    "speculative decoding"
+                ),
+            )
         else:
             self.parser.add_argument(
                 "--num-draft-tokens",

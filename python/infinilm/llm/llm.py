@@ -15,6 +15,8 @@ import os
 import queue
 import threading
 import time
+if _v4_profile == "dynamic_offset":
+    import traceback
 import uuid
 from typing import AsyncIterator, List, Optional, Union
 
@@ -387,6 +389,111 @@ class LLMEngine:
                     self._bind_mamba_state_copier()
             else:
                 raise ValueError(f"Unsupported cache_type: {config.cache_type}")
+        elif _v4_profile == "dynamic_offset":
+
+            # Initialize KV cache based on cache type
+            if config.cache_type == "static":
+                if config.chunked_prefill_size:
+                    logger.warning(
+                        "chunked_prefill_size requires paged attention; "
+                        "ignoring it with cache_type='static'"
+                    )
+                self.scheduler = StaticScheduler(
+                    max_cache_len=config.max_cache_len,
+                    enable_prefix_caching=config.enable_prefix_caching,
+                    cache_capacity=config.static_cache_capacity,
+                    on_aborted_request=self._on_static_scheduler_abort,
+                )
+                logger.info(
+                    f"Using Static KV Cache with max_cache_len={config.max_cache_len}"
+                )
+            elif config.cache_type == "paged":
+                connector = None
+                if config.kv_transfer_config and config.kv_transfer_config.kv_connector:
+                    connector = KVConnectorFactory.create_connector(
+                        connector_name=config.kv_transfer_config.kv_connector,
+                        role=KVConnectorRole.SCHEDULER,
+                        kv_transfer_config=config.kv_transfer_config,
+                    )
+                    logger.info(
+                        f"KV Connector created: {config.kv_transfer_config.kv_connector} "
+                        f"(role={config.kv_transfer_config.kv_role})"
+                    )
+                model_engine = self.model_runner.model_engine
+                llm_config = model_engine.hf_config
+                if "text_config" in llm_config:
+                    llm_config = llm_config["text_config"]
+
+                max_position_embeddings = llm_config.get(
+                    "max_position_embeddings", config.max_cache_len
+                )
+                # Worst-case request budget for admission checks: the paged
+                # pool holds num_blocks * block_size tokens (matches the
+                # scheduler's block accounting), and the model itself caps at
+                # max_position_embeddings. AddRequest rejects early over both.
+                self._max_request_tokens = min(
+                    config.num_blocks * config.block_size,
+                    int(max_position_embeddings),
+                )
+                num_mamba_cache_blocks = max(2, config.num_blocks // 4)
+
+                max_num_batched_tokens = int(
+                    os.getenv("INFINILM_MAX_NUM_BATCHED_TOKENS", max_position_embeddings)
+                )
+                assert 1024 <= max_num_batched_tokens <= max_position_embeddings
+
+                if (
+                    config.enable_mixed_batching
+                    and connector is None
+                    and (
+                        type(self.processor).build_model_inputs
+                        is not BasicLLMProcessor.build_model_inputs
+                        or (
+                            (
+                                self.model_runner.speculative_runner is not None
+                                or config.use_mla
+                            )
+                            and not self.model_runner.dsv4_split_prefill_decode
+                        )
+                    )
+                ):
+                    raise ValueError(
+                        "mixed batching requires the standard paged text processor and attention path"
+                    )
+                self.scheduler = Scheduler(
+                    max_batch_size=config.max_batch_size,
+                    num_blocks=config.num_blocks,
+                    block_size=config.block_size,
+                    max_num_batched_tokens=max_num_batched_tokens,
+                    connector=connector,
+                    has_mamba_cache=has_mamba_cache,
+                    has_linear_attention_layers=(model_supports_state_snapshots(hf_config)),
+                    num_mamba_cache_blocks=num_mamba_cache_blocks,
+                    enable_prefix_caching=config.enable_prefix_caching,
+                    nsa_owner_pool_epoch=(
+                        model_engine.get_nsa_pool_epoch()
+                        if model_engine.model_type == "videonsa"
+                        else None
+                    ),
+                    chunked_prefill_size=config.chunked_prefill_size,
+                    enable_mixed_batching=config.enable_mixed_batching,
+                    enable_deepseek_v4_cache=model_engine.model_type == "deepseek_v4",
+                    decode_lookahead_tokens=config.num_draft_tokens,
+                    decode_query_budget=2
+                    if self.model_runner.dsv4_split_prefill_decode
+                    else 1,
+                )
+                if model_engine.model_type == "videonsa":
+                    self.model_runner.bind_nsa_scheduler(self.scheduler)
+                logger.info(f"Using Paged KV Cache with num_blocks={config.num_blocks}")
+                if has_mamba_cache:
+                    logger.info(
+                        "Using Mamba cache with num_blocks=%s, zero_state_index=0",
+                        num_mamba_cache_blocks,
+                    )
+                    self._bind_mamba_state_copier()
+            else:
+                raise ValueError(f"Unsupported cache_type: {config.cache_type}")
         else:
 
             # Initialize KV cache based on cache type
@@ -686,6 +793,94 @@ class LLMEngine:
                     except Exception:
                         logger.exception("Failed to notify classic MTP requests")
                 raise
+        elif _v4_profile == "dynamic_offset":
+            # Schedule the next unit of work, which may be model execution,
+            # connector control metadata, or both.
+            step_timing = os.environ.get("INFINILM_STEP_TIMING") == "1"
+            step_started = time.perf_counter()
+            scheduler_output = self.scheduler.schedule()
+            schedule_finished = time.perf_counter()
+            if scheduler_output is None:
+                if step_timing:
+                    logger.info(
+                        "step timing: idle schedule_ms=%.3f",
+                        (schedule_finished - step_started) * 1000,
+                    )
+                return False
+
+            requests = tuple(scheduler_output.scheduled_requests)
+            request_ids = tuple(req.request_id for req in requests)
+            computed_lengths = tuple(req.get_total_length() for req in requests)
+            generations = tuple(req._static_cache_lease_generation for req in requests)
+            physical_rows = (
+                tuple(scheduler_output.physical_rows)
+                if hasattr(scheduler_output, "physical_rows")
+                else None
+            )
+            if (
+                len({id(req) for req in requests}) != len(requests)
+                or len(set(request_ids)) != len(request_ids)
+                or scheduler_output.num_requests != len(requests)
+            ):
+                raise RuntimeError("scheduled batch has conflicting request identity")
+            with self._model_lock:
+                runner_output = self.model_runner.execute_model(scheduler_output)
+            model_finished = time.perf_counter()
+            # Validate the entire returned batch before connector, KV, token or queue
+            # consumption. Native writes/SPEC reservation commits already happened.
+            if (
+                tuple(runner_output.req_ids) != request_ids
+                or (
+                    tuple(scheduler_output.physical_rows)
+                    if hasattr(scheduler_output, "physical_rows")
+                    else None
+                )
+                != physical_rows
+                or len(scheduler_output.scheduled_requests) != len(requests)
+                or any(
+                    actual is not expected
+                    for actual, expected in zip(
+                        scheduler_output.scheduled_requests, requests
+                    )
+                )
+                or any(
+                    req.request_id != rid or req.get_total_length() != length
+                    for req, rid, length in zip(requests, request_ids, computed_lengths)
+                )
+            ):
+                raise RuntimeError(
+                    "model output does not match its scheduled request snapshot"
+                )
+            sampled_token_ids = self._validate_sampled_token_ids(
+                requests, runner_output.sampled_token_ids
+            )
+            self.scheduler.accept_model_output(requests, generations, physical_rows)
+            self.scheduler.update_from_output(runner_output)
+            scheduler_update_finished = time.perf_counter()
+            self._update_requests(requests, sampled_token_ids)
+            update_finished = time.perf_counter()
+            if step_timing:
+                logger.info(
+                    "step timing: schedule_ms=%.3f model_ms=%.3f scheduler_ms=%.3f request_ms=%.3f total_ms=%.3f",
+                    (schedule_finished - step_started) * 1000,
+                    (model_finished - schedule_finished) * 1000,
+                    (scheduler_update_finished - model_finished) * 1000,
+                    (update_finished - scheduler_update_finished) * 1000,
+                    (update_finished - step_started) * 1000,
+                )
+
+            # Return False (no immediate work) only when no requests were scheduled
+            # and no KV transfers completed in this step.
+            if not scheduler_output.scheduled_requests:
+                if not runner_output.kv_connector_output or (
+                    not getattr(runner_output.kv_connector_output, "finished_sending", None)
+                    and not getattr(
+                        runner_output.kv_connector_output, "finished_recving", None
+                    )
+                ):
+                    return False
+
+            return True
         else:
             # Schedule the next unit of work, which may be model execution,
             # connector control metadata, or both.
@@ -1052,6 +1247,169 @@ class LLMEngine:
                         return True
             elif not req.sampling_params.ignore_eos:
                 # Preserve the ordinary engine's legacy suffix and ignore_eos rules.
+                for stop_str in stop_strings:
+                    if req.generated_text.endswith(stop_str):
+                        req.generated_text = req.generated_text[: -len(stop_str)]
+                        req.finish_reason = FinishReason.STOP_STRING
+                        return True
+
+            max_tokens = req.sampling_params.max_tokens
+            if max_tokens and req.get_num_generated_tokens() >= max_tokens:
+                req.finish_reason = FinishReason.LENGTH
+                return True
+
+            return False
+    elif _v4_profile == "dynamic_offset":
+
+        def _update_requests(
+            self,
+            requests: List[InferenceRequest],
+            sampled_token_ids: list[int | list[int]],
+        ) -> None:
+            """Apply sampled tokens and publish their target-model KV boundary."""
+            sampled_token_ids = self._validate_sampled_token_ids(
+                requests, sampled_token_ids
+            )
+            for req, token_ids in zip(requests, sampled_token_ids):
+                if req.kv_recompute_until is not None:
+                    computed = req.num_local_cached_tokens + len(req.slot_mapping)
+                    self.scheduler.commit_computed_tokens(req, computed)
+                    req.num_computed_tokens = computed
+                    if computed == req.kv_recompute_until:
+                        req.kv_recompute_until = None
+                    if req.is_aborted() and not self._async_abort_owner:
+                        _finalize_aborted_request(req, FinishReason.CANCELED)
+                    continue
+                # A chunked prefill step computes prompt tokens only;
+                # its sampled row predicts a mid-prompt position and is
+                # discarded. Advance the computed boundary to the chunk
+                # end; the request resumes prefill from there.
+                if req.chunked_prefill_pending:
+                    if req.is_aborted():
+                        logger.info(
+                            f"Request {req.request_id} aborted by client, skipping update"
+                        )
+                        if not self._async_abort_owner:
+                            _finalize_aborted_request(req, FinishReason.CANCELED)
+                        continue
+                    req.num_computed_tokens = (
+                        req.num_local_cached_tokens + req.num_scheduled_tokens
+                    )
+                    self.scheduler.commit_computed_tokens(req, req.num_computed_tokens)
+                    continue
+                # The model successfully consumed the request's current logical tokens.
+                # Commit this boundary before observing a concurrent client abort.
+                pre_output_computed_tokens = req.get_total_length()
+                self.scheduler.commit_computed_tokens(req, pre_output_computed_tokens)
+
+                if req.is_aborted():
+                    logger.info(
+                        f"Request {req.request_id} aborted by client, skipping update"
+                    )
+                    if not self._async_abort_owner:
+                        _finalize_aborted_request(req, FinishReason.CANCELED)
+                    continue
+
+                if isinstance(token_ids, (list, tuple)):
+                    num_computed_output_tokens = max(len(token_ids) - 1, 0)
+                else:
+                    num_computed_output_tokens = 0
+                    token_ids = [token_ids]
+
+                num_appended_tokens = 0
+                for token_id in token_ids:
+                    # Decode a prospective token without changing request state.
+                    # Abort finalization may run while tokenizer.decode executes.
+                    with req._terminal_lock:
+                        if req.is_finished() or req.is_aborted():
+                            break
+                        pending_tokens = list(
+                            req.generated_token_ids[req._token_decode_offset :]
+                        ) + [token_id]
+                    if len(pending_tokens) == 1 and getattr(
+                        self.scheduler, "enable_deepseek_v4_cache", False
+                    ):
+                        cache = getattr(self, "_v4_decoded_tokens", None)
+                        if cache is None or cache[0] is not self.tokenizer:
+                            self._v4_decoded_tokens = cache = (self.tokenizer, {})
+                        delta = cache[1].get(token_id)
+                        if delta is None:
+                            delta = self.tokenizer.decode(pending_tokens)
+                            if len(cache[1]) >= 8192:
+                                cache[1].clear()
+                            cache[1][token_id] = delta
+                    else:
+                        delta = self.tokenizer.decode(pending_tokens)
+                    holds_back = bool(delta) and delta.endswith("\ufffd")
+
+                    # Token, text, finish reason, and output form one commit.
+                    # A concurrent abort wins if registered before this lock;
+                    # otherwise the normal final output wins.
+                    with req._terminal_lock:
+                        if req.is_finished() or req.is_aborted():
+                            logger.info(
+                                "Request %s aborted before publishing token", req.request_id
+                            )
+                            break
+                        req.append_generated_token_id(token_id)
+                        num_appended_tokens += 1
+                        last_committed_text = req.generated_text
+                        if not holds_back:
+                            req.generated_text = last_committed_text + delta
+                            req._token_decode_offset = len(req.generated_token_ids)
+                        is_finished = self._check_request_finished(req, token_id)
+                        if is_finished and req.finish_reason == FinishReason.EOS_TOKEN:
+                            req.generated_text = last_committed_text
+                        # vLLM-style replacement character handling is primarily
+                        # relevant for streaming. Offline requests have no queue.
+                        if req._output_queue is None:
+                            if is_finished:
+                                req.mark_finished(req.finish_reason)
+                        else:
+                            if holds_back and not is_finished:
+                                token_text = ""
+                            else:
+                                token_text = req.generated_text[req._text_output_offset :]
+                                if token_text:
+                                    req._text_output_offset = len(req.generated_text)
+
+                            output = TokenOutput(
+                                request_id=req.request_id,
+                                token_id=token_id,
+                                token_text=token_text,
+                                finished=is_finished,
+                                finish_reason=req.finish_reason if is_finished else None,
+                                generated_text=req.generated_text,
+                            )
+                            # Queue delivery and terminal state share one commit
+                            # boundary. A failed put must stop this step, not leave
+                            # a FINISHED request without its final notification.
+                            req.output_queue.sync_q.put_nowait(output)
+                            if is_finished:
+                                req.mark_finished(req.finish_reason)
+
+                post_output_computed_tokens = pre_output_computed_tokens + min(
+                    num_appended_tokens,
+                    num_computed_output_tokens,
+                )
+                if post_output_computed_tokens > pre_output_computed_tokens:
+                    self.scheduler.commit_computed_tokens(req, post_output_computed_tokens)
+
+            self.scheduler.complete_requests(requests)
+
+        def _check_request_finished(self, req: InferenceRequest, token_id: int) -> bool:
+            """Check if request generation is finished."""
+            if not req.sampling_params.ignore_eos:
+                # Check EOS token - only stop if ignore_eos is False
+                eos_ids = req.eos_token_ids or self.eos_token_ids
+                if eos_ids and token_id in eos_ids:
+                    req.finish_reason = FinishReason.EOS_TOKEN
+                    return True
+
+                # While ignoring EOS, stop strings are also ignored to avoid requiring additional arguments for benchmarking.
+                # Check stop strings
+                # Remove stop string from generated_text if STOP_STRING is the finishing reason
+                stop_strings = req.sampling_params.stop or []
                 for stop_str in stop_strings:
                     if req.generated_text.endswith(stop_str):
                         req.generated_text = req.generated_text[: -len(stop_str)]
@@ -2267,6 +2625,86 @@ class AsyncLLMEngine:
                         pass
                     if self._fatal_error_handler is not None:
                         self._fatal_error_handler(e)
+                    break
+            elif _v4_profile == "dynamic_offset":
+                try:
+                    self._drain_abort_queue()
+                    if self._stop_requested:
+                        self.engine.scheduler.shutdown_drain(
+                            lambda req: _finalize_aborted_request(
+                                req, FinishReason.CANCELED
+                            )
+                        )
+                        self._stop_drain_complete = True
+                        self._running = False
+                        break
+                    did_work = self.engine.step()
+                    if not did_work:
+                        time.sleep(0.003)
+                except Exception as e:
+                    notification_errors = []
+                    with self._stop_lock:
+                        self._healthy = False
+                        self._running = False
+                        if self._stop_drain_error is None:
+                            self._stop_drain_error = repr(e)
+                        seen = set()
+
+                        def notify(req, reason=FinishReason.ERROR):
+                            if id(req) in seen:
+                                return
+                            seen.add(id(req))
+                            try:
+                                _finalize_aborted_request(
+                                    req, reason, notification_errors=notification_errors
+                                )
+                            except Exception as notification_error:
+                                if len(notification_errors) < 4:
+                                    notification_errors.append(
+                                        (req.request_id, notification_error)
+                                    )
+
+                        # An abort accepted before failure owns its reason. Hold
+                        # stop -> terminal locks so late aborts cannot race this.
+                        try:
+                            if self._abort_queue is not None:
+                                while True:
+                                    try:
+                                        req, reason = self._abort_queue.sync_q.get_nowait()
+                                    except queue.Empty:
+                                        break
+                                    notify(req, reason)
+                        except Exception as notification_error:
+                            if len(notification_errors) < 4:
+                                notification_errors.append(
+                                    ("abort queue", notification_error)
+                                )
+                        try:
+                            self.engine.scheduler.notify_failed_requests(notify)
+                        except Exception as notification_error:
+                            if len(notification_errors) < 4:
+                                notification_errors.append(
+                                    ("scheduler enumeration", notification_error)
+                                )
+                        # Unknown native completion remains owned: no drain, retry,
+                        # cache retirement, close, or successful-drain declaration.
+                    try:
+                        logger.error(
+                            "Error in step loop: %s; notification errors (first four): %s",
+                            e,
+                            notification_errors,
+                            exc_info=True,
+                        )
+                    except Exception:
+                        # Logging cannot undo the fault latch or request notifications.
+                        pass
+                    error_file = os.environ.get("INFINILM_ERROR_FILE")
+                    if error_file:
+                        try:
+                            with open(error_file, "w", encoding="utf-8") as stream:
+                                traceback.print_exc(file=stream)
+                        except Exception:
+                            pass
                     break
             else:
                 try:

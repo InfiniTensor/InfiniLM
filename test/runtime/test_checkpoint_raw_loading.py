@@ -3,6 +3,8 @@
 These are real native Tensor / mmap ownership tests, not model qualification.
 Transformation branches remain explicit until their own replacements pass.
 """
+from infinilm._v4_profile import PROFILE as _v4_profile
+
 
 import builtins
 import ctypes
@@ -49,6 +51,64 @@ def _write_shard(path, entries, metadata=_MISSING_METADATA):
 
 
 class RawCheckpointLoadingTest(unittest.TestCase):
+    if _v4_profile == "dynamic_offset":
+        def test_deepseek_v4_quant_index_selects_and_validates_shards(self):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "config.json").write_text(json.dumps({"model_type": "deepseek_v4"}))
+                _write_shard(
+                    root / "quant_model_weights-00001-of-00001.safetensors",
+                    [("embed.weight", "BF16", [1], b"\x80\x3f")],
+                )
+                _write_shard(
+                    root / "ignored.safetensors",
+                    [("unexpected.weight", "BF16", [1], b"\x00\x40")],
+                )
+                (root / "quant_model_weights.safetensors.index.json").write_text(
+                    json.dumps(
+                        {
+                            "weight_map": {
+                                "embed.weight": "quant_model_weights-00001-of-00001.safetensors"
+                            }
+                        }
+                    )
+                )
+                seen = []
+                test = self
+
+                class Consumer:
+                    hf_config = {"model_type": "deepseek_v4"}
+                    distributed_config = SimpleNamespace(pp_size=1)
+
+                    def state_dict(self):
+                        return _parameter_metadata(
+                            {"model.embed_tokens.weight": infinicore.bfloat16}
+                        )
+
+                    def state_dict_keyname(self):
+                        return ["model.embed_tokens.weight"]
+
+                    def load_state_dict(self, tensors, strict):
+                        test.assertFalse(strict)
+                        test.assertEqual(list(tensors), ["model.embed_tokens.weight"])
+                        seen.extend(tensors)
+
+                    def process_weights_after_loading(self):
+                        test.assertEqual(seen, ["model.embed_tokens.weight"])
+
+                loading.load_model_state_dict_by_file(
+                    Consumer(), str(root), dtype=infinicore.bfloat16
+                )
+
+                (root / "quant_model_weights.safetensors.index.json").write_text(
+                    json.dumps({"weight_map": {"embed.weight": "../outside.safetensors"}})
+                )
+                with self.assertRaisesRegex(
+                    ValueError, "DeepSeek V4 checkpoint shard must"
+                ):
+                    loading.load_model_state_dict_by_file(
+                        Consumer(), str(root), dtype=infinicore.bfloat16
+                    )
     def test_qwen35_final_norm_offset_preserves_gated_norm(self):
         config = {"text_config": {"linear_key_head_dim": 2, "linear_num_key_heads": 1}}
         gated_key = "model.language_model.layers.0.linear_attn.norm.weight"
@@ -653,6 +713,22 @@ class RawCheckpointLoadingTest(unittest.TestCase):
                 self.assertEqual(
                     ctypes.string_at(tensors["indices"].data_ptr(), 4), integer
                 )
+    if _v4_profile == "dynamic_offset":
+
+        def test_fp16_checkpoint_without_native_cpu_allocator(self):
+            try:
+                import torch
+            except ImportError:
+                self.skipTest("optional Torch checkpoint bridge unavailable")
+
+            source = torch.tensor([-1.75, 0.0, 0.5, 1.25], dtype=torch.float16)
+            borrowed = loading._borrow_checkpoint_tensor(source)
+            with patch.object(infinicore, "get_device_count", return_value=0):
+                out = loading._cast_checkpoint_tensor(borrowed, infinicore.float32)
+            self.assertEqual(
+                ctypes.string_at(out.data_ptr(), 16),
+                struct.pack("<4f", -1.75, 0, 0.5, 1.25),
+            )
 
     def test_checkpoint_cast_rejects_bad_contract_before_writing(self):
         from infinilm.lib import _infinilm

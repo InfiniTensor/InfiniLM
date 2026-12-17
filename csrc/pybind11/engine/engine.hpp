@@ -234,6 +234,12 @@ inline void bind_infer_engine(py::module &m) {
                          std::optional<infinilm::runtime::Tensor> input_offsets,
                          std::optional<infinilm::runtime::Tensor> cu_seqlens,
                          std::optional<infinilm::runtime::Tensor> block_tables,
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+                         std::optional<infinilm::runtime::Tensor> ratio4_block_tables,
+                         std::optional<infinilm::runtime::Tensor> ratio128_block_tables,
+                         std::optional<infinilm::runtime::Tensor> state4_block_tables,
+                         std::optional<infinilm::runtime::Tensor> state128_block_tables,
+#endif
                          std::optional<infinilm::runtime::Tensor> slot_mapping,
                          std::optional<infinilm::runtime::Tensor> mamba_init_state_indices,
                          std::optional<infinilm::runtime::Tensor> mamba_final_state_indices,
@@ -254,6 +260,12 @@ inline void bind_infer_engine(py::module &m) {
                     std::move(input_offsets),
                     std::move(cu_seqlens),
                     std::move(block_tables),
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+                    std::move(ratio4_block_tables),
+                    std::move(ratio128_block_tables),
+                    std::move(state4_block_tables),
+                    std::move(state128_block_tables),
+#endif
                     std::move(slot_mapping),
                     std::move(mamba_init_state_indices),
                     std::move(mamba_final_state_indices),
@@ -298,6 +310,12 @@ inline void bind_infer_engine(py::module &m) {
                     "mtp_eager_packed_direct_commit",
                     "mtp_graph_fresh_prefill",
                     "mtp_graph_draft_seed",
+#elif defined(INFINILM_V4_DYNAMIC_OFFSET)
+                    "fuse_mtp_draft",
+                    "mtp_prefill_next_tokens",
+                    "fuse_mtp_refresh",
+                    "fuse_packed_mtp_proposal",
+                    "packed_proposal_input",
 #endif
                 };
 
@@ -384,6 +402,19 @@ inline void bind_infer_engine(py::module &m) {
                             input.target_hidden_segments_by_rank = py::cast<std::vector<std::vector<infinilm::runtime::Tensor>>>(item.second);
 #endif
                         }
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+                    } else if (key == "fuse_mtp_draft") {
+                        input.fuse_mtp_draft = py::cast<bool>(item.second);
+                    } else if (key == "mtp_prefill_next_tokens" && !item.second.is_none()) {
+                        input.mtp_prefill_next_tokens = py::cast<std::vector<int64_t>>(item.second);
+                    } else if (key == "fuse_mtp_refresh") {
+                        input.fuse_mtp_refresh = py::cast<bool>(item.second);
+                    } else if (key == "fuse_packed_mtp_proposal") {
+                        input.fuse_packed_mtp_proposal = py::cast<bool>(item.second);
+                    } else if (key == "packed_proposal_input" && !item.second.is_none()) {
+                        input.packed_proposal_input = std::make_shared<InferEngine::Input>(
+                            py::cast<const InferEngine::Input &>(item.second));
+#endif
                     }
                 }
 
@@ -396,6 +427,12 @@ inline void bind_infer_engine(py::module &m) {
             py::arg("input_offsets") = std::nullopt,
             py::arg("cu_seqlens") = std::nullopt,
             py::arg("block_tables") = std::nullopt,
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+            py::arg("ratio4_block_tables") = std::nullopt,
+            py::arg("ratio128_block_tables") = std::nullopt,
+            py::arg("state4_block_tables") = std::nullopt,
+            py::arg("state128_block_tables") = std::nullopt,
+#endif
             py::arg("slot_mapping") = std::nullopt,
             py::arg("mamba_init_state_indices") = std::nullopt,
             py::arg("mamba_final_state_indices") = std::nullopt,
@@ -414,6 +451,12 @@ inline void bind_infer_engine(py::module &m) {
         .def_readwrite("input_offsets", &InferEngine::Input::input_offsets)
         .def_readwrite("cu_seqlens", &InferEngine::Input::cu_seqlens)
         .def_readwrite("block_tables", &InferEngine::Input::block_tables)
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+        .def_readwrite("ratio4_block_tables", &InferEngine::Input::ratio4_block_tables)
+        .def_readwrite("ratio128_block_tables", &InferEngine::Input::ratio128_block_tables)
+        .def_readwrite("state4_block_tables", &InferEngine::Input::state4_block_tables)
+        .def_readwrite("state128_block_tables", &InferEngine::Input::state128_block_tables)
+#endif
         .def_readwrite("slot_mapping", &InferEngine::Input::slot_mapping)
         .def_readwrite("mamba_init_state_indices", &InferEngine::Input::mamba_init_state_indices)
         .def_readwrite("mamba_final_state_indices", &InferEngine::Input::mamba_final_state_indices)
@@ -424,6 +467,11 @@ inline void bind_infer_engine(py::module &m) {
         .def_readwrite("image_req_ids", &InferEngine::Input::image_req_ids)
         .def_readwrite("visual_token_ranges", &InferEngine::Input::visual_token_ranges)
         .def_readwrite("target_hidden_states", &InferEngine::Input::target_hidden_states)
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+        .def_readwrite("fuse_mtp_draft", &InferEngine::Input::fuse_mtp_draft)
+        .def_readwrite("fuse_mtp_refresh", &InferEngine::Input::fuse_mtp_refresh)
+        .def_readwrite("fuse_packed_mtp_proposal", &InferEngine::Input::fuse_packed_mtp_proposal)
+#endif
         .def_readwrite("sample_all_positions", &InferEngine::Input::sample_all_positions)
 #if defined(INFINILM_V4_BLOCK_FP8)
         .def_readwrite("_speculative_round", &InferEngine::Input::speculative_round)
@@ -450,6 +498,8 @@ inline void bind_infer_engine(py::module &m) {
         .def_readonly("mtp_cpu_metadata_shadow_used", &InferEngine::Output::mtp_cpu_metadata_shadow_used)
         .def_readonly("mtp_shared_compression_plan_used", &InferEngine::Output::mtp_shared_compression_plan_used)
         .def_readonly("mtp_last_logits_used", &InferEngine::Output::mtp_last_logits_used)
+#elif defined(INFINILM_V4_DYNAMIC_OFFSET)
+        .def_readwrite("draft_ids", &InferEngine::Output::draft_ids, "Fused MTP draft token IDs")
 #endif
         .def_property_readonly("execution_report", [](const InferEngine::Output &output) {
             py::dict result;

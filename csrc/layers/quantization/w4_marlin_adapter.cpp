@@ -7,6 +7,10 @@
 #include <exception>
 #include <numeric>
 #include <stdexcept>
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+
+#ifdef INFINILM_ENABLE_W4_MARLIN
+#endif
 
 namespace infinilm::quantization {
 using infinilm::runtime::DataType;
@@ -234,3 +238,7 @@ PreparedW4 prepare_w4_marlin(Runtime &runtime, const ParamsMap &raw, const nlohm
     }
 }
 } // namespace infinilm::quantization
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+
+#endif
+#endif
