@@ -91,7 +91,6 @@ if os.isdir(ASCEND_ROOT .. "/include") then
 end
 if os.isdir(MUSA_ROOT .. "/include") then
     add_includedirs(MUSA_ROOT .. "/include")
-    add_linkdirs(MUSA_ROOT .. "/lib", MUSA_ROOT .. "/lib64")
 end
 if HPCC_ROOT and os.isdir(HPCC_ROOT .. "/include") then
     add_defines("WITH_MARS=1")
@@ -165,7 +164,6 @@ target("_infinilm")
     add_files("csrc/**.cpp|runtime/**.cpp")
     if v4_profile == "block_fp8" then
         add_defines("INFINILM_ENABLE_BLOCK_FP8")
-        add_links("musart")
     end
     add_files("csrc/**.cc|runtime/**.cc|execution/graph/graph.cc|execution/trace/op_trace.cc")
 

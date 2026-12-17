@@ -1525,7 +1525,21 @@ class LLMEngine:
                         pending_tokens = list(
                             req.generated_token_ids[req._token_decode_offset :]
                         ) + [token_id]
-                    delta = self.tokenizer.decode(pending_tokens)
+                    # Cache only decoding of already emitted single vocabulary
+                    # pieces. Incomplete UTF-8 spans still need the full sequence.
+                    if _v4_profile == "block_fp8" and len(pending_tokens) == 1:
+                        decoder = self.tokenizer.decode
+                        cache = getattr(self, "_v4_decoded_tokens", None)
+                        if cache is None or cache[0] != decoder:
+                            self._v4_decoded_tokens = cache = (decoder, {})
+                        delta = cache[1].get(token_id)
+                        if delta is None:
+                            delta = decoder(pending_tokens)
+                            if len(cache[1]) >= 8192:
+                                cache[1].clear()
+                            cache[1][token_id] = delta
+                    else:
+                        delta = self.tokenizer.decode(pending_tokens)
                     holds_back = bool(delta) and delta.endswith("\ufffd")
 
                     # Token, text, finish reason, and output form one commit.

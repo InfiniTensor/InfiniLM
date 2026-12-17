@@ -1,3 +1,5 @@
+from itertools import accumulate
+
 from typing_extensions import override
 
 from infinilm._v4_profile import PROFILE as _v4_profile
@@ -172,14 +174,18 @@ class BasicLLMProcessor(InfinilmProcessor):
                             scheduler_output.prefix_hit_len :
                         ]
                         past = scheduler_output.prefix_hit_len
+                        position_ids.append(list(range(past, total)))
+                        base = row * scheduler_output.cache_row_length
+                        slots.extend(range(base + past, base + total))
                     else:
                         tokens = [
                             req.generated_token_ids[-1]
                             if req.generated_token_ids
                             else req.prompt_token_ids[-1]
                         ]
+                        position_ids.append([past])
+                        slots.append(row * scheduler_output.cache_row_length + past)
                     input_ids.append(tokens)
-                    position_ids.append(list(range(past, total)))
                 else:
                     last_token = (
                         req.generated_token_ids[-1]
@@ -190,12 +196,7 @@ class BasicLLMProcessor(InfinilmProcessor):
                     position_ids.append([past])
                 past_lengths.append(past)
                 total_lengths.append(total)
-                if _v4_profile == "block_fp8":
-                    slots.extend(
-                        row * scheduler_output.cache_row_length + t
-                        for t in range(past, total)
-                    )
-                else:
+                if _v4_profile != "block_fp8":
                     slots.append(row * scheduler_output.cache_row_length + past)
             if sum(total_lengths) > 2**31 - 1:
                 raise ValueError(
@@ -220,7 +221,7 @@ class BasicLLMProcessor(InfinilmProcessor):
                         dtype=infinicore.int32,
                     ),
                     "cu_seqlens": infinicore.from_list(
-                        [0] + [sum(total_lengths[:i]) for i in range(1, count + 1)],
+                        list(accumulate(total_lengths, initial=0)),
                         dtype=infinicore.int32,
                     ),
                     "block_tables": infinicore.from_list(

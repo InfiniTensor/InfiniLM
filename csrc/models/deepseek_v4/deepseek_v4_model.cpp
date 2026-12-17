@@ -9,6 +9,8 @@
 #include "models/models_registry.hpp"
 #include <array>
 #include <base/argmax.h>
+#include <base/flash_mla_sparse_fwd.h>
+#include <base/fused_compress_single_kv.h>
 #if __has_include(<base/select_mtp_rows.h>)
 #include <base/select_mtp_rows.h>
 #define INFINILM_HAS_MTP_ROW_SELECTION 1
@@ -204,8 +206,11 @@ public:
         tp_comm_ = rank.comm;
         const auto layers = config.get<size_t>("num_hidden_layers");
         const auto ratios = config.get<std::vector<int>>("compress_ratios");
-        if (runtime.device().type() != runtime::Device::Type::kCambricon || backend != backends::AttentionBackend::PAGED_ATTN || rank.pp_size != 1 || rank.tp_size != 8 || config.get<size_t>("o_groups") != 8 || config.get<size_t>("n_routed_experts") % rank.tp_size != 0 || config.get<size_t>("num_attention_heads") % rank.tp_size != 0 || (ep.backend != layers::moe::EPBackend::Disabled && (ep.backend != layers::moe::EPBackend::LocalAllReduce || ep.ep_size != static_cast<size_t>(rank.tp_size))) || config.get_dtype() != kActivation || config.get<size_t>("hc_mult") != 4 || hidden_ != 4096 || dim_ != 512 || config.get<size_t>("num_key_value_heads") != 1 || layers == 0 || ratios.size() < layers || vocab_ % tp_size_ != 0 || !tp_comm_) {
-            throw std::invalid_argument("DeepSeek V4 W8A8 requires Cambricon TP8, paged attention and four HC streams");
+        const auto target = runtime.device().type();
+        if (infini::ops::FlashMlaSparseFwd::active_implementation_indices(target).empty()
+            || infini::ops::FusedCompressSingleKv::active_implementation_indices(target).empty()
+            || backend != backends::AttentionBackend::PAGED_ATTN || rank.pp_size != 1 || rank.tp_size != 8 || config.get<size_t>("o_groups") != 8 || config.get<size_t>("n_routed_experts") % rank.tp_size != 0 || config.get<size_t>("num_attention_heads") % rank.tp_size != 0 || (ep.backend != layers::moe::EPBackend::Disabled && (ep.backend != layers::moe::EPBackend::LocalAllReduce || ep.ep_size != static_cast<size_t>(rank.tp_size))) || config.get_dtype() != kActivation || config.get<size_t>("hc_mult") != 4 || hidden_ != 4096 || dim_ != 512 || config.get<size_t>("num_key_value_heads") != 1 || layers == 0 || ratios.size() < layers || vocab_ % tp_size_ != 0 || !tp_comm_) {
+            throw std::invalid_argument("DeepSeek V4 W8A8 requires sparse FlashMLA, KV compression, TP8, paged attention and four HC streams");
         }
 
         try {
@@ -228,10 +233,10 @@ public:
             if (const auto *mtp = std::getenv("INFINILM_DSV4_MTP"); mtp && std::string(mtp) == "1") {
                 if (const char *enabled = std::getenv("INFINILM_DSV4_RECURRENT"); enabled && std::string(enabled) == "1") {
 #ifdef INFINILM_HAS_MTP_ROW_SELECTION
-                    recurrent_ = runtime.device().type() == runtime::Device::Type::kCambricon;
+                    recurrent_ = !infini::ops::SelectMtpRows::active_implementation_indices(target).empty();
 #endif
                     if (!recurrent_) {
-                        throw std::invalid_argument("Recurrent MTP requires the Cambricon SelectMtpRows operator");
+                        throw std::invalid_argument("Recurrent MTP requires the SelectMtpRows operator");
                     }
                 }
                 draft_ = bind_child("mtp.0", std::make_shared<Block>(runtime, config, layers, rank, rotary, 0));
@@ -387,7 +392,7 @@ public:
                 auto &metadata = compressed_batches[ratio == 4 ? 1 : 2];
                 // MTP may extend the learned proposal with two history tokens.
                 // Ordinary decode needs at most two aligned rows per request.
-                if (draft_ && runtime.device().type() == runtime::Device::Type::kCambricon) {
+                if (draft_) {
                     metadata.speculative_tokens = recurrent_ ? 2 : 3;
                 }
                 // Below the indexer's capacity every emitted C4 row is selected.
@@ -419,7 +424,7 @@ public:
         for (size_t hc = 0; hc < 4; ++hc) {
             stream->narrow({{2, hc, 1}})->copy_from(runtime, embeddings);
         }
-        const bool fused_mhc = (decode || std::getenv("INFINILM_DSV4_PREFILL_MHC")) && std::getenv("INFINILM_DSV4_FUSED_MHC") && runtime.device().type() == infinilm::runtime::Device::Type::kCambricon;
+        const bool fused_mhc = (decode || std::getenv("INFINILM_DSV4_PREFILL_MHC")) && std::getenv("INFINILM_DSV4_FUSED_MHC");
         HcState state{std::move(stream), {}, {}, {}};
         for (size_t i = 0; i < blocks_.size(); ++i) {
             state = blocks_[i]->forward(runtime, state, tokens, positions, slots,

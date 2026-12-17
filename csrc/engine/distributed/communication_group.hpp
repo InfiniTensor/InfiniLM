@@ -20,12 +20,6 @@ namespace infinilm::engine::distributed {
 void allreduce_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor output,
                 const infinilm::runtime::Tensor &input, infinicclRedOp_t op,
                 infinicclComm_t communicator);
-#if defined(INFINILM_V4_BLOCK_FP8)
-bool supports_moore_post(infinicclComm_t communicator);
-void allreduce_mhc_post_(runtime::Runtime &runtime, runtime::Tensor output, const runtime::Tensor &input,
-                         const runtime::Tensor &residual, const runtime::Tensor &post, const runtime::Tensor &comb,
-                         infinicclComm_t communicator);
-#endif
 void allgather_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor output,
                 const infinilm::runtime::Tensor &input, infinicclComm_t communicator);
 void reduce_scatter_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor output,

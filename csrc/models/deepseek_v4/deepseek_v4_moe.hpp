@@ -42,7 +42,7 @@ class DeepseekV4MoE : public weights::ModelWeights {
 public:
     DeepseekV4MoE(runtime::Runtime &runtime, const config::ModelConfig &config, size_t layer,
                   const engine::distributed::RankInfo &rank, const layers::moe::EPConfig &ep);
-    runtime::Tensor forward(runtime::Runtime &runtime, const runtime::Tensor &x, const runtime::Tensor &ids, bool defer_reduce = false) const;
+    runtime::Tensor forward(runtime::Runtime &runtime, const runtime::Tensor &x, const runtime::Tensor &ids) const;
 
 private:
     size_t experts_, topk_;

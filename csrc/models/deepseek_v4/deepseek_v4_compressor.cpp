@@ -72,7 +72,7 @@ bool DeepseekV4Compressor::store_decode(Runtime &runtime, const Tensor &projecte
                                         const std::vector<Tensor> &queries, const std::vector<Tensor> &outputs) const {
 #if defined(INFINI_OPS_BASE_POOL_STORE_INFINILM_H_)
     const auto type = runtime.device().type();
-    if (type != runtime::Device::Type::kMoore || indexer_ || dim_ != 512 || table->size(1) != 64
+    if (indexer_ || dim_ != 512 || table->size(1) != 64
         || !table->is_contiguous() || projected->size(0) > 2 * starts->numel()) {
         return false;
     }
@@ -130,7 +130,7 @@ void DeepseekV4Compressor::store_prepared(Runtime &runtime, const Tensor &projec
     const auto &weight = indexer_ ? norm_fp32_ : norm_;
     const auto page_size = static_cast<int64_t>(pages.compressed_page_size);
 #if defined(INFINI_OPS_BASE_ROTARY_CACHE_STORE_INFINILM_H_)
-    if (type == runtime::Device::Type::kMoore && table->size(1) == 64 && table->is_contiguous()
+    if (table->size(1) == 64 && table->is_contiguous()
         && ((indexer_ && dim_ == 128) || (!indexer_ && dim_ == 512))) {
         using Store = infini::ops::RotaryCacheStoreInfinilm;
         if (indexer_) {

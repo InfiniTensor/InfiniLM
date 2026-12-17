@@ -71,7 +71,7 @@ DecodeGraphPlan::DecodeGraphPlan(runtime::Runtime &runtime, std::shared_ptr<cach
         m.lengths = Tensor::empty(runtime, {batch * count}, DataType::kInt32);
         m.extra_lengths = Tensor::empty(runtime, {batch * count}, DataType::kInt32);
         m.write_slots = Tensor::empty(runtime, {batch * count}, DataType::kInt64);
-        m.metadata = Tensor::empty(runtime, {mla_schedule_parts(runtime.device().type()), 8}, DataType::kInt32);
+        m.metadata = Tensor::empty(runtime, {kMlaScheduleParts, 8}, DataType::kInt32);
         m.splits = Tensor::empty(runtime, {batch * count + 1}, DataType::kInt32);
     }
     if (learned) {

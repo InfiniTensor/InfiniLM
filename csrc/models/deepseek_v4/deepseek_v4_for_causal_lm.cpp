@@ -6,6 +6,8 @@
 #include "../../layers/rotary_embedding/rope.hpp"
 #include "../models_registry.hpp"
 #include "deepseek_v4_ops.hpp"
+#include <base/fp8_gemm.h>
+#include <base/mhc_post.h>
 
 #include <unordered_set>
 
@@ -70,8 +72,10 @@ DeepseekV4ForCausalLM::DeepseekV4ForCausalLM(Runtime &runtime, std::shared_ptr<c
     : rank_(rank) {
     models::validate_runtime_construction(config, runtime, rank);
     if (rank.pp_size != 1 || backend != backends::AttentionBackend::STATIC_ATTN
-        || runtime.device().type() != runtime::Device::Type::kMoore || use_mla) {
-        throw std::invalid_argument("DeepSeek V4 requires MUSA, PP=1, static attention and use_mla=false");
+        || use_mla
+        || infini::ops::Fp8Gemm::active_implementation_indices(runtime.device().type()).empty()
+        || infini::ops::MhcPost::active_implementation_indices(runtime.device().type()).empty()) {
+        throw std::invalid_argument("DeepSeek V4 requires FP8 GEMM, mHC post, PP=1, static attention and use_mla=false");
     }
     if (config->get<size_t>("o_groups") % rank.tp_size || config->get<size_t>("num_attention_heads") % rank.tp_size
         || config->get<size_t>("n_routed_experts") < static_cast<size_t>(rank.tp_size)

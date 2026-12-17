@@ -166,7 +166,7 @@ DeepseekV4MoE::DeepseekV4MoE(Runtime &runtime, const config::ModelConfig &config
     dispatcher_->initialize(runtime, workspace_);
 }
 
-Tensor DeepseekV4MoE::forward(Runtime &runtime, const Tensor &x, const Tensor &ids, bool defer_reduce) const {
+Tensor DeepseekV4MoE::forward(Runtime &runtime, const Tensor &x, const Tensor &ids) const {
     const auto type = runtime.device().type();
     const auto tokens = x->size(0);
     auto logits = project(runtime, x, gate_);
@@ -174,7 +174,7 @@ Tensor DeepseekV4MoE::forward(Runtime &runtime, const Tensor &x, const Tensor &i
     auto selected = Tensor::empty(runtime, {tokens, topk_}, DataType::kInt32);
     Tensor bytes, scales;
 #if defined(INFINI_OPS_BASE_ROUTE_QUANT_INFINILM_H_)
-    if (expert_tp_ && type == runtime::Device::Type::kMoore && bias_ && !table_
+    if (expert_tp_ && bias_ && !table_
         && tokens >= 4 && tokens <= 80 && topk_ == 6 && experts_ == 256
         && x->size(1) == 4096 && x->dtype() == DataType::kBFloat16 && x->is_contiguous()) {
         // Gate selection and input conversion are independent once logits are ready.
@@ -199,9 +199,6 @@ Tensor DeepseekV4MoE::forward(Runtime &runtime, const Tensor &x, const Tensor &i
     }
     out = packed_->forward(runtime, x, weights, selected, dispatched.expert_map, expert_tp_ ? shared_.get() : nullptr,
                            bytes, scales);
-    if (defer_reduce && expert_tp_) {
-        return out;
-    }
     layers::moe::CombineInput combined;
     combined.hidden_states = out;
     out = dispatcher_->combine(runtime, combined, workspace_);

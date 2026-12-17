@@ -8,10 +8,6 @@ DeepseekV4DecoderLayer::DeepseekV4DecoderLayer(Runtime &runtime, const config::M
     : norm_eps_(config.get<double>("rms_norm_eps")), hc_eps_(config.get<double>("hc_eps")),
       iterations_(config.get<int64_t>("hc_sinkhorn_iters")) {
     const auto hidden = config.get<size_t>("hidden_size");
-    if (rank.tp_size == 8 && ep.backend == layers::moe::EPBackend::Disabled
-        && runtime.device().type() == runtime::Device::Type::kMoore && engine::distributed::supports_moore_post(rank.comm)) {
-        post_comm_ = rank.comm;
-    }
     attn_ = bind_child("attn", std::make_shared<DeepseekV4Attention>(runtime, config, layer, rank));
     ffn_ = bind_child("ffn", std::make_shared<DeepseekV4MoE>(runtime, config, layer, rank, ep));
     attn_norm_ = bind_weight("attn_norm.weight", weights::Weight(runtime, {hidden}, DataType::kBFloat16));
@@ -35,8 +31,6 @@ Tensor DeepseekV4DecoderLayer::forward(Runtime &runtime, Tensor x, const Tensor 
     constexpr size_t chunk_size = 8192;
     for (size_t offset = 0; offset < tokens; offset += chunk_size) {
         const auto count = std::min(chunk_size, tokens - offset);
-        const bool fuse = post_comm_ && plan && runtime.isGraphRecording() && hidden == 4096
-                          && (count == 4 || count == 8 || count == 16);
         auto residual = x->narrow({{0, offset, count}});
         for (int branch = 0; branch < 2; ++branch) {
             auto normalized = Tensor::empty(runtime, {count, hidden}, DataType::kBFloat16);
@@ -44,7 +38,7 @@ Tensor DeepseekV4DecoderLayer::forward(Runtime &runtime, Tensor x, const Tensor 
             auto comb = Tensor::empty(runtime, {count, 4, 4}, DataType::kFloat32);
             DeepseekV4QueryInput packed;
 #if defined(INFINI_OPS_MHC_PRE_PACKED_OUTPUT)
-            if (!branch && plan && type == runtime::Device::Type::kMoore && count <= 32 && hidden == 4096
+            if (!branch && plan && count <= 32 && hidden == 4096
                 && iterations_ == 20 && attn_->accepts_packed_input()) {
                 // Preserve the normalized BF16 compressor input alongside the original block-FP8 projection input.
                 packed.values = Tensor::empty(runtime, {count, hidden}, DataType::kUInt8);
@@ -64,18 +58,14 @@ Tensor DeepseekV4DecoderLayer::forward(Runtime &runtime, Tensor x, const Tensor 
             }
             Tensor result;
             if (branch) {
-                result = ffn_->forward(runtime, normalized, ids->narrow({{0, offset, count}}), fuse);
+                result = ffn_->forward(runtime, normalized, ids->narrow({{0, offset, count}}));
             } else {
-                result = plan ? attn_->forward_prepared(runtime, normalized, *plan, layer, table, schedules, fuse, packed)
+                result = plan ? attn_->forward_prepared(runtime, normalized, *plan, layer, table, schedules, packed)
                               : attn_->forward(runtime, normalized, starts, states, positions,
                                                query_positions->narrow({{0, offset, count}}), table, sequence, offset, schedules);
             }
             auto next = branch ? out->narrow({{0, offset, count}}) : Tensor::empty(runtime, residual->shape(), residual->dtype());
-            if (fuse) {
-                engine::distributed::allreduce_mhc_post_(runtime, next, result, residual, post, comb, post_comm_);
-            } else {
-                execution::submit<infini::ops::MhcPost>(runtime, infini::ops::MhcPost::DefaultConfig(type), result, residual, post, comb, next);
-            }
+            execution::submit<infini::ops::MhcPost>(runtime, infini::ops::MhcPost::DefaultConfig(type), result, residual, post, comb, next);
             residual = next;
         }
     }

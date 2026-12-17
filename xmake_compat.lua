@@ -90,7 +90,6 @@ if os.isdir(ASCEND_ROOT .. "/include") then
 end
 if os.isdir(MUSA_ROOT .. "/include") then
     add_includedirs(MUSA_ROOT .. "/include")
-    add_linkdirs(MUSA_ROOT .. "/lib", MUSA_ROOT .. "/lib64")
 end
 
 target("infinilm_runtime")
