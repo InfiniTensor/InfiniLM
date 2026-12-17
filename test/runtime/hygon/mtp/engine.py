@@ -64,7 +64,7 @@ def flags(case, role, overrides=None):
     opts["GRAPH_C8_C128_STATE_ONLY"] = "0" if n >= 3073 else "1"
     for name in ("SHARED_EXPERT_TILES", "ROUTED_EXPERT_TILES", "PROJECTION_TILES"):
         opts[f"GRAPH_C8_{name}"] = "1" if case["width"] > 1 else "0"
-    if role != "baseline" and n == 1024:
+    if role != "baseline" and n <= 1024:
         opts["GRAPH_C8_SHARED_EXPERT_TILES"] = "0"
     if role == "tile12":
         opts["GRAPH_C8_ROUTED_EXPERT_TILE12"] = "1"
@@ -87,106 +87,27 @@ def flags(case, role, overrides=None):
 
 
 def create_engine(model, shape):
-    """Use the shape selected by configure_shape in the dedicated worker process."""
-    if shape not in (
-        "16x128",
-        "4x1024",
-        "16x1024",
-        "4x4096",
-        "16x4096",
-        "4x4096 16x4096",
-    ):
+    """Reserve pages for the declared upper bounds on prompt and output."""
+    pairs = [tuple(map(int, item.split("x"))) for item in shape.split()]
+    if not pairs or any(not 1 <= b <= 16 or not 1 <= length <= 4096 for b, length in pairs):
         raise ValueError(shape)
-    for name in list(os.environ):
-        if name.startswith(
-            ("INFINILM_MTP_", "INFINILM_DSV4_", "INFINIOPS_DSV4_", "INFINI_HYGON_MOE_")
-        ):
-            os.environ.pop(name)
-    if os.getenv("IND03_FULL_ROUTED") == "1":
-        os.environ.setdefault("IND03_SORT_DRAFT", "1")
-    if os.getenv("IND03_SKIP_EMPTY") == "1":
-        os.environ["INFINIOPS_DSV4_COMPRESS_SKIP_EMPTY"] = "1"
-    shapes = shape.split()
-    budget = (
-        4096
-        if any("4096" in k for k in shapes)
-        else 2048
-        if "16x1024" in shapes
-        else 8192
+    budget = int(os.getenv("IND03_PREFILL_BUDGET", "4096"))
+    if budget < max(length for _, length in pairs):
+        raise ValueError("Prefill budget must fit the longest prompt")
+    blocks = max(32, max(b * ((2 * length + 255) // 256) for b, length in pairs))
+    flags(
+        dict(width=2, tags=[], length=max(length for _, length in pairs), token_budget=budget),
+        "optimized",
+        {
+            "INFINIOPS_DSV4_WIDE_DECODE_EXPERTS": "1",
+            "INFINILM_MTP_GRAPH_C8_PACKED_DRAFT_ATTN": "0",
+            "INFINILM_MTP_GRAPH_C8_ROUTED_EXPERT_TILE12": "1",
+            "INFINILM_MTP_GRAPH_C8_SHARED_EXPERT_TILES": "0",
+            "INFINILM_MTP_GRAPH_C8_ROUTED_EXPERT_TILES": "0",
+        },
     )
-    if shapes == ["16x1024"] and os.getenv("IND03_PREFILL_BUDGET"):
-        budget = int(os.environ["IND03_PREFILL_BUDGET"])
-        assert budget in (2048, 4096, 8192)
-
-    def select(b, length):
-        return flags(
-            dict(width=2, tags=[], length=length, token_budget=budget),
-            "optimized",
-            {
-                "INFINILM_MTP_GRAPH_C3_TARGET_PLAN_CACHE": "1"
-                if b == 16 and length == 128 and os.getenv("IND03_CACHE") == "1"
-                else "0",
-                "INFINILM_MTP_GRAPH_C3_DRAFT_PLAN_CACHE_32": "1"
-                if length >= 3073
-                or os.getenv("IND03_SORT_DRAFT") == "1"
-                and b > 4
-                and length == 128
-                else "0",
-                "INFINIOPS_DSV4_WIDE_DECODE_EXPERTS": os.getenv("IND03_WIDE", "0"),
-                "INFINILM_MTP_GRAPH_C8_PACKED_DRAFT_ATTN": os.getenv(
-                    "IND03_DRAFT", "0"
-                ),
-                "INFINILM_MTP_GRAPH_C8_ROUTED_EXPERT_TILE12": "1",
-                "INFINILM_MTP_GRAPH_C8_SHARED_EXPERT_TILES": "0"
-                if (b == 16 or os.getenv("IND03_SINGLE_SHARED") == "1")
-                and os.getenv("IND03_FULL_SHARED") == "1"
-                else "1",
-                "INFINILM_MTP_GRAPH_C8_ROUTED_EXPERT_TILES": "0"
-                if b == 16 and os.getenv("IND03_FULL_ROUTED") == "1"
-                else "1",
-            },
-        )
-
-    # Budget the pool for the simultaneous requests in this engine group.
-    blocks = (
-        144
-        if any("4096" in k for k in shapes)
-        else 132
-        if "16x1024" in shapes
-        else 32
-        if shapes == ["16x128"]
-        else 64
-    )
-    print("pool blocks", blocks, "shapes", shapes)
-    start_b, start_l = map(int, (shapes[0] if shapes else "16x128").split("x"))
-    select(start_b, start_l)
-    allowed = os.sched_getaffinity(0)
-    isolate = bool(
-        shapes
-        and os.getenv("IND03_PIN_DRIVER", "1") == "1"
-        and os.getenv(
-            "IND03_RESERVE", "1" if shapes in (["16x128"], ["4x1024"]) else "0"
-        )
-        == "1"
-        and len(allowed) > 8
-    )
-    driver_core = 15 if 15 in allowed else max(allowed)
-    if isolate:
-        # Worker threads inherit this mask. Rebind only the submitter after engine startup.
-        reserved = {driver_core}
-        if os.getenv("IND03_ISOLATE_L3") == "1":
-            cache = Path(
-                f"/sys/devices/system/cpu/cpu{driver_core}/cache/index3/shared_cpu_list"
-            )
-            for group in cache.read_text().strip().split(","):
-                e = list(map(int, group.split("-")))
-                reserved.update(range(e[0], e[-1] + 1))
-            assert len(allowed - reserved) >= 16
-            print("reserve LLC", sorted(reserved))
-        os.sched_setaffinity(0, allowed - reserved)
-        print("reserve CPU for submitter", driver_core)
-    os.environ["INFINICCL_TP8"] = os.environ.get("IND03_PEER", "0")
-    peer = None
+    if blocks >= 512:
+        os.environ.update(INFINILM_DSV4_EXACT_CACHE="1", INFINILM_DSV4_TRIM_PREFILL="1")
     from infinilm.llm.llm import LLM
 
     print("InfiniLM start", time.strftime("%T"), model)
@@ -218,30 +139,4 @@ def create_engine(model, shape):
         if loaded != {backend}:
             raise RuntimeError(f"InfiniOps mismatch {loaded}")
         print("verified InfiniOps", backend)
-    # Only pin the foreground submitter after model/rank threads have started.
-    # Keep the 8 TP workers and RCCL workers free to use their original affinity.
-    pin = None
-    if shapes and os.getenv("IND03_PIN_DRIVER", "1") == "1":
-        pin = driver_core
-        os.sched_setaffinity(0, {pin})
-        assert os.sched_getaffinity(0) == {pin}
-        print("driver affinity", pin)
-    engine = llm.engine
-    schedule = engine.scheduler.schedule
-
-    def tuned():
-        batch = schedule()
-        if batch:
-            p = batch.is_prefill
-            os.environ.update(
-                INFINIOPS_DSV4_C4_EXACT_EXP="1" if p else "decode",
-                INFINIOPS_DSV4_C4_STORE_RMS_REF="0" if p else "1",
-                INFINIOPS_DSV4_WQA_SCALE_FIRST=str(int(p)),
-                INFINIOPS_DSV4_WKV_PREFILL_SCALE_FIRST=str(int(p)),
-                INFINIOPS_DSV4_WQA_DECODE_SCALE_FIRST=str(int(not p)),
-                INFINIOPS_DSV4_WKV_DECODE_SCALE_FIRST=str(int(not p)),
-            )
-        return batch
-
-    engine.scheduler.schedule = tuned
-    return llm, peer
+    return llm, None
