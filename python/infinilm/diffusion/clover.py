@@ -101,6 +101,9 @@ class CloverGenerator:
         )
         self.mask_id = self.engine.hf_config["mask_token_id"]
         self.block_size = self.engine.hf_config["block_size"]
+        # The checkpoint's own denoising rule, the one the float32 reference
+        # (`test/diffusion/reference_logits.py`) runs with.
+        self.threshold = config["denoising_config"]["threshold"]
         self.max_context = max_context
 
     def _tensor(self, values, *, wide=False):
@@ -160,13 +163,14 @@ class CloverGenerator:
         *,
         max_new_tokens=128,
         policy="baseline",
-        threshold=0.95,
+        threshold=None,
         ignore_eos=False,
         expert_budget=False,
         frontier_confidence_floor=0.9,
     ):
         if policy not in ("baseline", "frontier"):
             raise ValueError("Policy must be baseline or frontier.")
+        threshold = self.threshold if threshold is None else threshold
         if max_new_tokens < 0 or not 0 <= threshold <= 1:
             raise ValueError("Invalid output limit or confidence threshold.")
         frontier = (
@@ -226,7 +230,9 @@ class CloverGenerator:
                         confidence[None], masked[None], iteration
                     )[0]
                 else:
-                    selected = masked & (confidence >= threshold)
+                    # Strictly above the threshold, like the reference: a
+                    # position sitting exactly on it stays masked for this round.
+                    selected = masked & (confidence > threshold)
                     if not bool(selected.any()):
                         selected[confidence.masked_fill(~masked, -1).argmax()] = True
                 ids = torch.where(selected, proposed, ids)
