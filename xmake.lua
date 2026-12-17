@@ -22,6 +22,15 @@ if not INFINI_ROOT or INFINI_ROOT == "" then
 end
 local CUDA_ROOT = os.getenv("CUDA_HOME") or os.getenv("CUDA_PATH") or "/usr/local/cuda"
 local NEUWARE_ROOT = os.getenv("NEUWARE_HOME") or "/usr/local/neuware"
+local KUNLUN_HOME = os.getenv("KUNLUN_HOME") or ""
+local KUNLUN_XRE_ROOT = ""
+if KUNLUN_HOME ~= "" then
+    if os.isdir(KUNLUN_HOME .. "/xre/include") then
+        KUNLUN_XRE_ROOT = KUNLUN_HOME .. "/xre"
+    else
+        KUNLUN_XRE_ROOT = KUNLUN_HOME
+    end
+end
 local ASCEND_ROOT = os.getenv("ASCEND_HOME_PATH") or os.getenv("ASCEND_TOOLKIT_HOME") or os.getenv("ASCEND_HOME") or "/usr/local/Ascend/ascend-toolkit/latest"
 local MUSA_ROOT =
     os.getenv("MUSA_ROOT")
@@ -80,12 +89,35 @@ if os.isdir(MUSA_ROOT .. "/include") then
     add_includedirs(MUSA_ROOT .. "/include")
     add_linkdirs(MUSA_ROOT .. "/lib", MUSA_ROOT .. "/lib64")
 end
+if KUNLUN_XRE_ROOT ~= "" and os.isdir(KUNLUN_XRE_ROOT .. "/include") then
+    add_includedirs(KUNLUN_XRE_ROOT .. "/include")
+    add_linkdirs(KUNLUN_XRE_ROOT .. "/so")
+end
 
 target("infinilm_runtime")
     set_default(false)
     set_kind("shared")
     set_languages("cxx17")
-    add_defines("USE_INFINIRT_GRAPH")
+    -- Graph capture/replay compiles against the installed InfiniRT public
+    -- header, whose generated declarations follow device capability: a
+    -- stack whose runtimes expose graph capture emits StreamBeginCapture/
+    -- GraphLaunch (plus the Graph/StreamCaptureMode types), one without
+    -- them (e.g. the Kunlun XRE) omits the declarations entirely. Probe
+    -- the header instead of the environment: enabling on a stack that
+    -- lacks the declarations fails to compile, disabling on one that has
+    -- them silently drops graph mode for every backend.
+    -- xmake's Lua sandbox has no stdlib `io`; probe through os instead:
+    -- os.isfile for existence (hard error — a missing public header means
+    -- the InfiniRT install prefix is incomplete) and grep for the content.
+    local rt_header = INFINI_ROOT .. "/include/infini/rt/generated.h"
+    if not os.isfile(rt_header) then
+        error("INFINI_RT header not found at " .. rt_header
+              .. " — the InfiniRT install prefix is incomplete")
+    end
+    local body = os.readfile(rt_header)
+    if body and body:find("StreamBeginCapture", 1, true) then
+        add_defines("USE_INFINIRT_GRAPH")
+    end
     if not is_plat("windows") then
         add_cxflags("-fPIC")
     end

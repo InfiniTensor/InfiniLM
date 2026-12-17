@@ -8,6 +8,9 @@
 namespace infinilm::runtime {
 namespace {
 
+// Every device type must appear exactly once — the array length is
+// kCount, so a missing entry value-initializes to kCpu and silently ends
+// auto selection there.
 constexpr std::array<Device::Type, static_cast<size_t>(Device::Type::kCount)> kDefaultDevicePriority{
     Device::Type::kNvidia,
     Device::Type::kCambricon,
@@ -16,8 +19,27 @@ constexpr std::array<Device::Type, static_cast<size_t>(Device::Type::kCount)> kD
     Device::Type::kMoore,
     Device::Type::kIluvatar,
     Device::Type::kHygon,
+    Device::Type::kThead,
+    Device::Type::kMars,
+    Device::Type::kKunlun,
     Device::Type::kCpu,
 };
+static_assert([] {
+    bool seen[static_cast<size_t>(Device::Type::kCount)] = {};
+    for (const auto t : kDefaultDevicePriority) {
+        if (seen[static_cast<size_t>(t)]) {
+            return false;
+        }
+        seen[static_cast<size_t>(t)] = true;
+    }
+    for (const bool s : seen) {
+        if (!s) {
+            return false;
+        }
+    }
+    return true;
+}(),
+              "kDefaultDevicePriority must list every device type exactly once");
 
 } // namespace
 
@@ -95,6 +117,9 @@ void ContextImpl::initializeDeviceTypeLocked(Device::Type type) {
     case Device::Type::kHygon:
         initializeDeviceType<Device::Type::kHygon>();
         break;
+    case Device::Type::kKunlun:
+        initializeDeviceType<Device::Type::kKunlun>();
+        break;
     default:
         break;
     }
@@ -111,9 +136,17 @@ Runtime *ContextImpl::getCurrentRuntime() {
 
     spdlog::debug("current_runtime_ is null, performing lazy initialization");
     for (const auto device_type : kDefaultDevicePriority) {
-        if (getDeviceCount(device_type) != 0) {
-            current_runtime_ = resolveRuntime(Device{device_type, 0});
-            break;
+        // A backend may be compiled in but unavailable on this machine (no
+        // driver, no devices). A failed probe must not abort the fallback
+        // walk — skip it and try the next device in the priority list.
+        try {
+            if (getDeviceCount(device_type) != 0) {
+                current_runtime_ = resolveRuntime(Device{device_type, 0});
+                break;
+            }
+        } catch (const std::exception &e) {
+            spdlog::debug("lazy init: skipping device type {} : {}",
+                          static_cast<int>(device_type), e.what());
         }
     }
 
