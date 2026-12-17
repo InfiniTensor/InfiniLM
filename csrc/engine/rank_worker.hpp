@@ -25,6 +25,10 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(INFINILM_V4_DSPARK) && defined(WITH_MARS)
+#include "models/deepseek_v4/dspark/session.hpp"
+#endif
+
 namespace infinilm::engine {
 
 using ForwardContext = infinilm::global_state::ForwardContext;
@@ -107,6 +111,9 @@ public:
             bool preserve_target_hidden_device = false,
             size_t logical_kv_upper_bound = 0,
             std::shared_ptr<const nsa::Proof> nsa_owner = {}) const;
+#if defined(INFINILM_V4_DSPARK) && defined(WITH_MARS)
+        DSparkRequest dspark;
+#endif
     };
 
     struct Output {
@@ -116,6 +123,9 @@ public:
         // Present only after this forward actually submitted the selected plan.
         std::optional<infinilm::execution::graph::Graph::ExecutionReport> graph_execution;
         const char *eager_reason = "graphs_disabled";
+#if defined(INFINILM_V4_DSPARK) && defined(WITH_MARS)
+        DSparkRows dspark_rows;
+#endif
     };
 
     RankWorker(std::shared_ptr<infinilm::global_state::InfinilmConfig> infinilm_config,

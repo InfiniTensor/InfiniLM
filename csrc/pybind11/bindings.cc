@@ -14,6 +14,9 @@ void bind_runtime(py::module_ &m);
 PYBIND11_MODULE(_infinilm, m) {
     m.doc() = "InfiniLM Python bindings";
 
+#if defined(INFINILM_V4_DSPARK) && defined(WITH_MARS)
+    m.attr("_v4_profile") = "dspark";
+#endif
     auto core = m.def_submodule("_core");
     infinilm::runtime::bind_runtime(core);
 

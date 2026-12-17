@@ -11,6 +11,10 @@
 #include <optional>
 #include <vector>
 
+#if defined(INFINILM_V4_DSPARK) && defined(WITH_MARS)
+#include "models/deepseek_v4/dspark/session.hpp"
+#endif
+
 namespace infinilm {
 namespace engine::distributed {
 struct RankInfo;
@@ -67,6 +71,9 @@ public:
         /// Preserve logits for every packed position for speculative/MTP callers.
         bool sample_all_positions{false};
         size_t logical_kv_upper_bound{0};
+#if defined(INFINILM_V4_DSPARK) && defined(WITH_MARS)
+        DSparkRequest dspark;
+#endif
     };
 
     struct Output {
@@ -74,6 +81,9 @@ public:
         infinilm::runtime::Tensor logits;
         /// Optional final hidden states, used by MTP/Eagle draft models.
         infinilm::runtime::Tensor hidden_states;
+#if defined(INFINILM_V4_DSPARK) && defined(WITH_MARS)
+        DSparkRows dspark_rows;
+#endif
     };
 
     virtual ~InfinilmModel() = default;
