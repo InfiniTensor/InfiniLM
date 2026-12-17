@@ -1,4 +1,5 @@
-import os, time
+import os
+import time
 from pathlib import Path
 
 STARTUP = {
@@ -117,19 +118,19 @@ def create_engine(model, shape):
         budget = int(os.environ["IND03_PREFILL_BUDGET"])
         assert budget in (2048, 4096, 8192)
 
-    def select(b, l):
+    def select(b, length):
         return flags(
-            dict(width=2, tags=[], length=l, token_budget=budget),
+            dict(width=2, tags=[], length=length, token_budget=budget),
             "optimized",
             {
                 "INFINILM_MTP_GRAPH_C3_TARGET_PLAN_CACHE": "1"
-                if b == 16 and l == 128 and os.getenv("IND03_CACHE") == "1"
+                if b == 16 and length == 128 and os.getenv("IND03_CACHE") == "1"
                 else "0",
                 "INFINILM_MTP_GRAPH_C3_DRAFT_PLAN_CACHE_32": "1"
-                if l >= 3073
+                if length >= 3073
                 or os.getenv("IND03_SORT_DRAFT") == "1"
                 and b > 4
-                and l == 128
+                and length == 128
                 else "0",
                 "INFINIOPS_DSV4_WIDE_DECODE_EXPERTS": os.getenv("IND03_WIDE", "0"),
                 "INFINILM_MTP_GRAPH_C8_PACKED_DRAFT_ATTN": os.getenv(

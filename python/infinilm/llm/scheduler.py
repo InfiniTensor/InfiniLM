@@ -1,27 +1,29 @@
 """
 Scheduler - Request scheduling and batch management with Paged Attention KV Cache.
 """
-from infinilm._v4_profile import PROFILE as _v4_profile
-
 
 import logging
+
+from infinilm._v4_profile import PROFILE as _v4_profile
+
 if _v4_profile == "channel_int8" or _v4_profile == "dynamic_offset":
     import os
 import queue
 import threading
+
 if _v4_profile == "dynamic_offset":
     from collections import deque
 from contextlib import ExitStack, contextmanager
 from typing import List, Optional
-if _v4_profile == "channel_int8":
 
+if _v4_profile == "channel_int8":
     from infinilm.llm.priority_request_queue import PriorityRequestQueue
 else:
-
     import janus
 
 from infinilm.llm.cache_manager import BlockManager
 from infinilm.llm.mamba_snapshot_pool import build_mamba_caches
+
 if _v4_profile == "dynamic_offset":
     from infinilm.llm.deepseek_v4_cache_manager import SlidingWindowBlockManager
 from infinilm.llm.nsa_paged_owner import OwnerClock, capture_owner_batch, claim_first
@@ -58,22 +60,37 @@ class _SpeculativeCacheReservation:
         if self.submitted:
             raise RuntimeError("verification reservation cannot be submitted twice")
         self.submitted = True
+
     if _v4_profile == "channel_int8":
 
         def permits_packed_direct_target(self, tables):
             self._assert_active()
             scheduler = self.ops._scheduler
-            owner_limit = scheduler.max_batch_size if scheduler.max_batch_size in (8, 16) and os.getenv("INFINILM_MTP_GRAPH_C8") == "1" else 3
-            if (not self.submitted or self.completed or self.scratch_pages
-                    or not 1 <= len(self.rows) <= min(scheduler.max_batch_size, owner_limit)
-                    or scheduler.enable_prefix_caching or not all(tables)
-                    or tables != tuple(provisional for _, _, _, provisional, _ in self.rows)):
+            owner_limit = (
+                scheduler.max_batch_size
+                if scheduler.max_batch_size in (8, 16)
+                and os.getenv("INFINILM_MTP_GRAPH_C8") == "1"
+                else 3
+            )
+            if (
+                not self.submitted
+                or self.completed
+                or self.scratch_pages
+                or not 1 <= len(self.rows) <= min(scheduler.max_batch_size, owner_limit)
+                or scheduler.enable_prefix_caching
+                or not all(tables)
+                or tables != tuple(provisional for _, _, _, provisional, _ in self.rows)
+            ):
                 return False
             for req, base, original, _, _ in self.rows:
-                if (scheduler._active_requests.get(req.request_id) is not req
-                        or req._paged_completion_state != "active" or req.is_aborted()
-                        or req.num_local_cached_tokens != base - 1 or req.get_total_length() != base
-                        or tuple(req.block_table) != original):
+                if (
+                    scheduler._active_requests.get(req.request_id) is not req
+                    or req._paged_completion_state != "active"
+                    or req.is_aborted()
+                    or req.num_local_cached_tokens != base - 1
+                    or req.get_total_length() != base
+                    or tuple(req.block_table) != original
+                ):
                     return False
             pages = tuple(page for table in tables for page in table)
             return self.ops._cache_manager.has_private_unpublished_pages(pages)
@@ -82,30 +99,51 @@ class _SpeculativeCacheReservation:
             """Give candidates private page tables within this single-owner verify."""
             self._assert_active()
             if self.submitted or self.scratch_pages or len(self.rows) != 1:
-                raise RuntimeError("packed NextN branches require an unused single-owner reservation")
+                raise RuntimeError(
+                    "packed NextN branches require an unused single-owner reservation"
+                )
             _, base, _, _, draft_count = self.rows[0]
-            if not 2 <= len(ends) <= 3 or any(not base < end <= base + draft_count for end in ends):
-                raise ValueError("packed NextN branch exceeds its verification reservation")
+            if not 2 <= len(ends) <= 3 or any(
+                not base < end <= base + draft_count for end in ends
+            ):
+                raise ValueError(
+                    "packed NextN branch exceeds its verification reservation"
+                )
             return self._allocate_branch_tables(ends)
 
         def require_exclusive_branch_parents(self):
             self._assert_active()
             manager = self.ops._cache_manager
             pages = [page for _, _, _, table, _ in self.rows for page in table]
-            if (self.submitted or self.ops._scheduler.enable_prefix_caching
-                    or not manager.has_private_unpublished_pages(pages)):
-                raise RuntimeError("Shared-prefix verification requires exclusively leased parent pages")
+            if (
+                self.submitted
+                or self.ops._scheduler.enable_prefix_caching
+                or not manager.has_private_unpublished_pages(pages)
+            ):
+                raise RuntimeError(
+                    "Shared-prefix verification requires exclusively leased parent pages"
+                )
 
         def reserve_owner_branch_tables(self, ends_by_owner):
             """Reserve all candidate pages together before any owner's Draft writes."""
             self._assert_active()
-            if self.submitted or self.scratch_pages or len(self.rows) != len(ends_by_owner):
+            if (
+                self.submitted
+                or self.scratch_pages
+                or len(self.rows) != len(ends_by_owner)
+            ):
                 raise RuntimeError("Invalid multi-owner branch reservation")
             for row, ends in zip(self.rows, ends_by_owner):
                 _, base, _, _, count = row
-                if not 1 <= len(ends) <= 3 or any(not base < end <= base + count for end in ends):
+                if not 1 <= len(ends) <= 3 or any(
+                    not base < end <= base + count for end in ends
+                ):
                     raise ValueError("Branch depth exceeds its owner's reservation")
-            tables = iter(self._allocate_branch_tables([end for ends in ends_by_owner for end in ends]))
+            tables = iter(
+                self._allocate_branch_tables(
+                    [end for ends in ends_by_owner for end in ends]
+                )
+            )
             return tuple(tuple(next(tables) for _ in ends) for ends in ends_by_owner)
 
         def _allocate_branch_tables(self, ends):
@@ -115,12 +153,14 @@ class _SpeculativeCacheReservation:
             required = sum(counts)
             available = manager.get_total_usable_blocks()
             if required > available:
-                raise RuntimeError(f"No available cache blocks for packed NextN branches: need {required}, have {available}")
+                raise RuntimeError(
+                    f"No available cache blocks for packed NextN branches: need {required}, have {available}"
+                )
             self.scratch_pages = manager.allocate_private_blocks(required)
             tables = []
             offset = 0
             for count in counts:
-                tables.append(tuple(self.scratch_pages[offset:offset + count]))
+                tables.append(tuple(self.scratch_pages[offset : offset + count]))
                 offset += count
             return tuple(tables)
 
@@ -151,7 +191,10 @@ class _SpeculativeCacheReservation:
                 locks.enter_context(req._terminal_lock)
             if _v4_profile == "dynamic_offset":
                 for req, base, originals, _, _ in self.rows:
-                    if self.ops._scheduler._active_requests.get(req.request_id) is not req:
+                    if (
+                        self.ops._scheduler._active_requests.get(req.request_id)
+                        is not req
+                    ):
                         raise RuntimeError(
                             "verification request changed before cache publication"
                         )
@@ -167,7 +210,8 @@ class _SpeculativeCacheReservation:
             else:
                 for req, base, original, _, _ in self.rows:
                     if (
-                        self.ops._scheduler._active_requests.get(req.request_id) is not req
+                        self.ops._scheduler._active_requests.get(req.request_id)
+                        is not req
                         or req.get_total_length() != base
                         or tuple(req.block_table) != original
                     ):
@@ -212,6 +256,7 @@ class SpeculativeCacheOps:
     def assert_idle(self):
         if self._pending is not None:
             raise RuntimeError("speculative verification still owns cache reservations")
+
     if _v4_profile == "dynamic_offset":
 
         def _cache_groups(self):
@@ -278,10 +323,14 @@ class SpeculativeCacheOps:
                     batch.rows.append((req, base, originals, tables, count))
 
                 slots = [
-                    slot for candidate in candidates for slot in candidate["slot_mapping"]
+                    slot
+                    for candidate in candidates
+                    for slot in candidate["slot_mapping"]
                 ]
                 if len(slots) != len(set(slots)):
-                    raise RuntimeError("verification batch overlaps writable cache slots")
+                    raise RuntimeError(
+                        "verification batch overlaps writable cache slots"
+                    )
                 batch.rows = tuple(batch.rows)
                 yield batch
                 if self._pending is batch:
@@ -345,7 +394,9 @@ class SpeculativeCacheOps:
                     candidate["slot_mapping"] = slots
                 slots = [slot for row in candidates for slot in row["slot_mapping"]]
                 if len(slots) != len(set(slots)):
-                    raise RuntimeError("verification batch overlaps writable cache slots")
+                    raise RuntimeError(
+                        "verification batch overlaps writable cache slots"
+                    )
                 batch.rows = tuple(batch.rows)
                 yield batch
                 if self._pending is batch:
@@ -406,7 +457,9 @@ class SpeculativeCacheOps:
                     candidate["slot_mapping"] = slots
                 slots = [slot for row in candidates for slot in row["slot_mapping"]]
                 if len(slots) != len(set(slots)):
-                    raise RuntimeError("verification batch overlaps writable cache slots")
+                    raise RuntimeError(
+                        "verification batch overlaps writable cache slots"
+                    )
                 batch.rows = tuple(batch.rows)
                 yield batch
                 if self._pending is batch:
@@ -460,6 +513,7 @@ class Scheduler:
     2. Waiting queue: Try block reuse (prefix caching), allocate new blocks
     3. Reference counting: Free blocks when requests complete
     """
+
     if _v4_profile == "channel_int8":
 
         def __init__(
@@ -476,7 +530,6 @@ class Scheduler:
             nsa_owner_pool_epoch: int | None = None,
             chunked_prefill_size: int = 0,
             enable_mixed_batching: bool = False,
-
             enable_deepseek_v4_mtp: bool = False,
             serial_requests: bool = False,
             on_aborted_request=None,
@@ -484,7 +537,9 @@ class Scheduler:
             if nsa_owner_pool_epoch is not None and (
                 connector is not None or has_mamba_cache
             ):
-                raise ValueError("NSA owner slice excludes connectors and recurrent cache")
+                raise ValueError(
+                    "NSA owner slice excludes connectors and recurrent cache"
+                )
             if serial_requests and max_batch_size != 1:
                 raise ValueError("serial paged scheduling requires max_batch_size=1")
             self.waiting_queue = PriorityRequestQueue()
@@ -557,7 +612,8 @@ class Scheduler:
             self._paused_running_requests: List[InferenceRequest] = []
             self._kv_admission_reserve_blocks = (
                 max(4, self.max_batch_size // 4)
-                if not enable_deepseek_v4_mtp and self.cache_manager.num_blocks >= 4 * self.max_batch_size
+                if not enable_deepseek_v4_mtp
+                and self.cache_manager.num_blocks >= 4 * self.max_batch_size
                 else 0
             )
             self.connector = connector
@@ -605,7 +661,9 @@ class Scheduler:
             if self.enable_mixed_batching and (
                 has_mamba_cache or nsa_owner_pool_epoch is not None
             ):
-                raise ValueError("mixed batching requires standard local paged attention")
+                raise ValueError(
+                    "mixed batching requires standard local paged attention"
+                )
             # A whole prompt deferred by decode tokens gets the first row next time.
             # Like other dequeued requests it is already owned by _active_requests.
             self._whole_prefill_retry: InferenceRequest | None = None
@@ -653,11 +711,15 @@ class Scheduler:
             if nsa_owner_pool_epoch is not None and (
                 connector is not None or has_mamba_cache
             ):
-                raise ValueError("NSA owner slice excludes connectors and recurrent cache")
+                raise ValueError(
+                    "NSA owner slice excludes connectors and recurrent cache"
+                )
             self.waiting_queue = janus.Queue()
             self.running_queue = janus.Queue()
             self.max_batch_size = max_batch_size
-            self.single_prefill_step = os.getenv("INFINILM_SINGLE_PREFILL_STEP", "0") == "1"
+            self.single_prefill_step = (
+                os.getenv("INFINILM_SINGLE_PREFILL_STEP", "0") == "1"
+            )
             self.dynamic_single_prefill_min_tokens = int(
                 os.getenv("INFINILM_DYNAMIC_SINGLE_PREFILL_MIN_TOKENS", "0")
             )
@@ -716,13 +778,19 @@ class Scheduler:
                 self.ratio128_cache_manager = BlockManager(
                     num_blocks, block_size * 128, reserve_null_block=True
                 )
-                state4_block_size = int(os.getenv("INFINILM_DSV4_STATE4_BLOCK_SIZE", "4"))
+                state4_block_size = int(
+                    os.getenv("INFINILM_DSV4_STATE4_BLOCK_SIZE", "4")
+                )
                 state128_block_size = int(
                     os.getenv("INFINILM_DSV4_STATE128_BLOCK_SIZE", "8")
                 )
                 if block_size % state4_block_size or block_size % state128_block_size:
-                    raise ValueError("DeepSeek V4 state block sizes must divide block_size")
-                state_blocks = int(os.getenv("INFINILM_DSV4_STATE_BLOCKS", str(num_blocks)))
+                    raise ValueError(
+                        "DeepSeek V4 state block sizes must divide block_size"
+                    )
+                state_blocks = int(
+                    os.getenv("INFINILM_DSV4_STATE_BLOCKS", str(num_blocks))
+                )
                 self._compact_v4_state = state_blocks != num_blocks
                 if self._compact_v4_state:
                     # Reserve a null page, a full scheduling step, and the largest
@@ -846,7 +914,9 @@ class Scheduler:
             if self.enable_mixed_batching and (
                 has_mamba_cache or nsa_owner_pool_epoch is not None
             ):
-                raise ValueError("mixed batching requires standard local paged attention")
+                raise ValueError(
+                    "mixed batching requires standard local paged attention"
+                )
             # A whole prompt deferred by decode tokens gets the first row next time.
             # Like other dequeued requests it is already owned by _active_requests.
             self._whole_prefill_retry: InferenceRequest | None = None
@@ -874,7 +944,9 @@ class Scheduler:
             if nsa_owner_pool_epoch is not None and (
                 connector is not None or has_mamba_cache
             ):
-                raise ValueError("NSA owner slice excludes connectors and recurrent cache")
+                raise ValueError(
+                    "NSA owner slice excludes connectors and recurrent cache"
+                )
             self.waiting_queue = janus.Queue()
             self.running_queue = janus.Queue()
             self.max_batch_size = max_batch_size
@@ -990,7 +1062,9 @@ class Scheduler:
             if self.enable_mixed_batching and (
                 has_mamba_cache or nsa_owner_pool_epoch is not None
             ):
-                raise ValueError("mixed batching requires standard local paged attention")
+                raise ValueError(
+                    "mixed batching requires standard local paged attention"
+                )
             # A whole prompt deferred by decode tokens gets the first row next time.
             # Like other dequeued requests it is already owned by _active_requests.
             self._whole_prefill_retry: InferenceRequest | None = None
@@ -1122,6 +1196,7 @@ class Scheduler:
         # current handoff; no history, event queue, registry or completion claim.
         self._nsa_pending_handoff = None
         return batch
+
     if _v4_profile == "channel_int8":
 
         def _prefill_batch_full(
@@ -1147,9 +1222,9 @@ class Scheduler:
         ) -> bool:
             """Return True when adding this request should be deferred for token budget.
 
-        A single request is always allowed to make progress, even if it is larger
-        than max_num_batched_tokens.
-        """
+            A single request is always allowed to make progress, even if it is larger
+            than max_num_batched_tokens.
+            """
             if num_scheduled_requests == 0:
                 return False
             return (
@@ -1218,10 +1293,17 @@ class Scheduler:
             )
             has_running = self.running_queue.sync_q.qsize() > 0
             skip_waiting = (self.serial_requests and has_running) or (
-                self._last_batch_was_prefill and (has_running or bool(ready_remote))
-                and (self._mtp_burst_limit == 1 or ready_remote or self.remote_kv_requests
-                     or self._mtp_prefills >= self._mtp_burst_limit
-                     or self.running_queue.sync_q.qsize() + self.waiting_queue.sync_q.qsize() > self.max_batch_size)
+                self._last_batch_was_prefill
+                and (has_running or bool(ready_remote))
+                and (
+                    self._mtp_burst_limit == 1
+                    or ready_remote
+                    or self.remote_kv_requests
+                    or self._mtp_prefills >= self._mtp_burst_limit
+                    or self.running_queue.sync_q.qsize()
+                    + self.waiting_queue.sync_q.qsize()
+                    > self.max_batch_size
+                )
             )
 
             if self.enable_mixed_batching:
@@ -1235,12 +1317,17 @@ class Scheduler:
             elif not self.serial_requests:
                 waiting_priority = self.waiting_queue.peek_priority()
                 running_priority = self.running_queue.peek_priority()
-                if (waiting_priority is not None and running_priority is not None
-                        and waiting_priority != running_priority):
+                if (
+                    waiting_priority is not None
+                    and running_priority is not None
+                    and waiting_priority != running_priority
+                ):
                     skip_waiting = running_priority < waiting_priority
 
             # Process Waiting queue (prefill phase)
-            waiting_to_inspect = 0 if skip_waiting else self.waiting_queue.sync_q.qsize()
+            waiting_to_inspect = (
+                0 if skip_waiting else self.waiting_queue.sync_q.qsize()
+            )
         elif _v4_profile == "dynamic_offset":
             current_num_batched_tokens = num_decode_requests * self._decode_query_budget
             decode_lookahead = ()
@@ -1299,7 +1386,9 @@ class Scheduler:
             )
 
             # Process Waiting queue (prefill phase)
-            waiting_to_inspect = 0 if skip_waiting else self.waiting_queue.sync_q.qsize()
+            waiting_to_inspect = (
+                0 if skip_waiting else self.waiting_queue.sync_q.qsize()
+            )
         if retry_whole:
             waiting_to_inspect += 1
         while (
@@ -1403,17 +1492,20 @@ class Scheduler:
                     deferred_requests.append(req)
                     break
             if _v4_profile == "channel_int8":
-
                 if req.num_computed_tokens == 0:
                     if req.speculative_page_budget:
                         # Reserve logical headroom before prefill gives this request
                         # an owner and pages. Existing owners must be able to finish
                         # together even if all of them reach their longest suffix.
                         active_pages = sum(
-                            other.speculative_page_budget for other in self._active_requests.values()
+                            other.speculative_page_budget
+                            for other in self._active_requests.values()
                             if other is not req and other.block_table
                         )
-                        if active_pages + req.speculative_page_budget > self.cache_manager.num_blocks:
+                        if (
+                            active_pages + req.speculative_page_budget
+                            > self.cache_manager.num_blocks
+                        ):
                             deferred_requests.append(req)
                             continue
                     if self.has_mamba_cache:
@@ -1493,7 +1585,10 @@ class Scheduler:
                         ):
                             if num_local_computed_tokens > 0:
                                 self.cache_manager.free_blocks(cached_block_table)
-                            if num_decode_requests and self.chunked_prefill_size is None:
+                            if (
+                                num_decode_requests
+                                and self.chunked_prefill_size is None
+                            ):
                                 self._whole_prefill_retry = req
                             else:
                                 deferred_requests.append(req)
@@ -1564,13 +1659,16 @@ class Scheduler:
                     req.slot_mapping = slot_mapping
                     req.num_blocks = len(req_blocks)
                     req.num_local_cached_tokens = (
-                        num_local_computed_tokens if load_kv_async else num_computed_tokens
+                        num_local_computed_tokens
+                        if load_kv_async
+                        else num_computed_tokens
                     )
                     req.num_cache_indexed_blocks = len(cached_block_table)
                     req.num_computed_tokens = num_computed_tokens
                     req.num_scheduled_tokens = num_scheduled_tokens
                     req.chunked_prefill_pending = num_scheduled_tokens is not None and (
-                        num_computed_tokens + num_scheduled_tokens < req.get_prompt_length()
+                        num_computed_tokens + num_scheduled_tokens
+                        < req.get_prompt_length()
                     )
 
                     if self.connector is not None:
@@ -1638,7 +1736,6 @@ class Scheduler:
                         break
                     self.commit_computed_tokens(req, req.num_computed_tokens)
             elif _v4_profile == "dynamic_offset":
-
                 if req.num_computed_tokens == 0:
                     if self.has_mamba_cache:
                         # A hybrid request may only reuse a KV prefix up to a
@@ -1717,7 +1814,10 @@ class Scheduler:
                         ):
                             if num_local_computed_tokens > 0:
                                 self.cache_manager.free_blocks(cached_block_table)
-                            if num_decode_requests and self.chunked_prefill_size is None:
+                            if (
+                                num_decode_requests
+                                and self.chunked_prefill_size is None
+                            ):
                                 self._whole_prefill_retry = req
                             else:
                                 deferred_requests.append(req)
@@ -1793,7 +1893,9 @@ class Scheduler:
                     req.slot_mapping = slot_mapping
                     req.num_blocks = len(req_blocks)
                     req.num_local_cached_tokens = (
-                        num_local_computed_tokens if load_kv_async else num_computed_tokens
+                        num_local_computed_tokens
+                        if load_kv_async
+                        else num_computed_tokens
                     )
                     req.num_cache_indexed_blocks = len(cached_block_table)
                     req.num_computed_tokens = num_computed_tokens
@@ -1874,7 +1976,6 @@ class Scheduler:
                         break
                     self.commit_computed_tokens(req, req.num_computed_tokens)
             else:
-
                 if req.num_computed_tokens == 0:
                     if self.has_mamba_cache:
                         # A hybrid request may only reuse a KV prefix up to a
@@ -1953,7 +2054,10 @@ class Scheduler:
                         ):
                             if num_local_computed_tokens > 0:
                                 self.cache_manager.free_blocks(cached_block_table)
-                            if num_decode_requests and self.chunked_prefill_size is None:
+                            if (
+                                num_decode_requests
+                                and self.chunked_prefill_size is None
+                            ):
                                 self._whole_prefill_retry = req
                             else:
                                 deferred_requests.append(req)
@@ -2016,13 +2120,16 @@ class Scheduler:
                     req.slot_mapping = slot_mapping
                     req.num_blocks = len(req_blocks)
                     req.num_local_cached_tokens = (
-                        num_local_computed_tokens if load_kv_async else num_computed_tokens
+                        num_local_computed_tokens
+                        if load_kv_async
+                        else num_computed_tokens
                     )
                     req.num_cache_indexed_blocks = len(cached_block_table)
                     req.num_computed_tokens = num_computed_tokens
                     req.num_scheduled_tokens = num_scheduled_tokens
                     req.chunked_prefill_pending = num_scheduled_tokens is not None and (
-                        num_computed_tokens + num_scheduled_tokens < req.get_prompt_length()
+                        num_computed_tokens + num_scheduled_tokens
+                        < req.get_prompt_length()
                     )
 
                     if self.connector is not None:
@@ -2098,14 +2205,11 @@ class Scheduler:
                 ) // self.block_size
                 continue
             if _v4_profile == "channel_int8":
-
                 current_prefill_extra_blocks += self._get_remaining_kv_blocks(req)
             else:
-
                 current_prefill_extra_blocks += self._get_prefill_extra_blocks(req)
             scheduled_requests.append(req)
             if _v4_profile == "dynamic_offset":
-
                 if req.chunked_prefill_pending:
                     num_tokens_this_step = req.num_scheduled_tokens
                 else:
@@ -2113,7 +2217,6 @@ class Scheduler:
                         req.get_prefill_length() - req.num_local_cached_tokens
                     )
             else:
-
                 if req.chunked_prefill_pending:
                     num_tokens_this_step = req.num_scheduled_tokens
                 else:
@@ -2126,13 +2229,13 @@ class Scheduler:
             if _v4_profile == "dynamic_offset":
                 if self.single_prefill_step or (
                     self.dynamic_single_prefill_min_tokens > 0
-                    and req.get_prefill_length() >= self.dynamic_single_prefill_min_tokens
+                    and req.get_prefill_length()
+                    >= self.dynamic_single_prefill_min_tokens
                 ):
                     break
         if _v4_profile == "dynamic_offset":
             pass
         else:
-
             if deferred_requests:
                 for req in deferred_requests:
                     self.waiting_queue.sync_q.put(req)
@@ -2147,7 +2250,9 @@ class Scheduler:
         is_prefill = len(scheduled_requests) > num_decode_requests
         if is_prefill:
             if _v4_profile == "channel_int8":
-                self._mtp_prefills = self._mtp_prefills + 1 if self._last_batch_was_prefill else 1
+                self._mtp_prefills = (
+                    self._mtp_prefills + 1 if self._last_batch_was_prefill else 1
+                )
             for scheduled in scheduled_requests:
                 if scheduled.num_scheduled_tokens is not None:
                     self._stats.record_prefill(scheduled.num_scheduled_tokens)
@@ -2165,12 +2270,13 @@ class Scheduler:
                 scheduled_requests, seen_request_objects, self.max_batch_size
             )
         if _v4_profile == "dynamic_offset":
-
             if self._incremental_deepseek_v4_kv and not scheduled_requests:
                 # With no decode rows to preempt, partial prefills can pin every
                 # page while each waits for its next chunk. Give the oldest one
                 # room to finish before retrying the lowest-priority prefix.
-                blocked = [req for req in deferred_requests if req.chunked_prefill_pending]
+                blocked = [
+                    req for req in deferred_requests if req.chunked_prefill_pending
+                ]
                 if len(blocked) >= 2:
                     victim = max(
                         reversed(blocked),
@@ -2237,7 +2343,6 @@ class Scheduler:
             self._maybe_log_stats()
             return self._publish_nsa_handoff(scheduler_output)
         if _v4_profile == "channel_int8":
-
             if skip_waiting:
                 # Canceled decodes and failed transfers must not leave runnable
                 # waiting work idle. Reset first so this retry is bounded.
@@ -2278,6 +2383,7 @@ class Scheduler:
                 if aligned > 0:
                     return aligned
         return size
+
     if _v4_profile == "channel_int8":
 
         def _schedule_running(self, scheduled_requests, seen_request_objects, limit):
@@ -2308,7 +2414,11 @@ class Scheduler:
                 seen_request_objects.add(id(req))
                 self._claim_request(req)
                 self._dequeued_request = None
-                if self._on_aborted_request and req.is_aborted() and not req.is_finished():
+                if (
+                    self._on_aborted_request
+                    and req.is_aborted()
+                    and not req.is_finished()
+                ):
                     self._on_aborted_request(req)
                 # Skip requests that were already finished (e.g., timed out/canceled while running)
                 if req.is_finished():
@@ -2391,7 +2501,9 @@ class Scheduler:
                     request = remaining.popleft()
                     self._dequeued_request = request
                     if id(request) in seen:
-                        raise RuntimeError("paged request appeared twice in one schedule")
+                        raise RuntimeError(
+                            "paged request appeared twice in one schedule"
+                        )
                     seen.add(id(request))
                     self._claim_request(request)
                     if request.is_finished():
@@ -2458,7 +2570,9 @@ class Scheduler:
                             break
 
                     if enough:
-                        request.block_table, slot = self._append_deepseek_v4_slots(request)
+                        request.block_table, slot = self._append_deepseek_v4_slots(
+                            request
+                        )
                         request.slot_mapping = [slot]
                         request.num_blocks = len(request.block_table)
                         request.num_local_cached_tokens = length - 1
@@ -2657,7 +2771,9 @@ class Scheduler:
                         elif req.block_table and not delay_free_blocks:
                             self.cache_manager.free_blocks(req.block_table)
                         elif req.block_table and delay_free_blocks:
-                            self.pending_free_blocks[req.request_id] = list(req.block_table)
+                            self.pending_free_blocks[req.request_id] = list(
+                                req.block_table
+                            )
                         if self.mamba_cache_manager is not None:
                             self.mamba_cache_manager.free(req.mamba_cache_index)
                             req.mamba_cache_index = None
@@ -2696,7 +2812,9 @@ class Scheduler:
                         # races with the next prefill batch. Admission priority is
                         # stable, so requests beyond the first decode batch pause
                         # even when the running queue is momentarily drained.
-                        decode_priority = self._decode_priority.get(req.request_id, None)
+                        decode_priority = self._decode_priority.get(
+                            req.request_id, None
+                        )
                         if self.chunked_prefill_size is None and (
                             self.running_queue.sync_q.qsize() >= self.max_batch_size
                             or decode_priority is not None
@@ -2735,7 +2853,9 @@ class Scheduler:
                         if req.block_table and not delay_free_blocks:
                             self.cache_manager.free_blocks(req.block_table)
                         elif req.block_table and delay_free_blocks:
-                            self.pending_free_blocks[req.request_id] = list(req.block_table)
+                            self.pending_free_blocks[req.request_id] = list(
+                                req.block_table
+                            )
                         if self.mamba_cache_manager is not None:
                             self.mamba_cache_manager.free(req.mamba_cache_index)
                             req.mamba_cache_index = None
@@ -2774,7 +2894,9 @@ class Scheduler:
                         # races with the next prefill batch. Admission priority is
                         # stable, so requests beyond the first decode batch pause
                         # even when the running queue is momentarily drained.
-                        decode_priority = self._decode_priority.get(req.request_id, None)
+                        decode_priority = self._decode_priority.get(
+                            req.request_id, None
+                        )
                         if self.chunked_prefill_size is None and (
                             self.running_queue.sync_q.qsize() >= self.max_batch_size
                             or decode_priority is not None
@@ -2847,6 +2969,7 @@ class Scheduler:
         if self._active_requests or self.pending_free_blocks:
             self._completion_failed = True
             raise RuntimeError("paged shutdown left cache ownership active")
+
     if _v4_profile == "channel_int8":
 
         def _get_running_decode_blocks(self) -> int:
@@ -2916,7 +3039,9 @@ class Scheduler:
             else:
                 total_length = request.get_prompt_length() - num_local_computed_tokens
                 total_length += request.sampling_params.max_tokens
-                total_required_blocks += (total_length + self.block_size - 1) // self.block_size
+                total_required_blocks += (
+                    total_length + self.block_size - 1
+                ) // self.block_size
 
             # Include decode headroom for WAITING_FOR_REMOTE_KVS requests, which
             # hold prompt blocks but will also need decode blocks once promoted.
@@ -2926,7 +3051,10 @@ class Scheduler:
             total_required_blocks += current_prefill_extra_blocks
 
             if self.chunked_prefill_size is not None:
-                return total_required_blocks <= self.cache_manager.get_total_usable_blocks()
+                return (
+                    total_required_blocks
+                    <= self.cache_manager.get_total_usable_blocks()
+                )
 
             admission_limit = (
                 self.cache_manager.num_blocks - self._kv_admission_reserve_blocks
@@ -2935,10 +3063,14 @@ class Scheduler:
 
         def _get_remaining_kv_blocks(self, request: InferenceRequest) -> int:
             if request.speculative_page_budget:
-                return max(request.speculative_page_budget - len(request.block_table), 0)
+                return max(
+                    request.speculative_page_budget - len(request.block_table), 0
+                )
             total_length = request.get_prompt_length()
             total_length += request.sampling_params.max_tokens
-            total_required_blocks = (total_length + self.block_size - 1) // self.block_size
+            total_required_blocks = (
+                total_length + self.block_size - 1
+            ) // self.block_size
             return max(total_required_blocks - len(request.block_table), 0)
     elif _v4_profile == "dynamic_offset":
 
@@ -2950,7 +3082,9 @@ class Scheduler:
             decode_lookahead: tuple[int, ...] = (),
         ):
             allocations = []
-            for index, (manager, field_name) in enumerate(self._deepseek_v4_cache_groups()):
+            for index, (manager, field_name) in enumerate(
+                self._deepseek_v4_cache_groups()
+            ):
                 allocation_options = (
                     {"allow_partial_last_block": True}
                     if field_name in ("ratio4_block_table", "ratio128_block_table")
@@ -3010,7 +3144,9 @@ class Scheduler:
                 # that is otherwise idle.
                 return manager.get_total_usable_blocks()
             total_tokens = request.get_prompt_length() + int(max_tokens)
-            required_blocks = (total_tokens + manager.block_size - 1) // manager.block_size
+            required_blocks = (
+                total_tokens + manager.block_size - 1
+            ) // manager.block_size
             return max(required_blocks - len(getattr(request, field_name)), 0)
 
         def _deepseek_v4_has_reserved_capacity(self, request):
@@ -3019,7 +3155,9 @@ class Scheduler:
                 (self.ratio4_cache_manager, "ratio4_block_table"),
                 (self.ratio128_cache_manager, "ratio128_block_table"),
             ):
-                required = self._deepseek_v4_reserved_blocks(manager, field_name, request)
+                required = self._deepseek_v4_reserved_blocks(
+                    manager, field_name, request
+                )
                 for live_request in self._active_requests.values():
                     if (
                         live_request is request
@@ -3068,7 +3206,9 @@ class Scheduler:
                         need = 0
                         for live in self._active_requests.values():
                             table = getattr(live, field_name)
-                            if live is not request and (live.is_finished() or not table):
+                            if live is not request and (
+                                live.is_finished() or not table
+                            ):
                                 continue
                             length = live.get_prefill_length()
                             # Leave the outstanding token and one draft position for
@@ -3077,9 +3217,12 @@ class Scheduler:
                                 live is not request and not live.chunked_prefill_pending
                             ):
                                 length = (
-                                    live.get_total_length() + self._decode_lookahead_tokens
+                                    live.get_total_length()
+                                    + self._decode_lookahead_tokens
                                 )
-                            pages = (length + manager.block_size - 1) // manager.block_size
+                            pages = (
+                                length + manager.block_size - 1
+                            ) // manager.block_size
                             need += max(0, pages - len(table))
                         if need > manager.get_total_usable_blocks():
                             return False
@@ -3181,7 +3324,10 @@ class Scheduler:
             total_required_blocks += current_prefill_extra_blocks
 
             if self.chunked_prefill_size is not None:
-                return total_required_blocks <= self.cache_manager.get_total_usable_blocks()
+                return (
+                    total_required_blocks
+                    <= self.cache_manager.get_total_usable_blocks()
+                )
 
             admission_limit = (
                 self.cache_manager.num_blocks - self._kv_admission_reserve_blocks
@@ -3191,7 +3337,9 @@ class Scheduler:
         def _get_prefill_extra_blocks(self, request: InferenceRequest) -> int:
             total_length = request.get_prompt_length()
             total_length += request.sampling_params.max_tokens
-            total_required_blocks = (total_length + self.block_size - 1) // self.block_size
+            total_required_blocks = (
+                total_length + self.block_size - 1
+            ) // self.block_size
             return max(total_required_blocks - len(request.block_table), 0)
     else:
 
@@ -3277,7 +3425,10 @@ class Scheduler:
             total_required_blocks += current_prefill_extra_blocks
 
             if self.chunked_prefill_size is not None:
-                return total_required_blocks <= self.cache_manager.get_total_usable_blocks()
+                return (
+                    total_required_blocks
+                    <= self.cache_manager.get_total_usable_blocks()
+                )
 
             admission_limit = (
                 self.cache_manager.num_blocks - self._kv_admission_reserve_blocks
@@ -3287,7 +3438,9 @@ class Scheduler:
         def _get_prefill_extra_blocks(self, request: InferenceRequest) -> int:
             total_length = request.get_prompt_length()
             total_length += request.sampling_params.max_tokens
-            total_required_blocks = (total_length + self.block_size - 1) // self.block_size
+            total_required_blocks = (
+                total_length + self.block_size - 1
+            ) // self.block_size
             return max(total_required_blocks - len(request.block_table), 0)
 
     def accept_model_output(self, requests, generations, physical_rows) -> None:
@@ -3311,7 +3464,9 @@ class Scheduler:
     ) -> None:
         if _v4_profile == "dynamic_offset":
             if self.enable_deepseek_v4_cache:
-                self.cache_manager.recycle_before(num_computed_tokens, request.block_table)
+                self.cache_manager.recycle_before(
+                    num_computed_tokens, request.block_table
+                )
                 self.state4_cache_manager.recycle_before(
                     num_computed_tokens, request.state4_block_table
                 )

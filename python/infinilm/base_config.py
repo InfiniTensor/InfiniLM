@@ -1,5 +1,3 @@
-from infinilm._v4_profile import PROFILE as _v4_profile
-
 import argparse
 import importlib
 import json
@@ -7,6 +5,7 @@ import os
 import shutil
 import warnings
 
+from infinilm._v4_profile import PROFILE as _v4_profile
 from infinilm.moe_config import MOE_EP_BACKEND_HELP
 
 
@@ -192,7 +191,9 @@ class BaseConfig:
                 help="ordered draft depths for classic NextN branches (C1 only)",
             )
             self.parser.add_argument(
-                "--nextn-branch-execution", choices=("serial", "packed", "packed-stepwise"), default="serial",
+                "--nextn-branch-execution",
+                choices=("serial", "packed", "packed-stepwise"),
+                default="serial",
                 help="verify classic NextN candidates serially, packed once, or packed one row at a time",
             )
             self.parser.add_argument(
@@ -629,14 +630,12 @@ class BaseConfig:
             if self._torch_device_available(device_type):
                 return device_name
         if _v4_profile == "dspark":
-
             env_checks = [
                 ("mars", ["HPCC_PATH"]),
                 ("metax", ["MACA_PATH", "MACA_HOME", "MACA_ROOT"]),
                 ("hygon", ["DTK_HOME", "DTK_PATH"]),
             ]
         else:
-
             env_checks = [
                 ("metax", ["MACA_PATH", "MACA_HOME", "MACA_ROOT"]),
                 ("hygon", ["DTK_HOME", "DTK_PATH"]),
@@ -645,7 +644,6 @@ class BaseConfig:
             if any(os.getenv(env_name) for env_name in env_names):
                 return device_name
         if _v4_profile == "dspark":
-
             command_checks = [
                 ("cambricon", ["cnmon"]),
                 ("ascend", ["npu-smi"]),
@@ -657,7 +655,6 @@ class BaseConfig:
                 ("nvidia", ["nvidia-smi"]),
             ]
         else:
-
             command_checks = [
                 ("cambricon", ["cnmon"]),
                 ("ascend", ["npu-smi"]),

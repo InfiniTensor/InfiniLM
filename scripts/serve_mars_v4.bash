@@ -8,6 +8,9 @@ export CC=/usr/bin/gcc CXX=/usr/bin/g++ COMPILER_PATH=/usr/bin
 export V4_LOGS=${V4_LOGS:-/tmp/infinilm-mars-v4-$$}
 mkdir -p "$V4_LOGS"
 export V4_MODEL=${V4_MODEL:-/models/metax-tech/DeepSeek-V4-Flash-0731-W8A8}
+profile=$(python3 scripts/deepseek_v4_profile.py "$V4_MODEL") || exit 2
+[ "$profile" = dspark ] || { echo "Expected a DSpark checkpoint" >&2; exit 2; }
+export INFINILM_V4_PROFILE=$profile
 export V4_PORT=${V4_PORT:-18223}
 export V4_MTP=${V4_MTP:-0}
 export V4_EAGER=${V4_EAGER:-}

@@ -1,11 +1,10 @@
 """Paged KV cache allocation and source-agnostic prefix lookup."""
-from infinilm._v4_profile import PROFILE as _v4_profile
-
 
 from collections import deque
 from collections.abc import Sequence
 from typing import Dict, List, Set
 
+from infinilm._v4_profile import PROFILE as _v4_profile
 from infinilm.llm.nsa_paged_owner import allocation_before_reset
 from infinilm.llm.prefix_cache import (
     EMPTY_BLOCK_HASH,
@@ -36,6 +35,7 @@ class Block:
 
 class BlockManager:
     """Manage physical paged-cache blocks and published prefix hashes."""
+
     if _v4_profile == "channel_int8":
 
         def __init__(self, num_blocks: int, block_size: int, *, nsa_owner_clock=None):
@@ -183,6 +183,7 @@ class BlockManager:
             block.ref_count += 1
             cached_block_table.append(block_id)
         return cached_block_table, len(cached_block_table) * self.block_size
+
     if _v4_profile == "dynamic_offset":
 
         def allocate_slots(
@@ -226,7 +227,9 @@ class BlockManager:
             for token_idx in range(num_computed_tokens, total_tokens):
                 block_idx = token_idx // self.block_size
                 block_offset = token_idx % self.block_size
-                slot_mapping.append(block_table[block_idx] * self.block_size + block_offset)
+                slot_mapping.append(
+                    block_table[block_idx] * self.block_size + block_offset
+                )
             return block_table, slot_mapping
     else:
 
@@ -262,7 +265,9 @@ class BlockManager:
             for token_idx in range(num_computed_tokens, total_tokens):
                 block_idx = token_idx // self.block_size
                 block_offset = token_idx % self.block_size
-                slot_mapping.append(block_table[block_idx] * self.block_size + block_offset)
+                slot_mapping.append(
+                    block_table[block_idx] * self.block_size + block_offset
+                )
             return block_table, slot_mapping
 
     def append_slots(
@@ -319,12 +324,15 @@ class BlockManager:
             del block_table[original_size:]
             raise
         return block_table, slots
+
     if _v4_profile == "channel_int8":
 
         def allocate_private_blocks(self, count: int) -> list[int]:
             """Allocate unpublished pages for an isolated verification."""
             if not self.can_allocate(count) and not self.try_free_blocks(count):
-                raise RuntimeError("No available cache blocks for packed NextN branches")
+                raise RuntimeError(
+                    "No available cache blocks for packed NextN branches"
+                )
             pages = [0] * count
             allocated = 0
             try:
@@ -395,11 +403,9 @@ class BlockManager:
                     f"retained partial block {retained_block_id} must not be published"
                 )
         if _v4_profile == "dynamic_offset":
-
             # Reservation validation does not need a copy of the retained prefix.
             return keep_blocks, discarded_block_ids
         else:
-
             return list(block_table[:keep_blocks]), discarded_block_ids
 
     def truncate_blocks_many(self, block_tables, keep_lengths):
@@ -425,7 +431,9 @@ class BlockManager:
                 raise RuntimeError("verification reservations overlap discarded pages")
             retained = {page for table, _ in plans for page in table}
             if retained.intersection(discarded):
-                raise RuntimeError("verification would release another row's retained page")
+                raise RuntimeError(
+                    "verification would release another row's retained page"
+                )
         elif _v4_profile == "dynamic_offset":
             if not discarded:
                 return retained
@@ -433,13 +441,17 @@ class BlockManager:
             if len(discarded) != len(retired):
                 raise RuntimeError("verification reservations overlap discarded pages")
             if any(not retired.isdisjoint(table) for table in retained):
-                raise RuntimeError("verification would release another row's retained page")
+                raise RuntimeError(
+                    "verification would release another row's retained page"
+                )
         else:
             if len(discarded) != len(set(discarded)):
                 raise RuntimeError("verification reservations overlap discarded pages")
             retained = {page for table, _ in plans for page in table}
             if retained.intersection(discarded):
-                raise RuntimeError("verification would release another row's retained page")
+                raise RuntimeError(
+                    "verification would release another row's retained page"
+                )
         for block_id in discarded:
             self.blocks[block_id].ref_count = 0
             self._deallocate_block(block_id)
@@ -567,6 +579,7 @@ class BlockManager:
         last_block_id = block_table[-1]
         offset = (num_tokens - 1) % self.block_size
         return block_table, last_block_id * self.block_size + offset
+
     if _v4_profile == "dynamic_offset":
 
         def release_provisional_blocks(self, block_ids: Sequence[int]) -> None:

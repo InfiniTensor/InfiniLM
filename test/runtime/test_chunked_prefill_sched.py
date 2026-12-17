@@ -1,9 +1,8 @@
 """Chunked prefill scheduling behavior (no GPU required)."""
-from infinilm._v4_profile import PROFILE as _v4_profile
-
 
 import unittest
 
+from infinilm._v4_profile import PROFILE as _v4_profile
 from infinilm.llm.request import InferenceRequest, RequestStatus, SamplingParams
 from infinilm.llm.scheduler import Scheduler
 
@@ -94,6 +93,7 @@ def blocks_held(s):
 
 class ChunkedPrefillSchedTest(unittest.TestCase):
     if _v4_profile == "dynamic_offset":
+
         def test_paged_prefill_replays_generated_tokens_after_preemption(self):
             from infinilm.llm.scheduler import SchedulerOutput
             from infinilm.processors.deepseek_v4_processor import DeepSeekV4Processor
@@ -116,10 +116,15 @@ class ChunkedPrefillSchedTest(unittest.TestCase):
                 SchedulerOutput(scheduled_requests=[request], is_prefill=True)
             )
 
-            self.assertEqual(inputs["input_ids"].to_numpy().tolist(), [[1003, 50, 51, 52]])
+            self.assertEqual(
+                inputs["input_ids"].to_numpy().tolist(), [[1003, 50, 51, 52]]
+            )
             self.assertEqual(inputs["position_ids"].to_numpy().tolist(), [3, 4, 5, 6])
             self.assertEqual(inputs["input_offsets"].to_numpy().tolist(), [0, 4])
-            self.assertEqual(inputs["slot_mapping"].to_numpy().tolist(), [35, 36, 37, 38])
+            self.assertEqual(
+                inputs["slot_mapping"].to_numpy().tolist(), [35, 36, 37, 38]
+            )
+
     def test_mixed_decode_and_resumed_prefill_share_budget(self):
         from infinilm.processors.basic_llm_processor import BasicLLMProcessor
 

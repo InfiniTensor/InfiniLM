@@ -1,6 +1,6 @@
-from infinilm._v4_profile import PROFILE as _v4_profile
-
 from typing_extensions import override
+
+from infinilm._v4_profile import PROFILE as _v4_profile
 
 from ..llm.scheduler import SchedulerOutput
 from ..llm.static_scheduler import StaticSchedulerOutput
@@ -14,6 +14,7 @@ class BasicLLMProcessor(InfinilmProcessor):
         self.tokenizer = AutoTokenizer.from_pretrained(
             model_dir_path, trust_remote_code=True
         )
+
     if _v4_profile == "dynamic_offset":
 
         def _tensor_from_list(self, data, dtype):
@@ -145,7 +146,9 @@ class BasicLLMProcessor(InfinilmProcessor):
                 if _v4_profile == "block_fp8":
                     raise ValueError("static batch requires distinct physical rows")
                 else:
-                    raise ValueError("static decode requires two distinct physical rows")
+                    raise ValueError(
+                        "static decode requires two distinct physical rows"
+                    )
             input_ids = []
             position_ids = []
             past_lengths = []
@@ -165,7 +168,9 @@ class BasicLLMProcessor(InfinilmProcessor):
                     )
                 if _v4_profile == "block_fp8":
                     if scheduler_output.is_prefill:
-                        tokens = req.get_input_tokens()[scheduler_output.prefix_hit_len :]
+                        tokens = req.get_input_tokens()[
+                            scheduler_output.prefix_hit_len :
+                        ]
                         past = scheduler_output.prefix_hit_len
                     else:
                         tokens = [
@@ -198,7 +203,9 @@ class BasicLLMProcessor(InfinilmProcessor):
                 )
             if _v4_profile == "block_fp8":
                 return {
-                    "input_ids": infinicore.from_list(input_ids, dtype=infinicore.int64),
+                    "input_ids": infinicore.from_list(
+                        input_ids, dtype=infinicore.int64
+                    ),
                     "position_ids": infinicore.from_list(
                         position_ids, dtype=infinicore.int64
                     ),
@@ -226,7 +233,9 @@ class BasicLLMProcessor(InfinilmProcessor):
                 }
             elif _v4_profile == "dynamic_offset":
                 return {
-                    "input_ids": self._tensor_from_list(input_ids, dtype=infinicore.int64),
+                    "input_ids": self._tensor_from_list(
+                        input_ids, dtype=infinicore.int64
+                    ),
                     "position_ids": self._tensor_from_list(
                         position_ids, dtype=infinicore.int64
                     ),
@@ -246,14 +255,18 @@ class BasicLLMProcessor(InfinilmProcessor):
                     "block_tables": self._tensor_from_list(
                         [[row] for row in rows], dtype=infinicore.int32
                     ),
-                    "slot_mapping": self._tensor_from_list(slots, dtype=infinicore.int64),
+                    "slot_mapping": self._tensor_from_list(
+                        slots, dtype=infinicore.int64
+                    ),
                     "temperature": temperature,
                     "top_k": top_k,
                     "top_p": top_p,
                 }
             else:
                 return {
-                    "input_ids": infinicore.from_list(input_ids, dtype=infinicore.int64),
+                    "input_ids": infinicore.from_list(
+                        input_ids, dtype=infinicore.int64
+                    ),
                     "position_ids": infinicore.from_list(
                         position_ids, dtype=infinicore.int64
                     ),
@@ -322,7 +335,6 @@ class BasicLLMProcessor(InfinilmProcessor):
             for token in range(len(input_ids[0]))
         ]
         if _v4_profile == "dynamic_offset":
-
             return {
                 "input_ids": self._tensor_from_list(input_ids, dtype=infinicore.int64),
                 "position_ids": self._tensor_from_list(
@@ -355,10 +367,11 @@ class BasicLLMProcessor(InfinilmProcessor):
                 "top_p": top_p,
             }
         else:
-
             return {
                 "input_ids": infinicore.from_list(input_ids, dtype=infinicore.int64),
-                "position_ids": infinicore.from_list(position_ids, dtype=infinicore.int64),
+                "position_ids": infinicore.from_list(
+                    position_ids, dtype=infinicore.int64
+                ),
                 "past_kv_lengths": infinicore.from_list(
                     [past_kv_len], dtype=infinicore.int32
                 ),
@@ -538,7 +551,6 @@ class BasicLLMProcessor(InfinilmProcessor):
                     tables.append(getattr(req, field_name[:-1]))
             cu_seqlens.append(cu_seqlens[-1] + seq_len)
         if _v4_profile == "dynamic_offset":
-
             # Decode block IDs change only on allocation or recycling. Compare
             # every entry, including padding and recycled (-1) slots, on reuse.
             cache_tables = scheduler_output.num_decode_requests == len(
@@ -588,12 +600,18 @@ class BasicLLMProcessor(InfinilmProcessor):
                 "input_offsets": self._tensor_from_list(
                     seq_offsets, dtype=infinicore.int32
                 ),
-                "cu_seqlens": self._tensor_from_list(cu_seqlens, dtype=infinicore.int32),
+                "cu_seqlens": self._tensor_from_list(
+                    cu_seqlens, dtype=infinicore.int32
+                ),
                 "block_tables": table_tensor("block_tables", block_tables),
                 "ratio4_block_tables": padded_deepseek_v4_table("ratio4_block_tables"),
-                "ratio128_block_tables": padded_deepseek_v4_table("ratio128_block_tables"),
+                "ratio128_block_tables": padded_deepseek_v4_table(
+                    "ratio128_block_tables"
+                ),
                 "state4_block_tables": padded_deepseek_v4_table("state4_block_tables"),
-                "state128_block_tables": padded_deepseek_v4_table("state128_block_tables"),
+                "state128_block_tables": padded_deepseek_v4_table(
+                    "state128_block_tables"
+                ),
                 "slot_mapping": self._tensor_from_list(
                     slot_mapping, dtype=infinicore.int64
                 ),
@@ -602,18 +620,27 @@ class BasicLLMProcessor(InfinilmProcessor):
                 "top_p": top_p,
             }
         else:
-
             return {
                 "input_ids": infinicore.from_list([tokens], dtype=infinicore.int64),
-                "position_ids": infinicore.from_list(position_ids, dtype=infinicore.int64),
+                "position_ids": infinicore.from_list(
+                    position_ids, dtype=infinicore.int64
+                ),
                 "past_kv_lengths": infinicore.from_list(
                     cached_lens, dtype=infinicore.int32
                 ),
-                "total_kv_lengths": infinicore.from_list(seq_lens, dtype=infinicore.int32),
-                "input_offsets": infinicore.from_list(seq_offsets, dtype=infinicore.int32),
+                "total_kv_lengths": infinicore.from_list(
+                    seq_lens, dtype=infinicore.int32
+                ),
+                "input_offsets": infinicore.from_list(
+                    seq_offsets, dtype=infinicore.int32
+                ),
                 "cu_seqlens": infinicore.from_list(cu_seqlens, dtype=infinicore.int32),
-                "block_tables": infinicore.from_list(block_tables, dtype=infinicore.int32),
-                "slot_mapping": infinicore.from_list(slot_mapping, dtype=infinicore.int64),
+                "block_tables": infinicore.from_list(
+                    block_tables, dtype=infinicore.int32
+                ),
+                "slot_mapping": infinicore.from_list(
+                    slot_mapping, dtype=infinicore.int64
+                ),
                 "temperature": temperature,
                 "top_k": top_k,
                 "top_p": top_p,

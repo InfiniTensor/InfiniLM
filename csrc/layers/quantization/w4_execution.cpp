@@ -8,9 +8,7 @@
 namespace infinilm::quantization {
 using infinilm::runtime::Runtime;
 using infinilm::runtime::Tensor;
-#if defined(INFINILM_V4_DYNAMIC_OFFSET)
-#ifdef INFINILM_ENABLE_W4_MARLIN
-#endif
+#if !defined(INFINILM_V4_DYNAMIC_OFFSET) || defined(INFINILM_ENABLE_W4_MARLIN)
 namespace {
 void require(bool ok, const char *msg) {
     if (!ok) {
@@ -80,7 +78,6 @@ Tensor W4Execution::forward_allreduce(Runtime &runtime, const Tensor &input, boo
         throw;
     }
 }
-#if defined(INFINILM_V4_DYNAMIC_OFFSET)
 #else
 W4Execution::W4Execution(Runtime &runtime, const ParamsMap &raw, const ParamsMap &,
                          size_t k, size_t n, int scheme, int group, bool full)
@@ -102,6 +99,5 @@ Tensor W4Execution::forward_allreduce(Runtime &, const Tensor &, bool,
                                       infinicclComm_t, float) const {
     throw std::runtime_error("W4 Marlin is unavailable in this build");
 }
-#endif
 #endif
 } // namespace infinilm::quantization

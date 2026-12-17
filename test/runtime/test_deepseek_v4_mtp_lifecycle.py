@@ -58,6 +58,8 @@ class ClassicMTPLifecycleTest(unittest.TestCase):
             )
         }
         names = {
+            "infinilm._core": {},
+            "infinilm._v4_profile": {"PROFILE": "channel_int8"},
             "xxhash": {},  # Classic MTP disables prefix hashing.
             "infinilm.infer_engine": {
                 "model_uses_mamba_cache": lambda _: False,
@@ -552,8 +554,8 @@ class ClassicMTPLifecycleTest(unittest.TestCase):
 
     def test_direct_owner_prefix_resolution_matches_individual_branch_resolution(self):
         from infinilm.llm.model_runner.deepseek_v4_mtp_verify import (
-            GreedyVerifyRequest,
             GreedyVerifyBatch,
+            GreedyVerifyRequest,
         )
 
         transport = self.native_transport._V4Transport(self.target, object(), None, 256)
@@ -937,6 +939,7 @@ class ClassicMTPLifecycleTest(unittest.TestCase):
         )
         sampling = importlib.import_module("infinilm.llm.sampling_params")
         scope = {
+            "_v4_profile": "channel_int8",
             "SamplingParams": sampling.SamplingParams,
             "validate_stop_strings": sampling.validate_stop_strings,
             "validate_stop_token_ids": sampling.validate_stop_token_ids,

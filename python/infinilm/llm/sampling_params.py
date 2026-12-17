@@ -1,20 +1,19 @@
 """
 Sampling Parameters - Configuration for text generation sampling.
 """
-from infinilm._v4_profile import PROFILE as _v4_profile
-
 
 from dataclasses import dataclass
 from typing import List, Optional
-if _v4_profile == "channel_int8":
 
+from infinilm._v4_profile import PROFILE as _v4_profile
+
+if _v4_profile == "channel_int8":
 
     def validate_stop_strings(value) -> None:
         if not isinstance(value, (list, tuple)) or any(
             not isinstance(marker, str) or not marker for marker in value
         ):
             raise ValueError("stop must contain nonempty strings")
-
 
     def validate_stop_token_ids(value) -> None:
         if not isinstance(value, (list, tuple)) or any(
@@ -65,7 +64,9 @@ class SamplingParams:
                 frequency_penalty=self.frequency_penalty,
                 repetition_penalty=self.repetition_penalty,
                 max_tokens=self.max_tokens,
-                stop=list(self.stop) if isinstance(self.stop, (list, tuple)) else self.stop,
+                stop=list(self.stop)
+                if isinstance(self.stop, (list, tuple))
+                else self.stop,
                 stop_token_ids=(
                     list(self.stop_token_ids)
                     if isinstance(self.stop_token_ids, (list, tuple))
@@ -81,9 +82,12 @@ class SamplingParams:
                 seed=self.seed,
                 max_tokens=self.max_tokens,
                 stop=self.stop.copy() if self.stop else None,
-                stop_token_ids=self.stop_token_ids.copy() if self.stop_token_ids else None,
+                stop_token_ids=self.stop_token_ids.copy()
+                if self.stop_token_ids
+                else None,
                 ignore_eos=self.ignore_eos,
             )
+
     if _v4_profile == "block_fp8":
 
         @property

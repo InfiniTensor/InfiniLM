@@ -1,11 +1,11 @@
 """Use the checkpoint's official DeepSeek V4 prompt encoder."""
-from infinilm._v4_profile import PROFILE as _v4_profile
-
 
 import copy
 import importlib.util
 import json
 from pathlib import Path
+
+from infinilm._v4_profile import PROFILE as _v4_profile
 
 from .basic_llm_processor import BasicLLMProcessor
 from .history_encoding import deepseek_history_encoder
@@ -17,7 +17,9 @@ class DeepSeekV4Processor(BasicLLMProcessor):
 
         @classmethod
         def native_speculative_runner(cls):
-            from ..llm.model_runner.deepseek_v4_runner import DeepseekV4SpeculativeRunner
+            from ..llm.model_runner.deepseek_v4_runner import (
+                DeepseekV4SpeculativeRunner,
+            )
 
             return DeepseekV4SpeculativeRunner
 
@@ -25,7 +27,9 @@ class DeepSeekV4Processor(BasicLLMProcessor):
         def checkpoint_load_options(cls, model_config):
             return {
                 "tensor_batch_size": 64,
-                "skip_weight_prefixes": () if model_config.get("enable_mtp") else ("mtp.",),
+                "skip_weight_prefixes": ()
+                if model_config.get("enable_mtp")
+                else ("mtp.",),
             }
 
         _text_chat_template = """
@@ -48,6 +52,7 @@ class DeepSeekV4Processor(BasicLLMProcessor):
             {%- endif -%}
         {%- endfor -%}
     """
+
     def __init__(self, model_dir_path: str):
         if _v4_profile == "block_fp8":
             super().__init__(model_dir_path)
@@ -55,7 +60,9 @@ class DeepSeekV4Processor(BasicLLMProcessor):
             if not source.is_file():
                 self.encode_messages = None
                 return
-            spec = importlib.util.spec_from_file_location("deepseek_v4_encoding", source)
+            spec = importlib.util.spec_from_file_location(
+                "deepseek_v4_encoding", source
+            )
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
             self.encode_messages = deepseek_history_encoder(module.encode_messages)
@@ -72,7 +79,9 @@ class DeepSeekV4Processor(BasicLLMProcessor):
             source = Path(model_dir_path) / "encoding/encoding_dsv4.py"
             self.encode_messages = None
             if source.is_file():
-                spec = importlib.util.spec_from_file_location("deepseek_v4_encoding", source)
+                spec = importlib.util.spec_from_file_location(
+                    "deepseek_v4_encoding", source
+                )
                 module = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(module)
                 self.encode_messages = deepseek_history_encoder(module.encode_messages)
@@ -80,17 +89,22 @@ class DeepSeekV4Processor(BasicLLMProcessor):
             super().__init__(model_dir_path)
             self._input_device = None
             source = Path(model_dir_path) / "encoding/encoding_dsv4.py"
-            spec = importlib.util.spec_from_file_location("deepseek_v4_encoding", source)
+            spec = importlib.util.spec_from_file_location(
+                "deepseek_v4_encoding", source
+            )
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
             self.encode_messages = deepseek_history_encoder(module.encode_messages)
         else:
             super().__init__(model_dir_path)
             source = Path(model_dir_path) / "encoding/encoding_dsv4.py"
-            spec = importlib.util.spec_from_file_location("deepseek_v4_encoding", source)
+            spec = importlib.util.spec_from_file_location(
+                "deepseek_v4_encoding", source
+            )
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
             self.encode_messages = deepseek_history_encoder(module.encode_messages)
+
     if _v4_profile == "full_int8":
 
         def _load_chat_encoder(self):
@@ -180,7 +194,11 @@ class DeepSeekV4Processor(BasicLLMProcessor):
                 user, assistant = self.tokenizer.convert_ids_to_tokens([128803, 128804])
                 thinking = "<think>" if mode == "thinking" else "</think>"
                 prompt = (
-                    self.tokenizer.bos_token + user + messages[0]["content"] + assistant + thinking
+                    self.tokenizer.bos_token
+                    + user
+                    + messages[0]["content"]
+                    + assistant
+                    + thinking
                 )
             else:
                 raise ValueError(

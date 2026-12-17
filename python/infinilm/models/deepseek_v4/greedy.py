@@ -1,5 +1,7 @@
 """Greedy decoding with per-request proposals and target verification."""
+
 from itertools import accumulate
+
 from infinilm import _core as core
 
 

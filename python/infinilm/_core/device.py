@@ -1,10 +1,10 @@
-from infinilm._v4_profile import PROFILE as _v4_profile
-
 import builtins
 
-from .lib import _infinicore
-if _v4_profile == "dspark":
+from infinilm._v4_profile import PROFILE as _v4_profile
 
+from .lib import _infinicore
+
+if _v4_profile == "dspark":
     _TYPE_ALIASES = {
         "cpu": (_infinicore.Device.Type.CPU, "cpu"),
         "cuda": (_infinicore.Device.Type.NVIDIA, "cuda"),
@@ -21,7 +21,6 @@ if _v4_profile == "dspark":
         "hygon": (_infinicore.Device.Type.HYGON, "hygon"),
     }
 else:
-
     _TYPE_ALIASES = {
         "cpu": (_infinicore.Device.Type.CPU, "cpu"),
         "cuda": (_infinicore.Device.Type.NVIDIA, "cuda"),

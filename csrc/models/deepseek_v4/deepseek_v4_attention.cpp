@@ -722,8 +722,9 @@ Tensor Attention::forward(Runtime &runtime, const Tensor &hidden, const Tensor &
             auto max_logits = empty(runtime, {rows, heads_}, kScale);
             auto lse = empty(runtime, {rows, heads_}, kScale);
             run<infini::ops::FlashMlaSparseFwd>(
-                runtime, q, sparse_kv_, indices, softmax_scale, static_cast<int64_t>(dim_),
-                std::optional<Tensor>{sink_}, std::optional<Tensor>{lengths}, output, max_logits, lse);
+                runtime, q, sparse_kv_, indices,
+                std::optional<Tensor>{sink_}, std::optional<Tensor>{lengths},
+                softmax_scale, static_cast<int64_t>(dim_), output, max_logits, lse);
         }
         run<infini::ops::RotaryEmbedding>(
             runtime, positions, output, none, compression_rope_.packed,
@@ -733,8 +734,9 @@ Tensor Attention::forward(Runtime &runtime, const Tensor &hidden, const Tensor &
         auto lse = empty(runtime, {rows, heads_}, kScale);
         auto raw_cache = cache->view({cache->size(0) * cache->size(1), 1, dim_});
         run<infini::ops::FlashMlaSparseFwd>(
-            runtime, q, raw_cache, compressed.shared_indices, softmax_scale, static_cast<int64_t>(dim_),
-            std::optional<Tensor>{sink_}, std::optional<Tensor>{compressed.shared_lengths}, output, max_logits, lse);
+            runtime, q, raw_cache, compressed.shared_indices,
+            std::optional<Tensor>{sink_}, std::optional<Tensor>{compressed.shared_lengths},
+            softmax_scale, static_cast<int64_t>(dim_), output, max_logits, lse);
         run<infini::ops::RotaryEmbedding>(
             runtime, positions, output, std::optional<Tensor>{}, compressed.window_rope,
             static_cast<int64_t>(dim_), false, static_cast<int64_t>(rotary_.offset), true);

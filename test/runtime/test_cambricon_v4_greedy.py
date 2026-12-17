@@ -1,5 +1,6 @@
 import unittest
 from unittest.mock import patch
+
 import numpy as np
 from infinilm.models.deepseek_v4 import greedy
 

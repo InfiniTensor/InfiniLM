@@ -15,10 +15,8 @@
 #include <utility>
 
 namespace infinilm::layers::moe {
-#if defined(INFINILM_V4_DYNAMIC_OFFSET)
 
-#ifdef INFINILM_ENABLE_CUDA_FUSED_MOE
-#endif
+#if !defined(INFINILM_V4_DYNAMIC_OFFSET) || defined(INFINILM_ENABLE_CUDA_FUSED_MOE)
 
 CudaFusedMoeRunner::CudaFusedMoeRunner(size_t num_local_experts,
                                        size_t hidden_size,
@@ -254,7 +252,6 @@ CudaFusedMoeRunnerOutput CudaFusedMoeRunner::run_fused_core(infinilm::runtime::R
     };
 }
 
-#if defined(INFINILM_V4_DYNAMIC_OFFSET)
 #else
 
 CudaFusedMoeRunner::CudaFusedMoeRunner(size_t num_local_experts,
@@ -276,5 +273,4 @@ CombineInput CudaFusedMoeRunner::run(infinilm::runtime::Runtime &,
 
 #endif
 
-#endif
 } // namespace infinilm::layers::moe

@@ -4,8 +4,10 @@ local v4_profiles = {
     dynamic_offset = true, dspark = true, packed_int4 = true,
 }
 if v4_profile ~= "" then
-    assert(v4_profiles[v4_profile], "Invalid DeepSeek V4 profile")
-    add_defines("INFINILM_V4_" .. string.upper(v4_profile) .. "=1")
+    if not v4_profiles[v4_profile] then
+        raise("Invalid DeepSeek V4 profile")
+    end
+    add_defines("INFINILM_V4_" .. v4_profile:upper() .. "=1", "INFINI_INTERNAL_V4=1")
 end
 
 -- Explicit include inputs let a provisioned environment supply system or pip

@@ -70,8 +70,9 @@ class TensorInfo:
     shape: tuple[int, ...]
     begin: int
     end: int
-if _v4_profile == "channel_int8":
 
+
+if _v4_profile == "channel_int8":
 
     def _is_fully_resident(mapping, file_stat):
         """Inspect Linux page residency without faulting the checkpoint into RAM."""
@@ -79,7 +80,9 @@ if _v4_profile == "channel_int8":
             return False
         address_view = None
         try:
-            pages = (len(mapping) + os.sysconf("SC_PAGE_SIZE") - 1) // os.sysconf("SC_PAGE_SIZE")
+            pages = (len(mapping) + os.sysconf("SC_PAGE_SIZE") - 1) // os.sysconf(
+                "SC_PAGE_SIZE"
+            )
             vector = (ctypes.c_ubyte * pages)()
             address_view = np.frombuffer(mapping, dtype=np.uint8)
             mincore = ctypes.CDLL(None, use_errno=True).mincore
@@ -92,7 +95,6 @@ if _v4_profile == "channel_int8":
             return False
         finally:
             del address_view
-
 
     def _read_buffered(file, size):
         storage = np.empty(size, dtype=np.uint8)
@@ -107,14 +109,13 @@ if _v4_profile == "channel_int8":
         storage.setflags(write=False)
         return storage
 
-
     def _warm_file_pages(file, size):
         """Sequentially fill the file cache with a bounded userspace buffer."""
         scratch = memoryview(bytearray(min(size, 8 * 1024 * 1024)))
         file.seek(0)
         remaining = size
         while remaining:
-            count = file.readinto(scratch[:min(remaining, len(scratch))])
+            count = file.readinto(scratch[: min(remaining, len(scratch))])
             if not count:
                 raise OSError("Unexpected EOF while prefetching safetensors shard")
             remaining -= count
@@ -151,12 +152,16 @@ class SafeTensorsMmap:
                         ):
                             _warm_file_pages(file, file_stat.st_size)
                             selected = (
-                                "readahead" if _is_fully_resident(mapping, file_stat)
+                                "readahead"
+                                if _is_fully_resident(mapping, file_stat)
                                 else "buffered"
                             )
                         else:
                             selected = "buffered"
-                        print(f"WEIGHT_READ_SELECT {os.path.basename(path)} {selected}", flush=True)
+                        print(
+                            f"WEIGHT_READ_SELECT {os.path.basename(path)} {selected}",
+                            flush=True,
+                        )
                     if selected == "buffered":
                         mapping.close()
                         mapping = _read_buffered(file, file_stat.st_size)

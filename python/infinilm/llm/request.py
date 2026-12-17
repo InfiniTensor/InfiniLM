@@ -1,8 +1,6 @@
 """
 Request and Output - Data structures for inference requests and outputs.
 """
-from infinilm._v4_profile import PROFILE as _v4_profile
-
 
 import asyncio
 import logging
@@ -16,6 +14,7 @@ from typing import List, Optional
 
 import janus
 
+from infinilm._v4_profile import PROFILE as _v4_profile
 from infinilm.llm.prefix_cache import (
     EMPTY_BLOCK_HASH,
     BlockHash,
@@ -204,7 +203,6 @@ class InferenceRequest:
         self.status: RequestStatus = RequestStatus.WAITING
         self.finish_reason: Optional[FinishReason] = None
         if _v4_profile == "channel_int8":
-
             # KV cache state
             # Upper bound on this owner's parent and private speculative pages during decode.
             self.speculative_page_budget = 0
@@ -306,6 +304,7 @@ class InferenceRequest:
 
     def get_input_tokens(self) -> Sequence[int]:
         return self._prompt_token_ids
+
     if _v4_profile == "dynamic_offset":
 
         def get_prefill_length(self) -> int:

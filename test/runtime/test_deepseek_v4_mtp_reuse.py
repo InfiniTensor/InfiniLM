@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from infinilm.llm.model_runner import deepseek_v4_mtp_runner as mtp
+from infinilm.llm.model_runner import deepseek_v4_mtp_runner_dynamic_offset as mtp
 
 
 class Request:
@@ -88,7 +88,15 @@ def primed(monkeypatch):
     ):
         monkeypatch.setenv("INFINILM_DSV4_MTP_" + name, "1")
     monkeypatch.setenv("INFINILM_MTP_MIN_OUTPUT_TOKENS", "1")
-    monkeypatch.setattr(mtp.infinicore, "from_list_host", HostTensor)
+    monkeypatch.setattr(
+        mtp,
+        "infinicore",
+        SimpleNamespace(
+            from_list_host=HostTensor,
+            int32=mtp.infinicore.int32,
+            int64=mtp.infinicore.int64,
+        ),
+    )
     config = SimpleNamespace(
         cache_type="paged",
         num_draft_tokens=1,

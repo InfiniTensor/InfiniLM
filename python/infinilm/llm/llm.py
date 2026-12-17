@@ -5,8 +5,6 @@ This module provides:
 - LLM class for batch generation (offline use)
 - AsyncLLM class for asynchronous streaming (server use)
 """
-from infinilm._v4_profile import PROFILE as _v4_profile
-
 
 import asyncio
 import ctypes
@@ -15,6 +13,9 @@ import os
 import queue
 import threading
 import time
+
+from infinilm._v4_profile import PROFILE as _v4_profile
+
 if _v4_profile == "dynamic_offset":
     import traceback
 import uuid
@@ -30,6 +31,7 @@ from infinilm.infer_engine import model_uses_mamba_cache, read_hf_config
 from infinilm.kv_connector import KVConnectorFactory, KVConnectorRole
 from infinilm.llm.mamba_snapshot_pool import model_supports_state_snapshots
 from infinilm.llm.model_runner.model_runner import ModelRunner
+
 if _v4_profile == "channel_int8":
     from infinilm.llm.request import (
         FinishReason,
@@ -79,8 +81,9 @@ def _resolve_sampling_params(sampling_params, config):
         sampling_params = sampling_params.clone()
         sampling_params.max_tokens = config.max_tokens
     return sampling_params
-if _v4_profile == "channel_int8":
 
+
+if _v4_profile == "channel_int8":
 
     def _stable_text_end(text: str, stop_strings) -> int:
         """Exclude a suffix that can still become a stop marker."""
@@ -188,7 +191,6 @@ class LLMEngine:
         self.processor = self.model_runner.processor
         self.tokenizer = self.processor.get_tokenizer()
         if _v4_profile == "block_fp8":
-
             # Initialize KV cache based on cache type
             if config.cache_type == "static":
                 if config.chunked_prefill_size:
@@ -238,7 +240,9 @@ class LLMEngine:
                 num_mamba_cache_blocks = max(2, config.num_blocks // 4)
 
                 max_num_batched_tokens = int(
-                    os.getenv("INFINILM_MAX_NUM_BATCHED_TOKENS", max_position_embeddings)
+                    os.getenv(
+                        "INFINILM_MAX_NUM_BATCHED_TOKENS", max_position_embeddings
+                    )
                 )
                 assert 1024 <= max_num_batched_tokens <= max_position_embeddings
 
@@ -262,7 +266,9 @@ class LLMEngine:
                     max_num_batched_tokens=max_num_batched_tokens,
                     connector=connector,
                     has_mamba_cache=has_mamba_cache,
-                    has_linear_attention_layers=(model_supports_state_snapshots(hf_config)),
+                    has_linear_attention_layers=(
+                        model_supports_state_snapshots(hf_config)
+                    ),
                     num_mamba_cache_blocks=num_mamba_cache_blocks,
                     enable_prefix_caching=config.enable_prefix_caching,
                     nsa_owner_pool_epoch=(
@@ -335,7 +341,9 @@ class LLMEngine:
                 num_mamba_cache_blocks = max(2, config.num_blocks // 4)
 
                 max_num_batched_tokens = int(
-                    os.getenv("INFINILM_MAX_NUM_BATCHED_TOKENS", max_position_embeddings)
+                    os.getenv(
+                        "INFINILM_MAX_NUM_BATCHED_TOKENS", max_position_embeddings
+                    )
                 )
                 assert 1024 <= max_num_batched_tokens <= max_position_embeddings
 
@@ -359,7 +367,9 @@ class LLMEngine:
                     max_num_batched_tokens=max_num_batched_tokens,
                     connector=connector,
                     has_mamba_cache=has_mamba_cache,
-                    has_linear_attention_layers=(model_supports_state_snapshots(hf_config)),
+                    has_linear_attention_layers=(
+                        model_supports_state_snapshots(hf_config)
+                    ),
                     num_mamba_cache_blocks=num_mamba_cache_blocks,
                     enable_prefix_caching=config.enable_prefix_caching,
                     nsa_owner_pool_epoch=(
@@ -369,13 +379,14 @@ class LLMEngine:
                     ),
                     chunked_prefill_size=config.chunked_prefill_size,
                     enable_mixed_batching=config.enable_mixed_batching,
-
                     enable_deepseek_v4_mtp=config.enable_deepseek_v4_mtp,
                     serial_requests=(
                         config.enable_deepseek_v4_mtp and config.max_batch_size == 1
                     ),
                     on_aborted_request=(
-                        self._on_scheduler_abort if config.enable_deepseek_v4_mtp else None
+                        self._on_scheduler_abort
+                        if config.enable_deepseek_v4_mtp
+                        else None
                     ),
                 )
                 if model_engine.model_type == "videonsa":
@@ -390,7 +401,6 @@ class LLMEngine:
             else:
                 raise ValueError(f"Unsupported cache_type: {config.cache_type}")
         elif _v4_profile == "dynamic_offset":
-
             # Initialize KV cache based on cache type
             if config.cache_type == "static":
                 if config.chunked_prefill_size:
@@ -438,7 +448,9 @@ class LLMEngine:
                 num_mamba_cache_blocks = max(2, config.num_blocks // 4)
 
                 max_num_batched_tokens = int(
-                    os.getenv("INFINILM_MAX_NUM_BATCHED_TOKENS", max_position_embeddings)
+                    os.getenv(
+                        "INFINILM_MAX_NUM_BATCHED_TOKENS", max_position_embeddings
+                    )
                 )
                 assert 1024 <= max_num_batched_tokens <= max_position_embeddings
 
@@ -467,7 +479,9 @@ class LLMEngine:
                     max_num_batched_tokens=max_num_batched_tokens,
                     connector=connector,
                     has_mamba_cache=has_mamba_cache,
-                    has_linear_attention_layers=(model_supports_state_snapshots(hf_config)),
+                    has_linear_attention_layers=(
+                        model_supports_state_snapshots(hf_config)
+                    ),
                     num_mamba_cache_blocks=num_mamba_cache_blocks,
                     enable_prefix_caching=config.enable_prefix_caching,
                     nsa_owner_pool_epoch=(
@@ -495,7 +509,6 @@ class LLMEngine:
             else:
                 raise ValueError(f"Unsupported cache_type: {config.cache_type}")
         else:
-
             # Initialize KV cache based on cache type
             if config.cache_type == "static":
                 if config.chunked_prefill_size:
@@ -543,7 +556,9 @@ class LLMEngine:
                 num_mamba_cache_blocks = max(2, config.num_blocks // 4)
 
                 max_num_batched_tokens = int(
-                    os.getenv("INFINILM_MAX_NUM_BATCHED_TOKENS", max_position_embeddings)
+                    os.getenv(
+                        "INFINILM_MAX_NUM_BATCHED_TOKENS", max_position_embeddings
+                    )
                 )
                 assert 1024 <= max_num_batched_tokens <= max_position_embeddings
 
@@ -567,7 +582,9 @@ class LLMEngine:
                     max_num_batched_tokens=max_num_batched_tokens,
                     connector=connector,
                     has_mamba_cache=has_mamba_cache,
-                    has_linear_attention_layers=(model_supports_state_snapshots(hf_config)),
+                    has_linear_attention_layers=(
+                        model_supports_state_snapshots(hf_config)
+                    ),
                     num_mamba_cache_blocks=num_mamba_cache_blocks,
                     enable_prefix_caching=config.enable_prefix_caching,
                     nsa_owner_pool_epoch=(
@@ -633,7 +650,9 @@ class LLMEngine:
                 request.sampling_params.frequency_penalty,
                 request.sampling_params.repetition_penalty,
             ) != (0, 0, 1):
-                raise ValueError("explicit do_sample and sampling penalties require classic MTP")
+                raise ValueError(
+                    "explicit do_sample and sampling penalties require classic MTP"
+                )
         self.scheduler.add_request(request)
 
     def check_request_budget(self, prompt_len: int, max_tokens: int) -> None:
@@ -653,6 +672,7 @@ class LLMEngine:
                 f"({prompt_len + max_tokens} in total), which exceeds the limit. "
                 f"Please reduce the length of the input prompt or max_tokens."
             )
+
     if _v4_profile == "channel_int8":
 
         @staticmethod
@@ -750,6 +770,7 @@ class LLMEngine:
         # A standalone synchronous engine has no such queue.
         if not self._async_abort_owner:
             _finalize_aborted_request(req, FinishReason.CANCELED)
+
     if _v4_profile == "channel_int8":
 
         def _on_scheduler_abort(self, req: InferenceRequest) -> None:
@@ -873,7 +894,9 @@ class LLMEngine:
             # and no KV transfers completed in this step.
             if not scheduler_output.scheduled_requests:
                 if not runner_output.kv_connector_output or (
-                    not getattr(runner_output.kv_connector_output, "finished_sending", None)
+                    not getattr(
+                        runner_output.kv_connector_output, "finished_sending", None
+                    )
                     and not getattr(
                         runner_output.kv_connector_output, "finished_recving", None
                     )
@@ -941,7 +964,9 @@ class LLMEngine:
             # and no KV transfers completed in this step.
             if not scheduler_output.scheduled_requests:
                 if not runner_output.kv_connector_output or (
-                    not getattr(runner_output.kv_connector_output, "finished_sending", None)
+                    not getattr(
+                        runner_output.kv_connector_output, "finished_sending", None
+                    )
                     and not getattr(
                         runner_output.kv_connector_output, "finished_recving", None
                     )
@@ -949,6 +974,7 @@ class LLMEngine:
                     return False
 
             return True
+
     if _v4_profile == "channel_int8":
 
         @staticmethod
@@ -1033,7 +1059,9 @@ class LLMEngine:
             # and no KV transfers completed in this step.
             if not scheduler_output.scheduled_requests:
                 if not runner_output.kv_connector_output or (
-                    not getattr(runner_output.kv_connector_output, "finished_sending", None)
+                    not getattr(
+                        runner_output.kv_connector_output, "finished_sending", None
+                    )
                     and not getattr(
                         runner_output.kv_connector_output, "finished_recving", None
                     )
@@ -1069,6 +1097,7 @@ class LLMEngine:
                     "model output requires non-negative integer token IDs"
                 )
         return tuple(rows)
+
     if _v4_profile == "channel_int8":
 
         def _update_requests(
@@ -1116,7 +1145,9 @@ class LLMEngine:
                     token_ids = [token_ids]
 
                 text_stops = (
-                    req.sampling_params.stop if self.config.enable_deepseek_v4_mtp else ()
+                    req.sampling_params.stop
+                    if self.config.enable_deepseek_v4_mtp
+                    else ()
                 )
                 num_appended_tokens = 0
                 for token_id in token_ids:
@@ -1137,7 +1168,8 @@ class LLMEngine:
                     with req._terminal_lock:
                         if req.is_finished() or req.is_aborted():
                             logger.info(
-                                "Request %s aborted before publishing token", req.request_id
+                                "Request %s aborted before publishing token",
+                                req.request_id,
                             )
                             break
                         req.append_generated_token_id(token_id)
@@ -1162,7 +1194,9 @@ class LLMEngine:
                         else:
                             text_end = len(req.generated_text)
                             if text_stops and not is_finished:
-                                text_end = _stable_text_end(req.generated_text, text_stops)
+                                text_end = _stable_text_end(
+                                    req.generated_text, text_stops
+                                )
                             if holds_back and not is_finished:
                                 token_text = ""
                             else:
@@ -1177,7 +1211,9 @@ class LLMEngine:
                                 token_id=token_id,
                                 token_text=token_text,
                                 finished=is_finished,
-                                finish_reason=req.finish_reason if is_finished else None,
+                                finish_reason=req.finish_reason
+                                if is_finished
+                                else None,
                                 generated_text=req.generated_text[:text_end],
                             )
                             # Queue delivery and terminal state share one commit
@@ -1192,7 +1228,9 @@ class LLMEngine:
                     num_computed_output_tokens,
                 )
                 if post_output_computed_tokens > pre_output_computed_tokens:
-                    self.scheduler.commit_computed_tokens(req, post_output_computed_tokens)
+                    self.scheduler.commit_computed_tokens(
+                        req, post_output_computed_tokens
+                    )
                 if finalize_abort and req.is_aborted():
                     self._on_scheduler_abort(req)
 
@@ -1348,7 +1386,8 @@ class LLMEngine:
                     with req._terminal_lock:
                         if req.is_finished() or req.is_aborted():
                             logger.info(
-                                "Request %s aborted before publishing token", req.request_id
+                                "Request %s aborted before publishing token",
+                                req.request_id,
                             )
                             break
                         req.append_generated_token_id(token_id)
@@ -1369,7 +1408,9 @@ class LLMEngine:
                             if holds_back and not is_finished:
                                 token_text = ""
                             else:
-                                token_text = req.generated_text[req._text_output_offset :]
+                                token_text = req.generated_text[
+                                    req._text_output_offset :
+                                ]
                                 if token_text:
                                     req._text_output_offset = len(req.generated_text)
 
@@ -1378,7 +1419,9 @@ class LLMEngine:
                                 token_id=token_id,
                                 token_text=token_text,
                                 finished=is_finished,
-                                finish_reason=req.finish_reason if is_finished else None,
+                                finish_reason=req.finish_reason
+                                if is_finished
+                                else None,
                                 generated_text=req.generated_text,
                             )
                             # Queue delivery and terminal state share one commit
@@ -1393,7 +1436,9 @@ class LLMEngine:
                     num_computed_output_tokens,
                 )
                 if post_output_computed_tokens > pre_output_computed_tokens:
-                    self.scheduler.commit_computed_tokens(req, post_output_computed_tokens)
+                    self.scheduler.commit_computed_tokens(
+                        req, post_output_computed_tokens
+                    )
 
             self.scheduler.complete_requests(requests)
 
@@ -1489,7 +1534,8 @@ class LLMEngine:
                     with req._terminal_lock:
                         if req.is_finished() or req.is_aborted():
                             logger.info(
-                                "Request %s aborted before publishing token", req.request_id
+                                "Request %s aborted before publishing token",
+                                req.request_id,
                             )
                             break
                         req.append_generated_token_id(token_id)
@@ -1510,7 +1556,9 @@ class LLMEngine:
                             if holds_back and not is_finished:
                                 token_text = ""
                             else:
-                                token_text = req.generated_text[req._text_output_offset :]
+                                token_text = req.generated_text[
+                                    req._text_output_offset :
+                                ]
                                 if token_text:
                                     req._text_output_offset = len(req.generated_text)
 
@@ -1519,7 +1567,9 @@ class LLMEngine:
                                 token_id=token_id,
                                 token_text=token_text,
                                 finished=is_finished,
-                                finish_reason=req.finish_reason if is_finished else None,
+                                finish_reason=req.finish_reason
+                                if is_finished
+                                else None,
                                 generated_text=req.generated_text,
                             )
                             # Queue delivery and terminal state share one commit
@@ -1534,7 +1584,9 @@ class LLMEngine:
                     num_computed_output_tokens,
                 )
                 if post_output_computed_tokens > pre_output_computed_tokens:
-                    self.scheduler.commit_computed_tokens(req, post_output_computed_tokens)
+                    self.scheduler.commit_computed_tokens(
+                        req, post_output_computed_tokens
+                    )
 
             self.scheduler.complete_requests(requests)
 
@@ -1619,6 +1671,7 @@ class LLMEngine:
 
 class LLM:
     """High-level LLM interface for batch generation."""
+
     if _v4_profile == "block_fp8":
 
         def __init__(
@@ -1658,27 +1711,27 @@ class LLM:
         ):
             """Initialize LLM.
 
-        Args:
-            model_path: Path to the model directory.
-            device: Device type ('cpu', 'cuda', 'mlu', 'moore').
-            dtype: Data type ('float16', 'bfloat16', 'float32').
-            tensor_parallel_size: Number of devices for tensor parallelism.
-            cache_type: Cache type ('paged' or 'static').
-            max_batch_size: Maximum batch size (only for paged cache).
-            static_cache_capacity: Static KV row capacity; separate prefills and batched decode.
-            max_tokens: Default maximum tokens to generate.
-            num_blocks: Number of KV cache blocks (only for paged cache).
-            block_size: Size of each KV cache block (only for paged cache).
-            max_cache_len: Maximum sequence length (only for static cache).
-            temperature: Default sampling temperature.
-            top_p: Default top-p sampling parameter.
-            top_k: Default top-k sampling parameter.
-            enable_graph: Whether to enable graph compiling.
-            compilation_config: Capture query-token sizes and limit, used with enable_graph.
-            attn_backend: Attention backend to use ('default', 'flash-attn').
-            use_mla: Whether to use DeepSeek V2 MLA attention when supported.
-            weight_load_mode: Weight loading mode across tensor-parallel workers.
-        """
+            Args:
+                model_path: Path to the model directory.
+                device: Device type ('cpu', 'cuda', 'mlu', 'moore').
+                dtype: Data type ('float16', 'bfloat16', 'float32').
+                tensor_parallel_size: Number of devices for tensor parallelism.
+                cache_type: Cache type ('paged' or 'static').
+                max_batch_size: Maximum batch size (only for paged cache).
+                static_cache_capacity: Static KV row capacity; separate prefills and batched decode.
+                max_tokens: Default maximum tokens to generate.
+                num_blocks: Number of KV cache blocks (only for paged cache).
+                block_size: Size of each KV cache block (only for paged cache).
+                max_cache_len: Maximum sequence length (only for static cache).
+                temperature: Default sampling temperature.
+                top_p: Default top-p sampling parameter.
+                top_k: Default top-k sampling parameter.
+                enable_graph: Whether to enable graph compiling.
+                compilation_config: Capture query-token sizes and limit, used with enable_graph.
+                attn_backend: Attention backend to use ('default', 'flash-attn').
+                use_mla: Whether to use DeepSeek V2 MLA attention when supported.
+                weight_load_mode: Weight loading mode across tensor-parallel workers.
+            """
             config = EngineConfig(
                 model_path=model_path,
                 draft_model_path=draft_model_path,
@@ -1750,33 +1803,32 @@ class LLM:
             static_cache_capacity: int = 1,
             chunked_prefill_size: int = 0,
             enable_mixed_batching: bool = False,
-
             enable_deepseek_v4_mtp: bool = False,
             nextn_branch_draft_lengths: Optional[tuple[int, ...]] = None,
             nextn_branch_execution: str = "serial",
         ):
             """Initialize LLM.
 
-        Args:
-            model_path: Path to the model directory.
-            device: Device type ('cpu', 'cuda', 'mlu', 'moore').
-            dtype: Data type ('float16', 'bfloat16', 'float32').
-            tensor_parallel_size: Number of devices for tensor parallelism.
-            cache_type: Cache type ('paged' or 'static').
-            max_batch_size: Maximum batch size (only for paged cache).
-            static_cache_capacity: Static KV row capacity; separate prefills and batched decode.
-            max_tokens: Default maximum tokens to generate.
-            num_blocks: Number of KV cache blocks (only for paged cache).
-            block_size: Size of each KV cache block (only for paged cache).
-            max_cache_len: Maximum sequence length (only for static cache).
-            temperature: Default sampling temperature.
-            top_p: Default top-p sampling parameter.
-            top_k: Default top-k sampling parameter.
-            enable_graph: Whether to enable graph compiling.
-            attn_backend: Attention backend to use ('default', 'flash-attn').
-            use_mla: Whether to use DeepSeek V2 MLA attention when supported.
-            weight_load_mode: Weight loading mode across tensor-parallel workers.
-        """
+            Args:
+                model_path: Path to the model directory.
+                device: Device type ('cpu', 'cuda', 'mlu', 'moore').
+                dtype: Data type ('float16', 'bfloat16', 'float32').
+                tensor_parallel_size: Number of devices for tensor parallelism.
+                cache_type: Cache type ('paged' or 'static').
+                max_batch_size: Maximum batch size (only for paged cache).
+                static_cache_capacity: Static KV row capacity; separate prefills and batched decode.
+                max_tokens: Default maximum tokens to generate.
+                num_blocks: Number of KV cache blocks (only for paged cache).
+                block_size: Size of each KV cache block (only for paged cache).
+                max_cache_len: Maximum sequence length (only for static cache).
+                temperature: Default sampling temperature.
+                top_p: Default top-p sampling parameter.
+                top_k: Default top-k sampling parameter.
+                enable_graph: Whether to enable graph compiling.
+                attn_backend: Attention backend to use ('default', 'flash-attn').
+                use_mla: Whether to use DeepSeek V2 MLA attention when supported.
+                weight_load_mode: Weight loading mode across tensor-parallel workers.
+            """
             config = EngineConfig(
                 model_path=model_path,
                 draft_model_path=draft_model_path,
@@ -1795,7 +1847,6 @@ class LLM:
                 static_cache_capacity=static_cache_capacity,
                 chunked_prefill_size=chunked_prefill_size,
                 enable_mixed_batching=enable_mixed_batching,
-
                 enable_deepseek_v4_mtp=enable_deepseek_v4_mtp,
                 nextn_branch_draft_lengths=nextn_branch_draft_lengths,
                 nextn_branch_execution=nextn_branch_execution,
@@ -1854,26 +1905,26 @@ class LLM:
         ):
             """Initialize LLM.
 
-        Args:
-            model_path: Path to the model directory.
-            device: Device type ('cpu', 'cuda', 'mlu', 'moore').
-            dtype: Data type ('float16', 'bfloat16', 'float32').
-            tensor_parallel_size: Number of devices for tensor parallelism.
-            cache_type: Cache type ('paged' or 'static').
-            max_batch_size: Maximum batch size (only for paged cache).
-            static_cache_capacity: Static KV row capacity; separate prefills and batched decode.
-            max_tokens: Default maximum tokens to generate.
-            num_blocks: Number of KV cache blocks (only for paged cache).
-            block_size: Size of each KV cache block (only for paged cache).
-            max_cache_len: Maximum sequence length (only for static cache).
-            temperature: Default sampling temperature.
-            top_p: Default top-p sampling parameter.
-            top_k: Default top-k sampling parameter.
-            enable_graph: Whether to enable graph compiling.
-            attn_backend: Attention backend to use ('default', 'flash-attn').
-            use_mla: Whether to use DeepSeek V2 MLA attention when supported.
-            weight_load_mode: Weight loading mode across tensor-parallel workers.
-        """
+            Args:
+                model_path: Path to the model directory.
+                device: Device type ('cpu', 'cuda', 'mlu', 'moore').
+                dtype: Data type ('float16', 'bfloat16', 'float32').
+                tensor_parallel_size: Number of devices for tensor parallelism.
+                cache_type: Cache type ('paged' or 'static').
+                max_batch_size: Maximum batch size (only for paged cache).
+                static_cache_capacity: Static KV row capacity; separate prefills and batched decode.
+                max_tokens: Default maximum tokens to generate.
+                num_blocks: Number of KV cache blocks (only for paged cache).
+                block_size: Size of each KV cache block (only for paged cache).
+                max_cache_len: Maximum sequence length (only for static cache).
+                temperature: Default sampling temperature.
+                top_p: Default top-p sampling parameter.
+                top_k: Default top-k sampling parameter.
+                enable_graph: Whether to enable graph compiling.
+                attn_backend: Attention backend to use ('default', 'flash-attn').
+                use_mla: Whether to use DeepSeek V2 MLA attention when supported.
+                weight_load_mode: Weight loading mode across tensor-parallel workers.
+            """
             config = EngineConfig(
                 model_path=model_path,
                 draft_model_path=draft_model_path,
@@ -2063,6 +2114,7 @@ class LLM:
 
 class AsyncLLMEngine:
     """Asynchronous LLM engine for server use with streaming support."""
+
     if _v4_profile == "block_fp8":
 
         def __init__(
@@ -2103,31 +2155,31 @@ class AsyncLLMEngine:
         ):
             """Initialize AsyncLLMEngine.
 
-        Args:
-            model_path: Path to the model directory.
-            device: Device type ('cpu', 'cuda', 'mlu', 'moore').
-            dtype: Data type ('float16', 'bfloat16', 'float32').
-            tensor_parallel_size: Number of devices for tensor parallelism.
-            cache_type: Cache type ('paged' or 'static').
-            max_batch_size: Maximum batch size (only for paged cache).
-            static_cache_capacity: Static KV row capacity; separate prefills and batched decode.
-            max_tokens: Default maximum tokens to generate.
-            num_blocks: Number of KV cache blocks (only for paged cache).
-            block_size: Size of each KV cache block (only for paged cache).
-            max_cache_len: Maximum sequence length (only for static cache).
-            temperature: Default sampling temperature.
-            top_p: Default top-p sampling parameter.
-            top_k: Default top-k sampling parameter.
-            enable_graph: Whether to enable graph compiling.
-            compilation_config: Capture query-token sizes and limit, used with enable_graph.
-            attn_backend: Attention backend to use ('default', 'flash-attn').
-            kv_connector: KV connector type ('MooncakeConnector').
-            kv_role: Role in KV connector ('kv_producer' or 'kv_consumer').
-            kv_connector_extra_config: Extra config dict for KV connector.
-            use_mla: Whether to use DeepSeek V2 MLA attention when supported.
-            skip_load: Whether to skip loading model weights.
-            weight_load_mode: Weight loading mode across tensor-parallel workers.
-        """
+            Args:
+                model_path: Path to the model directory.
+                device: Device type ('cpu', 'cuda', 'mlu', 'moore').
+                dtype: Data type ('float16', 'bfloat16', 'float32').
+                tensor_parallel_size: Number of devices for tensor parallelism.
+                cache_type: Cache type ('paged' or 'static').
+                max_batch_size: Maximum batch size (only for paged cache).
+                static_cache_capacity: Static KV row capacity; separate prefills and batched decode.
+                max_tokens: Default maximum tokens to generate.
+                num_blocks: Number of KV cache blocks (only for paged cache).
+                block_size: Size of each KV cache block (only for paged cache).
+                max_cache_len: Maximum sequence length (only for static cache).
+                temperature: Default sampling temperature.
+                top_p: Default top-p sampling parameter.
+                top_k: Default top-k sampling parameter.
+                enable_graph: Whether to enable graph compiling.
+                compilation_config: Capture query-token sizes and limit, used with enable_graph.
+                attn_backend: Attention backend to use ('default', 'flash-attn').
+                kv_connector: KV connector type ('MooncakeConnector').
+                kv_role: Role in KV connector ('kv_producer' or 'kv_consumer').
+                kv_connector_extra_config: Extra config dict for KV connector.
+                use_mla: Whether to use DeepSeek V2 MLA attention when supported.
+                skip_load: Whether to skip loading model weights.
+                weight_load_mode: Weight loading mode across tensor-parallel workers.
+            """
             config = EngineConfig(
                 model_path=model_path,
                 draft_model_path=draft_model_path,
@@ -2213,37 +2265,36 @@ class AsyncLLMEngine:
             static_cache_capacity: int = 1,
             chunked_prefill_size: int = 0,
             enable_mixed_batching: bool = False,
-
             enable_deepseek_v4_mtp: bool = False,
             nextn_branch_draft_lengths: Optional[tuple[int, ...]] = None,
             nextn_branch_execution: str = "serial",
         ):
             """Initialize AsyncLLMEngine.
 
-        Args:
-            model_path: Path to the model directory.
-            device: Device type ('cpu', 'cuda', 'mlu', 'moore').
-            dtype: Data type ('float16', 'bfloat16', 'float32').
-            tensor_parallel_size: Number of devices for tensor parallelism.
-            cache_type: Cache type ('paged' or 'static').
-            max_batch_size: Maximum batch size (only for paged cache).
-            static_cache_capacity: Static KV row capacity; separate prefills and batched decode.
-            max_tokens: Default maximum tokens to generate.
-            num_blocks: Number of KV cache blocks (only for paged cache).
-            block_size: Size of each KV cache block (only for paged cache).
-            max_cache_len: Maximum sequence length (only for static cache).
-            temperature: Default sampling temperature.
-            top_p: Default top-p sampling parameter.
-            top_k: Default top-k sampling parameter.
-            enable_graph: Whether to enable graph compiling.
-            attn_backend: Attention backend to use ('default', 'flash-attn').
-            kv_connector: KV connector type ('MooncakeConnector').
-            kv_role: Role in KV connector ('kv_producer' or 'kv_consumer').
-            kv_connector_extra_config: Extra config dict for KV connector.
-            use_mla: Whether to use DeepSeek V2 MLA attention when supported.
-            skip_load: Whether to skip loading model weights.
-            weight_load_mode: Weight loading mode across tensor-parallel workers.
-        """
+            Args:
+                model_path: Path to the model directory.
+                device: Device type ('cpu', 'cuda', 'mlu', 'moore').
+                dtype: Data type ('float16', 'bfloat16', 'float32').
+                tensor_parallel_size: Number of devices for tensor parallelism.
+                cache_type: Cache type ('paged' or 'static').
+                max_batch_size: Maximum batch size (only for paged cache).
+                static_cache_capacity: Static KV row capacity; separate prefills and batched decode.
+                max_tokens: Default maximum tokens to generate.
+                num_blocks: Number of KV cache blocks (only for paged cache).
+                block_size: Size of each KV cache block (only for paged cache).
+                max_cache_len: Maximum sequence length (only for static cache).
+                temperature: Default sampling temperature.
+                top_p: Default top-p sampling parameter.
+                top_k: Default top-k sampling parameter.
+                enable_graph: Whether to enable graph compiling.
+                attn_backend: Attention backend to use ('default', 'flash-attn').
+                kv_connector: KV connector type ('MooncakeConnector').
+                kv_role: Role in KV connector ('kv_producer' or 'kv_consumer').
+                kv_connector_extra_config: Extra config dict for KV connector.
+                use_mla: Whether to use DeepSeek V2 MLA attention when supported.
+                skip_load: Whether to skip loading model weights.
+                weight_load_mode: Weight loading mode across tensor-parallel workers.
+            """
             config = EngineConfig(
                 model_path=model_path,
                 draft_model_path=draft_model_path,
@@ -2262,7 +2313,6 @@ class AsyncLLMEngine:
                 static_cache_capacity=static_cache_capacity,
                 chunked_prefill_size=chunked_prefill_size,
                 enable_mixed_batching=enable_mixed_batching,
-
                 enable_deepseek_v4_mtp=enable_deepseek_v4_mtp,
                 nextn_branch_draft_lengths=nextn_branch_draft_lengths,
                 nextn_branch_execution=nextn_branch_execution,
@@ -2336,30 +2386,30 @@ class AsyncLLMEngine:
         ):
             """Initialize AsyncLLMEngine.
 
-        Args:
-            model_path: Path to the model directory.
-            device: Device type ('cpu', 'cuda', 'mlu', 'moore').
-            dtype: Data type ('float16', 'bfloat16', 'float32').
-            tensor_parallel_size: Number of devices for tensor parallelism.
-            cache_type: Cache type ('paged' or 'static').
-            max_batch_size: Maximum batch size (only for paged cache).
-            static_cache_capacity: Static KV row capacity; separate prefills and batched decode.
-            max_tokens: Default maximum tokens to generate.
-            num_blocks: Number of KV cache blocks (only for paged cache).
-            block_size: Size of each KV cache block (only for paged cache).
-            max_cache_len: Maximum sequence length (only for static cache).
-            temperature: Default sampling temperature.
-            top_p: Default top-p sampling parameter.
-            top_k: Default top-k sampling parameter.
-            enable_graph: Whether to enable graph compiling.
-            attn_backend: Attention backend to use ('default', 'flash-attn').
-            kv_connector: KV connector type ('MooncakeConnector').
-            kv_role: Role in KV connector ('kv_producer' or 'kv_consumer').
-            kv_connector_extra_config: Extra config dict for KV connector.
-            use_mla: Whether to use DeepSeek V2 MLA attention when supported.
-            skip_load: Whether to skip loading model weights.
-            weight_load_mode: Weight loading mode across tensor-parallel workers.
-        """
+            Args:
+                model_path: Path to the model directory.
+                device: Device type ('cpu', 'cuda', 'mlu', 'moore').
+                dtype: Data type ('float16', 'bfloat16', 'float32').
+                tensor_parallel_size: Number of devices for tensor parallelism.
+                cache_type: Cache type ('paged' or 'static').
+                max_batch_size: Maximum batch size (only for paged cache).
+                static_cache_capacity: Static KV row capacity; separate prefills and batched decode.
+                max_tokens: Default maximum tokens to generate.
+                num_blocks: Number of KV cache blocks (only for paged cache).
+                block_size: Size of each KV cache block (only for paged cache).
+                max_cache_len: Maximum sequence length (only for static cache).
+                temperature: Default sampling temperature.
+                top_p: Default top-p sampling parameter.
+                top_k: Default top-k sampling parameter.
+                enable_graph: Whether to enable graph compiling.
+                attn_backend: Attention backend to use ('default', 'flash-attn').
+                kv_connector: KV connector type ('MooncakeConnector').
+                kv_role: Role in KV connector ('kv_producer' or 'kv_consumer').
+                kv_connector_extra_config: Extra config dict for KV connector.
+                use_mla: Whether to use DeepSeek V2 MLA attention when supported.
+                skip_load: Whether to skip loading model weights.
+                weight_load_mode: Weight loading mode across tensor-parallel workers.
+            """
             config = EngineConfig(
                 model_path=model_path,
                 draft_model_path=draft_model_path,
@@ -2595,7 +2645,9 @@ class AsyncLLMEngine:
                             if self._abort_queue is not None:
                                 while True:
                                     try:
-                                        req, reason = self._abort_queue.sync_q.get_nowait()
+                                        req, reason = (
+                                            self._abort_queue.sync_q.get_nowait()
+                                        )
                                     except queue.Empty:
                                         break
                                     notify(req, reason)
@@ -2670,7 +2722,9 @@ class AsyncLLMEngine:
                             if self._abort_queue is not None:
                                 while True:
                                     try:
-                                        req, reason = self._abort_queue.sync_q.get_nowait()
+                                        req, reason = (
+                                            self._abort_queue.sync_q.get_nowait()
+                                        )
                                     except queue.Empty:
                                         break
                                     notify(req, reason)
@@ -2750,7 +2804,9 @@ class AsyncLLMEngine:
                             if self._abort_queue is not None:
                                 while True:
                                     try:
-                                        req, reason = self._abort_queue.sync_q.get_nowait()
+                                        req, reason = (
+                                            self._abort_queue.sync_q.get_nowait()
+                                        )
                                     except queue.Empty:
                                         break
                                     notify(req, reason)

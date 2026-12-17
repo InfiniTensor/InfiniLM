@@ -150,7 +150,6 @@ class EngineConfig:
     if _v4_profile == "block_fp8":
         compilation_config: Optional[dict] = None
     elif _v4_profile == "channel_int8":
-
         enable_deepseek_v4_mtp: bool = False
         nextn_branch_draft_lengths: Optional[tuple[int, ...]] = None
         nextn_branch_execution: str = "serial"
@@ -165,8 +164,8 @@ class EngineConfig:
                 or (
                     self.max_batch_size not in (1, 2, 3)
                     and not (
-                        self.max_batch_size in (8, 16) and self.enable_graph
-                        and self.device == "hygon"
+                        self.max_batch_size in (8, 16)
+                        and self.enable_graph
                         and self.tensor_parallel_size == 8
                         and os.getenv("INFINILM_MTP_GRAPH_C8") == "1"
                         and os.getenv("INFINILM_MTP_GRAPH_C3_DRAFT_PACKED") == "1"
@@ -181,7 +180,10 @@ class EngineConfig:
                 or self.pipeline_parallel_size != 1
                 or self.moe_ep_backend != "disabled"
                 or self.moe_ep_size != 1
-                or (self.kv_transfer_config is not None and self.kv_transfer_config.kv_connector)
+                or (
+                    self.kv_transfer_config is not None
+                    and self.kv_transfer_config.kv_connector
+                )
             ):
                 raise ValueError(
                     "classic DeepSeek V4 MTP requires a Draft and paged-attn "
@@ -190,8 +192,12 @@ class EngineConfig:
                 )
             lengths = self.nextn_branch_draft_lengths
             execution = self.nextn_branch_execution
-            if execution not in ("serial", "packed", "packed-stepwise") or (execution != "serial" and lengths is None):
-                raise ValueError("classic NextN branch execution requires serial, packed or packed-stepwise with candidate depths")
+            if execution not in ("serial", "packed", "packed-stepwise") or (
+                execution != "serial" and lengths is None
+            ):
+                raise ValueError(
+                    "classic NextN branch execution requires serial, packed or packed-stepwise with candidate depths"
+                )
             if lengths is not None:
                 if (
                     not self.enable_deepseek_v4_mtp
@@ -204,7 +210,9 @@ class EngineConfig:
                     or min(lengths) > self.num_draft_tokens
                 ):
                     required_mode = (
-                        "serial branches require eager C1" if execution == "serial" else "packed-stepwise branches require C1; packed branches support multiple owners"
+                        "serial branches require eager C1"
+                        if execution == "serial"
+                        else "packed-stepwise branches require C1; packed branches support multiple owners"
                     )
                     raise ValueError(
                         f"classic NextN {required_mode} and distinct "

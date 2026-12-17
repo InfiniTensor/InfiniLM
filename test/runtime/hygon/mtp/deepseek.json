@@ -1,0 +1,294 @@
+{
+  "add": {
+    "implementations": [
+      0,
+      1
+    ]
+  },
+  "argmax": {
+    "implementations": [
+      0
+    ]
+  },
+  "cast": {
+    "implementations": [
+      0,
+      8
+    ]
+  },
+  "cat": {
+    "implementations": "all"
+  },
+  "causal_conv1d": {
+    "public_api_only": true
+  },
+  "chunk_gated_delta_rule": {
+    "public_api_only": true
+  },
+  "convolution": {
+    "implementations": [
+      0
+    ]
+  },
+  "copy": {
+    "implementations": [
+      0
+    ]
+  },
+  "deepseek_moe": {
+    "public_api_only": true
+  },
+  "deepseek_v4_c4_index": {
+    "implementations": "all"
+  },
+  "deepseek_v4_c4_index_sequential": {
+    "implementations": "all"
+  },
+  "deepseek_v4_cast_rz": {
+    "implementations": "all"
+  },
+  "deepseek_v4_compress": {
+    "implementations": "all"
+  },
+  "deepseek_v4_mhc_post": {
+    "implementations": "all"
+  },
+  "deepseek_v4_mhc_pre": {
+    "implementations": "all"
+  },
+  "deepseek_v4_prepare_sparse_mla_schedule": {
+    "implementations": "all"
+  },
+  "deepseek_v4_q_lora_quant": {
+    "implementations": "all"
+  },
+  "deepseek_v4_query_norm_rope": {
+    "implementations": "all"
+  },
+  "deepseek_v4_rotary_frequencies": {
+    "implementations": "all"
+  },
+  "deepseek_v4_route": {
+    "implementations": "all"
+  },
+  "deepseek_v4_sparse_mla": {
+    "implementations": "all"
+  },
+  "deepseek_v4_sparse_mla_with_schedule": {
+    "implementations": "all"
+  },
+  "deepseek_v4_store_compressed": {
+    "implementations": "all"
+  },
+  "deepseek_v4_store_mla": {
+    "implementations": "all"
+  },
+  "deepseek_v4_store_swa": {
+    "implementations": "all"
+  },
+  "deepseek_v4_w8a8_experts": {
+    "implementations": "all"
+  },
+  "dynamic_quant_linear_i8": {
+    "implementations": "all"
+  },
+  "embedding": {
+    "implementations": [
+      0
+    ]
+  },
+  "fill": {
+    "implementations": "all"
+  },
+  "flash_attn_varlen_func": {
+    "implementations": [
+      8,
+      16
+    ]
+  },
+  "flash_attn_with_kvcache": {
+    "implementations": "all"
+  },
+  "fused_add_rms_norm": {
+    "implementations": [
+      0
+    ]
+  },
+  "fused_gated_delta_net_gating": {
+    "public_api_only": true
+  },
+  "gelu": {
+    "implementations": [
+      0
+    ]
+  },
+  "gemm": {
+    "implementations": [
+      0,
+      2
+    ]
+  },
+  "i8_gemm": {
+    "implementations": "all"
+  },
+  "layer_norm": {
+    "implementations": "all"
+  },
+  "linear": {
+    "implementations": "all"
+  },
+  "mamba_selective_scan": {
+    "public_api_only": true
+  },
+  "matmul": {
+    "implementations": "all"
+  },
+  "matmul_weight_nz": {
+    "public_api_only": true
+  },
+  "moe_align_block_size": {
+    "implementations": "all"
+  },
+  "moe_fused_dense": {
+    "implementations": "all"
+  },
+  "moe_fused_gate": {
+    "public_api_only": true
+  },
+  "mrope": {
+    "public_api_only": true
+  },
+  "mul": {
+    "implementations": "all"
+  },
+  "pad": {
+    "public_api_only": true
+  },
+  "per_channel_quant_i8": {
+    "implementations": "all"
+  },
+  "per_tensor_dequant_i8": {
+    "implementations": "all"
+  },
+  "per_tensor_quant_i8": {
+    "implementations": "all"
+  },
+  "quick_gelu": {
+    "public_api_only": true
+  },
+  "recurrent_gated_delta_rule": {
+    "public_api_only": true
+  },
+  "relu": {
+    "implementations": [
+      0
+    ]
+  },
+  "reshape_and_cache_flash": {
+    "implementations": [
+      0
+    ]
+  },
+  "rms_norm": {
+    "implementations": [
+      0
+    ]
+  },
+  "rotary_embedding": {
+    "implementations": [
+      0,
+      1
+    ]
+  },
+  "row_l2_normalize": {
+    "implementations": [
+      0
+    ]
+  },
+  "separate_table_rope": {
+    "implementations": [
+      0
+    ]
+  },
+  "sigmoid": {
+    "implementations": "all"
+  },
+  "silu": {
+    "implementations": [
+      0
+    ]
+  },
+  "silu_and_mul": {
+    "implementations": [
+      0
+    ]
+  },
+  "softmax": {
+    "implementations": "all"
+  },
+  "sum": {
+    "implementations": "all"
+  },
+  "take": {
+    "implementations": "all"
+  },
+  "top_k_top_p_sampling_from_logits": {
+    "implementations": "all"
+  },
+  "topk_sigmoid": {
+    "public_api_only": true
+  },
+  "topk_softmax": {
+    "implementations": [
+      0
+    ]
+  },
+  "trans_matmul_weight_nz": {
+    "public_api_only": true
+  },
+  "tril": {
+    "public_api_only": true
+  },
+  "triu": {
+    "public_api_only": true
+  },
+  "upsample_bicubic2d": {
+    "public_api_only": true
+  },
+  "upsample_bilinear2d": {
+    "public_api_only": true
+  },
+  "w4_marlin_gemm": {
+    "public_api_only": true
+  },
+  "w4_marlin_parameters": {
+    "public_api_only": true
+  },
+  "w4_marlin_repack": {
+    "public_api_only": true
+  },
+  "softplus": {
+    "implementations": "all"
+  },
+  "sqrt": {
+    "implementations": "all"
+  },
+  "index_select": {
+    "implementations": "all"
+  },
+  "gather": {
+    "implementations": "all"
+  },
+  "div": {
+    "implementations": "all"
+  },
+  "topk": {
+    "implementations": "all"
+  },
+  "mean": {
+    "implementations": "all"
+  },
+  "rsqrt": {
+    "implementations": "all"
+  }
+}

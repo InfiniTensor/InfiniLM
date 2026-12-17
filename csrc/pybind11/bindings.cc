@@ -16,6 +16,21 @@ void bind_runtime(py::module_ &m);
 
 PYBIND11_MODULE(_infinilm, m) {
     m.doc() = "InfiniLM Python bindings";
+#if defined(INFINILM_V4_BLOCK_FP8)
+    m.attr("_v4_profile") = "block_fp8";
+#elif defined(INFINILM_V4_CHANNEL_INT8)
+    m.attr("_v4_profile") = "channel_int8";
+#elif defined(INFINILM_V4_FULL_INT8)
+    m.attr("_v4_profile") = "full_int8";
+#elif defined(INFINILM_V4_DYNAMIC_OFFSET)
+    m.attr("_v4_profile") = "dynamic_offset";
+#elif defined(INFINILM_V4_PACKED_INT4)
+    m.attr("_v4_profile") = "packed_int4";
+#elif defined(INFINILM_V4_DSPARK)
+    m.attr("_v4_profile") = "dspark";
+#else
+    m.attr("_v4_profile") = "";
+#endif
 
     auto core = m.def_submodule("_core");
     infinilm::runtime::bind_runtime(core);

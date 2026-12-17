@@ -1,3 +1,15 @@
+local v4_profile = os.getenv("INFINILM_V4_PROFILE") or ""
+local v4_profiles = {
+    block_fp8 = true, full_int8 = true, channel_int8 = true,
+    dynamic_offset = true, dspark = true, packed_int4 = true,
+}
+if v4_profile ~= "" then
+    if not v4_profiles[v4_profile] then
+        raise("Invalid DeepSeek V4 profile")
+    end
+    add_defines("INFINILM_V4_" .. v4_profile:upper() .. "=1", "INFINI_INTERNAL_V4=1")
+end
+
 raise = function(msg) error(msg, 2) end
 add_includedirs(os.getenv("PYTHON_INCLUDE_DIR") or "/usr/local/python3.12.13/include/python3.12")
 local PYBIND11_INCLUDE_DIR = os.getenv("PYBIND11_INCLUDE_DIR")

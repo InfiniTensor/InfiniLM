@@ -1,13 +1,14 @@
+import logging
+
 from infinilm._v4_profile import PROFILE as _v4_profile
 
-import logging
 if _v4_profile == "dynamic_offset":
     import os
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Generator
-if _v4_profile == "dynamic_offset":
 
+if _v4_profile == "dynamic_offset":
     from torch_npu.profiler import ProfilerActivity, profile
 
 from infinilm.cache.cache import PagedKVCacheConfig, StaticKVCacheConfig
@@ -19,13 +20,16 @@ from infinilm.kv_connector import (
     KVConnectorFactory,
     KVConnectorRole,
 )
+
 if _v4_profile == "dynamic_offset":
     from infinilm.llm.model_runner.deepseek_v4_mtp_runner import DeepseekV4MtpRunner
 from infinilm.llm.model_runner.speculative_runner import SpeculativeRunner
 from infinilm.llm.nsa_paged_owner import freeze_model_input
+
 if _v4_profile == "dynamic_offset":
     from infinilm.llm.scheduler import SchedulerOutput
 from infinilm.modeling_utils import load_model_state_dict_by_file
+
 if _v4_profile == "block_fp8":
     from infinilm.processors import AutoInfinilmProcessor, get_processor_class
 else:
@@ -70,14 +74,12 @@ class ModelRunner:
         self.kv_transfer_config = config.kv_transfer_config
         logger.info(f"kv_transfer_config: {self.kv_transfer_config}")
         if _v4_profile == "block_fp8":
-
             hf_config = read_hf_config(config.model_path)
             model_type = hf_config["model_type"]
             self._nsa_paged_owner = (
                 config.cache_type == "paged" and model_type == "videonsa"
             )
         elif _v4_profile == "channel_int8":
-
             model_type = (
                 read_hf_config(config.model_path).get("model_type")
                 if config.cache_type == "paged"
@@ -95,7 +97,6 @@ class ModelRunner:
 
                 require_classic_v4_mtp_abi()
         elif _v4_profile == "dynamic_offset":
-
             if (
                 config.enable_graph
                 and config.device.lower() in {"ascend", "npu"}
@@ -123,7 +124,6 @@ class ModelRunner:
                 config.cache_type == "paged" and hf_model_type == "videonsa"
             )
         else:
-
             self._nsa_paged_owner = (
                 config.cache_type == "paged"
                 and read_hf_config(config.model_path).get("model_type") == "videonsa"
@@ -141,12 +141,13 @@ class ModelRunner:
         if _v4_profile == "block_fp8":
             native_runner = None
             if config.pipeline_parallel_size == 1:
-                native_runner = get_processor_class(model_type).native_speculative_runner()
+                native_runner = get_processor_class(
+                    model_type
+                ).native_speculative_runner()
                 if native_runner is not None:
                     native_runner.configure_model(config, hf_config)
         self._init_device()
         if _v4_profile == "dynamic_offset":
-
             # The MTP layer is only needed by the speculative runner. Avoid loading
             # its weights in normal serving so they remain available for KV cache.
             if config.num_draft_tokens > 0:
@@ -173,7 +174,6 @@ class ModelRunner:
         else:
             raise ValueError(f"Unsupported cache_type: {config.cache_type}")
         if _v4_profile == "block_fp8":
-
             # InferEngine creates the per-node TP communicator first. For PP it then
             # uses the short-lived C++ TCP rendezvous to bootstrap one global
             # InfiniCCL communicator spanning every (PP stage, TP rank) pair.
@@ -198,7 +198,6 @@ class ModelRunner:
                 hf_config=hf_config,
             )
         elif _v4_profile == "channel_int8":
-
             # InferEngine creates the per-node TP communicator first. For PP it then
             # uses the short-lived C++ TCP rendezvous to bootstrap one global
             # InfiniCCL communicator spanning every (PP stage, TP rank) pair.
@@ -223,7 +222,6 @@ class ModelRunner:
                 classic_mtp_target=config.enable_deepseek_v4_mtp,
             )
         else:
-
             # InferEngine creates the per-node TP communicator first. For PP it then
             # uses the short-lived C++ TCP rendezvous to bootstrap one global
             # InfiniCCL communicator spanning every (PP stage, TP rank) pair.
@@ -271,7 +269,9 @@ class ModelRunner:
             if config.enable_deepseek_v4_mtp:
                 self.deepseek_v4_mtp_runner = DeepSeekV4MTPRunner(
                     self.model_engine,
-                    create_deepseek_v4_mtp_transport(config, self.model_engine, self.device),
+                    create_deepseek_v4_mtp_transport(
+                        config, self.model_engine, self.device
+                    ),
                     config.num_blocks * config.block_size,
                     num_draft_tokens=config.num_draft_tokens,
                     branch_draft_lengths=config.nextn_branch_draft_lengths,
@@ -295,7 +295,9 @@ class ModelRunner:
                     and self.model_engine.model_type == "deepseek_v4"
                     and hf_config.get("num_nextn_predict_layers", 0) > 0
                 ):
-                    self.speculative_runner = DeepseekV4MtpRunner(config, self.model_engine)
+                    self.speculative_runner = DeepseekV4MtpRunner(
+                        config, self.model_engine
+                    )
         else:
             if config.draft_model_path is not None:
                 self.speculative_runner = SpeculativeRunner(
@@ -308,7 +310,9 @@ class ModelRunner:
             else None
         )
         if _v4_profile == "dynamic_offset":
-            if self.processor is not None and hasattr(self.processor, "set_input_device"):
+            if self.processor is not None and hasattr(
+                self.processor, "set_input_device"
+            ):
                 self.processor.set_input_device(self.device)
 
         self.pipeline_control = None
@@ -456,7 +460,9 @@ class ModelRunner:
                         requests[:split], speculative_cache_ops=cache_ops
                     )
                     prefill = SchedulerOutput(
-                        requests[split:], is_prefill=True, speculative_cache_ops=cache_ops
+                        requests[split:],
+                        is_prefill=True,
+                        speculative_cache_ops=cache_ops,
                     )
                     # The scheduler fills the remaining token budget with prefill
                     # after scheduling decode. Keep decode on its existing graph.
@@ -493,15 +499,15 @@ class ModelRunner:
         if self._nsa_paged_owner:
             freeze_model_input(self.model_engine, nsa_owner, model_input, infinicore)
         if _v4_profile == "block_fp8":
-
             if (
                 self.speculative_runner is not None
                 and not any(request.chunked_prefill_pending for request in requests)
                 and all(request.sampling_params.is_greedy for request in requests)
             ):
-                return self._model_forward_with_speculative(scheduler_output, model_input)
+                return self._model_forward_with_speculative(
+                    scheduler_output, model_input
+                )
         elif _v4_profile == "channel_int8":
-
             mtp_runner = getattr(self, "deepseek_v4_mtp_runner", None)
             if mtp_runner is not None:
                 return mtp_runner.forward(scheduler_output, model_input)
@@ -516,9 +522,10 @@ class ModelRunner:
                     for request in requests
                 )
             ):
-                return self._model_forward_with_speculative(scheduler_output, model_input)
+                return self._model_forward_with_speculative(
+                    scheduler_output, model_input
+                )
         elif _v4_profile == "dynamic_offset":
-
             prime_chunked_prefill = (
                 isinstance(self.speculative_runner, DeepseekV4MtpRunner)
                 and self.speculative_runner.prime_prefill
@@ -537,9 +544,10 @@ class ModelRunner:
                     for request in requests
                 )
             ):
-                return self._model_forward_with_speculative(scheduler_output, model_input)
+                return self._model_forward_with_speculative(
+                    scheduler_output, model_input
+                )
         else:
-
             if (
                 self.speculative_runner is not None
                 and not any(request.chunked_prefill_pending for request in requests)
@@ -550,7 +558,9 @@ class ModelRunner:
                     for request in requests
                 )
             ):
-                return self._model_forward_with_speculative(scheduler_output, model_input)
+                return self._model_forward_with_speculative(
+                    scheduler_output, model_input
+                )
 
         model_input["sampling_rows"] = [
             (
@@ -590,7 +600,9 @@ class ModelRunner:
             )
             profiler = None
             if should_profile:
-                output_dir = os.environ.get("INFINILM_PROFILE_DIR", "/tmp/infinilm_profile")
+                output_dir = os.environ.get(
+                    "INFINILM_PROFILE_DIR", "/tmp/infinilm_profile"
+                )
                 os.makedirs(output_dir, exist_ok=True)
                 profiler = profile(
                     activities=[ProfilerActivity.CPU, ProfilerActivity.NPU],
@@ -623,7 +635,6 @@ class ModelRunner:
                         os.path.join(output_dir, f"forward-{profile_step}.json")
                     )
         else:
-
             # Wake every stage before stage 0 enters forward. Each worker receives
             # the same metadata and then blocks in its model on the activation from
             # the preceding stage. Stage 0 waits for all acknowledgements afterward.

@@ -3,8 +3,6 @@
 These are real native Tensor / mmap ownership tests, not model qualification.
 Transformation branches remain explicit until their own replacements pass.
 """
-from infinilm._v4_profile import PROFILE as _v4_profile
-
 
 import builtins
 import ctypes
@@ -20,6 +18,7 @@ from unittest.mock import patch
 
 from infinilm import _core as infinicore
 from infinilm import modeling_utils as loading
+from infinilm._v4_profile import PROFILE as _v4_profile
 
 _MISSING_METADATA = object()
 
@@ -52,10 +51,13 @@ def _write_shard(path, entries, metadata=_MISSING_METADATA):
 
 class RawCheckpointLoadingTest(unittest.TestCase):
     if _v4_profile == "dynamic_offset":
+
         def test_deepseek_v4_quant_index_selects_and_validates_shards(self):
             with tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                (root / "config.json").write_text(json.dumps({"model_type": "deepseek_v4"}))
+                (root / "config.json").write_text(
+                    json.dumps({"model_type": "deepseek_v4"})
+                )
                 _write_shard(
                     root / "quant_model_weights-00001-of-00001.safetensors",
                     [("embed.weight", "BF16", [1], b"\x80\x3f")],
@@ -101,7 +103,9 @@ class RawCheckpointLoadingTest(unittest.TestCase):
                 )
 
                 (root / "quant_model_weights.safetensors.index.json").write_text(
-                    json.dumps({"weight_map": {"embed.weight": "../outside.safetensors"}})
+                    json.dumps(
+                        {"weight_map": {"embed.weight": "../outside.safetensors"}}
+                    )
                 )
                 with self.assertRaisesRegex(
                     ValueError, "DeepSeek V4 checkpoint shard must"
@@ -109,6 +113,7 @@ class RawCheckpointLoadingTest(unittest.TestCase):
                     loading.load_model_state_dict_by_file(
                         Consumer(), str(root), dtype=infinicore.bfloat16
                     )
+
     def test_qwen35_final_norm_offset_preserves_gated_norm(self):
         config = {"text_config": {"linear_key_head_dim": 2, "linear_num_key_heads": 1}}
         gated_key = "model.language_model.layers.0.linear_attn.norm.weight"
@@ -713,6 +718,7 @@ class RawCheckpointLoadingTest(unittest.TestCase):
                 self.assertEqual(
                     ctypes.string_at(tensors["indices"].data_ptr(), 4), integer
                 )
+
     if _v4_profile == "dynamic_offset":
 
         def test_fp16_checkpoint_without_native_cpu_allocator(self):

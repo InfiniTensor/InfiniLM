@@ -1,14 +1,15 @@
 """
 Inference Server - HTTP API server for LLM inference.
 """
-from infinilm._v4_profile import PROFILE as _v4_profile
-
 
 import asyncio
 import json
 import logging
 import os
 import sys
+
+from infinilm._v4_profile import PROFILE as _v4_profile
+
 if _v4_profile == "channel_int8":
     import threading
 import time
@@ -24,8 +25,12 @@ from infinilm.base_config import BaseConfig
 from infinilm.config import KVTransferConfig
 from infinilm.llm import AsyncLLMEngine, FinishReason, SamplingParams
 from infinilm.llm.request import RequestBudgetError
+
 if _v4_profile == "channel_int8":
-    from infinilm.llm.sampling_params import validate_stop_strings, validate_stop_token_ids
+    from infinilm.llm.sampling_params import (
+        validate_stop_strings,
+        validate_stop_token_ids,
+    )
 from infinilm.moe_config import configure_moe_ep_backend
 from infinilm.server.agent_protocol import (
     AgentProtocolError,
@@ -128,6 +133,7 @@ def completion_json(
 
 class InferenceServer:
     """HTTP server for LLM inference."""
+
     if _v4_profile == "block_fp8":
 
         def __init__(
@@ -170,34 +176,34 @@ class InferenceServer:
         ):
             """Initialize inference server.
 
-        Args:
-            model_path: Path to the model directory.
-            draft_model_path: Optional Eagle/MTP draft model directory.
-            num_draft_tokens: Number of draft tokens to verify per step.
-            device: Device type ('cpu', 'cuda', 'mlu', 'moore').
-            dtype: Data type ('float16', 'bfloat16', 'float32').
-            tensor_parallel_size: Number of devices for tensor parallelism.
-            moe_ep_backend: MoE expert-parallel backend.
-            moe_ep_size: MoE expert-parallel size.
-            cache_type: Cache type ('paged' or 'static').
-            max_tokens: Default maximum tokens to generate.
-            max_batch_size: Maximum batch size for inference (only for paged cache).
-            num_blocks: Number of KV cache blocks (only for paged cache).
-            block_size: Size of each KV cache block (only for paged cache).
-            max_cache_len: Maximum sequence length (only for static cache).
-            temperature: Default sampling temperature.
-            top_p: Default top-p sampling parameter.
-            top_k: Default top-k sampling parameter.
-            host: Server host address.
-            port: Server port number.
-            enable_graph: Whether to enable graph compiling.
-            attn_backend: Attention backend to use ('default', 'flash-attn').
-            use_mla: Whether to use DeepSeek V2 MLA attention when supported.
-            skip_load: Whether to skip loading model weights.
-            weight_load_mode: Weight loading mode across tensor-parallel workers.
-            ignore_eos: Whether to ignore EOS tokens during generation.
-            kv_transfer_config: Optional configuration for the KV transfer mechanism.
-        """
+            Args:
+                model_path: Path to the model directory.
+                draft_model_path: Optional Eagle/MTP draft model directory.
+                num_draft_tokens: Number of draft tokens to verify per step.
+                device: Device type ('cpu', 'cuda', 'mlu', 'moore').
+                dtype: Data type ('float16', 'bfloat16', 'float32').
+                tensor_parallel_size: Number of devices for tensor parallelism.
+                moe_ep_backend: MoE expert-parallel backend.
+                moe_ep_size: MoE expert-parallel size.
+                cache_type: Cache type ('paged' or 'static').
+                max_tokens: Default maximum tokens to generate.
+                max_batch_size: Maximum batch size for inference (only for paged cache).
+                num_blocks: Number of KV cache blocks (only for paged cache).
+                block_size: Size of each KV cache block (only for paged cache).
+                max_cache_len: Maximum sequence length (only for static cache).
+                temperature: Default sampling temperature.
+                top_p: Default top-p sampling parameter.
+                top_k: Default top-k sampling parameter.
+                host: Server host address.
+                port: Server port number.
+                enable_graph: Whether to enable graph compiling.
+                attn_backend: Attention backend to use ('default', 'flash-attn').
+                use_mla: Whether to use DeepSeek V2 MLA attention when supported.
+                skip_load: Whether to skip loading model weights.
+                weight_load_mode: Weight loading mode across tensor-parallel workers.
+                ignore_eos: Whether to ignore EOS tokens during generation.
+                kv_transfer_config: Optional configuration for the KV transfer mechanism.
+            """
             self.model_path = model_path
             # vLLM-like served model id: directory name of model_path
             self.model_id = os.path.basename(os.path.normpath(model_path)) or "model"
@@ -294,32 +300,32 @@ class InferenceServer:
         ):
             """Initialize inference server.
 
-        Args:
-            model_path: Path to the model directory.
-            device: Device type ('cpu', 'cuda', 'mlu', 'moore').
-            dtype: Data type ('float16', 'bfloat16', 'float32').
-            tensor_parallel_size: Number of devices for tensor parallelism.
-            moe_ep_backend: MoE expert-parallel backend.
-            moe_ep_size: MoE expert-parallel size.
-            cache_type: Cache type ('paged' or 'static').
-            max_tokens: Default maximum tokens to generate.
-            max_batch_size: Maximum batch size for inference (only for paged cache).
-            num_blocks: Number of KV cache blocks (only for paged cache).
-            block_size: Size of each KV cache block (only for paged cache).
-            max_cache_len: Maximum sequence length (only for static cache).
-            temperature: Default sampling temperature.
-            top_p: Default top-p sampling parameter.
-            top_k: Default top-k sampling parameter.
-            host: Server host address.
-            port: Server port number.
-            enable_graph: Whether to enable graph compiling.
-            attn_backend: Attention backend to use ('default', 'flash-attn').
-            use_mla: Whether to use DeepSeek V2 MLA attention when supported.
-            skip_load: Whether to skip loading model weights.
-            weight_load_mode: Weight loading mode across tensor-parallel workers.
-            ignore_eos: Whether to ignore EOS tokens during generation.
-            kv_transfer_config: Optional configuration for the KV transfer mechanism.
-        """
+            Args:
+                model_path: Path to the model directory.
+                device: Device type ('cpu', 'cuda', 'mlu', 'moore').
+                dtype: Data type ('float16', 'bfloat16', 'float32').
+                tensor_parallel_size: Number of devices for tensor parallelism.
+                moe_ep_backend: MoE expert-parallel backend.
+                moe_ep_size: MoE expert-parallel size.
+                cache_type: Cache type ('paged' or 'static').
+                max_tokens: Default maximum tokens to generate.
+                max_batch_size: Maximum batch size for inference (only for paged cache).
+                num_blocks: Number of KV cache blocks (only for paged cache).
+                block_size: Size of each KV cache block (only for paged cache).
+                max_cache_len: Maximum sequence length (only for static cache).
+                temperature: Default sampling temperature.
+                top_p: Default top-p sampling parameter.
+                top_k: Default top-k sampling parameter.
+                host: Server host address.
+                port: Server port number.
+                enable_graph: Whether to enable graph compiling.
+                attn_backend: Attention backend to use ('default', 'flash-attn').
+                use_mla: Whether to use DeepSeek V2 MLA attention when supported.
+                skip_load: Whether to skip loading model weights.
+                weight_load_mode: Weight loading mode across tensor-parallel workers.
+                ignore_eos: Whether to ignore EOS tokens during generation.
+                kv_transfer_config: Optional configuration for the KV transfer mechanism.
+            """
             self.model_path = model_path
             # vLLM-like served model id: directory name of model_path
             self.model_id = os.path.basename(os.path.normpath(model_path)) or "model"
@@ -390,7 +396,10 @@ class InferenceServer:
                 timer.start()
             except Exception:
                 os._exit(70)
-            logger.critical("Fatal classic MTP failure, standalone server exiting with code 70: %s", error)
+            logger.critical(
+                "Fatal classic MTP failure, standalone server exiting with code 70: %s",
+                error,
+            )
     elif _v4_profile == "dynamic_offset":
 
         def __init__(
@@ -432,32 +441,32 @@ class InferenceServer:
         ):
             """Initialize inference server.
 
-        Args:
-            model_path: Path to the model directory.
-            device: Device type ('cpu', 'cuda', 'mlu', 'moore').
-            dtype: Data type ('float16', 'bfloat16', 'float32').
-            tensor_parallel_size: Number of devices for tensor parallelism.
-            moe_ep_backend: MoE expert-parallel backend.
-            moe_ep_size: MoE expert-parallel size.
-            cache_type: Cache type ('paged' or 'static').
-            max_tokens: Default maximum tokens to generate.
-            max_batch_size: Maximum batch size for inference (only for paged cache).
-            num_blocks: Number of KV cache blocks (only for paged cache).
-            block_size: Size of each KV cache block (only for paged cache).
-            max_cache_len: Maximum sequence length (only for static cache).
-            temperature: Default sampling temperature.
-            top_p: Default top-p sampling parameter.
-            top_k: Default top-k sampling parameter.
-            host: Server host address.
-            port: Server port number.
-            enable_graph: Whether to enable graph compiling.
-            attn_backend: Attention backend to use ('default', 'flash-attn').
-            use_mla: Whether to use DeepSeek V2 MLA attention when supported.
-            skip_load: Whether to skip loading model weights.
-            weight_load_mode: Weight loading mode across tensor-parallel workers.
-            ignore_eos: Whether to ignore EOS tokens during generation.
-            kv_transfer_config: Optional configuration for the KV transfer mechanism.
-        """
+            Args:
+                model_path: Path to the model directory.
+                device: Device type ('cpu', 'cuda', 'mlu', 'moore').
+                dtype: Data type ('float16', 'bfloat16', 'float32').
+                tensor_parallel_size: Number of devices for tensor parallelism.
+                moe_ep_backend: MoE expert-parallel backend.
+                moe_ep_size: MoE expert-parallel size.
+                cache_type: Cache type ('paged' or 'static').
+                max_tokens: Default maximum tokens to generate.
+                max_batch_size: Maximum batch size for inference (only for paged cache).
+                num_blocks: Number of KV cache blocks (only for paged cache).
+                block_size: Size of each KV cache block (only for paged cache).
+                max_cache_len: Maximum sequence length (only for static cache).
+                temperature: Default sampling temperature.
+                top_p: Default top-p sampling parameter.
+                top_k: Default top-k sampling parameter.
+                host: Server host address.
+                port: Server port number.
+                enable_graph: Whether to enable graph compiling.
+                attn_backend: Attention backend to use ('default', 'flash-attn').
+                use_mla: Whether to use DeepSeek V2 MLA attention when supported.
+                skip_load: Whether to skip loading model weights.
+                weight_load_mode: Weight loading mode across tensor-parallel workers.
+                ignore_eos: Whether to ignore EOS tokens during generation.
+                kv_transfer_config: Optional configuration for the KV transfer mechanism.
+            """
             self.model_path = model_path
             # vLLM-like served model id: directory name of model_path
             self.model_id = os.path.basename(os.path.normpath(model_path)) or "model"
@@ -548,32 +557,32 @@ class InferenceServer:
         ):
             """Initialize inference server.
 
-        Args:
-            model_path: Path to the model directory.
-            device: Device type ('cpu', 'cuda', 'mlu', 'moore').
-            dtype: Data type ('float16', 'bfloat16', 'float32').
-            tensor_parallel_size: Number of devices for tensor parallelism.
-            moe_ep_backend: MoE expert-parallel backend.
-            moe_ep_size: MoE expert-parallel size.
-            cache_type: Cache type ('paged' or 'static').
-            max_tokens: Default maximum tokens to generate.
-            max_batch_size: Maximum batch size for inference (only for paged cache).
-            num_blocks: Number of KV cache blocks (only for paged cache).
-            block_size: Size of each KV cache block (only for paged cache).
-            max_cache_len: Maximum sequence length (only for static cache).
-            temperature: Default sampling temperature.
-            top_p: Default top-p sampling parameter.
-            top_k: Default top-k sampling parameter.
-            host: Server host address.
-            port: Server port number.
-            enable_graph: Whether to enable graph compiling.
-            attn_backend: Attention backend to use ('default', 'flash-attn').
-            use_mla: Whether to use DeepSeek V2 MLA attention when supported.
-            skip_load: Whether to skip loading model weights.
-            weight_load_mode: Weight loading mode across tensor-parallel workers.
-            ignore_eos: Whether to ignore EOS tokens during generation.
-            kv_transfer_config: Optional configuration for the KV transfer mechanism.
-        """
+            Args:
+                model_path: Path to the model directory.
+                device: Device type ('cpu', 'cuda', 'mlu', 'moore').
+                dtype: Data type ('float16', 'bfloat16', 'float32').
+                tensor_parallel_size: Number of devices for tensor parallelism.
+                moe_ep_backend: MoE expert-parallel backend.
+                moe_ep_size: MoE expert-parallel size.
+                cache_type: Cache type ('paged' or 'static').
+                max_tokens: Default maximum tokens to generate.
+                max_batch_size: Maximum batch size for inference (only for paged cache).
+                num_blocks: Number of KV cache blocks (only for paged cache).
+                block_size: Size of each KV cache block (only for paged cache).
+                max_cache_len: Maximum sequence length (only for static cache).
+                temperature: Default sampling temperature.
+                top_p: Default top-p sampling parameter.
+                top_k: Default top-k sampling parameter.
+                host: Server host address.
+                port: Server port number.
+                enable_graph: Whether to enable graph compiling.
+                attn_backend: Attention backend to use ('default', 'flash-attn').
+                use_mla: Whether to use DeepSeek V2 MLA attention when supported.
+                skip_load: Whether to skip loading model weights.
+                weight_load_mode: Weight loading mode across tensor-parallel workers.
+                ignore_eos: Whether to ignore EOS tokens during generation.
+                kv_transfer_config: Optional configuration for the KV transfer mechanism.
+            """
             self.model_path = model_path
             # vLLM-like served model id: directory name of model_path
             self.model_id = os.path.basename(os.path.normpath(model_path)) or "model"
@@ -1004,7 +1013,9 @@ class InferenceServer:
             if _v4_profile == "channel_int8":
                 if self.enable_deepseek_v4_mtp:
                     if type(max_tokens) is not int or max_tokens < 0:
-                        raise ValueError("classic MTP max_tokens must be a non-negative integer")
+                        raise ValueError(
+                            "classic MTP max_tokens must be a non-negative integer"
+                        )
                 else:
                     max_tokens = int(max_tokens)
                     if max_tokens <= 0:
@@ -1025,7 +1036,9 @@ class InferenceServer:
             stop_token_ids = None
             nextn_options = {}
             temperature, top_p, top_k = (
-                pick("temperature", self.temperature), pick("top_p", self.top_p), pick("top_k", self.top_k)
+                pick("temperature", self.temperature),
+                pick("top_p", self.top_p),
+                pick("top_k", self.top_k),
             )
             if self.enable_deepseek_v4_mtp:
                 n = pick("n", 1)
@@ -1044,14 +1057,27 @@ class InferenceServer:
                 }
                 if nextn_options["do_sample"] is True:
                     if self.enable_graph:
-                        raise ValueError("classic stochastic MTP requires eager execution")
+                        raise ValueError(
+                            "classic stochastic MTP requires eager execution"
+                        )
                     if getattr(self, "nextn_branch_draft_lengths", None):
-                        raise ValueError("classic stochastic MTP requires a single draft chain")
-                    for key, default in (("min_p", 0), ("typical_p", 1), ("min_tokens", 0), ("min_new_tokens", 0)):
+                        raise ValueError(
+                            "classic stochastic MTP requires a single draft chain"
+                        )
+                    for key, default in (
+                        ("min_p", 0),
+                        ("typical_p", 1),
+                        ("min_tokens", 0),
+                        ("min_new_tokens", 0),
+                    ):
                         if pick(key, default) != default:
-                            raise ValueError(f"classic stochastic MTP does not support nondefault {key}")
+                            raise ValueError(
+                                f"classic stochastic MTP does not support nondefault {key}"
+                            )
                     if pick("logit_bias", {}):
-                        raise ValueError("classic stochastic MTP does not support logit_bias")
+                        raise ValueError(
+                            "classic stochastic MTP does not support logit_bias"
+                        )
             if nextn_options.get("do_sample") is not True:
                 temperature, top_p, top_k = float(temperature), float(top_p), int(top_k)
             params = SamplingParams(
@@ -1065,12 +1091,13 @@ class InferenceServer:
                 **nextn_options,
             )
             if self.enable_deepseek_v4_mtp:
-                from infinilm.llm.model_runner.deepseek_v4_mtp_sampling import validate_request_sampling
+                from infinilm.llm.model_runner.deepseek_v4_mtp_sampling import (
+                    validate_request_sampling,
+                )
 
                 validate_request_sampling(params)
             return params
         else:
-
             return SamplingParams(
                 temperature=float(pick("temperature", self.temperature)),
                 top_p=float(pick("top_p", self.top_p)),
@@ -1239,7 +1266,6 @@ class InferenceServer:
         req = None
         _abort_reason = FinishReason.CANCELED
         if _v4_profile == "dynamic_offset":
-
             try:
                 messages = data.get("messages", [])
                 sampling_params = self._build_sampling_params(data)
@@ -1315,7 +1341,9 @@ class InferenceServer:
                 if parser:
                     response["choices"][0]["message"] = collect_message(
                         parser.feed(
-                            output_text, final=True, finish_reason=finish_reason or "stop"
+                            output_text,
+                            final=True,
+                            finish_reason=finish_reason or "stop",
                         )
                     )
                     response["choices"][0]["finish_reason"] = parser.finish_reason(
@@ -1333,7 +1361,9 @@ class InferenceServer:
                 # this type, so they keep reaching the 502 handler below.
                 logger.info(f"Rejected request {request_id}: {e}")
                 return JSONResponse(
-                    content={"error": {"message": str(e), "type": "invalid_request_error"}},
+                    content={
+                        "error": {"message": str(e), "type": "invalid_request_error"}
+                    },
                     status_code=400,
                 )
 
@@ -1353,7 +1383,6 @@ class InferenceServer:
                 if req and not req.is_finished():
                     self.engine.add_aborted_req(req, _abort_reason)
         else:
-
             try:
                 messages = data.get("messages", [])
                 sampling_params = self._build_sampling_params(data)
@@ -1418,7 +1447,9 @@ class InferenceServer:
                 if parser:
                     response["choices"][0]["message"] = collect_message(
                         parser.feed(
-                            output_text, final=True, finish_reason=finish_reason or "stop"
+                            output_text,
+                            final=True,
+                            finish_reason=finish_reason or "stop",
                         )
                     )
                     response["choices"][0]["finish_reason"] = parser.finish_reason(
@@ -1436,7 +1467,9 @@ class InferenceServer:
                 # this type, so they keep reaching the 502 handler below.
                 logger.info(f"Rejected request {request_id}: {e}")
                 return JSONResponse(
-                    content={"error": {"message": str(e), "type": "invalid_request_error"}},
+                    content={
+                        "error": {"message": str(e), "type": "invalid_request_error"}
+                    },
                     status_code=400,
                 )
 
@@ -1650,7 +1683,9 @@ def main():
     setup_logging(cfg.log_level)
     if _v4_profile == "channel_int8":
         if cfg.enable_deepseek_v4_mtp and cfg.pp != 1:
-            raise ValueError("classic DeepSeek V4 MTP does not support pipeline parallelism")
+            raise ValueError(
+                "classic DeepSeek V4 MTP does not support pipeline parallelism"
+            )
     if cfg.pp > 1 and cfg.node_rank > 0:
         from infinilm.server.pipeline_worker import run_worker
 
@@ -1674,7 +1709,6 @@ def main():
         ep,
     )
     if _v4_profile == "block_fp8":
-
         server = InferenceServer(
             model_path=cfg.model,
             device=device,
@@ -1714,7 +1748,6 @@ def main():
         )
         server.start()
     elif _v4_profile == "channel_int8":
-
         server = InferenceServer(
             model_path=cfg.model,
             draft_model_path=cfg.draft_model if cfg.enable_deepseek_v4_mtp else None,
@@ -1757,7 +1790,6 @@ def main():
         )
         server.start(standalone=True)
     elif _v4_profile == "dynamic_offset":
-
         server = InferenceServer(
             model_path=cfg.model,
             device=device,
@@ -1796,7 +1828,6 @@ def main():
         )
         server.start()
     else:
-
         server = InferenceServer(
             model_path=cfg.model,
             device=device,
