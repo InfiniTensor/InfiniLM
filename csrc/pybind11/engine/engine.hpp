@@ -178,6 +178,19 @@ inline void bind_infer_engine(py::module &m) {
             return s; // no py::object, Tensor or borrowed CPU pointer survives
         }));
 
+#if defined(INFINILM_V4_BLOCK_FP8)
+    py::class_<InfinilmModel::SpeculativeRequest>(infer_engine, "_SpeculativeRequest")
+        .def(py::init([](int64_t remaining_tokens, std::vector<int64_t> eos_token_ids) {
+                 return InfinilmModel::SpeculativeRequest{remaining_tokens, std::move(eos_token_ids)};
+             }),
+             py::arg("remaining_tokens"), py::arg("eos_token_ids"));
+    py::class_<InfinilmModel::SpeculativeRound>(infer_engine, "_SpeculativeRound")
+        .def(py::init([](size_t draft_tokens, std::vector<InfinilmModel::SpeculativeRequest> requests) {
+                 return InfinilmModel::SpeculativeRound{draft_tokens, std::move(requests)};
+             }),
+             py::arg("draft_tokens"), py::arg("requests"));
+
+#endif
     py::class_<InferEngine::Input>(infer_engine, "Input")
         .def(
             py::init([](
@@ -220,7 +233,10 @@ inline void bind_infer_engine(py::module &m) {
                     std::move(target_hidden_states),
                     sample_all_positions,
                 };
+#if defined(INFINILM_V4_BLOCK_FP8)
+#else
 
+#endif
                 // Explicit defaults
                 input.temperature = 1.0f;
                 input.top_p = 1.0f;
@@ -310,6 +326,9 @@ inline void bind_infer_engine(py::module &m) {
         .def_readwrite("visual_token_ranges", &InferEngine::Input::visual_token_ranges)
         .def_readwrite("target_hidden_states", &InferEngine::Input::target_hidden_states)
         .def_readwrite("sample_all_positions", &InferEngine::Input::sample_all_positions)
+#if defined(INFINILM_V4_BLOCK_FP8)
+        .def_readwrite("_speculative_round", &InferEngine::Input::speculative_round)
+#endif
         .def_readwrite("diffusion_preview", &InferEngine::Input::diffusion_preview)
         .def_readwrite("diffusion_expert_budget", &InferEngine::Input::diffusion_expert_budget)
         .def_readwrite("temperature", &InferEngine::Input::temperature)
@@ -322,17 +341,35 @@ inline void bind_infer_engine(py::module &m) {
         .def_readwrite("output_ids", &InferEngine::Output::output_ids, "Sampled token IDs")
         .def_readwrite("logits", &InferEngine::Output::logits, "Raw logits tensor")
         .def_readwrite("hidden_states", &InferEngine::Output::hidden_states, "Raw hidden states tensor")
+#if defined(INFINILM_V4_BLOCK_FP8)
+        .def_property_readonly("speculative_counts", [](const InferEngine::Output &output) {
+            return py::make_tuple(output.speculative_counts.accepted, output.speculative_counts.proposed);
+        })
+#endif
         .def_property_readonly("execution_report", [](const InferEngine::Output &output) {
             py::dict result;
             const auto *graph = output.graph_execution ? &*output.graph_execution : nullptr;
             const size_t device_segments = graph ? graph->device_graph_segments : 0;
             const size_t host_segments = graph ? graph->host_segments : 0;
+#if defined(INFINILM_V4_BLOCK_FP8)
+            const size_t eager_steps = graph ? graph->eager_model_steps : 0;
+            result["mode"] = graph == nullptr                       ? "eager"
+                           : device_segments == 0                   ? "host_replay"
+                           : host_segments == 0 && eager_steps == 0 ? "device_graph"
+                                                                    : "mixed_graph";
+#else
             result["mode"] = graph == nullptr     ? "eager"
                            : device_segments == 0 ? "host_replay"
                            : host_segments == 0   ? "device_graph"
                                                   : "mixed_graph";
+#endif
             result["device_graph_segments"] = device_segments;
             result["host_segments"] = host_segments;
+#if defined(INFINILM_V4_BLOCK_FP8)
+            if (eager_steps) {
+                result["eager_model_steps"] = eager_steps;
+            }
+#endif
             result["operator_count"] = graph ? graph->operator_count : 0;
             result["fallback_reason"] = graph ? graph->fallback_reason : output.eager_reason;
             return result;
