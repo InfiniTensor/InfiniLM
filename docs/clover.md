@@ -11,9 +11,9 @@ The model currently requires BF16 weights. Validated configurations: TP=2 on
 two NVIDIA A100 80GB (CUDA 13.1) and TP=2 on two Hygon BW 64GB devices (DTK
 26.04), both eager execution, static cache, and 32-token diffusion blocks. The
 chat endpoint serializes requests and supports greedy, non-streaming text
-generation. The measurements below cover concurrency one and short prompts;
-they are not a measurement of maximum concurrent-serving capacity or
-128K-context performance.
+generation. Validation covered concurrency one and short prompts; it is not a
+measurement of maximum concurrent-serving capacity or 128K-context
+performance.
 
 ## Build
 
@@ -208,17 +208,6 @@ clean-state immutability, packed recurrent commits, expert selection, fused
 MoE, liveness and cached-row merging. Broader generative outputs can differ
 across kernel implementations even with identical sampling settings.
 
-The throughput numbers below were recorded with TP=2, on two Hygon BW 64GB
-devices and on two NVIDIA A100 80GB.
-
-The recorded HTTP campaign uses the same model, tokenizer, BF16 precision,
-TP2 budget, prompts, per-request output caps and sampling controls. Each of five
-lanes ran 32 prompts three times after a separate warmup, alternating lane
-order. Throughput is visible completion tokens, retokenized identically, divided
-by summed client request time. SGLang's diffusion usage counters can include
-block padding, so they are not used as the numerator. Results and the exact
-workload are recorded in the PR evidence; no profiling run contributes to timing.
-
 A portable client and the controlled 32-prompt workload are included:
 
 ```sh
@@ -228,9 +217,16 @@ python examples/bench_clover.py --url http://127.0.0.1:8001 --model /served/mode
   --tokenizer /path/to/Clover-35B-A3B-Preview --backend sglang --variants baseline --output sglang.jsonl
 ```
 
-Repeat `-1` is warmup and must be excluded. Sum `visible_tokens` over successful
-requests and divide by summed `elapsed_s` over all measured requests, retaining
-failures. Keep model weights, TP, sampling, output caps and context capacity fixed.
+Run each lane's 32 prompts three times after a separate warmup, alternating
+lane order. Keep the model, tokenizer, precision, TP budget, prompts,
+per-request output caps and sampling controls the same for every lane, and
+keep no profiling run in a timing measurement. Repeat `-1` is warmup and must
+be excluded. Throughput is visible completion tokens, retokenized identically,
+divided by summed client request time. Sum `visible_tokens` over successful
+requests and divide by summed `elapsed_s` over all measured requests,
+retaining failures. SGLang's diffusion usage counters can include block
+padding, so they are not used as the numerator. Recorded campaign results are
+kept with the pull request, not in this document.
 
 ### Native fused MoE on gfx936
 
@@ -243,23 +239,12 @@ output tile per four-wavefront workgroup. Other shapes, other Hygon
 architectures and `INFINI_OPS_HYGON_MOE_TRITON=1` select the Triton kernels.
 
 What this gains depends on the routing. With the routes of a forward spread
-over the experts, every MoE layer streams hundreds of expert blocks. Clover
-per-rank shapes (256 experts, hidden 2048, intermediate 256, top-8), routes
-spread:
-
-| Tokens | Native | Triton | Speedup |
-| ---: | ---: | ---: | ---: |
-| 32 | 0.51 ms | 1.78 ms | 3.5x |
-| 64 | 0.69 ms | 2.98 ms | 4.3x |
-| 128 | 0.79 ms | 3.31 ms | 4.2x |
-| 256 | 0.82 ms | 3.47 ms | 4.2x |
-| 1024 | 1.64 ms | 4.09 ms | 2.5x |
-
-The block coreset of the model concentrates the routes of a 32-token block on
-a few experts instead. So few blocks are left to stream that both
-implementations take the same time: with about 25 active blocks, 0.10 ms at 32
-tokens for either. In the 32-token blocks of the model the fused MoE is 4-5%
-of a forward's GPU kernel time, and the native kernels save 1-2% end to end.
+over the experts, every MoE layer streams hundreds of expert blocks, and the
+native kernels are several times faster than the Triton ones. The block
+coreset of the model concentrates the routes of a 32-token block on a few
+experts instead. So few blocks are left to stream that both implementations
+take the same time, and in the 32-token blocks of the model the fused MoE is
+4-5% of a forward's GPU kernel time.
 
 ### Logit comparison with the reference implementation
 
@@ -277,57 +262,3 @@ python test/diffusion/compare_logits.py --truth ref_fp32 bf16_reference=ref_bf16
 
 Each command handles cases `0,1,2,3` of the workload; `--cases` selects
 others. The FP32 run needs devices that hold about 139 GB of weights.
-
-### Recorded short-prompt campaign on Hygon
-
-| Variant | Visible output tok/s | Per device tok/s |
-| --- | ---: | ---: |
-| InfiniLM baseline | 28.57 | 14.29 |
-| Frontier stride | 38.47 | 19.24 |
-| Expert budget and live-row reuse | 28.70 | 14.35 |
-| Joint, confidence floor 0.7 | 39.92 | 19.96 |
-| Local SGLang Clover iterative port | 5.88 | 2.94 |
-
-The joint path is 1.397x the native baseline and 6.791x this local SGLang port.
-Three joint repetitions measured 39.85–40.02 visible tok/s. The SGLang reference
-is the local DTK 0.5.12 port of iterative Clover, with eager Triton attention/MoE;
-it is not the official self-speculative implementation. The two lanes use
-separate pairs of identical BW devices on the same host. Context capacity is
-2048 for both. These numbers include HTTP/request latency and real EOS behavior.
-
-All requests completed. The controlled structural/answer checks passed 96/96
-for joint, 93/96 for expert-only and 90/96 for baseline/frontier/SGLang. This
-checks the included fixture, not general quality equivalence. Generated text
-can still contain imperfect wording. A lower floor of 0.5 produced invalid
-Python and repetitions and was rejected. Keep outputs and failed candidates in
-any further evaluation.
-
-![Rendered validation record of the Hygon campaign](images/clover-hygon-validation.png)
-
-### Recorded short-prompt campaign on NVIDIA
-
-The same client, workload, prompts, per-request output caps and sampling
-controls, on two A100 80GB (CUDA 13.1) with TP=2, BF16, concurrency one and a
-context capacity of 2048. Each variant ran the 32 prompts three times after a
-separate warmup, alternating variant order.
-
-| Variant | Requests | Visible output tok/s | Per device tok/s |
-| --- | ---: | ---: | ---: |
-| InfiniLM baseline | 96/96 | 44.09 | 22.05 |
-| Expert budget and live-row reuse | 96/96 | 46.98 | 23.49 |
-| Frontier stride | 96/96 | 57.51 | 28.76 |
-| Joint, confidence floor 0.7 | 96/96 | 58.51 | 29.26 |
-
-The joint path is 1.327x the native baseline. Three joint repetitions measured
-57.24–59.58 visible tok/s. Every measured request completed, and each variant
-answered the workload's own `check` on all 96 requests. This checks the included
-fixture, not general quality equivalence. The SGLang comparison was not run: that
-port is not available on the NVIDIA host.
-
-A profiled generation ran the native kernel of every Clover operator and of the
-packed recurrence; no Triton kernel ran. With the NVIDIA operator profile,
-InfiniRT passed 14 tests and InfiniOps 133 Clover tests, with one skipped that
-needs Hygon. Two upstream `moe_fused_dense` tests (block size 4, an operator this
-path does not call) fail on NVIDIA independently of this work.
-
-![Rendered validation record of the NVIDIA campaign](images/clover-nvidia-validation.png)
