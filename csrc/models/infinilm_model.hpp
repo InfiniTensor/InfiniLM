@@ -10,13 +10,25 @@
 #include "../layers/quantization/w4_model_plan.hpp"
 #include "../weights/weights.hpp"
 #include "runtime/tensor.hpp"
+#if defined(INFINILM_V4_CHANNEL_INT8)
+#include "execution/graph/graph.hpp"
+#endif
 
 #include <optional>
+#if defined(INFINILM_V4_CHANNEL_INT8)
+#include <utility>
+#endif
 #include <vector>
 
 namespace infinilm {
 namespace engine::distributed {
 struct RankInfo;
+#if defined(INFINILM_V4_CHANNEL_INT8)
+}
+namespace engine {
+class RankBarrier;
+class DeepSeekV4HostBatch;
+#endif
 }
 namespace global_state {
 struct ForwardContext;
@@ -43,6 +55,18 @@ public:
     struct SpeculativeCounts {
         size_t accepted{0};
         size_t proposed{0};
+#elif defined(INFINILM_V4_CHANNEL_INT8)
+    };
+
+    struct EagerPackedTargetModes {
+        bool packed_collectives{false};
+        bool shared_plan{false};
+        bool packed_mhc_pre{false};
+        bool short_c4_index{false};
+        bool operator==(const EagerPackedTargetModes &other) const {
+            return packed_collectives == other.packed_collectives && shared_plan == other.shared_plan
+                && packed_mhc_pre == other.packed_mhc_pre && short_c4_index == other.short_c4_index;
+        }
 #endif
     };
 
@@ -91,6 +115,21 @@ public:
         /// Optional round executed by a model that manages its own speculative state.
         std::optional<SpeculativeRound> speculative_round;
         bool greedy_tokens_only{false};
+#elif defined(INFINILM_V4_CHANNEL_INT8)
+        bool return_draft_hidden_states{false};
+        bool rollback_v4_cache{false};
+        bool mtp_draft_cache_only{false};
+        bool mtp_eager_c3_draft_repair_cache_only{false};
+        std::shared_ptr<const engine::DeepSeekV4HostBatch> deepseek_v4_host_batch;
+        bool mtp_scratch_step{false};
+        bool mtp_last_logits{false};
+        // Token-only callers need logits only at the sampled positions.
+        bool sampled_logits_only{false};
+        bool mtp_graph_direct_commit{false};
+        bool mtp_share_flashmla_schedule{false};
+        bool mtp_graph_draft_seed{false};
+        bool mtp_eager_packed_direct_commit{false};
+        EagerPackedTargetModes mtp_eager_target_modes{};
 #endif
         bool diffusion_preview{false};
         bool diffusion_expert_budget{false};
@@ -106,6 +145,13 @@ public:
         infinilm::runtime::Tensor output_ids;
         SpeculativeCounts speculative_counts;
         std::optional<execution::graph::Graph::ExecutionReport> graph_execution;
+#elif defined(INFINILM_V4_CHANNEL_INT8)
+        std::optional<execution::graph::Graph::ExecutionReport> model_graph_execution;
+        // Rank 0 may produce greedy token IDs in its model-owned decode graph.
+        infinilm::runtime::Tensor model_sampled_ids{};
+        bool mtp_draft_cache_only_used{false};
+        bool mtp_last_logits_used{false};
+        std::optional<EagerPackedTargetModes> mtp_eager_target_receipt{};
 #endif
     };
 
@@ -117,6 +163,12 @@ public:
                              global_state::ForwardContext &forward_context,
                              backends::AttentionBackend attention_backend,
                              const engine::distributed::RankInfo &rank);
+#if defined(INFINILM_V4_CHANNEL_INT8)
+    virtual void clone_v4_cache_pages(
+        const std::vector<std::pair<size_t, size_t>> &copies,
+        global_state::ForwardContext &forward_context,
+        engine::RankBarrier &barrier) const;
+#endif
     virtual const cache::CacheConfig *get_cache_config() const {
         return cache_config_.get();
     }
@@ -133,6 +185,9 @@ public:
     // Model-managed preparation runs on all rank owners after weights/cache
     // are ready. Return true when it owns graph preparation and dispatch.
     virtual bool prepare_graphs(global_state::ForwardContext &) { return false; }
+#elif defined(INFINILM_V4_CHANNEL_INT8)
+    // Stateful models can own their decode plans and retain their full write set.
+    virtual bool owns_paged_decode_graph() const { return false; }
 #endif
 
 #if defined(INFINILM_V4_FULL_INT8)
