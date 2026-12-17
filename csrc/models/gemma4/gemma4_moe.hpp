@@ -77,6 +77,8 @@ private:
     mutable infinilm::runtime::Tensor num_tokens_post_padded_;
     mutable size_t sorted_token_ids_capacity_{0};
     mutable size_t expert_ids_capacity_{0};
+    mutable infinilm::runtime::Tensor output_workspace_;
+    mutable size_t output_tokens_capacity_{0};
 };
 
 } // namespace infinilm::models::gemma4

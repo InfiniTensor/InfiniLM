@@ -27,6 +27,7 @@ public:
 private:
     std::shared_ptr<Gemma4TextModel> model_;
     infinilm::runtime::Tensor last_token_shift_;
+    double final_logit_softcapping_{0.0};
 };
 
 } // namespace infinilm::models::gemma4

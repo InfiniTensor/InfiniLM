@@ -26,6 +26,7 @@ Gemma4ForCausalLM::Gemma4ForCausalLM(
     }
     try {
         model_config_ = model_config;
+        final_logit_softcapping_ = parse_gemma4_spec(*model_config).final_logit_softcapping;
         model_ = this->bind_child(
             "model", std::make_shared<Gemma4TextModel>(
                          runtime, model_config, rank_info, attention_backend, ep_config));
@@ -160,9 +161,8 @@ infinilm::InfinilmModel::Output Gemma4ForCausalLM::forward(
         std::optional<infinilm::runtime::DataType>{}, false,
         infinilm::runtime::Tensor{});
 
-    const Gemma4Spec spec = parse_gemma4_spec(*model_config_);
-    if (spec.final_logit_softcapping > 0.0) {
-        const double cap = spec.final_logit_softcapping;
+    if (final_logit_softcapping_ > 0.0) {
+        const double cap = final_logit_softcapping_;
         logits = gemma4_mul_scalar(runtime, logits, 1.0 / cap);
         logits = gemma4_tanh(runtime, logits);
         logits = gemma4_mul_scalar(runtime, logits, cap);

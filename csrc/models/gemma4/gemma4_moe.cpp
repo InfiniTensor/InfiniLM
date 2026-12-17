@@ -170,8 +170,14 @@ infinilm::runtime::Tensor Gemma4Experts::forward(
         num_tokens_post_padded_ = infinilm::runtime::Tensor::empty(
             runtime, {1}, infinilm::runtime::DataType::kInt32);
     }
-    auto output = infinilm::runtime::Tensor::empty(
-        runtime, hidden_flat->shape(), hidden_flat->dtype());
+    if (!output_workspace_ || output_tokens_capacity_ < tokens) {
+        output_workspace_ = infinilm::runtime::Tensor::empty(
+            runtime, {tokens, hidden_size_}, hidden_flat->dtype());
+        output_tokens_capacity_ = tokens;
+    }
+    auto output = output_tokens_capacity_ == tokens
+                      ? output_workspace_
+                      : output_workspace_->narrow({{0, 0, tokens}});
     // The MoeFusedDenseGelu small-token fast path directly reads topk ids and
     // does not consume alignment metadata; skip its launch for decode.
     const bool decode_fast_path =
