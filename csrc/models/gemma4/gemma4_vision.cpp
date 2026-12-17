@@ -47,10 +47,24 @@ void Gemma4ClippableLinear::process_weights_after_loading(
     if (!use_clipped_linears_ || bounds_ready_) {
         return;
     }
-    input_min_ = read_device_scalar(runtime, input_min_w_);
-    input_max_ = read_device_scalar(runtime, input_max_w_);
-    output_min_ = read_device_scalar(runtime, output_min_w_);
-    output_max_ = read_device_scalar(runtime, output_max_w_);
+    const infinilm::runtime::Device cpu_device{
+        infinilm::runtime::Device::Type::kCpu, 0};
+    auto to_cpu = [&](const infinilm::runtime::Tensor &t) {
+        return t->device().type() == infinilm::runtime::Device::Type::kCpu
+                   ? t
+                   : t->to(runtime, cpu_device);
+    };
+    auto h_in_min = to_cpu(input_min_w_);
+    auto h_in_max = to_cpu(input_max_w_);
+    auto h_out_min = to_cpu(output_min_w_);
+    auto h_out_max = to_cpu(output_max_w_);
+    if (runtime.device().type() != infinilm::runtime::Device::Type::kCpu) {
+        runtime.syncStream();
+    }
+    input_min_ = tensor_scalar_to_double(h_in_min);
+    input_max_ = tensor_scalar_to_double(h_in_max);
+    output_min_ = tensor_scalar_to_double(h_out_min);
+    output_max_ = tensor_scalar_to_double(h_out_max);
     bounds_ready_ = true;
 }
 

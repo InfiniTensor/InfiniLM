@@ -206,7 +206,8 @@ Gemma4AudioAttention::Gemma4AudioAttention(
     : num_heads_(spec.num_heads),
       head_dim_(spec.head_dim),
       hidden_size_(spec.hidden_size),
-      attention_logit_cap_(spec.attention_logit_cap) {
+      attention_logit_cap_(spec.attention_logit_cap),
+      k_scale_(std::log(1.0 + std::exp(1.0)) / std::log(2.0)) {
     runtime.assertOwnerThread();
     try {
         q_proj_ = this->bind_child(
@@ -247,6 +248,19 @@ Gemma4AudioAttention::Gemma4AudioAttention(
     }
 }
 
+void Gemma4AudioAttention::process_weights_after_loading(
+    infinilm::runtime::Runtime &runtime, bool /*pre_transpose*/) {
+    if (q_dim_scale_ready_) {
+        return;
+    }
+    // per_dim_scale is a learned constant; compute softplus + q_scale once at
+    // load instead of re-running two kernels for every audio layer request.
+    const double q_scale = std::pow(static_cast<double>(head_dim_), -0.5) / std::log(2.0);
+    q_dim_scale_ = gemma4_softplus(runtime, per_dim_scale_);
+    q_dim_scale_ = gemma4_mul_scalar(runtime, q_dim_scale_, q_scale);
+    q_dim_scale_ready_ = true;
+}
+
 infinilm::runtime::Tensor Gemma4AudioAttention::forward(
     infinilm::runtime::Runtime &runtime,
     const infinilm::runtime::Tensor &hidden_states,
@@ -258,12 +272,8 @@ infinilm::runtime::Tensor Gemma4AudioAttention::forward(
     auto k = k_proj_->forward(runtime, hidden_states)->view({time, num_heads_, head_dim_});
     auto v = v_proj_->forward(runtime, hidden_states)->view({time, num_heads_, head_dim_});
 
-    const double q_scale = std::pow(static_cast<double>(head_dim_), -0.5) / std::log(2.0);
-    const double k_scale = std::log(1.0 + std::exp(1.0)) / std::log(2.0);
-    auto dim_scale = gemma4_softplus(runtime, per_dim_scale_);
-    dim_scale = gemma4_mul_scalar(runtime, dim_scale, q_scale);
-    q = gemma4_mul_tensor(runtime, q, dim_scale->view({1, 1, head_dim_}));
-    k = gemma4_mul_scalar(runtime, k, k_scale);
+    q = gemma4_mul_tensor(runtime, q, q_dim_scale_->view({1, 1, head_dim_}));
+    k = gemma4_mul_scalar(runtime, k, k_scale_);
 
     auto q_h = q->permute({1, 0, 2})->contiguous(runtime);
     auto k_h = k->permute({1, 0, 2})->contiguous(runtime);
@@ -271,11 +281,14 @@ infinilm::runtime::Tensor Gemma4AudioAttention::forward(
     auto k_t = k_h->permute({0, 2, 1});
     auto scores = gemma4_gemm(runtime, q_h, k_t, 1.0f);
 
-    auto pos_input = pos_embed;
-    auto rel_keys = relative_k_proj_->forward(runtime, pos_input)
-                        ->view({pos_embed->size(0), num_heads_, head_dim_});
-    auto rel_t = rel_keys->permute({1, 2, 0})->contiguous(runtime);
-    auto rel_scores = gemma4_gemm(runtime, q_h, rel_t, 1.0f)->view(
+    if (!rel_keys_ready_) {
+        auto pos_input = pos_embed;
+        auto rel_keys = relative_k_proj_->forward(runtime, pos_input)
+                            ->view({pos_embed->size(0), num_heads_, head_dim_});
+        rel_keys_cache_ = rel_keys->permute({1, 2, 0})->contiguous(runtime);
+        rel_keys_ready_ = true;
+    }
+    auto rel_scores = gemma4_gemm(runtime, q_h, rel_keys_cache_, 1.0f)->view(
         {num_heads_, time, pos_embed->size(0)});
     auto zero_col = gemma4_make_zeros(
         runtime, {num_heads_, time, 1}, scores->dtype());
@@ -497,7 +510,6 @@ infinilm::runtime::Tensor Gemma4AudioTower::forward(
     auto mask_host = mask_tensor_to_host(runtime, input_mask);
     auto [hidden, mask_out] = subsample_->forward(runtime, input_features, mask_host);
     const size_t time = hidden->size(0);
-    const size_t num_heads = spec_.num_heads;
     const size_t num_pos = pos_embed_->size(0);
     const int64_t left_window = spec_.attention_context_left > 0
                                     ? static_cast<int64_t>(spec_.attention_context_left - 1)
@@ -505,7 +517,7 @@ infinilm::runtime::Tensor Gemma4AudioTower::forward(
     const int64_t right_window = static_cast<int64_t>(spec_.attention_context_right);
 
     std::vector<int64_t> rel_idx(time * time, static_cast<int64_t>(num_pos));
-    std::vector<uint8_t> mask_bytes(static_cast<size_t>(num_heads) * time * time);
+    std::vector<float> mask_vals(time * time, -1e9f);
     for (size_t p = 0; p < time; ++p) {
         for (size_t k = 0; k < time; ++k) {
             const int64_t dist = static_cast<int64_t>(p) - static_cast<int64_t>(k);
@@ -514,23 +526,13 @@ infinilm::runtime::Tensor Gemma4AudioTower::forward(
             const bool valid = mask_out[p] && mask_out[k] && in_window;
             if (valid) {
                 rel_idx[p * time + k] = left_window - dist;
+                mask_vals[p * time + k] = 0.0f;
             }
         }
     }
     auto rel_index_dev = upload_i64(runtime, rel_idx, {time, time});
-    std::vector<float> mask_vals(static_cast<size_t>(num_heads) * time * time, -1e9f);
-    for (size_t h = 0; h < num_heads; ++h) {
-        for (size_t p = 0; p < time; ++p) {
-            for (size_t k = 0; k < time; ++k) {
-                const int64_t dist = static_cast<int64_t>(p) - static_cast<int64_t>(k);
-                const bool in_window = (dist >= 0 && dist < left_window)
-                                    || (dist < 0 && -dist < right_window);
-                const bool valid = mask_out[p] && mask_out[k] && in_window;
-                mask_vals[(h * time + p) * time + k] = valid ? 0.0f : -1e9f;
-            }
-        }
-    }
-    auto attn_mask_dev = upload_bf16(runtime, mask_vals, {num_heads, time, time});
+    // Broadcast the same [T, T] mask across all heads inside Add.
+    auto attn_mask_dev = upload_bf16(runtime, mask_vals, {time, time});
 
     for (const auto &layer : layers_) {
         hidden = layer->forward(runtime, hidden, pos_embed_, rel_index_dev, attn_mask_dev);

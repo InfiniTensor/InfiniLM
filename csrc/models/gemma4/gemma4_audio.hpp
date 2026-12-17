@@ -66,6 +66,8 @@ public:
         const infinilm::runtime::Tensor &rel_index,
         const infinilm::runtime::Tensor &attn_mask) const;
 
+    void process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
+
 private:
     size_t num_heads_;
     size_t head_dim_;
@@ -77,6 +79,11 @@ private:
     std::shared_ptr<Gemma4ClippableLinear> post_;
     std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> relative_k_proj_;
     infinilm::runtime::Tensor per_dim_scale_;
+    infinilm::runtime::Tensor q_dim_scale_;
+    bool q_dim_scale_ready_{false};
+    double k_scale_;
+    mutable infinilm::runtime::Tensor rel_keys_cache_;
+    mutable bool rel_keys_ready_{false};
 };
 
 class Gemma4AudioLightConv : public infinilm::weights::ModelWeights {
