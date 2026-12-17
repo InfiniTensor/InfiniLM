@@ -114,7 +114,7 @@ Gemma4Attention::Gemma4Attention(
     if (attention_backend != ::infinilm::backends::AttentionBackend::STATIC_ATTN) {
         throw std::invalid_argument(
             "gemma4_unified currently supports the STATIC attention backend only "
-            "(S4 custom prefill mask path)");
+            "(custom prefill mask path)");
     }
     try {
         const auto &dtype{model_config->get_dtype()};
@@ -141,7 +141,7 @@ Gemma4Attention::Gemma4Attention(
         // Layer-type-driven dimension resolution (config-driven; tiny and 12B
         // share the same path):
         //   sliding: head_dim + num_key_value_heads + fused qkv projection
-        //            (P1-A) + standard RoPE
+        //            + standard RoPE
         //   full:    global_head_dim + num_global_key_value_heads, no v_proj
         //            (attention_k_eq_v)
         head_dim_ = is_sliding_
@@ -168,12 +168,12 @@ Gemma4Attention::Gemma4Attention(
         const size_t tp_size = static_cast<size_t>(rank.tp_size);
         if (tp_size > 1) {
             // The KV=1 head replication semantics of global layers would need
-            // QKVParallelLinear-style load-time sharding (hardening item DR-9);
+            // QKVParallelLinear-style load-time sharding;
             // this is currently rejected explicitly instead of silently
             // mismatching.
             throw std::invalid_argument(
                 "gemma4_unified attention currently supports TP=1 only "
-                "(tensor-parallel hardening is tracked as DR-9 in the design doc)");
+                "(tensor-parallel sharding is not implemented)");
         }
         const size_t q_dim = num_attention_heads_ * head_dim_;
         const size_t kv_dim = num_key_value_heads_ * head_dim_;
@@ -196,7 +196,7 @@ Gemma4Attention::Gemma4Attention(
         }
 
         if (is_sliding_) {
-            // P1-A: sliding layers fuse q/k/v into one GEMM
+            // Sliding layers fuse q/k/v into one GEMM
             // (QKVParallelLinear, the same mechanism as mainline qwen3).
             // The fused weight is registered as split views under the original
             // checkpoint keys q_proj/k_proj/v_proj (register_fn binds directly
@@ -247,12 +247,10 @@ Gemma4Attention::Gemma4Attention(
         }
         v_norm_ones_ = make_ones_1d(runtime, head_dim_, dtype);
 
-        // S4: in the S3 era the window was temporarily disabled to pass
-        // scoring (window={-1,-1}); sliding layers now implement the window
-        // through the additive mask of forward_static_prefill_ (Fill+Tril left
-        // window, R8 closed). The framework AttentionLayer only carries the
-        // decode (seq==1) fallback and the KV-cache lifecycle; decode window
-        // limits are documented under "limits" in the header.
+        // The framework AttentionLayer only carries the decode (seq==1)
+        // fallback and the KV-cache lifecycle (window={-1,-1}); sliding-layer
+        // windowing is implemented by this model's own prefill mask
+        // (Fill+Tril left window) and decode KV truncation (see the header).
         const std::vector<int64_t> window = std::vector<int64_t>{-1, -1};
         attn_ = std::make_shared<infinilm::layers::attention::AttentionLayer>(
             num_attention_heads_, head_dim_, /*scale=*/1.0f, num_key_value_heads_, layer_idx_,
@@ -292,7 +290,7 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
     infinilm::runtime::Tensor k;
     infinilm::runtime::Tensor v;
     if (is_sliding_) {
-        // P1-A: one GEMM produces the packed q/k/v output, followed by three
+        // One GEMM produces the packed q/k/v output, followed by three
         // narrow views (zero copy; same as qwen3).
         const auto qkv_split = qkv_proj_->forward_split(runtime, hidden);
         q = std::get<0>(qkv_split); // [B, S, num_heads*head_dim]
@@ -306,7 +304,7 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
         v = k;
     }
 
-    // B2 (pre-registered 2026-12-10): fused decode fast path - the three
+    // Fused decode fast path: the three
     // q/k/v norms, q/k RoPE and the KV-cache writes are merged into a single
     // op (numerics bit-aligned with the per-op path below: fp32 reductions,
     // bf16 round-back, GPT_NEOX half-split pairing, model-dtype angle
@@ -354,7 +352,7 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
 
     infinilm::runtime::Tensor attn_output;
     if (seq_len == 1) {
-        // decode: the P1-D custom path (sliding layers truncate the KV read
+        // decode: the custom path (sliding layers truncate the KV read
         // to the latest window tokens; isomorphic to the framework generic
         // decode op by op, falling back to the framework AttentionLayer when
         // preconditions fail).
@@ -482,13 +480,13 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_prefill_(
     INFINILM_TRACE_OP(Gemm, attn_weight);
 
     auto attn_scores = attn_weight->view({num_heads, seq_len, total});
-    // Note (measured lesson, 2026-12-03): this must NOT pre-zero "future"
+    // Note: this must NOT pre-zero "future"
     // positions with Tril(scores) like the framework generic path does.
     // Under pure causality that step is harmless (the future is masked by
     // -inf anyway), but inside vision blocks the "future" positions must keep
     // their real scores for bidirectional attention; pre-zeroing would feed
     // 0 scores into the softmax (invisible when block fill values coincide,
-    // which is why the S4-1 block test did not catch it). Causality/window
+    // which is why a block-local test did not catch it). Causality/window
     // visibility is fully decided by the -inf additive mask below; no
     // pre-zeroing is needed.
 
@@ -557,13 +555,13 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_prefill_(
         infini::ops::Softmax::DefaultConfig(device_type), attn_scores, int64_t{-1},
         std::optional<infini::ops::DataType>{}, attn_scores);
 
-    // Note (measured lesson, 2026-12-03): the second GEMM must receive
+    // Note: the second GEMM must receive
     // **attn_weight** ([kvH, ng*S, total]) as A, not the attn_scores view
     // ([H, S, total]) - both alias the same memory, but a batched GEMM
     // interprets the batch dimension from the shape: with the view, rows of
     // kv group 1 read attention weights shifted by 5 rows (group 0 happens to
     // be unaffected), showing up as "half the heads correct, half
-    // misaligned" and flipping the whole S3 text scoring. This line is
+    // misaligned" and flipping the whole text scoring. This line is
     // verbatim-identical to the framework StaticAttentionImpl generic path;
     // do not "simplify" it.
     auto out = Tensor::empty(runtime, {kv_heads, ngroup * seq_len, value_head_dim}, q_4d->dtype());
@@ -600,7 +598,7 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_decode_(
     }
 
     // Unmet preconditions -> fall back to the framework AttentionLayer
-    // (behavior exactly as before P1-D).
+    // (identical to the framework generic decode).
     auto framework_decode = [&]() {
         auto q_mut = q_4d;
         auto k_mut = k_4d;
@@ -724,7 +722,7 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_decode_(
         std::optional<float>{0.0F}, std::optional<int>{}, std::optional<int>{}, out);
     INFINILM_TRACE_OP(Gemm, out); // [kvH, ng, Dv]
 
-    // B2.5 (pre-registered 2026-12-10): out is [kvH, ngroup, Dv] row-major;
+    // out is [kvH, ngroup, Dv] row-major;
     // flattened it is exactly head-major [H*Dv] (h = g*ngroup + m); the
     // permute only swaps size-1 dims, i.e. pure reshaping. Returning the view
     // directly avoids one contiguous copy (equivalence re-checked by the
@@ -732,7 +730,7 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_decode_(
     return out->view({1, 1, num_heads * value_head_dim});
 }
 
-// B2 (pre-registered 2026-12-10): fused decode fast path.
+// Fused decode fast path.
 // Numerics are bit-aligned with the per-op path in forward() (RmsNorm x3 ->
 // RotaryEmbedding x2 -> KV Copy x2; fp32 reductions/round-back/half-split
 // RoPE/model-dtype angle tables), done by the single-kernel InfiniOps op
@@ -856,7 +854,7 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_decode_fused_(
         std::optional<float>{0.0F}, std::optional<int>{}, std::optional<int>{}, attn_weight);
     INFINILM_TRACE_OP(Gemm, attn_weight);
 
-    // T2a (pre-registered 2026-12-11): Softmax+GEMM2 fused (decode 2 launches
+    // Softmax+GEMM2 fused (decode 2 launches
     // -> 1). Numerics align boundary by boundary with the replaced two-launch
     // sequence: e_j is rounded to T before the division (the Softmax kernel
     // boundary), and the GEMV accumulates in fp32 with one round-back (the
@@ -892,7 +890,7 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_decode_fused_(
         INFINILM_TRACE_OP(Gemm, out);
     }
 
-    // B2.5 (pre-registered 2026-12-10): out is [kvH, ngroup, Dv] row-major;
+    // out is [kvH, ngroup, Dv] row-major;
     // flattened it is exactly head-major [H*Dv] (h = g*ngroup + m); the
     // permute only swaps size-1 dims, i.e. pure reshaping. Returning the view
     // directly avoids one contiguous copy (equivalence re-checked by the

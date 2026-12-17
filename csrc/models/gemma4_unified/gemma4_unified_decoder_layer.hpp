@@ -21,8 +21,7 @@ class Gemma4GeGLUMLP;
 class ProportionalRoPE;
 
 /**
- * @brief gemma4 custom DecoderLayer (4 norms + layer_scalar, numerics brought
- *        up in S3).
+ * @brief gemma4 custom DecoderLayer (4 norms + layer_scalar).
  *
  * HF structure (the residual add happens after each norm, the opposite of
  * the qwen3-style "2-norm"):
@@ -54,7 +53,7 @@ public:
                        std::shared_ptr<infinilm::layers::RoPE> sliding_rope,
                        std::shared_ptr<ProportionalRoPE> global_rope);
 
-    // B2.8 (pre-registered 2026-12-11): chained interface - this layer
+    // Chained interface - this layer
     // consumes the normalized vector produced by the previous layer's
     // fused tail and returns (scaled, next_normed).
     // next_input_norm_weight is the next layer's input_ln weight (the last
@@ -86,7 +85,7 @@ protected:
     std::shared_ptr<infinilm::layers::RMSNorm> pre_feedforward_layernorm_;
     std::shared_ptr<infinilm::layers::RMSNorm> post_feedforward_layernorm_;
     infinilm::runtime::Tensor layer_scalar_; // scalar [1]
-    // P1-C: the constant scale tensor for x*layer_scalar is cached per shape
+    // The constant scale tensor for x*layer_scalar is cached per shape
     // by the portable fallback tail (decode shapes are fixed, so Fill runs
     // once; prefill shape changes rebuild it once; numerics bit-identical to
     // a per-call Fill). The fused tail kernel receives the same rounded host

@@ -67,10 +67,10 @@ public:
         /// Preserve logits for every packed position for speculative/MTP callers.
         bool sample_all_positions{false};
         size_t logical_kv_upper_bound{0};
-        /// gemma4_unified (S4): vision patch position coordinates (per image
+        /// gemma4_unified: vision patch position coordinates (per image
         /// [n_patches,2] int64, clamped to >= 0).
         std::optional<std::vector<infinilm::runtime::Tensor>> image_position_ids;
-        /// gemma4_unified (S5): audio waveform features (per audio
+        /// gemma4_unified: audio waveform features (per audio
         /// [frames,640]) and the valid-frame mask ([frames]).
         std::optional<std::vector<infinilm::runtime::Tensor>> input_features;
         std::optional<std::vector<infinilm::runtime::Tensor>> input_features_mask;

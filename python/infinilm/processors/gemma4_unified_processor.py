@@ -1,4 +1,4 @@
-"""InfiniLM processor for gemma4_unified (S4-3).
+"""InfiniLM processor for gemma4_unified.
 
 Responsibilities (isomorphic to the mainline precedents
 ernie4_5_vl_processor / minicpmv_processor):
@@ -11,8 +11,8 @@ ernie4_5_vl_processor / minicpmv_processor):
   2) ``build_model_inputs``: under static KV-cache scheduling, convert
      processed_inputs into the engine mm kwargs ``pixel_values`` /
      ``image_position_ids`` / ``visual_token_ranges`` / ``input_features`` /
-     ``input_features_mask`` (contract identical to the S4-2 / S5 smoke tests
-     and M12B acceptance):
+     ``input_features_mask`` (contract identical to the multimodal smoke tests
+     and 12B acceptance):
        - pixel_values: per image [P, 6912] (P = num_soft_tokens upper bound,
          including tail padding rows whose positions are (-1,-1)); dtype =
          the dtype declared by the config (matching the engine weights);
@@ -20,7 +20,7 @@ ernie4_5_vl_processor / minicpmv_processor):
          (engine-side convention);
        - visual_token_ranges: flat [start, end) list of image_token runs;
        - input_features: per audio [rows, 640] of valid frames already
-         stripped by the mask (S5 design D-2);
+         stripped by the mask;
        - input_features_mask: per audio the full mask [T] int32 (used by the
          engine for the row-count check);
   3) ``apply_chat_template``: messages (image_url / audio_url content items)
@@ -29,11 +29,10 @@ ernie4_5_vl_processor / minicpmv_processor):
      identifier mapping.
 
 References: transformers v5.10.0 ``processing_gemma4_unified.py``
-(replace_image_token / replace_audio_token / mm_token_type_ids), E3
-measurements (placeholder expansion and mm types), S4-2/S5 smoke tests and
-M12B 12B acceptance (engine-side contract). Known limits: video is not
-supported (ledger L7); static KV-cache scheduling only (paged is not
-implemented, ledger L2; build_model_inputs raises explicitly for
+(replace_image_token / replace_audio_token / mm_token_type_ids) and the
+engine-side acceptance contract. Known limits: video is not
+supported; static KV-cache scheduling only (paged is not
+implemented; build_model_inputs raises explicitly for
 SchedulerOutput).
 """
 
@@ -155,9 +154,7 @@ class Gemma4UnifiedProcessor(BasicLLMProcessor):
         **kwargs,
     ) -> dict:
         if videos:
-            raise NotImplementedError(
-                "gemma4_unified: video input is not supported (known-limits ledger L7)"
-            )
+            raise NotImplementedError("gemma4_unified: video input is not supported")
         if not images and not audios:
             return self.tokenizer(
                 prompt,
@@ -296,7 +293,7 @@ class Gemma4UnifiedProcessor(BasicLLMProcessor):
         if isinstance(scheduler_output, SchedulerOutput):
             raise NotImplementedError(
                 "gemma4_unified only supports static KV-cache scheduling"
-                " (LLM(cache_type='static')); paged scheduling is not implemented (ledger L2)"
+                " (LLM(cache_type='static')); paged scheduling is not implemented"
             )
         raise ValueError(
             "scheduler_output must be an instance of SchedulerOutput or "
@@ -311,7 +308,7 @@ class Gemma4UnifiedProcessor(BasicLLMProcessor):
         requests = scheduler_output.scheduled_requests
         if len(requests) != 1:
             raise RuntimeError(
-                "gemma4_unified static prefill supports a single request only (ledger L2)"
+                "gemma4_unified static prefill supports a single request only"
             )
         processed_inputs = requests[0].processed_inputs
         # A prefix-cache hit for a pure-text request is a legitimate fast path

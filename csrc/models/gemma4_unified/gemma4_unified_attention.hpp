@@ -23,14 +23,14 @@ namespace infinilm::models::gemma4_unified {
 class ProportionalRoPE;
 
 /**
- * @brief gemma4 custom Attention (S4: STATIC prefill with a custom additive
+ * @brief gemma4 custom Attention (STATIC prefill with a custom additive
  *        mask).
  *
  * Two layer types are resolved from layer_types[layer_idx] (config-driven;
  * tiny and 12B share one code path):
  *   sliding_attention layers: head_dim=config.head_dim, KV heads=
  *                             num_key_value_heads, q/k/v fused into a single
- *                             GEMM (QKVParallelLinear, P1-A; the training
+ *                             GEMM (QKVParallelLinear; the training
  *                             weights are still registered under the original
  *                             checkpoint keys q_proj/k_proj/v_proj, so the
  *                             weight keys are unchanged); RoPE=standard
@@ -46,17 +46,17 @@ class ProportionalRoPE;
  *   is done inside the attention implementation with fp32 accumulation (the
  *   same op chain as the framework STATIC generic path).
  *
- * S4 changes (R8 closed + vision bidirectional mask, design doc DR-3):
+ * In-model prefill/decode outline (vision bidirectional mask):
  *   Prefill with seq_len > 1 takes the in-model implementation
  *   (`forward_static_prefill_`):
  *     - Isomorphic op by op to the framework StaticAttentionImpl generic path
  *       (GEMM -> additive mask -> Softmax -> GEMM; future visibility is fully
  *       decided by the additive -inf mask - the framework's Tril(scores)
  *       pre-zeroing has been removed, see .cpp for the regression guard);
- *       text numerics are identical to S3 (same op sequence on the scoring
+ *       text numerics are identical to the text-only path (same op sequence on the scoring
  *       corpus);
  *     - The additive mask is built on device: causal (Fill+Triu) union left
- *       sliding window (Fill+Tril, true sliding window, R8) union vision
+ *       sliding window (Fill+Tril, true sliding window) union vision
  *       blocks bidirectional (the block sub-mask is zeroed per
  *       forward_context.mm_metadata.visual_token_ranges via an on-device
  *       Copy; nothing goes through the CPU, satisfying the ban on
@@ -64,7 +64,7 @@ class ProportionalRoPE;
  *     - The KV cache update (including per-layer heterogeneous geometry) is
  *       done inside the model, the same way as the framework
  *       do_kv_cache_update.
- *   Decode with seq_len == 1 takes the in-model custom path (P1-D,
+ *   Decode with seq_len == 1 takes the in-model custom path
  *   `forward_static_decode_`):
  *     - Isomorphic op by op to the framework StaticAttentionImpl generic
  *       decode (GEMM -> Softmax -> GEMM); for total <= window it is
@@ -72,11 +72,11 @@ class ProportionalRoPE;
  *     - Sliding layers truncate the KV read to the most recent
  *       sliding_window tokens per HF semantics (visible set =
  *       [max(0, total-W), total), matching the prefill Tril(d=past-W) mask
- *       formula), fixing ledger item L1 (the old decode did not truncate the
+ *       formula) (the old framework decode did not truncate the
  *       window and read extra KV when total > W);
  *     - If preconditions (batch=1, static cache capacity 1, complete metadata
  *       snapshot, ...) are not met, it falls back to the framework
- *       AttentionLayer (behavior exactly as before P1-D).
+ *       AttentionLayer (identical to the framework generic decode).
  *
  * Limits (explicit failure instead of silent mismatch): STATIC backend only,
  * single-request (batch=1) prefill, KV cache dtype equal to the model dtype,
@@ -99,7 +99,7 @@ public:
         const infinilm::runtime::Tensor &hidden_states,
         infinilm::global_state::ForwardContext &forward_context) const;
 
-    // P1-A: the fused QKV projection adds no checkpoint prefix (the split
+    // The fused QKV projection adds no checkpoint prefix (the split
     // weights q_proj/k_proj/v_proj are registered directly on this node via
     // register_fn), but it must participate in the
     // process_weights_after_loading traversal (to rebuild the split views
@@ -120,7 +120,7 @@ public:
     size_t num_key_value_heads() const { return num_key_value_heads_; }
 
 protected:
-    // S4: custom prefill for the STATIC backend (causal + true sliding
+    // Custom prefill for the STATIC backend (causal + true sliding
     // window + vision block bidirectional mask, built on device).
     // q/k/v inputs are [1, seq, heads, head_dim] tensors after RoPE, not yet
     // passed through AttentionLayer.
@@ -131,7 +131,7 @@ protected:
         const infinilm::runtime::Tensor &v_4d,
         infinilm::global_state::ForwardContext &forward_context) const;
 
-    // P1-D: custom decode for the STATIC backend (window truncation on
+    // Custom decode for the STATIC backend (window truncation on
     // sliding layers; q/k/v are [1, 1, heads, head_dim] tensors after RoPE).
     // Falls back to the framework AttentionLayer when preconditions fail.
     infinilm::runtime::Tensor forward_static_decode_(
@@ -141,7 +141,7 @@ protected:
         const infinilm::runtime::Tensor &v_4d,
         infinilm::global_state::ForwardContext &forward_context) const;
 
-    // B2 (pre-registered 2026-12-10): fused decode fast path - three RMSNorms
+    // Fused decode fast path: three RMSNorms
     // on q/k/v + q/k RoPE + KV cache writes are merged into the single
     // InfiniOps op gemma_qkv_post. Preconditions are the same as
     // forward_static_decode_; if any is unmet, an empty Tensor is returned
@@ -158,7 +158,7 @@ protected:
     // attention_k_eq_v).
     std::shared_ptr<infinilm::layers::linear::ColumnParallelLinear> q_proj_;
     std::shared_ptr<infinilm::layers::linear::ColumnParallelLinear> k_proj_;
-    // Sliding layers: q/k/v fused into a single GEMM (P1-A). Weights are
+    // Sliding layers: q/k/v fused into a single GEMM. Weights are
     // registered under the three key groups q_proj.weight / k_proj.weight /
     // v_proj.weight; this object itself occupies no checkpoint prefix and
     // participates in post-load processing through loading_children().

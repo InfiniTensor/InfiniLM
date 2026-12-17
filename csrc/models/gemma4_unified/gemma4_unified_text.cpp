@@ -177,7 +177,7 @@ infinilm::runtime::Tensor Gemma4TextModel::embed_scaled(
             "gemma4_unified text embedding requires embed_tokens (PP stage 0 / PP=1)");
     }
     auto embeds = embed_tokens_->forward(runtime, input_ids);
-    // x sqrt(hidden): the constant scale tensor is cached per shape (P1-C).
+    // x sqrt(hidden): the constant scale tensor is cached per shape.
     // Decode shapes are fixed, so Fill runs once; Fill(double) rounds to the
     // dtype exactly like HF embed_scale.to(dtype), and reusing the constant
     // tensor is bit-identical to filling every time.
@@ -213,12 +213,12 @@ infinilm::runtime::Tensor Gemma4TextModel::forward_embeds(
     if (pp_size_ > 1) {
         throw std::runtime_error(
             "gemma4_unified text forward currently supports PP=1 only "
-            "(pipeline hardening is tracked in the design doc DR-9)");
+            "(pipeline parallelism is not implemented)");
     }
 
     // Note: inputs_embeds must already include the sqrt(hidden) scale (the
     // semantics after embed_scaled or HF masked_scatter).
-    // B2.8 (pre-registered 2026-12-11): cross-layer chaining - each layer tail
+    // Cross-layer chaining - each layer tail
     // fuses four ops (post_ff_ln -> add -> x layer_scalar -> next input_ln)
     // and the next layer consumes the normalized input directly; the last
     // layer absorbs the final norm. Launch accounting: per layer, from

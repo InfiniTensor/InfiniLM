@@ -20,7 +20,7 @@ class Gemma4EmbeddingProjection;
  * @brief The "model" subtree of gemma4_unified (checkpoint key prefix
  *        "model.").
  *
- * Bindings (DR-1: original checkpoint keys, no renaming):
+ * Bindings (original checkpoint keys, no renaming):
  *   model.language_model.*                 text backbone
  *                                          (embed_tokens/layers.N/norm)
  *   model.vision_embedder.*                vision patch tower
@@ -34,8 +34,8 @@ class Gemma4EmbeddingProjection;
  *                                          the root config contains an
  *                                          audio_config object)
  *
- * Versions: S3=text path; S4-2=vision scatter (visual_token_ranges /
- * image_position_ids); S5=audio scatter - audio placeholder (audio_token_id)
+ * Scope: text path; vision scatter (visual_token_ranges /
+ * image_position_ids); audio scatter - audio placeholder (audio_token_id)
  * positions are found by scanning input_ids inside the model, the same
  * semantics as HF Gemma4UnifiedModel.get_placeholder_mask (precedent and
  * compliance notes in the .cpp comments).
@@ -56,7 +56,7 @@ protected:
     std::shared_ptr<Gemma4VisionPatchTower> vision_embedder_;
     std::shared_ptr<Gemma4EmbeddingProjection> embed_vision_;
     std::shared_ptr<Gemma4EmbeddingProjection> embed_audio_;
-    // S5: audio placeholder token id (HF Gemma4UnifiedConfig.audio_token_id,
+    // Audio placeholder token id (HF Gemma4UnifiedConfig.audio_token_id,
     // default 258881 in the v5.10.0 dataclass; when config.json does not
     // serialize the key, the HF default applies).
     int64_t audio_token_id_{258881};

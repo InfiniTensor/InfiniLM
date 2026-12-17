@@ -22,12 +22,11 @@ class ProportionalRoPE;
 
 /**
  * @brief gemma4_unified text backbone (checkpoint prefix
- *        model.language_model., numerics brought up in S3, embedding scale
- *        split out in S4).
+ *        model.language_model.).
  *
  * forward: embed_tokens -> x sqrt(hidden) (HF
  * EmbeddedScaledWordEmbedding semantics) -> layers -> final norm.
- * Since S4, "embed + x sqrt(hidden)" is exposed as the separate
+ * "embed + x sqrt(hidden)" is exposed as the separate
  * `embed_scaled` entry: the multimodal path needs to scatter vision/audio
  * features into the scaled embeddings (HF scales before masked_scatter) and
  * then call `forward_embeds` (inputs_embeds already contain the scale, so it
@@ -41,8 +40,7 @@ class ProportionalRoPE;
  *
  * PP/TP: the template PP skeleton is kept (stage 0 binds embed_tokens, the
  * layer range is split proportionally, the last stage binds norm); forward
- * currently supports PP=1 only (PP>1 fails explicitly in forward; the
- * hardening item is DR-9 in the design doc).
+ * currently supports PP=1 only (PP>1 fails explicitly in forward).
  */
 class Gemma4TextModel : public infinilm::weights::ModelWeights {
 public:
@@ -56,7 +54,7 @@ public:
     infinilm::runtime::Tensor forward(const infinilm::InfinilmModel::Input &input,
                                       infinilm::global_state::ForwardContext &forward_context) const;
 
-    // Hidden already embedded and scaled by sqrt(hidden) (the S4 entry for
+    // Hidden already embedded and scaled by sqrt(hidden) (the entry for
     // inputs_embeds after multimodal scatter; the scale is not reapplied).
     infinilm::runtime::Tensor forward_embeds(const infinilm::runtime::Tensor &inputs_embeds,
                                              const infinilm::runtime::Tensor &position_ids,
@@ -80,7 +78,7 @@ protected:
     size_t num_hidden_layers_{0};
     size_t hidden_size_{0};
     double embed_scale_{1.0};
-    // P1-C: the sqrt(hidden) constant scale tensor is cached per shape
+    // The sqrt(hidden) constant scale tensor is cached per shape
     // (decode shapes are fixed, so Fill runs once).
     mutable infinilm::runtime::Tensor embed_scale_tensor_;
     int pp_size_{1};

@@ -18,7 +18,7 @@ namespace infinilm::models::gemma4_unified {
  * The checkpoint only stores the linear weight `embedding_projection.weight`;
  * the RMSNorm has no parameters (an internal all-ones constant, not bound).
  *
- * forward has been provided since S4-2; the vision
+ * forward; the vision
  * (vision_config.rms_norm_eps) and audio (audio_config.rms_norm_eps) variants
  * are instantiated separately with their own eps.
  */

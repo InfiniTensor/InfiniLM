@@ -10,7 +10,7 @@ from typing import List, Union
 
 from PIL import Image
 
-# Audio decoding (benchmarked against the S4-3c official evaluation package):
+# Audio decoding:
 #   1) 16 kHz mono 16-bit PCM WAV - the exact stdlib fast path (bit-identical
 #      to the existing scoring convention);
 #   2) other formats/sample rates (24 kHz WAV, MP3, stereo, ...) - ffmpeg

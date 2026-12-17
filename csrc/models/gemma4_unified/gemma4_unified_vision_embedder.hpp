@@ -13,8 +13,7 @@ class LayerNorm;
 namespace infinilm::models::gemma4_unified {
 
 /**
- * @brief gemma4 vision patch tower (checkpoint prefix model.vision_embedder.,
- *        forward implemented in S4-2).
+ * @brief gemma4 vision patch tower (checkpoint prefix model.vision_embedder.).
  *
  * The patch part of the HF class Gemma4UnifiedVisionEmbedder; encoder-free:
  *   patch_ln1(LN) -> patch_dense(Linear+bias) -> patch_ln2(LN)
@@ -24,7 +23,7 @@ namespace infinilm::models::gemma4_unified {
  * (The subsequent weight-free RMSNorm and embedding_projection live in the
  * model.embed_vision subtree.)
  *
- * Input contract (S4-2):
+ * Input contract:
  *   pixel_values       [n_patches, patch_dim] (model dtype; metax has no Cast
  *                      implementation, so no post-hoc conversion is done)
  *   image_position_ids [n_patches, 2] int64: (x, y) coordinates already
@@ -33,7 +32,7 @@ namespace infinilm::models::gemma4_unified {
  *     cropped away by the span, so surviving patches are unaffected
  *     (numerically equivalent; disclosed in the PR/REFERENCE).
  *
- * Checkpoint facts (measured in E1 on tiny):
+ * Checkpoint facts (measured on tiny):
  *   patch_ln1.{weight,bias}   [patch_dim=6912]      patch_dim = (patch_size*pooling_kernel_size)^2*3
  *   patch_dense.{weight,bias} [mm_embed_dim, patch_dim] / [mm_embed_dim]
  *   patch_ln2.{weight,bias}   [mm_embed_dim]
@@ -43,7 +42,7 @@ namespace infinilm::models::gemma4_unified {
  *
  * eps note: HF uses the torch nn.LayerNorm default eps=1e-5 here (not
  * vision_config.rms_norm_eps, which only serves the weight-free RMSNorm
- * prefix layers) - kept unchanged in the S4 numerical alignment.
+ * prefix layers).
  */
 class Gemma4VisionPatchTower : public infinilm::weights::ModelWeights {
 public:

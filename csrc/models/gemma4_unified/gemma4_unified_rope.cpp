@@ -103,7 +103,7 @@ ProportionalRoPE::ProportionalRoPE(infinilm::runtime::Runtime &runtime,
     std::vector<float> sin_data(max_seq_len_ * cache_dim);
     std::vector<float> cos_data(max_seq_len_ * cache_dim);
 
-    // Matches the HF proportional formula (verified in E2): the denominator
+    // Matches the HF proportional formula (verified numerically): the denominator
     // is head_dim rather than rotary_dim; frequencies with i >= rope_angles
     // are 0 (cos=1, sin=0, so those paired dimensions are identity).
     std::vector<float> inv_freq(cache_dim);

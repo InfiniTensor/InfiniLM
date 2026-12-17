@@ -13,14 +13,14 @@ struct EPConfig;
 namespace infinilm::models::gemma4_unified {
 
 /**
- * @brief gemma4 GeGLU MLP (numerics brought up in S3).
+ * @brief gemma4 GeGLU MLP.
  *
  * HF: down_proj(gelu_pytorch_tanh(gate_proj(x)) * up_proj(x)), no bias.
  * The activation uses infini::ops::Gelu with approximation="tanh" (the same
  * usage as the framework gpt2 model, i.e. gelu_pytorch_tanh, matching the HF
  * hidden_activation semantics).
  *
- * Checkpoint facts (measured in E1):
+ * Checkpoint facts:
  *   mlp.gate_proj.weight [intermediate, hidden]
  *   mlp.up_proj.weight   [intermediate, hidden]
  *   mlp.down_proj.weight [hidden, intermediate]
@@ -53,7 +53,7 @@ protected:
         return result;
     }
 
-    // B2.5 (pre-registered 2026-12-10): gate/up merged into a single GEMM
+    // Gate/up merged into a single GEMM
     // (the GateUpParallelLinear used by qwen3_next; the checkpoint keys
     // gate_proj/up_proj are merged at load time and the weight-tree keys stay
     // unchanged).

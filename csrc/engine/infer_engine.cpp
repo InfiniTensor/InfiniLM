@@ -449,7 +449,7 @@ InferEngine::Input::to_model_input(
         sample_all_positions};
     input.logical_kv_upper_bound = logical_kv_upper_bound;
 
-    // gemma4_unified (S4/S5): the new multimodal fields are passed through to
+    // gemma4_unified: the new multimodal fields are passed through to
     // the model Input (left as nullopt when not provided).
     input.image_position_ids = to_device_vec(image_position_ids);
     input.input_features = to_device_vec(input_features);

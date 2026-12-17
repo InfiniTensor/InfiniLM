@@ -100,10 +100,10 @@ public:
 
         std::optional<nsa::Snapshot> nsa_owner_snapshot;
 
-        // gemma4_unified (S4): vision patch position coordinates (one
+        // gemma4_unified: vision patch position coordinates (one
         // [n_patches,2] int64 tensor per image, clamped to >= 0).
         std::optional<std::vector<infinilm::runtime::Tensor>> image_position_ids;
-        // gemma4_unified (S5): audio waveform features (per audio
+        // gemma4_unified: audio waveform features (per audio
         // [frames,640]) and the valid-frame mask ([frames]).
         std::optional<std::vector<infinilm::runtime::Tensor>> input_features;
         std::optional<std::vector<infinilm::runtime::Tensor>> input_features_mask;

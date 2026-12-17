@@ -117,7 +117,7 @@ void Gemma4DecoderLayer::process_weights_after_loading(
     }
 }
 
-// ===== B2.8 (pre-registered 2026-12-11): cross-layer 4-into-1 chained
+// ===== Cross-layer 4-into-1 chained
 // interface =====
 infinilm::runtime::Tensor Gemma4DecoderLayer::input_norm_weight() const {
     return input_layernorm_->weight();
@@ -206,7 +206,7 @@ Gemma4DecoderLayer::forward_tail_from_core(
             runtime, infini::ops::Add::DefaultConfig(runtime.device().type()),
             ff_normed, core.first, sum);
         INFINILM_TRACE_OP(Add, sum);
-        // P1-C cache, shared with the portable fallback: the dtype-rounded
+        // Cached constant, shared with the portable fallback: the dtype-rounded
         // scalar is a host constant, so its constant tensor is materialised
         // once per shape (numerics identical to a per-call Fill).
         if (!layer_scalar_scale_ || layer_scalar_scale_->shape() != sum->shape()

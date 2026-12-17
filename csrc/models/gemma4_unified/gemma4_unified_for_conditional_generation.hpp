@@ -11,14 +11,13 @@ namespace infinilm::models::gemma4_unified {
 class Gemma4UnifiedModel;
 
 /**
- * @brief gemma4_unified (composite multimodal, encoder-free) top-level model -
- *        text numerics brought up in S3.
+ * @brief gemma4_unified (composite multimodal, encoder-free) top-level model.
  *
  * Implemented:
- *  - Weight tree (S2): model.language_model.* / model.vision_embedder.* /
+ *  - Weight tree: model.language_model.* / model.vision_embedder.* /
  *    model.embed_vision.embedding_projection /
  *    model.embed_audio.embedding_projection / lm_head (tied, filled by the
- *    python loader's tie special case; see the operation card);
+ *    python loader's tie special case);
  *  - forward: model forward (text) -> packed-prefill last-token gather (same
  *    as TextCausalLM) -> lm_head -> final softcap (cap*tanh(x/cap); tanh uses
  *    the profile-provided Tanh op when present, else the disclosed sigmoid
@@ -27,9 +26,9 @@ class Gemma4UnifiedModel;
  *    head_dim/KV heads vs global layers global_head_dim/1 head; STATIC
  *    backend only).
  *
- * Status: the S4 vision path (device-side bidirectional-mask prefill + true
- * sliding window) and the S5 audio path are implemented and accepted (tiny +
- * 12B); S6: tests + PR.
+ * Status: the vision path (device-side bidirectional-mask prefill + true
+ * sliding window) and the audio path are implemented and accepted (tiny +
+ * 12B).
  */
 class Gemma4UnifiedForConditionalGeneration : public InfinilmModel {
 public:
@@ -53,8 +52,7 @@ public:
     // ordinary KV cache (rank_worker.cpp); gemma4_unified's only request state
     // is the KV cache (vision features are inputs), so this returns true
     // (precedent: the TextCausalLM template text_causal_lm.hpp overrides the
-    // same virtual; note: the qwen3_vl top level does not override it, as
-    // recorded in the S3 operation card).
+    // same virtual; the qwen3_vl top level does not override it).
     bool supports_kv_only_prepare() const override { return true; }
 
 protected:
@@ -67,7 +65,7 @@ protected:
     infinilm::runtime::Tensor last_token_shift_; // int32 [-1], used by the
                                                  // packed-prefill last-token
                                                  // gather
-    // P1-C: the softcap constant tensors (1/cap and cap; plus 2 and -1 for
+    // The softcap constant tensors (1/cap and cap; plus 2 and -1 for
     // the sigmoid tanh fallback) are cached per shape (decode shapes are
     // fixed, so Fill runs once).
     mutable infinilm::runtime::Tensor softcap_scale_inv_;

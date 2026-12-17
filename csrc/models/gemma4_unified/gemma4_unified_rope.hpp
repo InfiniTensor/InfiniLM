@@ -8,7 +8,7 @@
 namespace infinilm::models::gemma4_unified {
 
 /**
- * @brief Proportional RoPE (gemma4 global layers only, S3).
+ * @brief Proportional RoPE (gemma4 global layers only).
  *
  * HF rope_type="proportional" (full_attention, theta=1e6,
  * partial_rotary_factor=0.25):
@@ -25,10 +25,9 @@ namespace infinilm::models::gemma4_unified {
  * rotary_dim as the frequency denominator and requires nonzero tail
  * frequencies, so it cannot express the proportional semantics
  * (denominator=head_dim plus a zero-frequency tail). The formula is the one
- * verified in E2, and this class shares it.
+ * verified numerically, and this class shares it.
  *
- * Device paths (isomorphic to the framework RoPE, verified against its source
- * on 2026-12-02):
+ * Device paths (isomorphic to the framework RoPE):
  *   GPU family (metax/nvidia/iluvatar/moore/cambricon/ascend/hygon) -> packed
  *     table cos_sin_cache[max_seq, head_dim] (each row = [cos half | sin
  *     half]) + infini::ops::RotaryEmbedding (verified to run on metax; all
@@ -73,7 +72,7 @@ public:
     size_t head_dim() const { return head_dim_; }
     size_t rope_angles() const { return rope_angles_; }
 
-    // B2 (pre-registered 2026-12-10): the two read-only half views of the
+    // The two read-only half views of the
     // packed angle table [cos|sin] ([max_seq, head_dim], first half cos and
     // second half sin per row) as [max_seq, head_dim/2] with row stride
     // head_dim, consumed by the decode fused op gemma_qkv_post; the semantics

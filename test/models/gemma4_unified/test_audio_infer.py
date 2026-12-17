@@ -12,7 +12,7 @@ audio + text is mandatory).
   ceil(samples/640) (structural evidence that the audio path is active);
 - No operator-level CPU fallback: device/log assertions (section 16.3).
 
-Note: synthetic sine waves are out-of-distribution input (ledger L14); this
+Note: synthetic sine waves are out-of-distribution input; this
 test only makes structural/plumbing-level assertions. Content-level
 correctness evidence lives in the acceptance records (official evaluation
 package audio 0 failed + 44.1kHz MP3 real transcription).

@@ -12,7 +12,7 @@ image + text is mandatory).
 - No operator-level CPU fallback: device/log assertions (section 16.3).
 
 Note: the "content-level" output for synthetic images is out-of-distribution
-on the 12B (ledger L14: amplified implementation variance); content-level
+on the 12B (amplified implementation variance); content-level
 correctness evidence lives in the acceptance records (official evaluation
 package image 0 failed + white-box bit-exact injection). This test only makes
 structural/plumbing-level assertions, not content assertions.

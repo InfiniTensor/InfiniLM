@@ -46,7 +46,7 @@ Gemma4GeGLUMLP::Gemma4GeGLUMLP(
                 "gemma4_unified MLP TP geometry is invalid (intermediate_size not divisible by tp_size)");
         }
 
-        // B2.5 (pre-registered 2026-12-10): same wiring as P1-A - the
+        // Same wiring as the fused QKV projection - the
         // original checkpoint keys gate_proj/up_proj are bound to this node
         // through register_fn (no new prefix) and merged into a single GEMM at
         // load time; the weight tree and key checks are identical to the
@@ -81,7 +81,7 @@ infinilm::runtime::Tensor Gemma4GeGLUMLP::forward(
     const infinilm::runtime::Tensor &hidden_states) const {
     runtime.assertOwnerThread();
     auto input = hidden_states; // linear forward takes a non-const ref
-    // B2.6 (pre-registered 2026-12-10): the packed output of the merged GEMM
+    // The packed output of the merged GEMM
     // [B,S,2*intermediate] feeds the fused activation gelutanh_and_mul
     // (aligned with vLLM GeluAndMul) - gelu(tanh) is rounded back before the
     // multiply, bit-identical to the two-launch Gelu->Mul sequence, saving one

@@ -22,7 +22,7 @@ namespace infinilm::models::gemma4_unified {
 
 namespace {
 
-// ---------- host-side metadata reads (S5 audio placeholder location) ----------
+// ---------- host-side metadata reads (audio placeholder location) ----------
 // Only index/count metadata is read (token ids, valid-frame masks); no tensor
 // numerics are computed here, so this does not constitute an operator-level
 // CPU fallback. Existing framework precedents:
@@ -101,13 +101,13 @@ size_t count_mask_true(infinilm::runtime::Runtime &runtime,
     return count;
 }
 
-// S5: audio placeholder run location.
+// Audio placeholder run location.
 // Semantics match HF Gemma4UnifiedModel.get_placeholder_mask: audio
 // placeholder positions are input_ids == audio_token_id, and the audio
 // features are scattered in sequence order (HF masked_scatter). The
 // contiguous [start, end) run boundaries are scanned on the host purely as
 // loop control for device-side narrow/copy_from (not tensor computation).
-// Multimodal prefill is batch=1 (ledger L2), and input_ids are scanned in
+// Multimodal prefill is batch=1, and input_ids are scanned in
 // [1, S] row-major order.
 std::vector<std::pair<size_t, size_t>> find_placeholder_runs(
     infinilm::runtime::Runtime &runtime,
@@ -148,7 +148,7 @@ Gemma4UnifiedModel::Gemma4UnifiedModel(
         if (!root.contains("text_config") || !root["text_config"].is_object()) {
             throw std::invalid_argument("gemma4_unified model requires a text_config object");
         }
-        // S5: audio placeholder token id (HF Gemma4UnifiedConfig.audio_token_id,
+        // Audio placeholder token id (HF Gemma4UnifiedConfig.audio_token_id,
         // default 258881 in the v5.10.0 dataclass; when config.json does not
         // serialize the key or it is null, the HF default applies -
         // configuration_gemma4_unified.py: audio_token_id: int | None = 258_881).
@@ -175,8 +175,7 @@ Gemma4UnifiedModel::Gemma4UnifiedModel(
             std::make_shared<Gemma4TextModel>(runtime, text_config, rank, attention_backend, ep_config));
 
         // Multimodal embedders are constructed only on PP stage 0 (the same
-        // side as embed_tokens). Checkpoint parent-name facts (measured in
-        // E1):
+        // side as embed_tokens). Checkpoint parent-name facts:
         //   model.vision_embedder.* (patch tower)
         //   model.embed_vision.embedding_projection.weight (projection,
         //     vision only)
@@ -224,7 +223,7 @@ infinilm::runtime::Tensor Gemma4UnifiedModel::forward(
     const bool has_vision = input.pixel_values.has_value() && !input.pixel_values->empty();
     const bool has_audio = input.input_features.has_value() && !input.input_features->empty();
     if (!has_vision && !has_audio) {
-        // Pure text path. Adversarial-review hardening (2026-12-13): explicit
+        // Pure text path. Explicit
         // failure when the ids carry media placeholders but the corresponding
         // tensors are absent (HF substitutes pad embeddings here; this model
         // refuses to silently diverge from the requested input).
@@ -259,7 +258,7 @@ infinilm::runtime::Tensor Gemma4UnifiedModel::forward(
         throw std::invalid_argument("gemma4_unified multimodal forward requires input_ids and position_ids");
     }
 
-    // ---- input contract pre-checks: vision (S4-2, logic unchanged) ----
+    // ---- input contract pre-checks: vision ----
     if (has_vision) {
         if (!vision_embedder_ || !embed_vision_) {
             throw std::logic_error(
@@ -279,8 +278,8 @@ infinilm::runtime::Tensor Gemma4UnifiedModel::forward(
         }
     }
 
-    // ---- input contract pre-checks: audio (S5) ----
-    // Contract (S5 design D-2/D-4): each input_features entry carries the
+    // ---- input contract pre-checks: audio ----
+    // Contract: each input_features entry carries the
     // valid frames [rows, 640] already stripped by the mask (removing padding
     // frames is input preprocessing; RMSNorm/Linear operate per frame, so
     // stripping before projection is bit-identical to the HF project-then-
@@ -313,7 +312,7 @@ infinilm::runtime::Tensor Gemma4UnifiedModel::forward(
     const size_t seq_len = hidden->size(1);
     auto embeds_2d = hidden->squeeze(0); // [S, H]
 
-    // ---- vision feature scatter (S4-2, logic unchanged; images before
+    // ---- vision feature scatter (images before
     // audio, matching the HF merge order) ----
     if (has_vision) {
         const auto &pixels = input.pixel_values.value();
@@ -345,8 +344,8 @@ infinilm::runtime::Tensor Gemma4UnifiedModel::forward(
         }
     }
 
-    // ---- audio feature scatter (S5) ----
-    // Note (guard against template-copy mistakes, S4-1 lesson): this must NOT
+    // ---- audio feature scatter ----
+    // Note (guard against template-copy mistakes): this must NOT
     // copy the vision style of "take the first span rows and silently crop
     // the rest". Vision padding patches sit at the tail, so cropping is part
     // of the semantics; audio has no "trailing extra rows", so the

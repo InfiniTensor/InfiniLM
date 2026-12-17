@@ -1,20 +1,18 @@
 /**
- * gemma4_unified (composite multimodal, encoder-free) - S3 text numerics
- * bring-up implementation.
+ * gemma4_unified (composite multimodal, encoder-free) top-level model.
  *
  * References:
- *  - Design doc: the gemma4_unified skeleton design and implementation plan v1
- *    (team working notes);
+ *  - Design notes: the gemma4_unified skeleton design and implementation plan v1;
  *  - Reference patterns: csrc/models/qwen3_vl (composite top level) and
  *    text_causal_lm.hpp (logits collection / softcap placement);
- *  - Weight-key and shape facts: /data/experiments/out/tiny/e1_report.{md,json}
- *    (measured in E1).
+ *  - Weight-key and shape facts: the reference checkpoint's module names and
+ *    shapes.
  *
- * S3 numeric semantics (aligned with HF v5.10.0):
+ * Numeric semantics (aligned with HF v5.10.0):
  *  - forward: model (text) -> lm_head; packed prefill gathers the last token
  *    the same way as TextCausalLM;
  *  - softcap: logits = cap*tanh(logits/cap); tanh uses the dedicated Tanh op
- *    (the R9 metax kernel, or any profile-provided implementation), falling
+ *    (a metax Tanh kernel, or any profile-provided implementation), falling
  *    back to tanh(x)=2*sigmoid(2x)-1 only when the build profile has no tanh
  *    (explicit one-time warning; see gemma4_unified_fused_ops.hpp);
  *  - reset_cache: per-layer heterogeneous KV (sliding/global geometries),
@@ -228,21 +226,21 @@ Gemma4UnifiedForConditionalGeneration::Gemma4UnifiedForConditionalGeneration(
             }
         }
 
-        // S3 weight tree: the whole model.* subtree plus lm_head (tied; the
+        // Weight tree: the whole model.* subtree plus lm_head (tied; the
         // checkpoint has no such tensor and the python loader fills it from
         // embed_tokens when tie_word_embeddings is set - relying on the tie
-        // key special case in modeling_utils.py, see operation card Step 2).
+        // key special case in modeling_utils.py).
         //
-        // Softcap precision note (bf16 scoring measurement, 2026-12-02):
-        // gemma4 always applies the final softcap (30*tanh(x/30)). In the
-        // early C550 days, without a single tanh op, only the sigmoid
-        // composition (2cap*sigmoid(2x/cap)-cap) was available, and it
+        // Softcap precision note (bf16 measurement):
+        // gemma4 always applies the final softcap (30*tanh(x/30)). Without a
+        // single tanh op, only the sigmoid composition
+        // (2cap*sigmoid(2x/cap)-cap) is available, and it
         // suffers catastrophic cancellation in bf16 (at sigmoid ~0.5 the bf16
         // step is 2^-9, which times 2cap=60 becomes an ~0.117 staircase that
-        // flattens the logits). Final fix: add a metax Tanh kernel to
-        // InfiniOps (R9; fp32 internal math, output cast to the dtype), and
-        // run the chain logits/cap -> Tanh -> x cap at the end of forward
-        // (see the comments inside forward). P5: profiles without tanh
+        // flattens the logits). The dedicated tanh kernel added to
+        // InfiniOps (fp32 internal math, output cast to the dtype) runs the
+        // chain logits/cap -> Tanh -> x cap at the end of forward
+        // (see the comments inside forward). Profiles without tanh
         // (e.g. the official pristine profiles) keep the sigmoid composition
         // as an explicit, warned fallback.
         // (Note: the mixed-precision bf16 x bf16 -> f32 GEMM for lm_head is
@@ -319,7 +317,7 @@ InfinilmModel::Output Gemma4UnifiedForConditionalGeneration::forward(
 
     if (softcap_ <= 0.0) {
         // HF final_logit_softcapping=None: no softcap (used for the monotone
-        // equivalence check in S3 token scoring).
+        // equivalence check in token scoring).
         return {logits, hidden_states};
     }
 
@@ -330,7 +328,7 @@ InfinilmModel::Output Gemma4UnifiedForConditionalGeneration::forward(
     // |logits| <= 30 - below one bf16 ULP at that magnitude; the ops
     // profiles expose no Div op, so the multiply form is the portable
     // choice. The dedicated Tanh op (fp32
-    // internal math, output cast to the tensor dtype; the R9 fix) is used
+    // internal math, output cast to the tensor dtype) is used
     // whenever the build profile provides it (INFINI_OPS_HAS_TANH plus a
     // live implementation for this device). Profiles without tanh fall back
     // to tanh(x) = 2*sigmoid(2x)-1 with a one-time explicit warning (the
@@ -340,7 +338,7 @@ InfinilmModel::Output Gemma4UnifiedForConditionalGeneration::forward(
     const auto device_type = runtime.device().type();
     const auto fill_config = infini::ops::Fill::DefaultConfig(device_type);
     const auto mul_config = infini::ops::Mul::DefaultConfig(device_type);
-    // P1-C: the softcap constant tensors (1/cap, cap; plus 2 and -1 when the
+    // The softcap constant tensors (1/cap, cap; plus 2 and -1 when the
     // tanh fallback is in use) are cached per shape. Decode (including the
     // post-gather prefill last-token path) has the fixed shape
     // [1, num_requests, vocab], so Fill runs once and every later step
@@ -444,11 +442,10 @@ void Gemma4UnifiedForConditionalGeneration::reset_cache(
         throw std::invalid_argument(
             "gemma4_unified requires a StaticKVCacheConfig for the STATIC backend");
     }
-    // Adversarial-review hardening (2026-12-13): with more than one cache row
-    // the frame AttentionLayer fallback decodes several rows at once and the
-    // sliding-window truncation (ledger P1-D / L1) cannot be expressed there;
-    // sliding layers would silently attend the full history. Refuse
-    // explicitly instead of degrading silently.
+    // With more than one cache row the framework AttentionLayer fallback
+    // decodes several rows at once and the sliding-window truncation cannot
+    // be expressed there; sliding layers would silently attend the full
+    // history. Refuse explicitly instead of degrading silently.
     if (static_config->max_batch_size() > 1) {
         throw std::invalid_argument(
             "gemma4_unified requires static-cache max_batch_size=1: batched multi-row decode "
