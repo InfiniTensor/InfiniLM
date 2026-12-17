@@ -62,14 +62,19 @@ DeepseekV4PackedExperts::DeepseekV4PackedExperts(Runtime &runtime, const config:
 }
 
 Tensor DeepseekV4PackedExperts::forward(Runtime &runtime, const Tensor &x, const Tensor &weights, const Tensor &ids,
-                                        const Tensor &expert_map, const DeepseekV4Expert *shared) const {
+                                        const Tensor &expert_map, const DeepseekV4Expert *shared,
+                                        Tensor bytes, Tensor scales) const {
     const auto type = runtime.device().type();
     const size_t block = 128, tokens = x->size(0), hidden = x->size(1), mid = w2_->size(2), routes = ids->numel();
-    auto bytes = Tensor::empty(runtime, x->shape(), DataType::kUInt8);
-    auto scales = Tensor::empty(runtime, {tokens, hidden / 128}, DataType::kFloat32);
-    execution::submit<infini::ops::BlockQuant>(runtime, infini::ops::BlockQuant::DefaultConfig(type), x, int64_t{128}, bytes, scales);
+    if (!bytes) {
+        bytes = Tensor::empty(runtime, x->shape(), DataType::kUInt8);
+        scales = Tensor::empty(runtime, {tokens, hidden / 128}, DataType::kFloat32);
+        execution::submit<infini::ops::BlockQuant>(runtime, infini::ops::BlockQuant::DefaultConfig(type), x, int64_t{128}, bytes, scales);
+    }
     const bool direct = route_indices_ && tokens <= 80 && !expert_map;
-    if (direct && tokens >= 10 && shared) {
+    // On S5000 the shared SQMMA path also wins for four decode rows
+    // and their eight-row single-draft verification batch.
+    if (direct && tokens >= 4 && shared) {
         using Op = infini::ops::Fp8MoeSharedInfinilm;
         const auto &up = shared->gate_up(), &down = shared->down();
         auto projections = Tensor::empty(runtime, {routes + tokens, hidden}, DataType::kBFloat16);
@@ -161,23 +166,42 @@ DeepseekV4MoE::DeepseekV4MoE(Runtime &runtime, const config::ModelConfig &config
     dispatcher_->initialize(runtime, workspace_);
 }
 
-Tensor DeepseekV4MoE::forward(Runtime &runtime, const Tensor &x, const Tensor &ids) const {
+Tensor DeepseekV4MoE::forward(Runtime &runtime, const Tensor &x, const Tensor &ids, bool defer_reduce) const {
     const auto type = runtime.device().type();
     const auto tokens = x->size(0);
     auto logits = project(runtime, x, gate_);
     auto weights = Tensor::empty(runtime, {tokens, topk_}, DataType::kFloat32);
     auto selected = Tensor::empty(runtime, {tokens, topk_}, DataType::kInt32);
-    execution::submit<infini::ops::TopkSoftplusSqrtFp8>(runtime, infini::ops::TopkSoftplusSqrtFp8::DefaultConfig(type),
-                                                     logits, bias_ ? std::optional<Tensor>{bias_} : std::nullopt,
-                                                     table_ ? std::optional<Tensor>{ids} : std::nullopt, table_ ? std::optional<Tensor>{table_} : std::nullopt,
-                                                     scale_, weights, selected);
+    Tensor bytes, scales;
+#if defined(INFINI_OPS_BASE_ROUTE_QUANT_INFINILM_H_)
+    if (expert_tp_ && type == runtime::Device::Type::kMoore && bias_ && !table_
+        && tokens >= 4 && tokens <= 80 && topk_ == 6 && experts_ == 256
+        && x->size(1) == 4096 && x->dtype() == DataType::kBFloat16 && x->is_contiguous()) {
+        // Gate selection and input conversion are independent once logits are ready.
+        using Op = infini::ops::RouteQuantInfinilm;
+        bytes = Tensor::empty(runtime, x->shape(), DataType::kUInt8);
+        scales = Tensor::empty(runtime, {tokens, x->size(1) / 128}, DataType::kFloat32);
+        execution::submit<Op>(runtime, Op::DefaultConfig(type), logits, bias_, x, static_cast<float>(scale_),
+                              weights, selected, bytes, scales);
+    } else
+#endif
+    {
+        execution::submit<infini::ops::TopkSoftplusSqrtFp8>(runtime, infini::ops::TopkSoftplusSqrtFp8::DefaultConfig(type),
+                                                         logits, bias_ ? std::optional<Tensor>{bias_} : std::nullopt,
+                                                         table_ ? std::optional<Tensor>{ids} : std::nullopt, table_ ? std::optional<Tensor>{table_} : std::nullopt,
+                                                         scale_, weights, selected);
+    }
     Tensor out;
     const auto dispatched = dispatcher_->dispatch(runtime, x, layers::moe::TopKOutput{weights, selected, logits}, workspace_);
     Tensor shared;
     if (!expert_tp_) {
         shared = cast(runtime, shared_->forward(runtime, x), DataType::kFloat32);
     }
-    out = packed_->forward(runtime, x, weights, selected, dispatched.expert_map, expert_tp_ ? shared_.get() : nullptr);
+    out = packed_->forward(runtime, x, weights, selected, dispatched.expert_map, expert_tp_ ? shared_.get() : nullptr,
+                           bytes, scales);
+    if (defer_reduce && expert_tp_) {
+        return out;
+    }
     layers::moe::CombineInput combined;
     combined.hidden_states = out;
     out = dispatcher_->combine(runtime, combined, workspace_);

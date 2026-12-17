@@ -16,6 +16,7 @@ public:
     size_t ratio() const { return attn_->ratio(); }
 
 private:
+    infinicclComm_t post_comm_ = nullptr;
     double norm_eps_, hc_eps_;
     int64_t iterations_;
     runtime::Tensor attn_norm_, ffn_norm_, attn_fn_, attn_scale_, attn_base_, ffn_fn_, ffn_scale_, ffn_base_;

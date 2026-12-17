@@ -29,18 +29,22 @@ public:
                             const std::vector<runtime::Tensor> &positions, const runtime::Tensor &query_positions, const runtime::Tensor &table,
                             size_t sequence, size_t offset, MlaSchedules &schedules) const;
     runtime::Tensor forward_prepared(runtime::Runtime &runtime, const runtime::Tensor &x,
-                                     DecodeGraphPlan &plan, size_t layer, const runtime::Tensor &table, MlaSchedules &schedules) const;
+                                     DecodeGraphPlan &plan, size_t layer, const runtime::Tensor &table, MlaSchedules &schedules,
+                                     bool defer_reduce = false, const DeepseekV4QueryInput &packed = {}) const;
+    bool accepts_packed_input() const;
     size_t ratio() const { return ratio_; }
 
 private:
     struct Projection {
         runtime::Tensor query, raw, compressed;
         DeepseekV4Indexer::Projection indexed;
+        bool pools_stored{false};
     };
     Projection project(runtime::Runtime &runtime, const runtime::Tensor &x, const runtime::Tensor &positions,
-                       const runtime::Tensor &table, bool select, const DecodeGraphPlan *plan = nullptr) const;
+                       const runtime::Tensor &table, bool select, const DecodeGraphPlan *plan = nullptr,
+                       const runtime::Tensor &raw_cache = {}, const DeepseekV4QueryInput &packed = {}, size_t layer = 0) const;
     runtime::Tensor output_projection(runtime::Runtime &runtime, runtime::Tensor out,
-                                      const runtime::Tensor &positions, const runtime::Tensor &table) const;
+                                      const runtime::Tensor &positions, const runtime::Tensor &table, bool defer_reduce = false) const;
     size_t heads_, groups_, o_rank_, ratio_, window_;
     double eps_;
     infinicclComm_t communicator_;

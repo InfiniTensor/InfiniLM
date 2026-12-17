@@ -293,6 +293,52 @@ void initializeCommunicators(infinilm::runtime::Device::Type device_type,
 
 } // namespace
 
+#if defined(INFINILM_V4_BLOCK_FP8)
+// Optional InfiniCCL extension for TP8 Moore decode graphs.
+#if defined(__linux__) && defined(__GNUC__)
+extern "C" __attribute__((weak)) bool infinicclMooreSupportsPost(void *);
+extern "C" __attribute__((weak)) infinicclResult_t infinicclMooreReducePost(
+    void *, void *, const void *, const void *, const void *, void *, size_t, void *);
+#endif
+
+bool supports_moore_post(infinicclComm_t communicator) {
+#if defined(__linux__) && defined(__GNUC__)
+    return infinicclMooreSupportsPost && infinicclMooreReducePost && infinicclMooreSupportsPost(communicator);
+#else
+    return false;
+#endif
+}
+
+void allreduce_mhc_post_(runtime::Runtime &runtime, runtime::Tensor output, const runtime::Tensor &input,
+                         const runtime::Tensor &residual, const runtime::Tensor &post, const runtime::Tensor &comb,
+                         infinicclComm_t communicator) {
+    requireCommunicator(communicator);
+    if (!runtime.isGraphRecording() || !supports_moore_post(communicator)) {
+        throw std::logic_error("ReducePost requires a supported Moore graph");
+    }
+#if defined(__linux__) && defined(__GNUC__)
+    using runtime::DataType;
+    using execution::graph::GraphTensor;
+    validatePair(runtime, output, input, "ReducePost");
+    validatePair(runtime, output, residual, "ReducePost");
+    validatePair(runtime, post, comb, "ReducePost");
+    const auto tokens = input->size(0);
+    if ((tokens != 4 && tokens != 8 && tokens != 16) || input->dtype() != DataType::kBFloat16
+        || post->dtype() != DataType::kFloat32 || input->shape() != std::vector<size_t>{tokens, 4096}
+        || output->shape() != std::vector<size_t>{tokens, 4, 4096} || residual->shape() != output->shape()
+        || post->shape() != std::vector<size_t>{tokens, 4} || comb->shape() != std::vector<size_t>{tokens, 4, 4}) {
+        throw std::invalid_argument("Invalid ReducePost layout");
+    }
+    submitCollective(runtime, output, input, true,
+                     [communicator, tokens, skip = GraphTensor(runtime, residual), add = GraphTensor(runtime, post),
+                      mix = GraphTensor(runtime, comb)](const void *src, void *dst, void *stream) {
+                         return infinicclMooreReducePost(communicator, const_cast<void *>(src), skip->data(),
+                                                         add->data(), mix->data(), dst, tokens, stream);
+                     });
+#endif
+}
+
+#endif
 void allreduce_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor output,
                 const infinilm::runtime::Tensor &input, infinicclRedOp_t op,
                 infinicclComm_t communicator) {

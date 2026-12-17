@@ -16,14 +16,13 @@ DeepseekV4Indexer::DeepseekV4Indexer(Runtime &runtime, const config::ModelConfig
     compressor_ = bind_child("compressor", std::make_shared<DeepseekV4Compressor>(runtime, config, 4, 128, projection->narrow({{0, 0, width}}), true));
 }
 
-DeepseekV4Indexer::Projection DeepseekV4Indexer::project(Runtime &runtime, const Tensor &projection, const Tensor &qr,
+DeepseekV4Indexer::Projection DeepseekV4Indexer::project(Runtime &runtime, const Tensor &projection, const DeepseekV4QueryInput &qr,
                                                          const Tensor &positions, const Tensor &table, bool select, const DecodeGraphPlan *plan) const {
     Projection out;
     const auto width = projection->size(1) - heads_, tokens = projection->size(0);
     out.compressed = projection->narrow({{1, 0, width}});
     if (select) {
-        auto query_input = qr;
-        auto query = wq_b_->forward(runtime, query_input)->view({tokens, heads_, 128});
+        auto query = qr.project(runtime, *wq_b_)->view({tokens, heads_, 128});
         const auto rows = plan ? plan->mqa_scores->size(0) : tokens;
         const int64_t batch = plan ? plan->tokens->size(0) : 1;
         out.query = Tensor::empty(runtime, {rows, heads_, 128}, DataType::kUInt8);
@@ -96,20 +95,14 @@ std::vector<Tensor> DeepseekV4Indexer::forward(Runtime &runtime, const std::vect
     return selected_rows;
 }
 Tensor DeepseekV4Indexer::forward_prepared(Runtime &runtime, const Projection &p,
-                                           DecodeGraphPlan &plan, size_t layer, const Tensor &table) const {
+                                           DecodeGraphPlan &plan, size_t layer, const Tensor &table, bool physical, bool stored) const {
     const auto type = runtime.device().type();
     const auto &cache = plan.storage->layers[layer];
     const auto batch = plan.tokens->size(0), count = plan.tokens->size(1);
-    auto added = compressor_->forward_prepared(runtime, p.compressed, plan.starts, plan.slots,
-                                               cache.index_pool_kv, cache.index_pool_score, plan.storage->capacity / 4, table);
+    if (!stored) {
+        compressor_->store_prepared(runtime, p.compressed, plan.starts, plan.slots, cache, plan.storage->capacity / 4, table);
+    }
     plan.projections[layer][1] = {p.compressed, compressor_->ape()};
-    auto bytes = Tensor::empty(runtime, added.values->shape(), DataType::kUInt8);
-    auto scales = Tensor::empty(runtime, {added.values->size(0), 1}, DataType::kFloat32);
-    execution::submit<infini::ops::BlockQuant>(runtime, infini::ops::BlockQuant::DefaultConfig(type),
-                                               added.values, int64_t{128}, bytes, scales);
-    execution::submit<infini::ops::CopyBatch>(runtime, infini::ops::CopyBatch::DefaultConfig(type),
-                                              std::vector<Tensor>{bytes, scales}, added.slots,
-                                              std::vector<Tensor>{cache.index_keys, cache.index_scales->view({cache.index_scales->numel(), 1})});
     if (!plan.mqa_scores) {
         return Tensor::empty(runtime, {batch, count, 0}, DataType::kInt32);
     }
@@ -117,6 +110,14 @@ Tensor DeepseekV4Indexer::forward_prepared(Runtime &runtime, const Projection &p
     execution::submit<infini::ops::Fp8MqaLogits>(runtime, infini::ops::Fp8MqaLogits::DefaultConfig(type),
                                                  p.query, cache.index_keys, cache.index_scales,
                                                  p.weights, plan.mqa_starts, plan.mqa_ends, false, int64_t{0}, plan.mqa_scores);
+#if defined(INFINI_OPS_BASE_PAGED_INDEXER_TOPK_INFINILM_H_)
+    if (physical) {
+        auto pages = Tensor::empty(runtime, {batch, count, topk_}, DataType::kInt32);
+        using Op = infini::ops::PagedIndexerTopkInfinilm;
+        execution::submit<Op>(runtime, Op::DefaultConfig(type), plan.mqa_scores, plan.mqa_starts, plan.mqa_ends, pages);
+        return pages;
+    }
+#endif
     auto selected = Tensor::empty(runtime, {batch * padded, topk_}, DataType::kInt32);
     execution::submit<infini::ops::SparseIndexerTopk>(runtime, infini::ops::SparseIndexerTopk::DefaultConfig(type),
                                                       plan.mqa_scores, plan.mqa_starts, plan.mqa_ends, static_cast<int64_t>(topk_), selected);
