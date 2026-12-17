@@ -31,6 +31,7 @@ bool prefers_packed_table(const Device &device) {
     switch (device.type()) {
     case Device::Type::kNvidia:
     case Device::Type::kMetax:
+    case Device::Type::kMars:
     case Device::Type::kIluvatar:
     case Device::Type::kMoore:
     case Device::Type::kCambricon:

@@ -73,15 +73,16 @@ inline bool gemma_force_portable_requested() {
 }
 
 // True when this build (compile-time profile macros) and this device (metax
-// with every fused implementation live, no portable override) may use the
-// fused decode ops.
+// or mars with every fused implementation live, no portable override) may use
+// the fused decode ops.
 inline bool gemma_fused_ops_enabled(infinilm::runtime::Runtime &runtime) {
 #if defined(INFINI_FORCE_PORTABLE_BUILD)
     (void)runtime;
     return false;
 #elif defined(INFINI_OPS_HAS_GEMMA_QKV_POST) && defined(INFINI_OPS_HAS_GEMMA_SOFTMAX_GEMV) && defined(INFINI_OPS_HAS_GELUTANH_AND_MUL) && defined(INFINI_OPS_HAS_RMS_NORM_ADD_RMS_NORM) && defined(INFINI_OPS_HAS_RMS_NORM_ADD_SCALE_RMS_NORM)
     const auto device_type = runtime.device().type();
-    if (device_type != infinilm::runtime::Device::Type::kMetax) {
+    if (device_type != infinilm::runtime::Device::Type::kMetax
+        && device_type != infinilm::runtime::Device::Type::kMars) {
         return false;
     }
     if (gemma_force_portable_requested()) {
