@@ -539,20 +539,18 @@ class DsparkModel final : public InfinilmModel {
             check(remaining > 0, "decode exceeded request budget");
             // Amortize host synchronization. Each replay consumes only the
             // previous target argmax, with no proposal or history lookup.
-            size_t steps = req.graph ? std::min<size_t>(4, remaining) : 1;
-            V emitted;
-            for (size_t i = 0; i < steps; i++) {
-                auto next = decode(req.graph);
-                if (local == 0 && i + 1 < steps) {
-                    auto stable = alloc(next->shape(), i64);
-                    copy(stable, next);
-                    emitted.push_back(stable);
-                } else {
-                    emitted.push_back(next);
-                }
-            }
+            const size_t steps = req.graph ? std::min<size_t>(req.streaming ? 4 : 16, remaining) : 1;
+            const size_t batch = token->size(0);
+            // Graph replays overwrite the same output. Pack snapshots in step
+            // order on the device and transpose the small ID matrix on the CPU.
             if (local == 0) {
-                t = join(emitted, 1);
+                t = alloc({steps, batch}, i64);
+            }
+            for (size_t i = 0; i < steps; ++i) {
+                auto next = decode(req.graph);
+                if (local == 0) {
+                    copy(t->narrow({{0, i, 1}}), next);
+                }
             }
             remaining -= steps;
         }
@@ -561,6 +559,13 @@ class DsparkModel final : public InfinilmModel {
             std::vector<I> host(t->numel());
             r.memcpyD2H(host.data(), t->data(), t->nbytes());
             size_t n = t->size(1);
+            if (!k && req.prompts.empty()) {
+                result.dspark_rows.resize(n);
+                for (size_t j = 0; j < host.size(); ++j) {
+                    result.dspark_rows[j % n].push_back(host[j]);
+                }
+                return result;
+            }
             for (size_t i = 0; i < host.size(); i += n) {
                 result.dspark_rows.emplace_back(host.begin() + i, host.begin() + i + n);
             }

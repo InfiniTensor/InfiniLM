@@ -50,11 +50,12 @@ class NativeRunner:
             self.shards = list(pool.map(load, range(8)))
 
     def steps(self, ids, limit, graph, batch, generated):
+        streaming = any((r.request_data or {}).get("stream", False) for r in batch)
         slots = list(range(len(ids)))
         keep = []
         while True:
             request = InferEngine.Input()
-            request.set_dspark(ids, limit, graph, self.shards, keep)
+            request.set_dspark(ids, limit, graph, self.shards, keep, streaming)
             result = self.engine.forward(request)
             self.shards = []
             ids = []

@@ -48,7 +48,7 @@ V4_MTP=4 bash scripts/serve_mars_v4.bash
 
 The runner selects the routed expert kernel once from config.json. For W4A8 the target and DSpark layers both keep signed INT4 weights packed eight input channels per INT32 word. TP8 slices the gate and up projections by output channel and the down projection by input word. The hctlassEx GEMMs consume packed weights, per-channel scales and dynamically quantized INT8 activations. Shared experts and attention use the same linear kernels as W8A8. DSpark uses the separate draft embedding and output projection supplied with W4A8. Set V4_MTP=0 to skip loading the draft. Leave V4_EAGER unset for decode graph capture and replay.
 
-Both expert formats use hctlassEx. With prediction disabled, one synchronization can return up to four sequential target tokens. Every step consumes the previous target argmax.
+Both expert formats use hctlassEx. With prediction disabled, one synchronization can return up to 16 sequential target tokens for buffered responses or four for streaming. Every step consumes the previous target argmax.
 
 The service binds to loopback. It supports greedy text completions and simple text chat with streaming chat responses. The prompt and generation budget together must fit 8192 tokens. The queue coalesces up to 16 requests with matching prompt lengths. During MTP decoding, the engine can compact a long tail by moving the remaining requests and all their cache rows together. The static runner does not support sampling beyond greedy, tools, logprobs, stop strings, prompt reuse or continuous admission. The chat renderer uses the checkpoint's special tokens. No external chat template is executed.
 

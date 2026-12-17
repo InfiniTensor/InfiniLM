@@ -40,6 +40,29 @@ class Requests(unittest.TestCase):
         )
         self.assertTrue(req.prompt.endswith("<｜Assistant｜></think>"))
 
+    def test_buffered_and_streaming_rows(self):
+        from types import SimpleNamespace
+
+        expected = "彩虹在雨后出现。"
+        ids = self.engine.tokenizer.encode(expected, add_special_tokens=False).ids
+        requests = [self.make(max_tokens=len(ids)) for _ in range(2)]
+        requests[1].request_data["stream"] = True
+
+        def steps(*args):
+            yield [(0, ids[:1]), (1, ids[:1])]
+            yield [(0, ids[1:] + [33]), (1, ids[1:] + [33])]
+
+        self.engine.runner = SimpleNamespace(mtp=0, steps=steps)
+        self.engine.generate(requests)
+        for req in requests:
+            outputs = []
+            while not req.output_queue.sync_q.empty():
+                outputs.append(req.output_queue.sync_q.get_nowait())
+            self.assertEqual("".join(x.token_text for x in outputs), expected)
+            self.assertEqual(list(req.generated_token_ids), ids)
+            self.assertEqual(sum(x.finished for x in outputs), 1)
+            self.assertTrue(outputs[-1].finished)
+
     def test_closed_queue(self):
         from infinilm.llm.model_runner.mars_v4.serve import publish
 

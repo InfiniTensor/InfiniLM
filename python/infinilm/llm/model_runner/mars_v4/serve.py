@@ -169,10 +169,13 @@ class BatchEngine:
                         proposed += self.runner.mtp
                         matched += count - 1
                     row = row[1 : count + 1]
+                req = batch[i]
+                if req.is_finished():
+                    continue
+                buffered = not self.runner.mtp and not (req.request_data or {}).get("stream", False)
                 for token in row:
-                    req = batch[i]
                     if req.is_finished():
-                        continue
+                        break
                     reason = None
                     if req.is_aborted():
                         reason = req.finish_reason or FinishReason.CANCELED
@@ -185,11 +188,21 @@ class BatchEngine:
                             reason = FinishReason.LENGTH
                     if reason:
                         req.mark_finished(reason)
+                    if buffered:
+                        if reason:
+                            break
+                        continue
                     delta = decoders[i].step(self.tokenizer, token) or ""
                     publish(
                         req,
                         TokenOutput(req.request_id, token, delta, bool(reason), reason),
                     )
+                if buffered:
+                    # Keep cancellation and timeout checks at each worker return.
+                    # Non-streaming HTTP needs one complete decode, including
+                    # multibyte characters spanning several token boundaries.
+                    text = self.tokenizer.decode(list(req.generated_token_ids), skip_special_tokens=True) if reason else ""
+                    publish(req, TokenOutput(req.request_id, token, text, bool(reason), reason))
             blocks += 1
             stop = all(req.is_finished() for req in batch)
             if stop:

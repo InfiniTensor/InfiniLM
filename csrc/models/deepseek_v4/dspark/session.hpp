@@ -11,5 +11,6 @@ struct DSparkRequest {
     DSparkRows prompts;
     std::shared_ptr<const std::vector<DSparkWeights>> shards;
     std::vector<size_t> keep;
+    bool streaming = true;
 };
 } // namespace infinilm
