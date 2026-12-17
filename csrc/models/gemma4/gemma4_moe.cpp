@@ -2,6 +2,7 @@
 #include "gemma4_ops.hpp"
 
 #include "../../execution/submit.hpp"
+#include "../../layers/linear/dense.hpp"
 #include "../../models/models_registry.hpp"
 
 #include <cmath>
@@ -69,10 +70,19 @@ std::pair<infinilm::runtime::Tensor, infinilm::runtime::Tensor> Gemma4Router::fo
     if (hidden_flat->ndim() != 2 || hidden_flat->size(1) != hidden_size_) {
         throw std::invalid_argument("Gemma4 router expects [tokens, hidden] input");
     }
-    auto normed = gemma4_rms_norm_raw(
-        runtime, hidden_flat, norm_weight_, static_cast<float>(rms_norm_eps_));
-    auto logits = proj_->forward(runtime, normed);
     const size_t tokens = hidden_flat->size(0);
+    auto normed = gemma4_rms_norm_raw(runtime, hidden_flat, norm_weight_, static_cast<float>(rms_norm_eps_));
+    if (!logits_workspace_ || logits_workspace_->size(0) < tokens) {
+        logits_workspace_ = infinilm::runtime::Tensor::empty(
+            runtime, {tokens, num_experts_}, normed->dtype());
+    }
+    auto logits = logits_workspace_->size(0) == tokens
+                      ? logits_workspace_
+                      : logits_workspace_->narrow({{0, 0, tokens}});
+    infinilm::layers::linear::dense_projection(
+        runtime, normed, proj_->weight(),
+        std::optional<infinilm::runtime::Tensor>{}, 1.0f,
+        std::optional<infinilm::runtime::DataType>{}, false, logits);
     if (workspace_tokens_ < tokens) {
         workspace_tokens_ = tokens;
         scores_workspace_ = infinilm::runtime::Tensor::empty(

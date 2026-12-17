@@ -38,6 +38,7 @@ private:
     mutable infinilm::runtime::Tensor scores_workspace_;
     mutable infinilm::runtime::Tensor indices_workspace_;
     mutable infinilm::runtime::Tensor scratch_workspace_;
+    mutable infinilm::runtime::Tensor logits_workspace_;
     size_t hidden_size_;
     size_t num_experts_;
     size_t top_k_experts_;
