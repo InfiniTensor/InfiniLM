@@ -23,6 +23,9 @@
 #include <thread>
 #include <tuple>
 #include <unordered_map>
+#if defined(INFINILM_V4_CHANNEL_INT8)
+#include <utility>
+#endif
 #include <vector>
 
 namespace infinilm::engine {
@@ -39,6 +42,9 @@ class RankWorker {
         PREPARE_W4,
         COMMIT_W4,
         RUN,
+#if defined(INFINILM_V4_CHANNEL_INT8)
+        CLONE_V4_CACHE_PAGES,
+#endif
         RESET_CACHE,
         COPY_MAMBA_STATE,
         COMPILE,
@@ -99,6 +105,29 @@ public:
         std::optional<std::vector<std::tuple<float, float, int>>> sampling_rows;
 
         std::optional<nsa::Snapshot> nsa_owner_snapshot;
+#if defined(INFINILM_V4_CHANNEL_INT8)
+        bool return_draft_hidden_states{false};
+        bool rollback_v4_cache{false};
+        std::optional<std::vector<infinilm::runtime::Tensor>> target_hidden_states_by_rank;
+        std::optional<std::vector<std::vector<infinilm::runtime::Tensor>>> target_hidden_segments_by_rank;
+        // Populated by InferEngine for a single worker, in packed request order.
+        std::vector<infinilm::runtime::Tensor> target_hidden_segments;
+        bool mtp_draft_cache_only{false};
+        bool mtp_eager_c3_draft_repair_cache_only{false};
+        bool mtp_cpu_metadata_shadow{false};
+        bool mtp_shared_compression_plan{false};
+        bool mtp_scratch_step{false};
+        bool mtp_last_logits{false};
+        // Token-only callers need logits only at the sampled positions.
+        bool sampled_logits_only{false};
+        bool mtp_graph_direct_commit{false};
+        bool mtp_share_flashmla_schedule{false};
+        bool mtp_graph_fresh_prefill{false};
+        bool mtp_graph_draft_seed{false};
+        bool mtp_eager_packed_direct_commit{false};
+        // Resolved once by InferEngine for the whole dispatch, not a public input.
+        InfinilmModel::EagerPackedTargetModes mtp_eager_target_modes{};
+#endif
 
 #if defined(INFINILM_V4_BLOCK_FP8)
         std::optional<InfinilmModel::SpeculativeRound> speculative_round;
@@ -122,6 +151,14 @@ public:
         const char *eager_reason = "graphs_disabled";
 #if defined(INFINILM_V4_BLOCK_FP8)
         InfinilmModel::SpeculativeCounts speculative_counts;
+#elif defined(INFINILM_V4_CHANNEL_INT8)
+        std::vector<infinilm::runtime::Tensor> hidden_states_by_rank;
+        bool mtp_draft_cache_only_used{false};
+        bool mtp_cpu_metadata_shadow_used{false};
+        bool mtp_shared_compression_plan_used{false};
+        bool mtp_last_logits_used{false};
+        std::vector<infinilm::execution::graph::Graph::ExecutionReport> mtp_graph_direct_rank_reports;
+        std::optional<InfinilmModel::EagerPackedTargetModes> mtp_eager_target_receipt{};
 #endif
     };
 
@@ -155,7 +192,13 @@ public:
     std::vector<std::string> state_required_keys();
 
     // Submit a run (forward + sampling) job.
+#if defined(INFINILM_V4_CHANNEL_INT8)
+    void run(const Input &args, std::shared_ptr<const DeepSeekV4HostBatch> v4_host_batch = {});
+
+    void clone_v4_cache_pages(std::shared_ptr<const std::vector<std::pair<size_t, size_t>>> copies);
+#else
     void run(const Input &args);
+#endif
 
     // Reset the internal cache with a new configuration
     void reset_cache(const cache::CacheConfig *new_config, std::uint64_t nsa_pool_epoch = 0);
@@ -235,6 +278,10 @@ private:
     std::unordered_map<std::string, infinilm::runtime::Tensor> pending_params_;
     bool pending_params_strict_ = true;
     Input pending_args_;
+#if defined(INFINILM_V4_CHANNEL_INT8)
+    std::shared_ptr<const DeepSeekV4HostBatch> pending_v4_host_batch_;
+    std::shared_ptr<const std::vector<std::pair<size_t, size_t>>> pending_v4_page_copies_;
+#endif
     std::unique_ptr<cache::CacheConfig> pending_cache_config_;
     std::pair<size_t, size_t> pending_mamba_copy_;
 

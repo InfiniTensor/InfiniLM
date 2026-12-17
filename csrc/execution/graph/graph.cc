@@ -131,6 +131,19 @@ struct Graph::DeviceGraph {
     }
 
     void launch() {
+#if defined(INFINILM_V4_CHANNEL_INT8)
+        // A replay on its already-current device does not need a device
+        // switch or restore. Keep the guarded path for mixed-device callers.
+        // GraphLaunch uses the captured stream and does not change selection.
+        if (infini::rt::runtime_device_type() == device_type) {
+            int current_index = -1;
+            const auto status = rt_runtime::GetDevice(&current_index);
+            if (status == rt_runtime::kSuccess && current_index == device_index) {
+                INFINILM_CHECK_ERROR(rt_runtime::GraphLaunch(exec, stream));
+                return;
+            }
+        }
+#endif
         infini::rt::DeviceGuard guard{device_type, device_index};
         INFINILM_ASSERT(guard.active());
         if (updates) {
