@@ -172,12 +172,20 @@ infinilm::runtime::Tensor Gemma4Experts::forward(
     }
     auto output = infinilm::runtime::Tensor::empty(
         runtime, hidden_flat->shape(), hidden_flat->dtype());
-    infinilm::execution::submit<infini::ops::MoeAlignBlockSize>(
-        runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
-        infini::ops::MoeAlignBlockSize::DefaultConfig(runtime.device().type()),
-        topk_ids, std::optional<infinilm::runtime::Tensor>{},
-        static_cast<int64_t>(num_experts_), static_cast<int64_t>(block_size_),
-        sorted_token_ids_, expert_ids_, num_tokens_post_padded_);
+    // The MoeFusedDenseGelu small-token fast path directly reads topk ids and
+    // does not consume alignment metadata; skip its launch for decode.
+    const bool decode_fast_path =
+        tokens <= 2 && hidden_flat->dtype() == infinilm::runtime::DataType::kBFloat16 &&
+        topk_weights->dtype() == infinilm::runtime::DataType::kFloat32 &&
+        topk_ids->dtype() == infinilm::runtime::DataType::kInt32;
+    if (!decode_fast_path) {
+        infinilm::execution::submit<infini::ops::MoeAlignBlockSize>(
+            runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
+            infini::ops::MoeAlignBlockSize::DefaultConfig(runtime.device().type()),
+            topk_ids, std::optional<infinilm::runtime::Tensor>{},
+            static_cast<int64_t>(num_experts_), static_cast<int64_t>(block_size_),
+            sorted_token_ids_, expert_ids_, num_tokens_post_padded_);
+    }
     infinilm::execution::submit<infini::ops::MoeFusedDenseGelu>(
         runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
         infini::ops::MoeFusedDenseGelu::DefaultConfig(runtime.device().type()),
