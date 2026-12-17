@@ -281,6 +281,11 @@ class StaticScheduler:
                                 f"Failed to put completion token for {req.request_id}: {e}. "
                                 "Likely due to client disconnecting or request cancelation."
                             )
+            if _v4_profile == "block_fp8":
+                # Keep round-robin fairness while any lease is active. A fresh
+                # batch should not inherit the previous batch's decode order.
+                if self.prefill_batching and not self._leases_by_row:
+                    self._next_row = 0
             free_rows = [
                 row
                 for row in range(self.cache_capacity)

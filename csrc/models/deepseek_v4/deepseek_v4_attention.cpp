@@ -42,18 +42,110 @@ DeepseekV4Attention::DeepseekV4Attention(Runtime &runtime, const config::ModelCo
     }
 }
 
+Tensor DeepseekV4QueryInput::project(Runtime &runtime, const nn::BaseLinear &linear) const {
+    if (!scales) {
+        auto input = values;
+        return linear.forward(runtime, input);
+    }
+    const auto weight = linear.weight();
+    if (linear.has_bias() || linear.alpha() != 1.0f || linear.get_quantization()->get_quant_scheme() != quantization::QuantScheme::BLOCK_FP8) {
+        throw std::invalid_argument("Packed DeepSeek V4 queries require unbiased block FP8 projections with unit scale");
+    }
+    auto output = Tensor::empty(runtime, {values->size(0), weight->size(0)}, DataType::kBFloat16);
+    using Op = infini::ops::Fp8Gemm;
+    execution::submit<Op>(runtime, Op::DefaultConfig(runtime.device().type()), values, weight, scales,
+                          linear.get_parameter_ref("scale").tensor(), output);
+    return output;
+}
+
+bool DeepseekV4Attention::accepts_packed_input() const {
+    return !wqkv_a_->has_bias() && wqkv_a_->alpha() == 1.0f && wqkv_a_->get_quantization()
+           && wqkv_a_->get_quantization()->get_quant_scheme() == quantization::QuantScheme::BLOCK_FP8;
+}
+
 DeepseekV4Attention::Projection DeepseekV4Attention::project(Runtime &runtime, const Tensor &x,
-                                                             const Tensor &positions, const Tensor &table, bool select, const DecodeGraphPlan *plan) const {
+                                                             const Tensor &positions, const Tensor &table, bool select, const DecodeGraphPlan *plan,
+                                                             const Tensor &raw_cache, const DeepseekV4QueryInput &packed, size_t layer) const {
     const auto type = runtime.device().type();
     const auto tokens = x->size(0);
     auto input = x;
     const auto q_rank = q_norm_->size(0);
-    auto projected = wqkv_a_->forward(runtime, input);
-    auto qr = norm(runtime, projected->narrow({{1, 0, q_rank}}), q_norm_, eps_);
-    auto q = wq_b_->forward(runtime, qr)->view({tokens, heads_, 512});
-    execution::submit<infini::ops::RmsNormSelf>(runtime, infini::ops::RmsNormSelf::DefaultConfig(type), q, eps_, q);
-    auto raw_batch = norm(runtime, projected->narrow({{1, q_rank, 512}}), kv_norm_, eps_);
-    rope(runtime, q, positions, table, raw_batch);
+    auto projected = packed.scales ? packed.project(runtime, *wqkv_a_) : wqkv_a_->forward(runtime, input);
+    const auto raw_query = projected->narrow({{1, 0, q_rank}});
+    DeepseekV4QueryInput qr;
+#if defined(INFINI_OPS_BASE_RMS_NORM_PACK_INFINILM_H_)
+    if (plan && type == runtime::Device::Type::kMoore && tokens < 64 && q_rank == 1024) {
+        using Pack = infini::ops::RmsNormPackInfinilm;
+        qr.values = Tensor::empty(runtime, {tokens, q_rank}, DataType::kUInt8);
+        qr.scales = Tensor::empty(runtime, {tokens, q_rank / 128}, DataType::kFloat32);
+        execution::submit<Pack>(runtime, Pack::DefaultConfig(type), raw_query, q_norm_, static_cast<float>(eps_), qr.values, qr.scales);
+    } else
+#endif
+    {
+        qr.values = norm(runtime, raw_query, q_norm_, eps_);
+    }
+    auto q = qr.project(runtime, *wq_b_)->view({tokens, heads_, 512});
+    auto key = projected->narrow({{1, q_rank, 512}});
+    Tensor raw_batch;
+#if defined(INFINI_OPS_BASE_QK_NORM_ROPE_INFINILM_H_)
+    // This specialization preserves the original reduction trees for small decode batches.
+    if (plan && type == runtime::Device::Type::kMoore && tokens < 64
+        && tokens * heads_ < 512 && table->size(1) == 64 && table->is_contiguous()
+        && positions->is_contiguous() && q->is_contiguous() && q->dtype() == DataType::kBFloat16
+        && key->dtype() == DataType::kBFloat16) {
+#if defined(INFINI_OPS_BASE_QK_NORM_ROPE_STORE_INFINILM_H_)
+        if (raw_cache && plan->storage->raw_capacity == 256) {
+#if defined(INFINI_OPS_BASE_QK_NORM_ROPE_INDEX_INFINILM_H_)
+            if (select && indexer_ && indexer_->heads() == 64 && plan->tokens->size(1) <= 2) {
+                // Keep both original GEMMs. Share only the independent postprocessing.
+                auto projected_cache = deepseek_v4::project(runtime, x, compressor_proj_);
+                auto index = qr.project(runtime, indexer_->query_linear())->view({tokens, 64, 128});
+                const auto rows = plan->mqa_scores->size(0);
+                DeepseekV4Indexer::Projection indexed;
+                indexed.compressed = projected_cache->narrow({{1, 2048, 512}});
+                indexed.query = Tensor::empty(runtime, {rows, 64, 128}, DataType::kUInt8);
+                indexed.weights = Tensor::empty(runtime, {rows, 64}, DataType::kFloat32);
+#if defined(INFINI_OPS_MOORE_POOL_QUERY)
+                // At low occupancy, schedule both independent compressor
+                // blocks alongside QK and index rotation in the same launch.
+                if (plan->slots->numel() <= 4 && plan->role == DecodeGraphRole::TargetVerify) {
+                    const auto &pages = plan->storage->layers[layer];
+                    const auto stride = pages.compressed->size(0) / plan->storage->rows * pages.compressed_page_size;
+                    auto main = projected_cache->narrow({{1, 0, 2048}});
+                    if (compressor_->store_decode(runtime, main, plan->starts, plan->slots, pages, stride, table,
+                                                  &indexer_->compressor(), indexed.compressed, plan->storage->capacity / 4,
+                                                  {q, key, kv_norm_, positions, index, projected_cache->narrow({{1, 2560, 64}}), indexer_->factors()},
+                                                  {q, raw_cache, indexed.query, indexed.weights})) {
+                        return {q, raw_batch, main, indexed, true};
+                    }
+                }
+#endif
+                using Op = infini::ops::QkNormRopeIndexInfinilm;
+                execution::submit<Op>(runtime, Op::DefaultConfig(type), q, key, kv_norm_, positions, table,
+                                      plan->starts, plan->slots, index, projected_cache->narrow({{1, 2560, 64}}),
+                                      indexer_->factors(), static_cast<float>(eps_), q, raw_cache,
+                                      indexed.query, indexed.weights);
+                return {q, raw_batch, projected_cache->narrow({{1, 0, 2048}}), indexed};
+            }
+#endif
+            using Op = infini::ops::QkNormRopeStoreInfinilm;
+            execution::submit<Op>(runtime, Op::DefaultConfig(type), q, key, kv_norm_, positions, table,
+                                  plan->starts, plan->slots, static_cast<float>(eps_), q, raw_cache);
+        } else
+#endif
+        {
+            using Op = infini::ops::QkNormRopeInfinilm;
+            raw_batch = Tensor::empty(runtime, key->shape(), key->dtype());
+            execution::submit<Op>(runtime, Op::DefaultConfig(type), q, key, kv_norm_, positions, table,
+                                  static_cast<float>(eps_), q, raw_batch);
+        }
+    } else
+#endif
+    {
+        execution::submit<infini::ops::RmsNormSelf>(runtime, infini::ops::RmsNormSelf::DefaultConfig(type), q, eps_, q);
+        raw_batch = norm(runtime, key, kv_norm_, eps_);
+        rope(runtime, q, positions, table, raw_batch);
+    }
     auto compressed = compressor_ ? deepseek_v4::project(runtime, x, compressor_proj_) : Tensor{};
     DeepseekV4Indexer::Projection indexed;
     if (indexer_) {
@@ -307,7 +399,7 @@ Tensor DeepseekV4Attention::forward(Runtime &runtime, const Tensor &x,
 }
 
 Tensor DeepseekV4Attention::output_projection(Runtime &runtime, Tensor out,
-                                              const Tensor &query_positions, const Tensor &table) const {
+                                              const Tensor &query_positions, const Tensor &table, bool defer_reduce) const {
     const auto type = runtime.device().type();
     const auto tokens = out->size(0);
     auto low_rank = Tensor::empty(runtime, {groups_, tokens, o_rank_}, DataType::kBFloat16);
@@ -325,44 +417,63 @@ Tensor DeepseekV4Attention::output_projection(Runtime &runtime, Tensor out,
     auto merged = groups_ == 1 ? low_rank->view({tokens, o_rank_})
                                : low_rank->permute({1, 0, 2})->contiguous(runtime)->view({tokens, groups_ * o_rank_});
     auto result = wo_b_->forward(runtime, merged);
-    if (communicator_) {
+    if (communicator_ && !defer_reduce) {
         engine::distributed::allreduce_(runtime, result, result, infinicclSum, communicator_);
     }
     return result;
 }
 Tensor DeepseekV4Attention::forward_prepared(Runtime &runtime, const Tensor &x,
-                                             DecodeGraphPlan &plan, size_t layer, const Tensor &table, MlaSchedules &schedules) const {
+                                             DecodeGraphPlan &plan, size_t layer, const Tensor &table, MlaSchedules &schedules,
+                                             bool defer_reduce, const DeepseekV4QueryInput &packed) const {
     const auto type = runtime.device().type();
     const auto batch = plan.tokens->size(0), count = plan.tokens->size(1);
     const auto &cache = plan.role == DecodeGraphRole::TargetVerify ? plan.storage->layers[layer] : plan.storage->mtp;
     auto &m = plan.attention.at(ratio_);
-    auto p = project(runtime, x, plan.query_positions, table, indexer_ && plan.mqa_scores, &plan);
-    auto selected = indexer_ ? indexer_->forward_prepared(runtime, p.indexed, plan, layer, table)
-                             : Tensor::empty(runtime, {batch, count, 0}, DataType::kInt32);
+    auto p = project(runtime, x, plan.query_positions, table, indexer_ && plan.mqa_scores, &plan, cache.raw, packed, layer);
     const size_t compressed_stride = ratio_ ? cache.compressed->size(0) / plan.storage->rows * cache.compressed_page_size : 0;
+    bool physical = false;
+#if defined(INFINI_OPS_BASE_PAGED_INDEXER_TOPK_INFINILM_H_)
+    // Direct physical indexing requires the MQA row stride to equal the
+    // compressed KV stride. The two layouts can differ on a partial page.
+    physical = type == runtime::Device::Type::kMoore && indexer_ && plan.mqa_scores && count <= 2
+               && indexer_->topk() == 512 && m.extra->size(2) == 512
+               && compressed_stride == plan.storage->capacity / 4 && compressed_stride <= 2048;
+#endif
+    // Both pools must be updated before MQA reads the index. Keep the
+    // projection references for MTP checkpoint and rollback in either path.
+    const bool stored = p.pools_stored || (compressor_ && compressor_->store_decode(runtime, p.compressed, plan.starts, plan.slots, cache,
+                                                                compressed_stride, table, indexer_ ? &indexer_->compressor() : nullptr,
+                                                                p.indexed.compressed, plan.storage->capacity / 4));
+    auto selected = indexer_ ? indexer_->forward_prepared(runtime, p.indexed, plan, layer, table, physical, stored)
+                             : Tensor::empty(runtime, {batch, count, 0}, DataType::kInt32);
     if (compressor_) {
-        auto added = compressor_->forward_prepared(runtime, p.compressed, plan.starts, plan.slots,
-                                                   cache.pool_kv, cache.pool_score, compressed_stride, table);
+        if (!stored) {
+            compressor_->store_prepared(runtime, p.compressed, plan.starts, plan.slots, cache, compressed_stride, table);
+        }
         plan.projections[layer][0] = {p.compressed, compressor_->ape()};
-        execution::submit<infini::ops::MlaCacheStoreInfinilm>(runtime, infini::ops::MlaCacheStoreInfinilm::DefaultConfig(type),
-                                                              added.values, added.slots, static_cast<int64_t>(cache.compressed_page_size), cache.compressed);
     }
     // Layers with the same ratio share slot mappings unless the indexer
     // selects a different set of compressed rows for each layer.
     const bool first = schedules.try_emplace({ratio_, 0}).second;
-    if (first || selected->numel()) {
+    if (first || (!physical && selected->numel())) {
+        // Populate shared raw indices and lengths once. For direct page
+        // selection the temporary logical extra indices are unused.
+        auto logical = physical ? Tensor::empty(runtime, {batch, count, 0}, DataType::kInt32) : selected;
         execution::submit<infini::ops::SparseAttentionIndicesInfinilm>(runtime, infini::ops::SparseAttentionIndicesInfinilm::DefaultConfig(type),
-                                                                       selected, plan.starts, plan.slots, static_cast<int64_t>(window_), static_cast<int64_t>(ratio_),
+                                                                       logical, plan.starts, plan.slots, static_cast<int64_t>(window_), static_cast<int64_t>(ratio_),
                                                                        static_cast<int64_t>(plan.storage->raw_capacity), static_cast<int64_t>(compressed_stride),
                                                                        m.raw, m.extra, m.lengths, m.extra_lengths, m.write_slots);
     }
-    execution::submit<infini::ops::MlaCacheStoreInfinilm>(runtime, infini::ops::MlaCacheStoreInfinilm::DefaultConfig(type),
-                                                          p.raw, m.write_slots, int64_t{256}, cache.raw);
+    // The fused QK path has already updated the raw ring in place.
+    if (p.raw) {
+        execution::submit<infini::ops::MlaCacheStoreInfinilm>(runtime, infini::ops::MlaCacheStoreInfinilm::DefaultConfig(type),
+                                                              p.raw, m.write_slots, int64_t{256}, cache.raw);
+    }
     std::optional<Tensor> extra_cache, extra_indices, extra_lengths;
     const auto width = m.extra->size(2);
     if (width) {
         extra_cache = cache.compressed;
-        extra_indices = m.extra->view({batch * count, 1, 1, width});
+        extra_indices = (physical ? selected : m.extra)->view({batch * count, 1, 1, width});
         extra_lengths = m.extra_lengths;
     }
     // Lengths and the schedule are device data and must refresh on every replay.
@@ -376,7 +487,7 @@ Tensor DeepseekV4Attention::forward_prepared(Runtime &runtime, const Tensor &x,
                                                                  m.lengths, sink_, extra_cache, extra_indices, extra_lengths, m.metadata, m.splits,
                                                                  int64_t{256}, static_cast<int64_t>(cache.compressed_page_size),
                                                                  std::pow(512.0, -0.5), out->view({batch * count, 1, heads_, 512}));
-    return output_projection(runtime, out, plan.query_positions, table);
+    return output_projection(runtime, out, plan.query_positions, table, defer_reduce);
 }
 } // namespace infinilm::models::deepseek_v4
 #endif
