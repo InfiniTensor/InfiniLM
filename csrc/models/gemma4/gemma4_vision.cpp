@@ -300,7 +300,8 @@ infinilm::runtime::Tensor Gemma4VisionAttention::forward(
     infinilm::runtime::Runtime &runtime,
     const infinilm::runtime::Tensor &hidden_states,
     const infinilm::runtime::Tensor &cos,
-    const infinilm::runtime::Tensor &sin) const {
+    const infinilm::runtime::Tensor &sin,
+    const infinilm::runtime::Tensor &cu_seqlens) const {
     const size_t patches = hidden_states->size(0);
     auto q = q_proj_->forward(runtime, hidden_states)->view({patches, num_heads_, head_dim_});
     auto k = k_proj_->forward(runtime, hidden_states)->view({patches, num_heads_, head_dim_});
@@ -313,8 +314,6 @@ infinilm::runtime::Tensor Gemma4VisionAttention::forward(
     // Bidirectional vision attention: head_dim is 64 (E2B/E4B) or 72
     // (26B/31B), both supported by flash-attn's varlen kernel. Flash attention
     // avoids materializing [heads, patches, patches] score tensors.
-    auto cu_seqlens = upload_i32(
-        runtime, {0, static_cast<int32_t>(patches)}, {2});
     auto attn_out = infinilm::runtime::Tensor::empty(
         runtime, {patches, num_heads_, head_dim_}, q->dtype());
     gemma4_op_checked("VisionFlashAttn", [&] {
@@ -413,10 +412,11 @@ infinilm::runtime::Tensor Gemma4VisionEncoderLayer::forward(
     infinilm::runtime::Runtime &runtime,
     const infinilm::runtime::Tensor &hidden_states,
     const infinilm::runtime::Tensor &cos,
-    const infinilm::runtime::Tensor &sin) const {
+    const infinilm::runtime::Tensor &sin,
+    const infinilm::runtime::Tensor &cu_seqlens) const {
     auto residual = hidden_states;
     auto h = input_layernorm_->forward(runtime, residual);
-    h = self_attn_->forward(runtime, h, cos, sin);
+    h = self_attn_->forward(runtime, h, cos, sin, cu_seqlens);
     h = post_attention_layernorm_->forward(runtime, h);
     h = gemma4_add(runtime, residual, h);
     residual = h;
@@ -453,10 +453,11 @@ infinilm::runtime::Tensor Gemma4VisionEncoder::forward(
     infinilm::runtime::Runtime &runtime,
     const infinilm::runtime::Tensor &hidden_states,
     const infinilm::runtime::Tensor &cos,
-    const infinilm::runtime::Tensor &sin) const {
+    const infinilm::runtime::Tensor &sin,
+    const infinilm::runtime::Tensor &cu_seqlens) const {
     auto h = hidden_states;
     for (const auto &layer : layers_) {
-        h = layer->forward(runtime, h, cos, sin);
+        h = layer->forward(runtime, h, cos, sin, cu_seqlens);
     }
     return h;
 }
@@ -511,7 +512,9 @@ infinilm::runtime::Tensor Gemma4VisionTower::forward(
     auto cos = upload_bf16(runtime, cos_host, {patches, spec_.head_dim});
     auto sin = upload_bf16(runtime, sin_host, {patches, spec_.head_dim});
     auto hidden = patch_embedder_->forward(runtime, pixels, pos_host);
-    hidden = encoder_->forward(runtime, hidden, cos, sin);
+    auto cu_seqlens = upload_i32(
+        runtime, {0, static_cast<int32_t>(patches)}, {2});
+    hidden = encoder_->forward(runtime, hidden, cos, sin, cu_seqlens);
 
     const size_t pool_k = spec_.pooling_kernel_size;
     const size_t k_sq = pool_k * pool_k;

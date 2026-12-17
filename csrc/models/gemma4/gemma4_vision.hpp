@@ -82,7 +82,8 @@ public:
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
                                       const infinilm::runtime::Tensor &hidden_states,
                                       const infinilm::runtime::Tensor &cos,
-                                      const infinilm::runtime::Tensor &sin) const;
+                                      const infinilm::runtime::Tensor &sin,
+                                      const infinilm::runtime::Tensor &cu_seqlens) const;
 
 private:
     size_t num_heads_;
@@ -121,7 +122,8 @@ public:
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
                                       const infinilm::runtime::Tensor &hidden_states,
                                       const infinilm::runtime::Tensor &cos,
-                                      const infinilm::runtime::Tensor &sin) const;
+                                      const infinilm::runtime::Tensor &sin,
+                                      const infinilm::runtime::Tensor &cu_seqlens) const;
 
 private:
     std::shared_ptr<infinilm::layers::RMSNorm> input_layernorm_;
@@ -141,7 +143,8 @@ public:
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
                                       const infinilm::runtime::Tensor &hidden_states,
                                       const infinilm::runtime::Tensor &cos,
-                                      const infinilm::runtime::Tensor &sin) const;
+                                      const infinilm::runtime::Tensor &sin,
+                                      const infinilm::runtime::Tensor &cu_seqlens) const;
 
 private:
     std::vector<std::shared_ptr<Gemma4VisionEncoderLayer>> layers_;

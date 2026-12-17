@@ -374,6 +374,9 @@ infinilm::runtime::Tensor Gemma4TextModel::forward(
             }
             hidden_2d->narrow({{0, item.packed_start, item.span}})->copy_from(runtime, text_features);
         }
+        // Release reusable staging blocks created by vision/audio towers before
+        // the language layers allocate their prefill buffers.
+        runtime.trimMemory();
     }
 
     infinilm::runtime::Tensor per_layer_inputs;
