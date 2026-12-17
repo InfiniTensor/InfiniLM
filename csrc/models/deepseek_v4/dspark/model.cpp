@@ -87,7 +87,7 @@ class DsparkModel final : public InfinilmModel {
 
     template <class Op, class... A>
     void run(A... a) {
-        Op::Call(handle, infini::ops::Config{}, arg(a)...);
+        Op::Call(handle, Op::DefaultConfig(infini::rt::Device::Type::kMars), arg(a)...);
     }
     T alloc(runtime::Shape shape, D dtype = bf) {
         auto t = T::empty(r, shape, dtype);
