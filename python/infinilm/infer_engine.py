@@ -4,6 +4,8 @@ import json
 import os
 import time
 from dataclasses import dataclass
+if _v4_profile == "full_int8":
+    from importlib import import_module
 
 from infinilm.cache import PagedKVCacheConfig
 from infinilm.distributed import DistConfig
@@ -259,6 +261,79 @@ class InferEngine(_infinilm.InferEngine):
             ):
                 distributed_config.moe_ep_backend = moe_ep_backend
                 distributed_config.moe_ep_size = moe_ep_size
+
+            hf_config_str = json.dumps(self.hf_config)
+            super().__init__(
+                hf_config_str,
+                distributed_config._underlying,
+                device._underlying.type,
+                cache_config,
+                enable_graph_compiling,
+                attention_backend,
+                (
+                    parse_dtype(kv_cache_dtype)._underlying
+                    if kv_cache_dtype is not None
+                    else None
+                ),
+                use_mla,
+                weight_load_mode,
+                pre_transpose,
+            )
+            self.use_cache = False
+
+            self.enable_paged_attn = isinstance(cache_config, PagedKVCacheConfig)
+            self.has_mamba_cache = model_uses_mamba_cache(self.hf_config)
+    elif _v4_profile == "full_int8":
+        def __init__(
+            self,
+            model_path,
+            device=None,
+            distributed_config=None,
+            cache_config=None,
+            enable_graph_compiling=False,
+            attention_backend="default",
+            kv_cache_dtype=None,
+            use_mla=False,
+            weight_load_mode="async",
+            moe_ep_backend="disabled",
+            moe_ep_size=1,
+            pre_transpose=False,
+        ):
+            self.hf_config = read_hf_config(model_path)
+            self.hf_generation_config = read_hf_generation_config(model_path)
+            self.position_id_axes = _infer_position_id_axes(self.hf_config)
+            self.hf_config["position_id_axes"] = self.position_id_axes
+            text_config = self.hf_config.get("text_config")
+            if isinstance(text_config, dict):
+                text_config.setdefault("position_id_axes", self.position_id_axes)
+
+            if device is None:
+                device = infinicore.device()
+            if distributed_config is None:
+                distributed_config = DistConfig(1)
+            self.distributed_config = distributed_config
+            if (
+                moe_ep_backend != "disabled"
+                or moe_ep_size != 1
+                or (
+                    distributed_config.moe_ep_backend == "disabled"
+                    and distributed_config.moe_ep_size == 1
+                )
+            ):
+                distributed_config.moe_ep_backend = moe_ep_backend
+                distributed_config.moe_ep_size = moe_ep_size
+
+            if (
+                device.type == "mlu"
+                and self.hf_config.get("model_type") == "deepseek_v4"
+                and os.getenv("INFINIOPS_CAMBRICON_TMO_LIBRARY")
+                and (
+                    os.getenv("INFINILM_DSV4_FUSED_MHC") is not None
+                    or os.getenv("INFINILM_DSV4_TMO_INDEXER") == "1"
+                )
+            ):
+                # Register the MLU runtime before native workers resolve TMO symbols.
+                import_module("torch_mlu_ops")
 
             hf_config_str = json.dumps(self.hf_config)
             super().__init__(

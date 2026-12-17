@@ -146,7 +146,11 @@ infini::ops::Config implicit_config(infinilm::runtime::Device::Type device_type)
 
 // This boundary owns submission resources only. Callers allocate outputs and
 // supply the exact public Ops arguments/configuration; Ops owns computation.
+#if defined(INFINILM_V4_FULL_INT8)
+template <class OpsKey, bool ShareStreamWorkspace = false, class... Args>
+#else
 template <class OpsKey, class... Args>
+#endif
 void submit(infinilm::runtime::Runtime &runtime, RecordingPolicy policy,
             const infini::ops::Config &config,
             const Args &...args) {
@@ -163,7 +167,13 @@ void submit(infinilm::runtime::Runtime &runtime, RecordingPolicy policy,
     auto instance = std::shared_ptr<infini::ops::Operator<OpsKey>>{
         std::apply([&](const auto &...values) { return OpsKey::Make(config, values...); }, views)};
     const auto bytes = instance->workspace_size_in_bytes();
+#if defined(INFINILM_V4_FULL_INT8)
+    // Prepared CNNL I8Gemm consumes scratch only on the recording stream.
+    const auto shared_bytes = ShareStreamWorkspace ? bytes : 0;
+    auto workspace = bytes && !shared_bytes ? runtime.allocateMemory(bytes) : std::shared_ptr<infinilm::runtime::Memory>{};
+#else
     auto workspace = bytes ? runtime.allocateMemory(bytes) : std::shared_ptr<infinilm::runtime::Memory>{};
+#endif
     auto recorded = std::make_tuple(detail::snapshot(runtime, args)...);
     const bool capture_safe = policy != RecordingPolicy::HostOnly && instance->capture_safe();
     std::function<bool(const infini::ops::HostInputLookup &)> prepare_capture;
@@ -190,13 +200,25 @@ void submit(infinilm::runtime::Runtime &runtime, RecordingPolicy policy,
                                            recorded);
             std::apply([&](const auto &...args) { (*instance)(handle, args...); }, values);
         },
+#if defined(INFINILM_V4_FULL_INT8)
+        capture_safe, policy != RecordingPolicy::DeviceOnly, std::move(prepare_capture), shared_bytes));
+#else
         capture_safe, policy != RecordingPolicy::DeviceOnly, std::move(prepare_capture)));
+#endif
 }
 
+#if defined(INFINILM_V4_FULL_INT8)
+template <class OpsKey, bool ShareStreamWorkspace = false, class... Args>
+#else
 template <class OpsKey, class... Args>
+#endif
 void submit(infinilm::runtime::Runtime &runtime, const infini::ops::Config &config,
             const Args &...args) {
+#if defined(INFINILM_V4_FULL_INT8)
+    submit<OpsKey, ShareStreamWorkspace>(runtime, RecordingPolicy::AllowHostReplay, config, args...);
+#else
     submit<OpsKey>(runtime, RecordingPolicy::AllowHostReplay, config, args...);
+#endif
 }
 
 } // namespace infinilm::execution
