@@ -445,8 +445,8 @@ inline void bind_infer_engine(py::module &m) {
             py::arg("target_hidden_states") = std::nullopt,
             py::arg("sample_all_positions") = false)
 #if defined(INFINILM_V4_DSPARK) && defined(WITH_MARS)
-        .def("set_dspark", [](InferEngine::Input &input, DSparkRows rows, int budget, bool graph, std::vector<DSparkWeights> shards) {
-            input.dspark = {true, graph, budget, std::move(rows), {}};
+        .def("set_dspark", [](InferEngine::Input &input, DSparkRows rows, int budget, bool graph, std::vector<DSparkWeights> shards, std::vector<size_t> keep) {
+            input.dspark = {true, graph, budget, std::move(rows), {}, std::move(keep)};
             if (!shards.empty()) {
                 if (shards.size()!=8) throw std::invalid_argument("Expected eight DSpark shards");
                 input.dspark.shards = std::make_shared<const std::vector<DSparkWeights>>(std::move(shards));

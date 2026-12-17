@@ -11,14 +11,14 @@ export INFINILM_V4_PROFILE=$(python3 scripts/deepseek_v4_profile.py "$V4_MODEL")
 test "$INFINILM_V4_PROFILE" = dspark
 ```
 
-Install the Mars InfiniRT and HCCL InfiniCCL libraries into the same prefix. Configure InfiniOps with the Mars compiler and the following options in the HPCC 3.9.0.8 environment containing Torch 2.10, hctlassEx 0.1.1 and hcoplib. The provider needs the matching wheel binaries during both build and execution.
+Install the Mars InfiniRT and HCCL InfiniCCL libraries into the same prefix. Configure InfiniOps with the Mars compiler and the following options in the HPCC 3.9.0.8 environment containing Torch 2.10, the HPCC hctlassEx SDK and hcoplib 0.4.14. The provider needs the matching wheel binaries during both build and execution.
 
 ```bash
 cmake -S "$OPS" -B "$BUILD/ops" -G Ninja \
   -DCMAKE_INSTALL_PREFIX="$INFINI_ROOT" -DINFINI_RT_ROOT="$INFINI_ROOT" \
   -DCMAKE_C_COMPILER="$OPS/scripts/htcc_wrapper.sh" \
   -DCMAKE_CXX_COMPILER="$OPS/scripts/htcc_wrapper.sh" \
-  -DWITH_MARS=ON -DWITH_TORCH=ON -DWITH_LINKED=OFF -DWITH_CPU=ON \
+  -DWITH_MARS=ON -DWITH_TORCH=ON -DWITH_LINKED=ON -DWITH_CPU=ON \
   -DGENERATE_OPERATOR_CALL_INSTANTIATIONS=ON -DGENERATE_PYTHON_BINDINGS=OFF \
   -DINFINI_OPS_TORCH_OPS=argmax -DPython_EXECUTABLE="$(command -v python3)" \
   -DINFINI_OPS_OPS="$OPS/scripts/configs/infiniops_ops_mars_dspark.json"
@@ -28,7 +28,7 @@ xmake f -y -m release
 xmake _infinilm
 ```
 
-Keep the host C++ ABI consistent across all four SDK libraries and InfiniLM. The linked provider builds separately with the wheel ABI. Install the SDK libraries including _infiniops_dspark.so together under infinilm/_lib in the native extension directory. Include that directory on the Python module search path.
+Keep the host C++ ABI consistent across all four SDK libraries and InfiniLM. The linked provider builds separately with the wheel ABI. Install the SDK libraries including libinfiniops_dspark.so together under infinilm/_lib in the native extension directory. Include that directory on the Python module search path.
 
 The launch script looks for Mars native extensions under `/opt/infinilm/python` by default. Set INFINILM_NATIVE_DIR to the directory containing the matching _infinilm extension on another installation. Use the host shell in the checkout root after confirming all devices are free.
 
@@ -50,7 +50,7 @@ The runner selects the routed expert kernel once from config.json. For W4A8 the 
 
 Both expert formats use hctlassEx. With prediction disabled, one synchronization can return up to four sequential target tokens. Every step consumes the previous target argmax.
 
-The service binds to loopback. It supports greedy text completions and simple text chat with streaming chat responses. The prompt and generation budget together must fit 8192 tokens. The queue coalesces up to 16 requests with matching prompt lengths. A running group keeps its slots until all sequences finish. The static runner does not support sampling beyond greedy, tools, logprobs, stop strings, prompt reuse or continuous admission. The chat renderer uses the checkpoint's special tokens. No external chat template is executed.
+The service binds to loopback. It supports greedy text completions and simple text chat with streaming chat responses. The prompt and generation budget together must fit 8192 tokens. The queue coalesces up to 16 requests with matching prompt lengths. During MTP decoding, the engine can compact a long tail by moving the remaining requests and all their cache rows together. The static runner does not support sampling beyond greedy, tools, logprobs, stop strings, prompt reuse or continuous admission. The chat renderer uses the checkpoint's special tokens. No external chat template is executed.
 
 ```bash
 curl -s http://127.0.0.1:18223/v1/completions -H 'Content-Type: application/json' -d '{"model":"dsv4","prompt":"The capital of France is","temperature":0,"max_tokens":8}'

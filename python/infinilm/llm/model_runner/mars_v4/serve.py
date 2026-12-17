@@ -161,8 +161,8 @@ class BatchEngine:
         decoders = [DecodeStream(skip_special_tokens=True) for _ in batch]
         generated = [0] * b
         blocks = proposed = matched = 0
-        for rows in self.runner.steps(ids, limit, self.graph):
-            for i, row in enumerate(rows):
+        for rows in self.runner.steps(ids, limit, self.graph, batch, generated):
+            for i, row in rows:
                 if self.runner.mtp:
                     count = row[0]
                     if blocks and not batch[i].is_finished():

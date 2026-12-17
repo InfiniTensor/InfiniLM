@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -eu
 cd "$(dirname "$0")/.."
-export PYTHONPATH="$PWD/python:${INFINILM_NATIVE_DIR:-/opt/infinilm/python}"
-export MASTER_ADDR=127.0.0.1 MASTER_PORT=${MASTER_PORT:-29325} WORLD_SIZE=8
+export INFINILM_NATIVE_DIR=${INFINILM_NATIVE_DIR:-/opt/infinilm/python}
+export PYTHONPATH="$PWD/python:$INFINILM_NATIVE_DIR:$INFINILM_NATIVE_DIR/infinilm/_lib"
 export OMP_NUM_THREADS=4 PYTHONDONTWRITEBYTECODE=1
 export CC=/usr/bin/gcc CXX=/usr/bin/g++ COMPILER_PATH=/usr/bin
 export V4_LOGS=${V4_LOGS:-/tmp/infinilm-mars-v4-$$}
@@ -18,5 +18,5 @@ echo "Worker logs in $V4_LOGS"
 exec pepe '
 site="$ROOT/opt/conda/lib/python3.10/site-packages"
 echo $$ >"$V4_LOGS/0.pid"
-exec "$ROOT/lib64/ld-linux-x86-64.so.2" --library-path "$LIBS:$site/hctlassEx:$site/hcoplib:$INFINILM_NATIVE_DIR/infinilm/_lib" "$ROOT/opt/conda/bin/python" -u -m infinilm.llm.model_runner.mars_v4.serve "$V4_MODEL" --port "$V4_PORT" --mtp "$V4_MTP" ${V4_EAGER:+--eager} >"$V4_LOGS/0.log" 2>&1
+exec "$ROOT/lib64/ld-linux-x86-64.so.2" --library-path "$LIBS:$site:$site/hcoplib:$INFINILM_NATIVE_DIR/infinilm/_lib" "$ROOT/opt/conda/bin/python" -u -m infinilm.llm.model_runner.mars_v4.serve "$V4_MODEL" --port "$V4_PORT" --mtp "$V4_MTP" ${V4_EAGER:+--eager} >"$V4_LOGS/0.log" 2>&1
 '

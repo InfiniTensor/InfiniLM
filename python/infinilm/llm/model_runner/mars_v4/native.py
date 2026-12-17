@@ -10,12 +10,6 @@ from . import weights
 
 class NativeRunner:
     def __init__(self, root, mtp):
-        import hcoplib._C
-        import hcoplib._moe_C
-        import hcoplib.op
-        from hctlassEx.hctlassExIn import hctlassExInternalHandleWrapper
-        from _infiniops_dspark import Registration
-
         config = weights.validate(root)
         if mtp and (
             config.get("dspark_target_layer_ids") != [40, 41, 42]
@@ -25,10 +19,7 @@ class NativeRunner:
             raise ValueError("Incompatible DSpark draft configuration")
         config["dspark_steps"] = self.mtp = mtp
         packed = config["expert_dtype"] == "int4"
-        self.registrations = []
-        for rank in range(8):
-            with torch.cuda.device(rank):
-                self.registrations.append(Registration(hctlassExInternalHandleWrapper()))
+
         self.engine = InferEngine(json.dumps(config), DistConfig(8), _core.Device.Type.MARS)
 
         @torch.inference_mode()
@@ -58,11 +49,23 @@ class NativeRunner:
         with ThreadPoolExecutor(8) as pool:
             self.shards = list(pool.map(load, range(8)))
 
-    def steps(self, ids, limit, graph):
+    def steps(self, ids, limit, graph, batch, generated):
+        slots = list(range(len(ids)))
+        keep = []
         while True:
             request = InferEngine.Input()
-            request.set_dspark(ids, limit, graph, self.shards)
+            request.set_dspark(ids, limit, graph, self.shards, keep)
             result = self.engine.forward(request)
             self.shards = []
             ids = []
-            yield result.dspark_rows
+            yield zip(slots, result.dspark_rows, strict=True)
+            keep = []
+            if self.mtp and len(slots) > 4:
+                live = [j for j, i in enumerate(slots) if not batch[i].is_finished()]
+                if live and len(live) <= len(slots) // 4:
+                    left = max(batch[slots[j]].get_max_tokens() - generated[slots[j]] for j in live)
+                    # Avoid capturing an additional graph for a short tail.
+                    if left > 256:
+                        keep = live
+                        slots = [slots[j] for j in keep]
+                        print(f"Compacting DSpark batch to {len(slots)} rows", flush=True)

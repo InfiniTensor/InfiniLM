@@ -10,5 +10,6 @@ struct DSparkRequest {
     int budget = 0;
     DSparkRows prompts;
     std::shared_ptr<const std::vector<DSparkWeights>> shards;
+    std::vector<size_t> keep;
 };
-}
+} // namespace infinilm
