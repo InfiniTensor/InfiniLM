@@ -44,6 +44,7 @@ void sample_request_token(
 #if defined(INFINILM_V4_BLOCK_FP8)
         // Prefer a batched reduction when the provider supports it.
         // Scalar-only providers keep the per-row reduction.
+#elif defined(INFINILM_V4_FULL_INT8)
 #else
         // Provider Argmax supports the common one-dimensional reduction. Keep
         // each result scalar (including B=1), matching a full-row reduction.
@@ -56,6 +57,15 @@ void sample_request_token(
                                                    std::optional<int64_t>{1}, false, flat_indices);
             return;
         }
+#elif defined(INFINILM_V4_FULL_INT8)
+        if (batched && device_type == Device::Type::kCambricon) {
+            execution::submit<infini::ops::Argmax>(
+                runtime, execution::RecordingPolicy::AllowHostReplay,
+                infini::ops::Argmax::DefaultConfig(device_type),
+                logits, std::optional<int64_t>{-1}, false, flat_indices);
+            return;
+        }
+        // Other providers may only support reduction of a single row.
 #endif
         for (size_t row = 0; row < num_rows; ++row) {
             auto row_logits = batched

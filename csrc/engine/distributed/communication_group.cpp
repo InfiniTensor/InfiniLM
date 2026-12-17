@@ -367,7 +367,12 @@ void allgather_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor o
     requireCommunicator(communicator);
     const auto dtype = cclDataType(input->dtype());
     const auto count = input->numel();
+#if defined(INFINILM_V4_FULL_INT8)
+    const bool capture_safe = runtime.device().type() == infinilm::runtime::Device::Type::kCambricon;
+    submitCollective(runtime, output, input, capture_safe,
+#else
     submitCollective(runtime, output, input, false,
+#endif
                      [count, dtype, communicator](const void *src, void *dst, void *stream) {
                          return infinicclAllGather(src, dst, count, dtype, communicator, stream);
                      });
@@ -514,6 +519,17 @@ CommunicationGroup::CommunicationGroup(const DistConfig &dist_config,
 
     try {
         if (tp_size > 1) {
+#if defined(INFINILM_V4_FULL_INT8)
+            infinicclUniqueId unique_id{};
+            checkInfiniccl("infinicclGetUniqueId", infinicclGetUniqueId(&unique_id));
+            initializeCommunicators(
+                device_type_,
+                dist_config_.tp_device_ids,
+                static_cast<int>(tp_size),
+                unique_id,
+                0,
+                communicators_);
+#else
             const bool use_single_node_init_all = device_type_ == infinilm::runtime::Device::Type::kCambricon;
             if (use_single_node_init_all) {
                 try {
@@ -538,6 +554,7 @@ CommunicationGroup::CommunicationGroup(const DistConfig &dist_config,
                     0,
                     communicators_);
             }
+#endif
             spdlog::info(
                 "Intra-node TP communicator established: node_rank={}, local_ranks={}",
                 dist_config_.pp_stage,
