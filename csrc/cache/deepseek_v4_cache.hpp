@@ -41,6 +41,11 @@ struct DeepseekV4Cache {
     ~DeepseekV4Cache();
     DeepseekV4Cache(const DeepseekV4Cache &) = delete;
     DeepseekV4Cache &operator=(const DeepseekV4Cache &) = delete;
+    // One draft and a guaranteed anchor. Only an overlap ending on
+    // the speculative token can require a history rollback.
+    static void save_overlap(runtime::Runtime &runtime, const std::vector<DeepseekV4Cache *> &states);
+    static void restore_overlap(runtime::Runtime &runtime, const std::vector<DeepseekV4Cache *> &states,
+                                const int64_t *accepted, size_t stride);
     static void save(runtime::Runtime &runtime, const std::vector<DeepseekV4Cache *> &states, size_t verify_tokens);
     static void restore(runtime::Runtime &runtime, const std::vector<DeepseekV4Cache *> &states,
                         const runtime::Tensor &accepted);

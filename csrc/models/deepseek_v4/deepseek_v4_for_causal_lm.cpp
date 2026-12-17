@@ -109,6 +109,12 @@ InfinilmModel::Output DeepseekV4ForCausalLM::forward(const Input &input, global_
     if (input.speculative_round) {
         return forward_speculative(input, context);
     }
+    if (input.greedy_tokens_only && !mtp_ && !decode_plans_.empty()) {
+        auto output = forward_impl(input, context, nullptr, OutputMode::Greedy);
+        auto ids = output.output_ids->view({output.output_ids->numel()});
+        output.output_ids = ids->to(context.require_runtime(), {runtime::Device::Type::kCpu});
+        return output;
+    }
     return forward_impl(input, context, nullptr, OutputMode::Logits);
 }
 
@@ -217,9 +223,9 @@ InfinilmModel::Output DeepseekV4ForCausalLM::forward_impl(const Input &input, gl
         }
     }
     Output output;
-    // A graph that includes sampling can only serve speculative calls.
+    // Non-MTP graphs retain local logits for raw and non-greedy calls.
     if (found != decode_plans_.end()
-        && (mode != OutputMode::Logits || !found->second.output.output_ids)
+        && (!mtp_ || mode != OutputMode::Logits || !found->second.output.output_ids)
         && std::all_of(starts.begin(), starts.end(), [](size_t position) { return position != 0; })) {
         auto &plan = found->second;
         plan.prepare(runtime, input, host, batch_states, staging);
@@ -249,9 +255,8 @@ InfinilmModel::Output DeepseekV4ForCausalLM::forward_impl(const Input &input, gl
         output = forward_prepared(input, runtime, starts, batch_states, query_positions, return_all_hidden_states);
     }
     if (mode == OutputMode::Logits) {
-        if (mtp_) {
-            output.logits = gather_logits(runtime, output.logits, rank_);
-        }
+        output.output_ids = {};
+        output.logits = gather_logits(runtime, output.logits, rank_);
     } else if (!output.output_ids) {
         output.output_ids = greedy_tokens(runtime, output.logits, rank_);
     }
@@ -309,11 +314,9 @@ InfinilmModel::Output DeepseekV4ForCausalLM::forward_prepared(const Input &input
                                             model_config_->get<double>("hc_eps"), merged);
     auto normalized = norm(runtime, merged, norm_, model_config_->get<double>("rms_norm_eps"));
     auto local = project(runtime, normalized, head_)->view({batch, count, head_->size(0)});
-    if (!mtp_) {
-        return {gather_logits(runtime, local, rank_), hidden_states};
-    }
-    // Keep single-token target graphs reusable for regular decoding.
-    if (plan && tokens > 1) {
+    // Reduce two values per rank for greedy decode. Raw callers gather
+    // the local logits explicitly after replay.
+    if (plan && (!mtp_ || tokens > 1)) {
         return {local, hidden_states, greedy_tokens(runtime, local, rank_)};
     }
     return {local, hidden_states};
