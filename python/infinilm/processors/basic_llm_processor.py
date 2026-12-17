@@ -13,6 +13,11 @@ class BasicLLMProcessor(InfinilmProcessor):
             model_dir_path, trust_remote_code=True
         )
 
+    def _tensor_from_list(self, data, dtype):
+        from .. import _core as infinicore
+
+        return infinicore.from_list(data, dtype=dtype)
+
     @override
     def __call__(self, prompt: str, return_tensors: str = None, **kwargs) -> dict:
         # add_special_tokens=False Prevent duplicate BOS token for Llama-3/3.1 models.
@@ -164,27 +169,27 @@ class BasicLLMProcessor(InfinilmProcessor):
                     "static decode cumulative sequence length overflows int32"
                 )
             return {
-                "input_ids": infinicore.from_list(input_ids, dtype=infinicore.int64),
-                "position_ids": infinicore.from_list(
+                "input_ids": self._tensor_from_list(input_ids, dtype=infinicore.int64),
+                "position_ids": self._tensor_from_list(
                     position_ids, dtype=infinicore.int64
                 ),
-                "past_kv_lengths": infinicore.from_list(
+                "past_kv_lengths": self._tensor_from_list(
                     past_lengths, dtype=infinicore.int32
                 ),
-                "total_kv_lengths": infinicore.from_list(
+                "total_kv_lengths": self._tensor_from_list(
                     total_lengths, dtype=infinicore.int32
                 ),
-                "input_offsets": infinicore.from_list(
+                "input_offsets": self._tensor_from_list(
                     list(range(count + 1)), dtype=infinicore.int32
                 ),
-                "cu_seqlens": infinicore.from_list(
+                "cu_seqlens": self._tensor_from_list(
                     [0] + [sum(total_lengths[:i]) for i in range(1, count + 1)],
                     dtype=infinicore.int32,
                 ),
-                "block_tables": infinicore.from_list(
+                "block_tables": self._tensor_from_list(
                     [[row] for row in rows], dtype=infinicore.int32
                 ),
-                "slot_mapping": infinicore.from_list(slots, dtype=infinicore.int64),
+                "slot_mapping": self._tensor_from_list(slots, dtype=infinicore.int64),
                 "temperature": temperature,
                 "top_k": top_k,
                 "top_p": top_p,
@@ -234,27 +239,29 @@ class BasicLLMProcessor(InfinilmProcessor):
         ]
 
         return {
-            "input_ids": infinicore.from_list(input_ids, dtype=infinicore.int64),
-            "position_ids": infinicore.from_list(position_ids, dtype=infinicore.int64),
-            "past_kv_lengths": infinicore.from_list(
+            "input_ids": self._tensor_from_list(input_ids, dtype=infinicore.int64),
+            "position_ids": self._tensor_from_list(
+                position_ids, dtype=infinicore.int64
+            ),
+            "past_kv_lengths": self._tensor_from_list(
                 [past_kv_len], dtype=infinicore.int32
             ),
-            "total_kv_lengths": infinicore.from_list(
+            "total_kv_lengths": self._tensor_from_list(
                 [total_kv_len], dtype=infinicore.int32
             ),
-            "input_offsets": infinicore.from_list(
+            "input_offsets": self._tensor_from_list(
                 input_offsets, dtype=infinicore.int32
             ),
-            "cu_seqlens": infinicore.from_list(
+            "cu_seqlens": self._tensor_from_list(
                 [0, total_kv_len], dtype=infinicore.int32
             ),
             "block_tables": (
-                infinicore.from_list([[row]], dtype=infinicore.int32)
+                self._tensor_from_list([[row]], dtype=infinicore.int32)
                 if scheduler_output.cache_capacity > 1
                 else None
             ),
             "slot_mapping": (
-                infinicore.from_list(slot_mapping, dtype=infinicore.int64)
+                self._tensor_from_list(slot_mapping, dtype=infinicore.int64)
                 if scheduler_output.cache_capacity > 1
                 else None
             ),
@@ -297,6 +304,12 @@ class BasicLLMProcessor(InfinilmProcessor):
         seq_lens = []
         seq_offsets = [0]
         block_tables = []
+        deepseek_v4_block_tables = {
+            "ratio4_block_tables": [],
+            "ratio128_block_tables": [],
+            "state4_block_tables": [],
+            "state128_block_tables": [],
+        }
         slot_mapping = []
         cached_lens = []
         position_ids = []
@@ -311,7 +324,7 @@ class BasicLLMProcessor(InfinilmProcessor):
             num_cached = req.num_local_cached_tokens
             if row >= scheduler_output.num_decode_requests:
                 # Prefill phase
-                req_tokens = req.get_input_tokens()
+                req_tokens = req.get_prefill_tokens()
                 # A chunked prefill schedules only part of the
                 # remaining prompt; past KV covers num_cached.
                 compute_end = num_cached + (
@@ -358,19 +371,68 @@ class BasicLLMProcessor(InfinilmProcessor):
                 max_block_table_len - len(req.block_table)
             )
             block_tables.append(padded_block_table)
+            for field_name, tables in deepseek_v4_block_tables.items():
+                tables.append(getattr(req, field_name[:-1]))
             cu_seqlens.append(cu_seqlens[-1] + seq_len)
 
+        # Decode block IDs change only on allocation or recycling. Compare
+        # every entry, including padding and recycled (-1) slots, on reuse.
+        cache_tables = scheduler_output.num_decode_requests == len(
+            scheduler_output.scheduled_requests
+        ) and bool(deepseek_v4_block_tables["ratio4_block_tables"][0])
+
+        def table_tensor(name, rows):
+            if not cache_tables:
+                return self._tensor_from_list(rows, dtype=infinicore.int32)
+            if not hasattr(self, "_v4_page_snapshots"):
+                self._v4_page_snapshots = {}
+            previous = self._v4_page_snapshots.get(name)
+            if previous is not None and previous[0] == rows:
+                return previous[1]
+            tensor = self._tensor_from_list(rows, dtype=infinicore.int32)
+            self._v4_page_snapshots[name] = ([row[:] for row in rows], tensor)
+            return tensor
+
+        def padded_deepseek_v4_table(field_name):
+            tables = deepseek_v4_block_tables[field_name]
+            if not tables:
+                return None
+            width = max(len(table) for table in tables)
+            if width == 0:
+                return None
+            return table_tensor(
+                field_name,
+                [
+                    table
+                    if len(table) == width
+                    else table + [-1] * (width - len(table))
+                    for table in tables
+                ],
+            )
+
         return {
-            "input_ids": infinicore.from_list([tokens], dtype=infinicore.int64),
-            "position_ids": infinicore.from_list(position_ids, dtype=infinicore.int64),
-            "past_kv_lengths": infinicore.from_list(
+            "input_ids": self._tensor_from_list([tokens], dtype=infinicore.int64),
+            "position_ids": self._tensor_from_list(
+                position_ids, dtype=infinicore.int64
+            ),
+            "past_kv_lengths": self._tensor_from_list(
                 cached_lens, dtype=infinicore.int32
             ),
-            "total_kv_lengths": infinicore.from_list(seq_lens, dtype=infinicore.int32),
-            "input_offsets": infinicore.from_list(seq_offsets, dtype=infinicore.int32),
-            "cu_seqlens": infinicore.from_list(cu_seqlens, dtype=infinicore.int32),
-            "block_tables": infinicore.from_list(block_tables, dtype=infinicore.int32),
-            "slot_mapping": infinicore.from_list(slot_mapping, dtype=infinicore.int64),
+            "total_kv_lengths": self._tensor_from_list(
+                seq_lens, dtype=infinicore.int32
+            ),
+            "input_offsets": self._tensor_from_list(
+                seq_offsets, dtype=infinicore.int32
+            ),
+            "cu_seqlens": self._tensor_from_list(cu_seqlens, dtype=infinicore.int32),
+            "block_tables": table_tensor("block_tables", block_tables),
+            "ratio4_block_tables": padded_deepseek_v4_table("ratio4_block_tables"),
+            "ratio128_block_tables": padded_deepseek_v4_table("ratio128_block_tables"),
+            "state4_block_tables": padded_deepseek_v4_table("state4_block_tables"),
+            "state128_block_tables": padded_deepseek_v4_table("state128_block_tables"),
+            "slot_mapping": self._tensor_from_list(
+                slot_mapping, dtype=infinicore.int64
+            ),
             "temperature": temperature,
             "top_k": top_k,
             "top_p": top_p,

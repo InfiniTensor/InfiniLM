@@ -56,7 +56,8 @@ inline std::vector<infinilm::runtime::Tensor> static_prepare_views(
 // physical blocks. Empty layer entries (e.g. pipeline-parallel layers) are skipped.
 inline std::vector<infinilm::runtime::Tensor> paged_prepare_views(
     infinilm::runtime::Runtime &runtime, const global_state::ForwardContext &context,
-    size_t num_blocks, size_t block_size, size_t prepare_blocks, size_t token_count) {
+    size_t num_blocks, size_t block_size, size_t prepare_blocks, size_t token_count,
+    size_t state_blocks = 0) {
     runtime.assertOwnerThread();
     detail::require_no_recurrent_prepare_state(context);
     if (num_blocks == 0 || block_size == 0 || prepare_blocks == 0 || token_count == 0
@@ -68,10 +69,21 @@ inline std::vector<infinilm::runtime::Tensor> paged_prepare_views(
         if (!cache) {
             continue;
         }
+        const bool ordinary_kv = cache->ndim() == 5
+                              && cache->size(0) == 2
+                              && cache->size(1) == num_blocks
+                              && cache->size(2) == block_size
+                              && cache->size(3) != 0
+                              && cache->size(4) != 0;
+        const bool window_state = state_blocks != 0 && cache->ndim() == 3
+                               && cache->dtype() == infinilm::runtime::DataType::kFloat32;
+        const size_t physical_blocks = window_state ? state_blocks : num_blocks;
+        const bool paged_state = (cache->ndim() == 3 || cache->ndim() == 4)
+                              && cache->size(0) >= prepare_blocks
+                              && cache->size(1) >= token_count
+                              && cache->size(0) * cache->size(1) == physical_blocks * block_size;
         if (cache->device() != runtime.device() || !cache->is_contiguous()
-            || cache->ndim() != 5 || cache->size(0) != 2
-            || cache->size(1) != num_blocks || cache->size(2) != block_size
-            || cache->size(3) == 0 || cache->size(4) == 0) {
+            || (!ordinary_kv && !paged_state)) {
             throw std::invalid_argument("paged prepare requires ordinary contiguous KV caches");
         }
         ++active_layers;
@@ -83,7 +95,13 @@ inline std::vector<infinilm::runtime::Tensor> paged_prepare_views(
     views.reserve(active_layers);
     for (const auto &cache : context.kv_cache_vec) {
         if (cache) {
-            views.push_back(cache->narrow({{1, 0, prepare_blocks}, {2, 0, token_count}}));
+            if (cache->ndim() == 5) {
+                views.push_back(cache->narrow(
+                    {{1, 0, prepare_blocks}, {2, 0, token_count}}));
+            } else {
+                views.push_back(cache->narrow(
+                    {{0, 0, prepare_blocks}, {1, 0, token_count}}));
+            }
         }
     }
     return views;

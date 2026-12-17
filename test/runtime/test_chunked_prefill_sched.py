@@ -91,6 +91,33 @@ def blocks_held(s):
 
 
 class ChunkedPrefillSchedTest(unittest.TestCase):
+    def test_paged_prefill_replays_generated_tokens_after_preemption(self):
+        from infinilm.llm.scheduler import SchedulerOutput
+        from infinilm.processors.deepseek_v4_processor import DeepSeekV4Processor
+
+        processor = DeepSeekV4Processor.__new__(DeepSeekV4Processor)
+        request = make_request("preempted", 4)
+        for token in (50, 51, 52, 53):
+            request.append_generated_token_id(token)
+        request.kv_recompute_until = request.get_total_length() - 1
+        request.num_local_cached_tokens = 3
+        request.num_scheduled_tokens = 4
+        request.block_table = [2]
+        request.ratio4_block_table = [1]
+        request.ratio128_block_table = [1]
+        request.state4_block_table = [1, 2, 3, 4]
+        request.state128_block_table = [1]
+        request.slot_mapping = [35, 36, 37, 38]
+
+        inputs = processor.build_model_inputs(
+            SchedulerOutput(scheduled_requests=[request], is_prefill=True)
+        )
+
+        self.assertEqual(inputs["input_ids"].to_numpy().tolist(), [[1003, 50, 51, 52]])
+        self.assertEqual(inputs["position_ids"].to_numpy().tolist(), [3, 4, 5, 6])
+        self.assertEqual(inputs["input_offsets"].to_numpy().tolist(), [0, 4])
+        self.assertEqual(inputs["slot_mapping"].to_numpy().tolist(), [35, 36, 37, 38])
+
     def test_mixed_decode_and_resumed_prefill_share_budget(self):
         from infinilm.processors.basic_llm_processor import BasicLLMProcessor
 
@@ -114,6 +141,8 @@ class ChunkedPrefillSchedTest(unittest.TestCase):
             self.assertEqual(len(short.slot_mapping), 1)
             self.assertEqual(len(long.slot_mapping), expected)
             inputs = processor.build_model_inputs(batch)
+            for name in ("ratio4", "ratio128", "state4", "state128"):
+                self.assertIsNone(inputs[f"{name}_block_tables"])
             start = long.num_local_cached_tokens
             end = start + expected
             self.assertEqual(

@@ -327,6 +327,10 @@ class InferEngine(_infinilm.InferEngine):
         input_offsets=None,
         cu_seqlens=None,
         block_tables=None,
+        ratio4_block_tables=None,
+        ratio128_block_tables=None,
+        state4_block_tables=None,
+        state128_block_tables=None,
         slot_mapping=None,
         mamba_init_state_indices=None,
         mamba_final_state_indices=None,
@@ -338,6 +342,11 @@ class InferEngine(_infinilm.InferEngine):
         visual_token_ranges=None,
         target_hidden_states=None,
         sample_all_positions=False,
+        fuse_mtp_draft=False,
+        mtp_prefill_next_tokens=None,
+        fuse_mtp_refresh=False,
+        fuse_packed_mtp_proposal=False,
+        packed_proposal_input=None,
         temperature=None,
         top_k=None,
         top_p=None,
@@ -356,6 +365,10 @@ class InferEngine(_infinilm.InferEngine):
         total_kv_lengths = unwrap_tensor(total_kv_lengths)
         input_offsets = unwrap_tensor(input_offsets)
         block_tables = unwrap_tensor(block_tables)
+        ratio4_block_tables = unwrap_tensor(ratio4_block_tables)
+        ratio128_block_tables = unwrap_tensor(ratio128_block_tables)
+        state4_block_tables = unwrap_tensor(state4_block_tables)
+        state128_block_tables = unwrap_tensor(state128_block_tables)
         cu_seqlens = unwrap_tensor(cu_seqlens)
         slot_mapping = unwrap_tensor(slot_mapping)
         mamba_init_state_indices = unwrap_tensor(mamba_init_state_indices)
@@ -388,6 +401,10 @@ class InferEngine(_infinilm.InferEngine):
             input_offsets=input_offsets,
             cu_seqlens=cu_seqlens,
             block_tables=block_tables,
+            ratio4_block_tables=ratio4_block_tables,
+            ratio128_block_tables=ratio128_block_tables,
+            state4_block_tables=state4_block_tables,
+            state128_block_tables=state128_block_tables,
             slot_mapping=slot_mapping,
             mamba_init_state_indices=mamba_init_state_indices,
             mamba_final_state_indices=mamba_final_state_indices,
@@ -399,6 +416,11 @@ class InferEngine(_infinilm.InferEngine):
             visual_token_ranges=visual_token_ranges,
             target_hidden_states=target_hidden_states,
             sample_all_positions=sample_all_positions,
+            fuse_mtp_draft=fuse_mtp_draft,
+            mtp_prefill_next_tokens=mtp_prefill_next_tokens,
+            fuse_mtp_refresh=fuse_mtp_refresh,
+            fuse_packed_mtp_proposal=fuse_packed_mtp_proposal,
+            packed_proposal_input=packed_proposal_input,
             temperature=temperature,
             top_k=top_k,
             top_p=top_p,
@@ -417,6 +439,10 @@ class InferEngine(_infinilm.InferEngine):
         input_offsets=None,
         cu_seqlens=None,
         block_tables=None,
+        ratio4_block_tables=None,
+        ratio128_block_tables=None,
+        state4_block_tables=None,
+        state128_block_tables=None,
         slot_mapping=None,
         mamba_init_state_indices=None,
         mamba_final_state_indices=None,
@@ -451,6 +477,26 @@ class InferEngine(_infinilm.InferEngine):
             )
             block_tables = (
                 block_tables._underlying if block_tables is not None else None
+            )
+            ratio4_block_tables = (
+                ratio4_block_tables._underlying
+                if ratio4_block_tables is not None
+                else None
+            )
+            ratio128_block_tables = (
+                ratio128_block_tables._underlying
+                if ratio128_block_tables is not None
+                else None
+            )
+            state4_block_tables = (
+                state4_block_tables._underlying
+                if state4_block_tables is not None
+                else None
+            )
+            state128_block_tables = (
+                state128_block_tables._underlying
+                if state128_block_tables is not None
+                else None
             )
             cu_seqlens = cu_seqlens._underlying if cu_seqlens is not None else None
             slot_mapping = (
@@ -492,6 +538,10 @@ class InferEngine(_infinilm.InferEngine):
                         input_offsets=input_offsets,
                         cu_seqlens=cu_seqlens,
                         block_tables=block_tables,
+                        ratio4_block_tables=ratio4_block_tables,
+                        ratio128_block_tables=ratio128_block_tables,
+                        state4_block_tables=state4_block_tables,
+                        state128_block_tables=state128_block_tables,
                         slot_mapping=slot_mapping,
                         mamba_init_state_indices=mamba_init_state_indices,
                         mamba_final_state_indices=mamba_final_state_indices,
@@ -526,6 +576,10 @@ class InferEngine(_infinilm.InferEngine):
         input_offsets=None,
         cu_seqlens=None,
         block_tables=None,
+        ratio4_block_tables=None,
+        ratio128_block_tables=None,
+        state4_block_tables=None,
+        state128_block_tables=None,
         slot_mapping=None,
         pixel_values=None,
         image_bound=None,
@@ -534,6 +588,11 @@ class InferEngine(_infinilm.InferEngine):
         visual_token_ranges=None,
         target_hidden_states=None,
         sample_all_positions=True,
+        fuse_mtp_draft=False,
+        mtp_prefill_next_tokens=None,
+        fuse_mtp_refresh=False,
+        fuse_packed_mtp_proposal=False,
+        packed_proposal_input=None,
         temperature=None,
         top_k=None,
         top_p=None,
@@ -549,6 +608,10 @@ class InferEngine(_infinilm.InferEngine):
                     input_offsets=input_offsets,
                     cu_seqlens=cu_seqlens,
                     block_tables=block_tables,
+                    ratio4_block_tables=ratio4_block_tables,
+                    ratio128_block_tables=ratio128_block_tables,
+                    state4_block_tables=state4_block_tables,
+                    state128_block_tables=state128_block_tables,
                     slot_mapping=slot_mapping,
                     pixel_values=pixel_values,
                     image_bound=image_bound,
@@ -557,6 +620,15 @@ class InferEngine(_infinilm.InferEngine):
                     visual_token_ranges=visual_token_ranges,
                     target_hidden_states=target_hidden_states,
                     sample_all_positions=sample_all_positions,
+                    fuse_mtp_draft=fuse_mtp_draft,
+                    mtp_prefill_next_tokens=mtp_prefill_next_tokens,
+                    fuse_mtp_refresh=fuse_mtp_refresh,
+                    fuse_packed_mtp_proposal=fuse_packed_mtp_proposal,
+                    packed_proposal_input=(
+                        self._build_input(**packed_proposal_input)
+                        if packed_proposal_input is not None
+                        else None
+                    ),
                     temperature=temperature,
                     top_k=top_k,
                     top_p=top_p,
@@ -567,6 +639,11 @@ class InferEngine(_infinilm.InferEngine):
                 "output_ids": infinicore.Tensor(output.output_ids),
                 "logits": infinicore.Tensor(output.logits),
                 "hidden_states": infinicore.Tensor(output.hidden_states),
+                "draft_ids": (
+                    infinicore.Tensor(output.draft_ids)
+                    if getattr(output, "draft_ids", None) is not None
+                    else None
+                ),
                 "execution_report": output.execution_report,
             }
         except BaseException as e:

@@ -7,7 +7,9 @@
 #include "execution/graph/graph_manager.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <infini/rt.h>
+#include <vector>
 
 namespace infinilm::runtime {
 class Runtime : public std::enable_shared_from_this<Runtime> {
@@ -17,6 +19,17 @@ private:
     void drainBeforeHostCopyUnwind() noexcept;
     const uint64_t owner_generation_;
     infini::rt::runtime::Stream stream_ = nullptr;
+    infini::rt::runtime::Stream graph_aux_stream_ = nullptr;
+    bool recording_parallel_region_{false};
+    infini::rt::runtime::Stream graph_extra_stream_ = nullptr;
+    infini::rt::runtime::Stream recording_aux_stream_ = nullptr;
+    std::vector<std::shared_ptr<Memory>> graph_aux_branch_allocations_;
+    void recordGraphStreamDependency(infini::rt::runtime::Stream source,
+                                     infini::rt::runtime::Stream target);
+    // A suballocation retains its backing block. The runtime holds no strong
+    // reference because the block itself owns the runtime.
+    std::weak_ptr<Memory> parameter_block_;
+    size_t parameter_cursor_{0};
     std::unique_ptr<infini::rt::ReusableMemoryPool> device_memory_allocator_;
     std::unique_ptr<::infinilm::execution::graph::GraphManager> graph_manager_;
 
@@ -41,6 +54,10 @@ public:
 
     Device device() const;
     infini::rt::runtime::Stream stream() const;
+    infini::rt::runtime::Stream graphSubmissionStream() const;
+    bool recordingParallelRegion() const;
+    void recordGraphParallelBranches(const std::function<void()> &auxiliary,
+                                     const std::function<void()> &primary, const std::function<void()> &extra = {});
 
     void syncStream();
     void syncDevice();
@@ -58,6 +75,13 @@ public:
     bool retainGraphMemory(const std::shared_ptr<Memory> &memory);
 
     void memcpyH2D(void *dst, const void *src, size_t size, bool async = true);
+    struct HostUpload {
+        void *destination;
+        const void *source;
+        size_t size;
+    };
+    // The caller owns both endpoints until this synchronous batch returns.
+    void memcpyH2DBatch(const std::vector<HostUpload> &uploads);
     void memcpyD2H(void *dst, const void *src, size_t size);
     void memcpyD2D(void *dst, const void *src, size_t size, bool async = true);
 

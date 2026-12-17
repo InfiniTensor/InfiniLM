@@ -13,6 +13,7 @@ import os
 import queue
 import threading
 import time
+import traceback
 import uuid
 from typing import AsyncIterator, List, Optional, Union
 
@@ -219,8 +220,13 @@ class LLMEngine:
                 and (
                     type(self.processor).build_model_inputs
                     is not BasicLLMProcessor.build_model_inputs
-                    or self.model_runner.speculative_runner is not None
-                    or config.use_mla
+                    or (
+                        (
+                            self.model_runner.speculative_runner is not None
+                            or config.use_mla
+                        )
+                        and not self.model_runner.dsv4_split_prefill_decode
+                    )
                 )
             ):
                 raise ValueError(
@@ -243,6 +249,11 @@ class LLMEngine:
                 ),
                 chunked_prefill_size=config.chunked_prefill_size,
                 enable_mixed_batching=config.enable_mixed_batching,
+                enable_deepseek_v4_cache=model_engine.model_type == "deepseek_v4",
+                decode_lookahead_tokens=config.num_draft_tokens,
+                decode_query_budget=2
+                if self.model_runner.dsv4_split_prefill_decode
+                else 1,
             )
             if model_engine.model_type == "videonsa":
                 self.model_runner.bind_nsa_scheduler(self.scheduler)
@@ -386,8 +397,16 @@ class LLMEngine:
         """
         # Schedule the next unit of work, which may be model execution,
         # connector control metadata, or both.
+        step_timing = os.environ.get("INFINILM_STEP_TIMING") == "1"
+        step_started = time.perf_counter()
         scheduler_output = self.scheduler.schedule()
+        schedule_finished = time.perf_counter()
         if scheduler_output is None:
+            if step_timing:
+                logger.info(
+                    "step timing: idle schedule_ms=%.3f",
+                    (schedule_finished - step_started) * 1000,
+                )
             return False
 
         requests = tuple(scheduler_output.scheduled_requests)
@@ -407,6 +426,7 @@ class LLMEngine:
             raise RuntimeError("scheduled batch has conflicting request identity")
         with self._model_lock:
             runner_output = self.model_runner.execute_model(scheduler_output)
+        model_finished = time.perf_counter()
         # Validate the entire returned batch before connector, KV, token or queue
         # consumption. Native writes/SPEC reservation commits already happened.
         if (
@@ -437,7 +457,18 @@ class LLMEngine:
         )
         self.scheduler.accept_model_output(requests, generations, physical_rows)
         self.scheduler.update_from_output(runner_output)
+        scheduler_update_finished = time.perf_counter()
         self._update_requests(requests, sampled_token_ids)
+        update_finished = time.perf_counter()
+        if step_timing:
+            logger.info(
+                "step timing: schedule_ms=%.3f model_ms=%.3f scheduler_ms=%.3f request_ms=%.3f total_ms=%.3f",
+                (schedule_finished - step_started) * 1000,
+                (model_finished - schedule_finished) * 1000,
+                (scheduler_update_finished - model_finished) * 1000,
+                (update_finished - scheduler_update_finished) * 1000,
+                (update_finished - step_started) * 1000,
+            )
 
         # Return False (no immediate work) only when no requests were scheduled
         # and no KV transfers completed in this step.
@@ -490,6 +521,15 @@ class LLMEngine:
             requests, sampled_token_ids
         )
         for req, token_ids in zip(requests, sampled_token_ids):
+            if req.kv_recompute_until is not None:
+                computed = req.num_local_cached_tokens + len(req.slot_mapping)
+                self.scheduler.commit_computed_tokens(req, computed)
+                req.num_computed_tokens = computed
+                if computed == req.kv_recompute_until:
+                    req.kv_recompute_until = None
+                if req.is_aborted() and not self._async_abort_owner:
+                    _finalize_aborted_request(req, FinishReason.CANCELED)
+                continue
             # A chunked prefill step computes prompt tokens only;
             # its sampled row predicts a mid-prompt position and is
             # discarded. Advance the computed boundary to the chunk
@@ -536,7 +576,20 @@ class LLMEngine:
                     pending_tokens = list(
                         req.generated_token_ids[req._token_decode_offset :]
                     ) + [token_id]
-                delta = self.tokenizer.decode(pending_tokens)
+                if len(pending_tokens) == 1 and getattr(
+                    self.scheduler, "enable_deepseek_v4_cache", False
+                ):
+                    cache = getattr(self, "_v4_decoded_tokens", None)
+                    if cache is None or cache[0] is not self.tokenizer:
+                        self._v4_decoded_tokens = cache = (self.tokenizer, {})
+                    delta = cache[1].get(token_id)
+                    if delta is None:
+                        delta = self.tokenizer.decode(pending_tokens)
+                        if len(cache[1]) >= 8192:
+                            cache[1].clear()
+                        cache[1][token_id] = delta
+                else:
+                    delta = self.tokenizer.decode(pending_tokens)
                 holds_back = bool(delta) and delta.endswith("\ufffd")
 
                 # Token, text, finish reason, and output form one commit.
@@ -1245,6 +1298,13 @@ class AsyncLLMEngine:
                 except Exception:
                     # Logging cannot undo the fault latch or request notifications.
                     pass
+                error_file = os.environ.get("INFINILM_ERROR_FILE")
+                if error_file:
+                    try:
+                        with open(error_file, "w", encoding="utf-8") as stream:
+                            traceback.print_exc(file=stream)
+                    except Exception:
+                        pass
                 break
 
     def add_request(

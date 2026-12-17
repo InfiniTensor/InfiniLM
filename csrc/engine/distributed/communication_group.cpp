@@ -147,7 +147,8 @@ void submitNow(Runtime &runtime, Tensor output, const Tensor &input,
 // key, dispatcher, instance/cache, derived operator or computation policy.
 template <typename NativeCall>
 void submitCollective(Runtime &runtime, Tensor output, const Tensor &input,
-                      bool capture_safe, NativeCall native_call) {
+                      bool capture_safe,
+                      NativeCall native_call) {
     requireSubmissionPolicy(runtime);
     if (!runtime.isGraphRecording()) {
         submitNow(runtime, output, input, native_call);
@@ -304,7 +305,12 @@ void allreduce_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor o
     requireSubmissionPolicy(runtime);
     const auto dtype = cclDataType(input->dtype());
     const auto count = input->numel();
-    submitCollective(runtime, output, input, true,
+    const auto *hccl_expansion_mode = std::getenv("HCCL_OP_EXPANSION_MODE");
+    const bool ascend_graph_safe = hccl_expansion_mode != nullptr
+                                && std::string(hccl_expansion_mode) == "AIV";
+    const bool capture_safe = runtime.device().type() != infini::rt::Device::Type::kAscend
+                           || ascend_graph_safe;
+    submitCollective(runtime, output, input, capture_safe,
                      [count, dtype, op, communicator](const void *src, void *dst, void *stream) {
                          return infinicclAllReduce(src, dst, count, dtype, op, communicator, stream);
                      });
@@ -469,6 +475,8 @@ CommunicationGroup::CommunicationGroup(const DistConfig &dist_config,
     try {
         if (tp_size > 1) {
             const bool use_single_node_init_all = device_type_ == infinilm::runtime::Device::Type::kCambricon;
+            // Upstream InfiniCCL implements HCCL communicator creation through
+            // GetUniqueId + CommInitRank only; CommInitAll is not available.
             if (use_single_node_init_all) {
                 try {
                     if (infinicclCommInitAll(
