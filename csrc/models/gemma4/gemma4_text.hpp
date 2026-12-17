@@ -58,6 +58,8 @@ private:
     bool use_ple_;
     bool use_moe_;
     bool moe_scaled_{false};
+    bool layer_scalar_loaded_{false};
+    double layer_scalar_value_{1.0};
     std::shared_ptr<infinilm::layers::RMSNorm> input_layernorm_;
     std::shared_ptr<Gemma4Attention> self_attn_;
     std::shared_ptr<infinilm::layers::RMSNorm> post_attention_layernorm_;

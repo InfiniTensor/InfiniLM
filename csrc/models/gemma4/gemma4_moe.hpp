@@ -27,10 +27,17 @@ public:
         infinilm::runtime::Runtime &runtime,
         const infinilm::runtime::Tensor &hidden_flat) const;
 
+    void process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
+
     infinilm::runtime::Tensor per_expert_scale() const { return per_expert_scale_; }
     size_t num_experts() const { return num_experts_; }
 
 private:
+    bool router_scaled_{false};
+    mutable size_t workspace_tokens_{0};
+    mutable infinilm::runtime::Tensor scores_workspace_;
+    mutable infinilm::runtime::Tensor indices_workspace_;
+    mutable infinilm::runtime::Tensor scratch_workspace_;
     size_t hidden_size_;
     size_t num_experts_;
     size_t top_k_experts_;

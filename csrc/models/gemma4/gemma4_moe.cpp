@@ -45,6 +45,24 @@ Gemma4Router::Gemma4Router(infinilm::runtime::Runtime &runtime,
     }
 }
 
+void Gemma4Router::process_weights_after_loading(
+    infinilm::runtime::Runtime &runtime, bool /*pre_transpose*/) {
+    if (router_scaled_) {
+        return;
+    }
+    // route = softmax(proj(rms_norm(x) * scale * hidden^-0.5)); fold the
+    // constant scale into proj.weight so decode skips two elementwise kernels
+    // per MoE layer.
+    auto proj_weight = proj_->weight();
+    auto scaled = gemma4_mul_tensor(runtime, proj_weight, scale_);
+    scaled = gemma4_mul_scalar(runtime, scaled, 1.0 / std::sqrt(static_cast<double>(hidden_size_)));
+    proj_weight->copy_from(runtime, scaled);
+    if (runtime.device().type() != infinilm::runtime::Device::Type::kCpu) {
+        runtime.syncStream();
+    }
+    router_scaled_ = true;
+}
+
 std::pair<infinilm::runtime::Tensor, infinilm::runtime::Tensor> Gemma4Router::forward(
     infinilm::runtime::Runtime &runtime,
     const infinilm::runtime::Tensor &hidden_flat) const {
@@ -53,16 +71,26 @@ std::pair<infinilm::runtime::Tensor, infinilm::runtime::Tensor> Gemma4Router::fo
     }
     auto normed = gemma4_rms_norm_raw(
         runtime, hidden_flat, norm_weight_, static_cast<float>(rms_norm_eps_));
-    auto scaled = gemma4_mul_tensor(runtime, normed, scale_);
-    scaled = gemma4_mul_scalar(runtime, scaled, 1.0 / std::sqrt(static_cast<double>(hidden_size_)));
-    auto logits = proj_->forward(runtime, scaled);
+    auto logits = proj_->forward(runtime, normed);
     const size_t tokens = hidden_flat->size(0);
-    auto scores = infinilm::runtime::Tensor::empty(
-        runtime, {tokens, top_k_experts_}, infinilm::runtime::DataType::kFloat32);
-    auto indices = infinilm::runtime::Tensor::empty(
-        runtime, {tokens, top_k_experts_}, infinilm::runtime::DataType::kInt32);
-    auto scratch = infinilm::runtime::Tensor::empty(
-        runtime, {tokens, top_k_experts_}, infinilm::runtime::DataType::kInt32);
+    if (workspace_tokens_ < tokens) {
+        workspace_tokens_ = tokens;
+        scores_workspace_ = infinilm::runtime::Tensor::empty(
+            runtime, {tokens, top_k_experts_}, infinilm::runtime::DataType::kFloat32);
+        indices_workspace_ = infinilm::runtime::Tensor::empty(
+            runtime, {tokens, top_k_experts_}, infinilm::runtime::DataType::kInt32);
+        scratch_workspace_ = infinilm::runtime::Tensor::empty(
+            runtime, {tokens, top_k_experts_}, infinilm::runtime::DataType::kInt32);
+    }
+    auto scores = workspace_tokens_ == tokens
+                      ? scores_workspace_
+                      : scores_workspace_->narrow({{0, 0, tokens}});
+    auto indices = workspace_tokens_ == tokens
+                       ? indices_workspace_
+                       : indices_workspace_->narrow({{0, 0, tokens}});
+    auto scratch = workspace_tokens_ == tokens
+                       ? scratch_workspace_
+                       : scratch_workspace_->narrow({{0, 0, tokens}});
     infini::ops::TopkSoftmaxConfig topk_config{0.0f, 0.0f};
     topk_config.set_implementation_index(
         infini::ops::TopkSoftmax::DefaultConfig(runtime.device().type()).implementation_index());

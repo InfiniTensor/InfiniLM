@@ -167,11 +167,29 @@ infinilm::runtime::Tensor Gemma4DecoderLayer::forward(
         projected = post_per_layer_input_norm_->forward(runtime, projected);
         hidden = gemma4_add(runtime, residual, projected);
     }
-    return gemma4_mul_tensor(runtime, hidden, layer_scalar_);
+    return gemma4_mul_scalar(runtime, hidden, layer_scalar_value_);
 }
 
 void Gemma4DecoderLayer::process_weights_after_loading(
     infinilm::runtime::Runtime &runtime, bool /*pre_transpose*/) {
+    if (!layer_scalar_loaded_) {
+        auto bytes = download_contiguous(runtime, layer_scalar_);
+        if (bytes.size() < 2) {
+            throw std::runtime_error("Gemma4 layer_scalar is empty");
+        }
+        if (layer_scalar_->dtype() == infinilm::runtime::DataType::kBFloat16) {
+            uint16_t bits = 0;
+            std::memcpy(&bits, bytes.data(), sizeof(bits));
+            layer_scalar_value_ = bf16_bits_to_float(bits);
+        } else if (layer_scalar_->dtype() == infinilm::runtime::DataType::kFloat32) {
+            float value = 0.0f;
+            std::memcpy(&value, bytes.data(), sizeof(value));
+            layer_scalar_value_ = static_cast<double>(value);
+        } else {
+            throw std::runtime_error("Gemma4 layer_scalar must be bf16 or fp32");
+        }
+        layer_scalar_loaded_ = true;
+    }
     if (!use_moe_ || moe_scaled_) {
         return;
     }
