@@ -18,6 +18,8 @@ public:
 private:
     double norm_eps_, hc_eps_;
     int64_t iterations_;
+    int64_t peer_group_ = 0, peer_rank_ = 0;
+    runtime::Tensor peer_signals_;
     runtime::Tensor attn_norm_, ffn_norm_, attn_fn_, attn_scale_, attn_base_, ffn_fn_, ffn_scale_, ffn_base_;
     std::shared_ptr<DeepseekV4Attention> attn_;
     std::shared_ptr<DeepseekV4MoE> ffn_;

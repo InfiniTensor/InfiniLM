@@ -83,6 +83,12 @@ DeepseekV4ForCausalLM::DeepseekV4ForCausalLM(Runtime &runtime, std::shared_ptr<c
             && (ep.backend != layers::moe::EPBackend::LocalAllReduce || ep.ep_size != static_cast<size_t>(rank.tp_size)))) {
         throw std::invalid_argument("DeepSeek V4 TP must divide attention heads/O groups; EP requires local_allreduce matching TP");
     }
+    using PeerSelect = infini::ops::PeerVocabSelectInfinilm;
+    if (rank.atomic_peer_group && !PeerSelect::active_implementation_indices(runtime.device().type()).empty()) {
+        selection_signals_ = Tensor::empty(runtime, {PeerSelect::kSignalWords}, DataType::kInt32);
+        const std::vector<int32_t> zero(PeerSelect::kSignalWords);
+        runtime.memcpyH2D(selection_signals_->data(), zero.data(), selection_signals_->nbytes(), false);
+    }
     model_config_ = config;
     const auto hidden = config->get<size_t>("hidden_size"), vocab = config->get<size_t>("vocab_size");
     embed_ = bind_weight("embed.weight", weights::Weight(runtime, {vocab, hidden}, DataType::kBFloat16));
@@ -262,7 +268,7 @@ InfinilmModel::Output DeepseekV4ForCausalLM::forward_impl(const Input &input, gl
         output.output_ids = {};
         output.logits = gather_logits(runtime, output.logits, rank_);
     } else if (!output.output_ids) {
-        output.output_ids = greedy_tokens(runtime, output.logits, rank_);
+        output.output_ids = greedy_tokens(runtime, output.logits, rank_, selection_signals_);
     }
     for (size_t i = 0; i < batch; ++i) {
         (draft ? batch_states[i]->mtp_next_position : batch_states[i]->next_position) = total[i];
@@ -281,7 +287,7 @@ InfinilmModel::Output DeepseekV4ForCausalLM::forward_prepared(const Input &input
         auto output = mtp_->forward(runtime, ids, *input.target_hidden_states, starts, batch_states,
                                     query_positions, window_rope_, input.sample_all_positions, return_all_hidden_states, schedules, plan);
         if (plan) {
-            output.output_ids = greedy_tokens(runtime, output.logits, rank_);
+            output.output_ids = greedy_tokens(runtime, output.logits, rank_, selection_signals_);
         }
         return output;
     }
@@ -321,7 +327,7 @@ InfinilmModel::Output DeepseekV4ForCausalLM::forward_prepared(const Input &input
     // Reduce two values per rank for greedy decode. Raw callers gather
     // the local logits explicitly after replay.
     if (plan && (!mtp_ || tokens > 1)) {
-        return {local, hidden_states, greedy_tokens(runtime, local, rank_)};
+        return {local, hidden_states, greedy_tokens(runtime, local, rank_, selection_signals_)};
     }
     return {local, hidden_states};
 }

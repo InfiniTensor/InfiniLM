@@ -3,6 +3,7 @@
 
 #include "../../engine/distributed/communication_group.hpp"
 #include "../../execution/submit.hpp"
+#include <base/peer_vocab_select_infinilm.h>
 #include <cmath>
 
 namespace infinilm::models::deepseek_v4 {
@@ -57,7 +58,8 @@ inline Tensor gather_logits(Runtime &runtime, const Tensor &local, const engine:
     return logits;
 }
 
-inline Tensor greedy_tokens(Runtime &runtime, const Tensor &logits, const engine::distributed::RankInfo &rank) {
+inline Tensor greedy_tokens(Runtime &runtime, const Tensor &logits, const engine::distributed::RankInfo &rank,
+                            const Tensor &peer_signals = {}) {
     auto tokens = Tensor::empty(runtime, {logits->size(0), logits->size(1)}, DataType::kInt64);
     const auto rows = tokens->numel(), width = logits->size(2);
     const auto local = logits->view({rows, width});
@@ -68,6 +70,13 @@ inline Tensor greedy_tokens(Runtime &runtime, const Tensor &logits, const engine
         using Op = infini::ops::VocabParallelArgmaxInfinilm;
         auto candidates = Tensor::empty(runtime, {rows, static_cast<size_t>(rank.tp_size), 2}, DataType::kFloat32);
         execution::submit<Op>(runtime, Op::DefaultConfig(type), local, tokens, static_cast<int64_t>(rank.tp_rank), candidates);
+        if (peer_signals && runtime.isGraphRecording() && rows <= 32) {
+            using Select = infini::ops::PeerVocabSelectInfinilm;
+            execution::submit<Select>(runtime, execution::RecordingPolicy::DeviceOnly, Select::DefaultConfig(type),
+                                       candidates, static_cast<int64_t>(width), peer_signals, rank.atomic_peer_group,
+                                       static_cast<int64_t>(rank.tp_rank), tokens);
+            return tokens;
+        }
         engine::distributed::allreduce_(runtime, candidates, candidates, infinicclSum, rank.comm);
         execution::submit<Op>(runtime, Op::DefaultConfig(type), candidates, static_cast<int64_t>(width), tokens);
     }

@@ -61,6 +61,10 @@ struct RankInfo {
     int tp_rank;
     // Local communicator for current node
     infinicclComm_t comm;
+#if defined(INFINILM_V4_BLOCK_FP8)
+    // Unique process-local identity for registered peer-memory operators.
+    int64_t atomic_peer_group = 0;
+#endif
     // Inter-node pipeline parallelism size
     int pp_size;
     // Inter-node pipeline parallelism stage number of this node
@@ -114,6 +118,9 @@ public:
     ~CommunicationGroup();
 
 protected:
+#if defined(INFINILM_V4_BLOCK_FP8)
+    int64_t atomic_peer_group_ = 0;
+#endif
     DistConfig dist_config_;
     infinilm::runtime::Device::Type device_type_;
     parallel::Topology topology_;

@@ -399,7 +399,7 @@ Tensor DeepseekV4Attention::forward(Runtime &runtime, const Tensor &x,
 }
 
 Tensor DeepseekV4Attention::output_projection(Runtime &runtime, Tensor out,
-                                              const Tensor &query_positions, const Tensor &table) const {
+                                              const Tensor &query_positions, const Tensor &table, bool defer_reduce) const {
     const auto type = runtime.device().type();
     const auto tokens = out->size(0);
     auto low_rank = Tensor::empty(runtime, {groups_, tokens, o_rank_}, DataType::kBFloat16);
@@ -417,14 +417,14 @@ Tensor DeepseekV4Attention::output_projection(Runtime &runtime, Tensor out,
     auto merged = groups_ == 1 ? low_rank->view({tokens, o_rank_})
                                : low_rank->permute({1, 0, 2})->contiguous(runtime)->view({tokens, groups_ * o_rank_});
     auto result = wo_b_->forward(runtime, merged);
-    if (communicator_) {
+    if (communicator_ && !defer_reduce) {
         engine::distributed::allreduce_(runtime, result, result, infinicclSum, communicator_);
     }
     return result;
 }
 Tensor DeepseekV4Attention::forward_prepared(Runtime &runtime, const Tensor &x,
                                              DecodeGraphPlan &plan, size_t layer, const Tensor &table, MlaSchedules &schedules,
-                                             const DeepseekV4QueryInput &packed) const {
+                                             bool defer_reduce, const DeepseekV4QueryInput &packed) const {
     const auto type = runtime.device().type();
     const auto batch = plan.tokens->size(0), count = plan.tokens->size(1);
     const auto &cache = plan.role == DecodeGraphRole::TargetVerify ? plan.storage->layers[layer] : plan.storage->mtp;
@@ -487,7 +487,7 @@ Tensor DeepseekV4Attention::forward_prepared(Runtime &runtime, const Tensor &x,
                                                                  m.lengths, sink_, extra_cache, extra_indices, extra_lengths, m.metadata, m.splits,
                                                                  int64_t{256}, static_cast<int64_t>(cache.compressed_page_size),
                                                                  std::pow(512.0, -0.5), out->view({batch * count, 1, heads_, 512}));
-    return output_projection(runtime, out, plan.query_positions, table);
+    return output_projection(runtime, out, plan.query_positions, table, defer_reduce);
 }
 } // namespace infinilm::models::deepseek_v4
 #endif

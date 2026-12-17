@@ -39,6 +39,7 @@ private:
                               DecodeGraphPlan &plan, const std::vector<size_t> &starts,
                               const std::vector<cache::DeepseekV4Cache *> &states) const;
     engine::distributed::RankInfo rank_;
+    runtime::Tensor selection_signals_;
     runtime::Tensor embed_, head_, norm_, hc_fn_, hc_scale_, hc_base_, window_rope_, compress_rope_;
     std::vector<std::shared_ptr<DeepseekV4DecoderLayer>> layers_;
     std::shared_ptr<DeepseekV4MTP> mtp_;

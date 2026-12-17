@@ -166,7 +166,7 @@ DeepseekV4MoE::DeepseekV4MoE(Runtime &runtime, const config::ModelConfig &config
     dispatcher_->initialize(runtime, workspace_);
 }
 
-Tensor DeepseekV4MoE::forward(Runtime &runtime, const Tensor &x, const Tensor &ids) const {
+Tensor DeepseekV4MoE::forward(Runtime &runtime, const Tensor &x, const Tensor &ids, bool defer_reduce) const {
     const auto type = runtime.device().type();
     const auto tokens = x->size(0);
     auto logits = project(runtime, x, gate_);
@@ -199,6 +199,9 @@ Tensor DeepseekV4MoE::forward(Runtime &runtime, const Tensor &x, const Tensor &i
     }
     out = packed_->forward(runtime, x, weights, selected, dispatched.expert_map, expert_tp_ ? shared_.get() : nullptr,
                            bytes, scales);
+    if (defer_reduce && expert_tp_) {
+        return out;
+    }
     layers::moe::CombineInput combined;
     combined.hidden_states = out;
     out = dispatcher_->combine(runtime, combined, workspace_);
