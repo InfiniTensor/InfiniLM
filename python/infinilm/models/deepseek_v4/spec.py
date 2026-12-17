@@ -5,6 +5,7 @@ import copy
 from dataclasses import dataclass
 from typing import Any
 
+
 @dataclass(frozen=True)
 class LayerSpec:
     layer_id: int

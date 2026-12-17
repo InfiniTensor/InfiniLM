@@ -1090,6 +1090,15 @@ void RankWorker::thread_loop() {
                                 }
 
                                 output_ids = output_ids->to(*runtime_, infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
+#if defined(INFINILM_V4_FULL_INT8)
+                                // V4 returns compact MTP proposals alongside the sampled tokens.
+                                // Copy both on the worker stream before its existing synchronization.
+                                if (hidden_states && hidden_states->ndim() == 1
+                                    && hidden_states->dtype() == infinilm::runtime::DataType::kInt64
+                                    && model_config_->get<std::string>("model_type") == "deepseek_v4") {
+                                    hidden_states = hidden_states->to(*runtime_, infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
+                                }
+#endif
 
                                 runtime_->syncStream();
                                 if (nsa_pool_epoch_) {

@@ -451,6 +451,9 @@ std::shared_ptr<::infinilm::execution::graph::Graph> Runtime::stopGraphRecording
     std::shared_ptr<::infinilm::execution::graph::Graph> graph;
     try {
         graph = graph_manager_->stop_recording();
+#if defined(INFINILM_V4_FULL_INT8)
+        graph->allocate_workspace(*this);
+#endif
     } catch (...) {
         const auto original_error = std::current_exception();
         try {

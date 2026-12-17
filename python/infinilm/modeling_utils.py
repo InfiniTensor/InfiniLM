@@ -355,38 +355,85 @@ def load_model_state_dict_by_file(
         if is_qwen35
         else "model.embed_tokens.weight"
     )
-    # Ernie uses selected native reads through its single group iterator below.
-    raw_checkpoint = (
-        not is_ernie
-        and (
-            remapper
-            in (
-                None,
-                _remap_mamba,
-                _remap_glm4,
-                _remap_chatglm,
-                _remap_videonsa,
-                _remap_gpt2,
-                _remap_qwen3_next,
-                _remap_qwen3_5,
-                _remap_qwen3_5_moe,
-                _remap_clover_moe,
-                _remap_kimi_k3,
-            )
-            or (
-                remapper is _remap_baichuan
-                and (
-                    not is_baichuan2
-                    or dtype
-                    in (infinicore.float32, infinicore.float16, infinicore.bfloat16)
+    if _v4_profile == "full_int8":
+        # Ernie uses selected native reads through its single group iterator below.
+        thead = (
+            model.hf_config.get("model_type") == "deepseek_v4"
+            and "W8A8"
+            in (model.hf_config.get("quantization_config") or {}).get("config_groups", {})
+            and model.hf_config["quantization_config"].get("quant_method")
+            == "compressed-tensors"
+        )
+        if thead:
+            from .models.deepseek_v4.spec import V4Spec
+            from .models.deepseek_v4.thead import prepare_shard
+
+            V4Spec.from_config(model.hf_config)
+        raw_checkpoint = (
+            not thead
+            and not is_ernie
+            and (
+                remapper
+                in (
+                    None,
+                    _remap_mamba,
+                    _remap_glm4,
+                    _remap_chatglm,
+                    _remap_videonsa,
+                    _remap_gpt2,
+                    _remap_qwen3_next,
+                    _remap_qwen3_5,
+                    _remap_qwen3_5_moe,
+                    _remap_clover_moe,
+                    _remap_kimi_k3,
+                )
+                or (
+                    remapper is _remap_baichuan
+                    and (
+                        not is_baichuan2
+                        or dtype
+                        in (infinicore.float32, infinicore.float16, infinicore.bfloat16)
+                    )
                 )
             )
+            and (
+                scale_emb == 1.0
+                or dtype in (infinicore.float32, infinicore.float16, infinicore.bfloat16)
+            )
         )
-        and (
-            scale_emb == 1.0
-            or dtype in (infinicore.float32, infinicore.float16, infinicore.bfloat16)
+    else:
+        # Ernie uses selected native reads through its single group iterator below.
+        raw_checkpoint = (
+            not is_ernie
+            and (
+                remapper
+                in (
+                    None,
+                    _remap_mamba,
+                    _remap_glm4,
+                    _remap_chatglm,
+                    _remap_videonsa,
+                    _remap_gpt2,
+                    _remap_qwen3_next,
+                    _remap_qwen3_5,
+                    _remap_qwen3_5_moe,
+                    _remap_clover_moe,
+                    _remap_kimi_k3,
+                )
+                or (
+                    remapper is _remap_baichuan
+                    and (
+                        not is_baichuan2
+                        or dtype
+                        in (infinicore.float32, infinicore.float16, infinicore.bfloat16)
+                    )
+                )
+            )
+            and (
+                scale_emb == 1.0
+                or dtype in (infinicore.float32, infinicore.float16, infinicore.bfloat16)
+            )
         )
-    )
 
     index_file_path = os.path.join(model_path, "model.safetensors.index.json")
     weight_map = None
@@ -435,38 +482,73 @@ def load_model_state_dict_by_file(
 
     def checkpoint_batches():
         if is_ernie:
-            if file_list:
-                catalog = _ernie_checkpoint_catalog(file_list, weight_map)
+            if _v4_profile == "full_int8":
+                if file_list:
+                    catalog = _ernie_checkpoint_catalog(file_list, weight_map)
 
-                def read_keys(file_path, names):
-                    raw = True
-                    if names and all(
-                        re.fullmatch(
-                            r"model\.layers\.\d+\.mlp\.experts\.\d+\."
-                            r"(?:gate_proj|up_proj|down_proj)\.(?:weight|bias)",
-                            name,
-                        )
-                        for name in names
-                    ):
-                        with SafeTensorsMmap(file_path) as shard:
-                            raw = all(
-                                shard.tensors[name].dtype in ("F16", "BF16", "F32")
-                                for name in names
+                    def read_keys(file_path, names):
+                        raw = True
+                        if names and all(
+                            re.fullmatch(
+                                r"model\.layers\.\d+\.mlp\.experts\.\d+\."
+                                r"(?:gate_proj|up_proj|down_proj)\.(?:weight|bias)",
+                                name,
                             )
-                    return _load_checkpoint_shard(
-                        file_path, None, (), raw=raw, keys=names
-                    )
-            else:
-                file_path = os.path.join(model_path, "pytorch_model.bin")
-                if not os.path.exists(file_path):
-                    raise KeyError("Weight file not found.")
-                source = _load_pytorch_bin(file_path)
-                catalog = {
-                    name: (None, tuple(tensor.shape)) for name, tensor in source.items()
-                }
+                            for name in names
+                        ):
+                            with SafeTensorsMmap(file_path) as shard:
+                                raw = all(
+                                    shard.tensors[name].dtype in ("F16", "BF16", "F32")
+                                    for name in names
+                                )
+                        return _load_checkpoint_shard(
+                            file_path, None, (), raw=raw, keys=names
+                        )
 
-                def read_keys(_file_path, names):
-                    return {name: source.pop(name) for name in names}
+                else:
+                    file_path = os.path.join(model_path, "pytorch_model.bin")
+                    if not os.path.exists(file_path):
+                        raise KeyError("Weight file not found.")
+                    source = _load_pytorch_bin(file_path)
+                    catalog = {
+                        name: (None, tuple(tensor.shape)) for name, tensor in source.items()
+                    }
+
+                    def read_keys(_file_path, names):
+                        return {name: source.pop(name) for name in names}
+            else:
+                if file_list:
+                    catalog = _ernie_checkpoint_catalog(file_list, weight_map)
+
+                    def read_keys(file_path, names):
+                        raw = True
+                        if names and all(
+                            re.fullmatch(
+                                r"model\.layers\.\d+\.mlp\.experts\.\d+\."
+                                r"(?:gate_proj|up_proj|down_proj)\.(?:weight|bias)",
+                                name,
+                            )
+                            for name in names
+                        ):
+                            with SafeTensorsMmap(file_path) as shard:
+                                raw = all(
+                                    shard.tensors[name].dtype in ("F16", "BF16", "F32")
+                                    for name in names
+                                )
+                        return _load_checkpoint_shard(
+                            file_path, None, (), raw=raw, keys=names
+                        )
+                else:
+                    file_path = os.path.join(model_path, "pytorch_model.bin")
+                    if not os.path.exists(file_path):
+                        raise KeyError("Weight file not found.")
+                    source = _load_pytorch_bin(file_path)
+                    catalog = {
+                        name: (None, tuple(tensor.shape)) for name, tensor in source.items()
+                    }
+
+                    def read_keys(_file_path, names):
+                        return {name: source.pop(name) for name in names}
 
             for label, params in _iter_ernie_checkpoint_batches(
                 catalog, read_keys, model.hf_config, dtype
@@ -666,6 +748,21 @@ def load_model_state_dict_by_file(
                     ),
                     float(scale_emb),
                 )
+        if _v4_profile == "full_int8":
+            if model.hf_config.get("model_type") == "deepseek_v4":
+                if thead:
+                    model_param = prepare_shard(model_param, model_key_set)
+                # Compressor and indexer weights are optional per attention layer.
+                # Keep the tensors bound by this model's selected implementation.
+                model_param = {
+                    key: tensor
+                    for key, tensor in model_param.items()
+                    if (not key.startswith("mtp.") or "mtp.0.enorm.weight" in model_key_set)
+                    and (
+                        key in model_key_set
+                        or not re.match(r"^layers\.\d+\.attn\.(compressor|indexer)\.", key)
+                    )
+                }
         if is_pipeline_parallel:
             model_param = {
                 key: tensor
