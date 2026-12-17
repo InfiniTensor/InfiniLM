@@ -507,7 +507,13 @@ BatchMetadata make_batch(Runtime &rt, const InfinilmModel::Input &input,
     auto c128 = plans ? plans->c128 : engine::mtp_plan(metadata, positions, offsets, 128, classic_mtp_target);
     check_public_pages(tables, slots, page);
     Tensor padded_positions;
-    if (page && bucket && !writes && !ordinary_graph && classic_mtp_target && !is_mtp
+    // When the plan cache can retain several shapes, avoid scoring padded
+    // C4 rows for a mostly empty verification bucket. The bounded-memory
+    // single-plan path still uses its fixed allocation.
+    const bool sparse_scored_batch = bucket && offsets->numel() <= bucket / 2 + 1
+                                  && tables->size(1) > kC4IndexMaxUnscoredPages
+                                  && env_enabled("INFINILM_MTP_GRAPH_C3_TARGET_PLAN_CACHE");
+    if (page && bucket && !sparse_scored_batch && !writes && !ordinary_graph && classic_mtp_target && !is_mtp
         && input.mtp_graph_direct_commit && input.sample_all_positions && input.return_draft_hidden_states
         && !input.rollback_v4_cache && !input.mtp_scratch_step && !input.mtp_draft_cache_only
         && !input.mtp_last_logits && !input.target_hidden_states && !input.mtp_eager_packed_direct_commit
@@ -2535,7 +2541,7 @@ private:
                                      ? packed_mtp_decode_plans_.size()
                                      : 16;
         const size_t plan_count = retain_draft_shapes  ? draft_slots
-                                : retain_target_shapes ? 6
+                                : retain_target_shapes ? (target_pad_owners_ ? 2 : 6)
                                                        : short_plans.size();
         auto &recent = plans[0];
         const auto incoming = batch.tensors();

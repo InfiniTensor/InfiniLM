@@ -86,17 +86,20 @@ def flags(case, role, overrides=None):
     return chosen
 
 
-def create_engine(model, shape):
-    """Reserve pages for the declared upper bounds on prompt and output."""
-    pairs = [tuple(map(int, item.split("x"))) for item in shape.split()]
-    if not pairs or any(not 1 <= b <= 16 or not 1 <= length <= 4096 for b, length in pairs):
-        raise ValueError(shape)
-    budget = int(os.getenv("IND03_PREFILL_BUDGET", "4096"))
-    if budget < max(length for _, length in pairs):
-        raise ValueError("Prefill budget must fit the longest prompt")
-    blocks = max(32, max(b * ((2 * length + 255) // 256) for b, length in pairs))
+def configure_mtp(blocks, budget=4096):
+    """Configure a single ordered TP8 worker before importing the native engine."""
+    # Reserve a private verification page. Limit retained graphs when KV
+    # pages compete with the target and draft for device memory.
+    constrained = blocks >= 512
+    os.environ.update(
+        INFINICCL_TP8="ordered",
+        IND03_BURST="16",
+        IND03_TARGET_PAD_OWNERS="16",
+        IND03_TARGET_PREFILL_PACK="1" if constrained else "0",
+        INFINILM_MTP_GRAPH_C8_C4_ROW_SHARD="1" if constrained else "0",
+    )
     flags(
-        dict(width=2, tags=[], length=max(length for _, length in pairs), token_budget=budget),
+        dict(width=2, tags=[], length=budget, token_budget=budget),
         "optimized",
         {
             "INFINIOPS_DSV4_WIDE_DECODE_EXPERTS": "1",
@@ -108,6 +111,23 @@ def create_engine(model, shape):
     )
     if blocks >= 512:
         os.environ.update(INFINILM_DSV4_EXACT_CACHE="1", INFINILM_DSV4_TRIM_PREFILL="1")
+    os.environ.update(
+        INFINILM_MTP_GRAPH_C3_TARGET_PLAN_CACHE="0" if constrained else "1",
+        INFINILM_MTP_GRAPH_C8_C128_STATE_ONLY="0" if constrained else "1",
+        INFINILM_MTP_GRAPH_C3_DRAFT_PLAN_CACHE_32="0" if constrained else "1",
+    )
+
+
+def create_engine(model, shape):
+    """Reserve pages for the declared upper bounds on prompt and output."""
+    pairs = [tuple(map(int, item.split("x"))) for item in shape.split()]
+    if not pairs or any(not 1 <= b <= 16 or not 1 <= length <= 4096 for b, length in pairs):
+        raise ValueError(shape)
+    budget = int(os.getenv("IND03_PREFILL_BUDGET", "4096"))
+    if budget < max(length for _, length in pairs):
+        raise ValueError("Prefill budget must fit the longest prompt")
+    blocks = max(32, max(b * ((2 * length + 255) // 256) for b, length in pairs))
+    configure_mtp(blocks, budget)
     from infinilm.llm.llm import LLM
 
     print("InfiniLM start", time.strftime("%T"), model)
