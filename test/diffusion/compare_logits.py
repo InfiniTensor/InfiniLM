@@ -19,6 +19,11 @@ STAGES = (
     ("next_preview_logits", "preview of next block"),
 )
 
+# What positions each logit row belongs to. Two runs that disagree here did not
+# follow the same trajectory, and their logits are not comparable position by
+# position even when every array has the same shape.
+TRAJECTORY_KEYS = ("prompt_ids", "step1_transfer", "resolved_block")
+
 
 def parse_cases(value):
     """Return the workload ids given as a comma-separated list."""
@@ -53,6 +58,21 @@ def load(prefix, cases):
     if missing:
         raise FileNotFoundError(f"`{prefix}` has no record for case {missing}.")
     return [np.load(f"{prefix}_{case}.npz") for case in cases]
+
+
+def check_trajectory(truth, runs, labels):
+    """Fail if a run did not follow the trajectory of the truth it is compared to."""
+    for index, (reference, *candidates) in enumerate(zip(truth, *runs)):
+        for label, candidate in zip(labels, candidates):
+            for key in TRAJECTORY_KEYS:
+                if key not in reference or key not in candidate:
+                    continue
+                if not np.array_equal(reference[key], candidate[key]):
+                    raise ValueError(
+                        f"case {index}: `{label}` followed a different trajectory "
+                        f"from the truth (`{key}` differs); its logits are not "
+                        "comparable with this truth."
+                    )
 
 
 def gather(truth, runs, key, measure, *, truth_key=None):
@@ -116,8 +136,11 @@ def main():
         runs = [load(run.split("=", 1)[1], args.cases) for run in args.runs]
     except FileNotFoundError as error:
         parser.error(str(error))
-
     labels = [run.split("=", 1)[0] for run in args.runs]
+    try:
+        check_trajectory(truth, runs, labels)
+    except ValueError as error:
+        parser.error(str(error))
     rows = []
     for key, stage in STAGES:
         divergences, count = gather(truth, runs, key, kl_divergence)
