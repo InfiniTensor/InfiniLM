@@ -32,7 +32,7 @@ public:
         double admission_to_first_schedule_ms{-1.0};
     };
 
-    Scheduler(std::size_t blocks, std::size_t page_size, std::size_t max_batch, std::size_t budget, bool prefix_cache, const std::string &policy, std::size_t chunk_size);
+    Scheduler(std::size_t blocks, std::size_t page_size, std::size_t max_batch, std::size_t budget, bool prefix_cache, const std::string &policy, std::size_t chunk_size, const std::vector<StateGroup> &groups = {});
 
     void submit(
         std::string request_id,

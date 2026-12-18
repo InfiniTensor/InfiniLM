@@ -195,17 +195,19 @@ target("test_rank_barrier")
 target_end()
 
 if has_config("use-scheduler-v2") then
-    target("test_v2_prefill_budget")
-        set_default(false)
-        set_kind("binary")
-        set_languages("cxx17")
-        add_includedirs("csrc")
-        add_files("test/native/v2/prefill_budget_test.cpp",
-                  "csrc/v2/scheduler/scheduler.cpp", "csrc/v2/scheduler/block_allocator.cpp")
-        if is_plat("linux") then
-            add_syslinks("pthread")
-        end
-    target_end()
+    for _, name in ipairs({"prefill_budget", "state_groups"}) do
+        target("test_v2_" .. name)
+            set_default(false)
+            set_kind("binary")
+            set_languages("cxx17")
+            add_includedirs("csrc")
+            add_files("test/native/v2/" .. name .. "_test.cpp",
+                      "csrc/v2/scheduler/scheduler.cpp", "csrc/v2/scheduler/block_allocator.cpp")
+            if is_plat("linux") then
+                add_syslinks("pthread")
+            end
+        target_end()
+    end
 end
 
 for _, name in ipairs({"operator_tuning", "tensor_empty_view"}) do
