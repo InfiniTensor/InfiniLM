@@ -6,7 +6,7 @@
 namespace infinilm::v2 {
 
 std::vector<int64_t> NativeServingEngine::forward_replicas(const ScheduleBatch &batch) {
-    const auto dp = group_.replica_count();
+    const auto dp = group_->replica_count();
     auto parts = batch.empty() ? std::vector<ReplicaBatch>(dp) : split_replicas(batch, dp);
     std::vector<size_t> counts;
     for (const auto &part : parts) {
@@ -33,7 +33,7 @@ std::vector<int64_t> NativeServingEngine::forward_replicas(const ScheduleBatch &
     // counts, including nodes with no requests in this wave.
     if (!prefill && loop_.steps()) {
         const auto largest = *std::max_element(counts.begin(), counts.end());
-        const auto bucket = group_.decode_bucket(largest);
+        const auto bucket = group_->decode_bucket(largest);
         if (bucket && bucket <= scheduler_.block_size_) {
             for (auto &part : parts) {
                 pad_replica_decode(part, bucket, scheduler_.num_blocks_);
@@ -51,7 +51,7 @@ std::vector<int64_t> NativeServingEngine::forward_replicas(const ScheduleBatch &
         input.global_has_prefill = prefill;
         input.replica_tokens = counts;
     }
-    auto outputs = group_.run_replicas(std::move(inputs));
+    auto outputs = group_->run_replicas(std::move(inputs));
     std::vector<int64_t> result(batch.requests.size());
     for (size_t i = 0; i < dp; ++i) {
         const auto &tokens = outputs.ids[i];

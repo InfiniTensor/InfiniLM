@@ -1,0 +1,308 @@
+#include "process_rank_group.hpp"
+#include "../../config/config_factory.hpp"
+#include "completion_worker.hpp"
+#include "execution_ticket.hpp"
+#include "rank_inputs.hpp"
+#include "rank_protocol.hpp"
+#include <cerrno>
+#include <nlohmann/json.hpp>
+#include <spdlog/spdlog.h>
+#include <system_error>
+#ifdef __linux__
+#include <sys/socket.h>
+#endif
+
+namespace infinilm::v2::engine {
+namespace {
+using ipc::Packet;
+using Json = nlohmann::json;
+#ifdef __linux__
+void transfer(int fd, void *data, size_t size, bool send) {
+    char *p = static_cast<char *>(data);
+    while (size) {
+        const auto n = send ? ::send(fd, p, size, MSG_NOSIGNAL) : ::recv(fd, p, size, 0);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0) {
+            throw std::system_error(errno, std::generic_category(), "V2 rank transport");
+        }
+        if (!n) {
+            throw std::runtime_error("V2 rank peer disconnected");
+        }
+        p += n;
+        size -= n;
+    }
+}
+#else
+void transfer(int, void *, size_t, bool) { throw std::runtime_error("process ranks require Linux"); }
+#endif
+template <class T>
+void write_value(int fd, const T &value) {
+    static_assert(std::is_trivially_copyable_v<T>);
+    transfer(fd, const_cast<T *>(&value), sizeof(T), true);
+}
+template <class T>
+T read_value(int fd) {
+    static_assert(std::is_trivially_copyable_v<T>);
+    T value{};
+    transfer(fd, &value, sizeof(T), false);
+    return value;
+}
+
+struct Bootstrap {
+    size_t rank, world, replicas, pages, block_size, max_batch;
+    int device;
+    runtime::Device::Type type;
+    backends::AttentionBackend attention;
+    double fraction;
+    infinicclUniqueId world_id;
+};
+struct Communicator {
+    infinicclComm_t comm{};
+    void init(const infinicclUniqueId &id, size_t size, size_t rank) {
+        if (size > 1 && infinicclCommInitRank(&comm, static_cast<int>(size), id, static_cast<int>(rank)) != infinicclSuccess) {
+            throw std::runtime_error("cannot initialize V2 process communicator");
+        }
+    }
+    ~Communicator() {
+        if (comm) {
+            infinicclCommDestroy(comm);
+        }
+    }
+};
+infinicclUniqueId unique_id() {
+    infinicclUniqueId id{};
+    if (infinicclGetUniqueId(&id) != infinicclSuccess) {
+        throw std::runtime_error("V2 process group ID creation failed");
+    }
+    return id;
+}
+} // namespace
+
+void ipc::Packet::send(int fd) const {
+    write_value(fd, data_.size());
+    transfer(fd, const_cast<char *>(data_.data()), data_.size(), true);
+}
+ipc::Packet ipc::Packet::receive(int fd) {
+    Packet p;
+    auto bytes = read_value<size_t>(fd);
+    if (bytes > (size_t{1} << 30)) {
+        throw std::runtime_error("invalid V2 packet length");
+    }
+    p.data_.resize(bytes);
+    transfer(fd, p.data_.data(), bytes, false);
+    return p;
+}
+
+ProcessRankGroup::ProcessRankGroup(const ProcessOptions &process, const std::string &config,
+                                   const distributed::DistConfig &dist, runtime::Device::Type type, const cache::PagedKVCacheConfig &cache,
+                                   bool capture, backends::AttentionBackend attention, const GraphCaptureOptions &graphs, size_t dp)
+    : peers_(process.sockets), dp_(dp), tp_(peers_.size() / dp), pages_(cache.num_blocks()) {
+    if (peers_.size() != dist.tp_device_ids.size() || peers_.size() % dp) {
+        throw std::invalid_argument("invalid process rank count");
+    }
+    if (capture || dp != 1 || dist.moe_ep_size != 1) {
+        throw std::invalid_argument("process ranks currently require TP eager");
+    }
+    infini::rt::set_runtime_device_type(type);
+    const auto id = unique_id();
+    Packet config_message;
+    config_message.put(std::vector<char>(config.begin(), config.end()));
+    for (size_t i = 0; i < peers_.size(); ++i) {
+        int fd = peers_[i].first;
+        write_value(fd, Bootstrap{i, peers_.size(), dp, pages_, cache.block_size(), cache.max_batch_size(),
+                                  dist.tp_device_ids[i], type, attention, process.fraction, id});
+        config_message.send(fd);
+    }
+    pages_ = process.fraction ? process.max_pages : cache.num_blocks();
+    for (auto [fd, _] : peers_) {
+        pages_ = std::min(pages_, read_value<size_t>(fd));
+    }
+    if (!pages_) {
+        throw std::runtime_error("no KV pages available on V2 process ranks");
+    }
+    for (auto [fd, _] : peers_) {
+        write_value(fd, pages_);
+    }
+    for (auto [fd, _] : peers_) {
+        if (read_value<size_t>(fd) != pages_) {
+            throw std::runtime_error("rank cache size mismatch");
+        }
+    }
+    spdlog::info("V2 process ranks ready: ranks={} attention_tp={} dp={} KV pages={}", peers_.size(), tp_, dp_, pages_);
+}
+
+// Fan out a complete step before waiting for a single acknowledgement:
+// every rank must enter the same collectives, even on an idle replica.
+Submission ProcessRankGroup::dispatch(const StepPlan *plans) {
+    const uint64_t seq = ++sequence_;
+    for (size_t i = 0; i < dp_; ++i) {
+        auto packet = ipc::encode(seq, plans[i]);
+        for (size_t j = 0; j < tp_; ++j) {
+            packet.send(peers_[i * tp_ + j].first);
+        }
+    }
+    Submission out{};
+    for (size_t i = 0; i < peers_.size(); ++i) {
+        auto ack = read_value<Submission>(peers_[i].first);
+        if (ack.handle.sequence != seq) {
+            throw std::runtime_error("out of order V2 process acknowledgement");
+        }
+        if (i == 0) {
+            out = ack;
+        } else {
+            out.upload_bytes += ack.upload_bytes;
+            out.table_hits += ack.table_hits;
+        }
+    }
+    return out;
+}
+
+Submission ProcessRankGroup::submit(StepPlan plan) {
+    Submission out;
+    auto handle = ring_.submit(plan, [&](size_t &rows) {
+        rows = plan.total_lengths.size();
+        out = dispatch(&plan);
+    });
+    if (handle.sequence != out.handle.sequence) {
+        throw std::logic_error("process sequence mismatch");
+    }
+    return out;
+}
+ReplicaResults ProcessRankGroup::retire(uint64_t seq, const std::vector<size_t> &rows) {
+    ReplicaResults result;
+    result.ids.resize(dp_);
+    for (size_t i = 0; i < peers_.size(); ++i) {
+        auto reply = Packet::receive(peers_[i].second);
+        if (reply.get<uint64_t>() != seq) {
+            throw std::runtime_error("stale V2 rank completion");
+        }
+        if (i % tp_ == 0) {
+            auto &ids = result.ids[i / tp_];
+            ids = reply.vector<int64_t>();
+            if (ids.size() != rows.at(i / tp_)) {
+                throw std::runtime_error("invalid V2 process result length");
+            }
+        }
+        reply.finish();
+    }
+    return result;
+}
+std::vector<int64_t> ProcessRankGroup::collect(ExecutionHandle handle) {
+    return ring_.collect(handle, [&](size_t rows) {auto result=retire(handle.sequence,{rows});return std::move(result.ids.front()); });
+}
+ReplicaResults ProcessRankGroup::run_replicas(std::vector<StepPlan> plans) {
+    if (plans.size() != dp_) {
+        throw std::logic_error("incorrect V2 replica count");
+    }
+    auto out = dispatch(plans.data());
+    std::vector<size_t> rows;
+    for (const auto &p : plans) {
+        rows.push_back(p.total_lengths.size());
+    }
+    auto result = retire(out.handle.sequence, rows);
+    result.full_graph = out.full_graph;
+    return result;
+}
+
+namespace {
+void serve_steps(RankExecutor &executor, int command, int completion) {
+    const auto &rank = executor.rank();
+    RankInputs inputs;
+    std::array<std::shared_ptr<ExecutionTicket>, 2> tickets;
+    for (auto &ticket : tickets) {
+        ticket = std::make_shared<ExecutionTicket>(rank.tp_size);
+    }
+    CompletionWorker completions;
+    std::future<std::chrono::steady_clock::time_point> drained;
+    for (uint64_t seq = 1;; ++seq) {
+        auto packet = Packet::receive(command);
+        const auto id = packet.get<uint64_t>();
+        if (!id) {
+            break;
+        }
+        if (id != seq) {
+            throw std::runtime_error("V2 rank command sequence mismatch");
+        }
+        auto plan = ipc::decode(packet, id);
+        const auto rows = plan.total_lengths.size();
+        auto ticket = tickets[(seq - 1) % tickets.size()];
+        ticket->source_rows = std::move(plan.source_rows);
+        auto input = inputs.materialize(std::move(plan));
+        input.v2_ticket = ticket;
+        ticket->source_table = input.block_tables.value_or(runtime::Tensor{});
+        executor.run(input);
+        auto &local = ticket->ranks.at(rank.tp_rank);
+        write_value(command, Submission{{seq}, local.full_graph, local.piecewise_graph, local.padded_prefill_graph, local.reused_table, local.upload_bytes});
+        if (drained.valid()) {
+            drained.get();
+        }
+        drained = completions.submit([=, ids = executor.output().output_ids, root = rank.tp_rank == 0] {
+            try {
+                ticket->wait();
+                Packet result;
+                result.put(seq);
+                if (root) {
+                    std::vector<int64_t> tokens(rows);
+                    if (rows) {
+                        if (!ids || ids->numel() != rows || ids->dtype() != runtime::DataType::kInt64 || ids->device().type() != runtime::Device::Type::kCpu) {
+                            throw std::runtime_error("invalid V2 rank IDs");
+                        }
+                        std::memcpy(tokens.data(), ids->data(), rows * sizeof(int64_t));
+                    }
+                    result.put(tokens);
+                }
+                result.send(completion);
+            } catch (...) {
+#ifdef __linux__
+                ::shutdown(completion, SHUT_RDWR);
+                ::shutdown(command, SHUT_RDWR);
+#endif
+                throw;
+            }
+            return std::chrono::steady_clock::now();
+        });
+    }
+    if (drained.valid()) {
+        drained.get();
+    }
+}
+} // namespace
+
+void serve_rank(int command, int completion, const LoadRank &load) {
+    auto b = read_value<Bootstrap>(command);
+    auto config_packet = Packet::receive(command);
+    auto bytes = config_packet.vector<char>();
+    const std::string config_text(bytes.begin(), bytes.end());
+    auto model = config::ConfigFactory::createConfig(config_text);
+    infini::rt::set_runtime_device_type(b.type);
+    INFINILM_CHECK_ERROR(infini::rt::runtime::SetDevice(b.device));
+    Communicator world;
+    world.init(b.world_id, b.world, b.rank);
+    distributed::RankInfo rank(runtime::Device{b.type, b.device});
+    rank.tp_size = rank.world_size = static_cast<int>(b.world);
+    rank.tp_rank = rank.world_rank = static_cast<int>(b.rank);
+    rank.comm = world.comm;
+    auto ctx = std::make_shared<global_state::InfinilmConfig>(b.attention, model, false, "disabled", 1, false);
+    cache::PagedKVCacheConfig cache(b.pages, b.block_size, b.max_batch);
+    RankBarrier barrier(1);
+    RankExecutor executor(ctx, rank, &cache, &barrier, false, b.attention);
+    try {
+        executor.initialize();
+        load(executor, config_text, b.rank, 1);
+        write_value(command, b.fraction ? executor.kv_page_budget(b.fraction) : b.pages);
+        const auto pages = read_value<size_t>(command);
+        if (b.fraction) {
+            cache::PagedKVCacheConfig sized(pages, b.block_size, b.max_batch);
+            executor.reset_cache(&sized, 0);
+        }
+        write_value(command, pages);
+        serve_steps(executor, command, completion);
+    } catch (...) {
+        executor.on_failure(std::current_exception());
+        throw;
+    }
+    executor.shutdown();
+}
+} // namespace infinilm::v2::engine

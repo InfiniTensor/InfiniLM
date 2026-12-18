@@ -101,20 +101,34 @@ NativeServingEngine::NativeServingEngine(
     const std::string &weight_load_mode,
     bool pre_transpose,
     std::size_t max_num_batched_tokens, bool prefix_cache, const std::string &policy, std::size_t chunk_size,
-    GraphCaptureOptions graphs, size_t dp_size, bool grouped_experts, const engine::NodeConfig &nodes)
+    GraphCaptureOptions graphs, size_t dp_size, bool grouped_experts, const engine::NodeConfig &nodes, const engine::ProcessOptions &process)
     : model_config_(checked_config(config_str, distributed_config, device_type, enable_graph_compiling, attention_backend, cache_config, dp_size, grouped_experts, nodes)),
-      group_(model_config_,
-             distributed_config,
-             device_type,
-             cache_config,
-             enable_graph_compiling,
-             attention_backend,
-             kv_cache_dtype,
-             use_mla,
-             weight_load_mode,
-             pre_transpose, std::move(graphs), dp_size, grouped_experts, nodes),
+      group_([&]() -> std::unique_ptr<engine::RankGroup> {
+          if (!process.sockets.empty()) {
+              if (!use_tickets() || nodes.count != 1 || grouped_experts || (distributed_config.moe_ep_size > 1 && distributed_config.moe_ep_backend != "local_allreduce") || kv_cache_dtype || use_mla || pre_transpose || weight_load_mode != "async") {
+                  throw std::invalid_argument("process ranks require single-node, ticketed V2 without sparse dispatch or weight overrides");
+              }
+              return std::make_unique<engine::ProcessRankGroup>(process, config_str, distributed_config, device_type, *cache_config, enable_graph_compiling, attention_backend, graphs, dp_size);
+          }
+          return std::make_unique<engine::ThreadRankGroup>(model_config_,
+                                                           distributed_config,
+                                                           device_type,
+                                                           cache_config,
+                                                           enable_graph_compiling,
+                                                           attention_backend,
+                                                           kv_cache_dtype,
+                                                           use_mla,
+                                                           weight_load_mode,
+                                                           pre_transpose, std::move(graphs), dp_size, grouped_experts, nodes);
+      }()),
       scheduler_(cache_config ? cache_config->num_blocks() : 0, cache_config ? cache_config->block_size() : 0, cache_config ? cache_config->max_batch_size() : 0, max_num_batched_tokens, prefix_cache, policy, chunk_size),
-      loop_(scheduler_, group_, use_tickets()) {
+      loop_(scheduler_, *group_, use_tickets()) {
+    if (auto *workers = dynamic_cast<engine::ProcessRankGroup *>(group_.get())) {
+        if (workers->pages() != scheduler_.num_blocks_) {
+            scheduler_.cache_.resize_unused_pool(workers->pages());
+            scheduler_.num_blocks_ = workers->pages();
+        }
+    }
     scheduler_.dp_size_ = dp_size;
     if (nodes.count > 1) {
         loop_.connect_nodes(nodes, dp_size);
@@ -135,13 +149,13 @@ void NativeServingEngine::configure_kv_budget(double fraction, size_t max_pages)
     if (scheduler_.scheduler_started_) {
         throw std::logic_error("cannot resize a running scheduler");
     }
-    group_.configure_kv_budget(fraction, max_pages);
+    threads().configure_kv_budget(fraction, max_pages);
 }
 
 void NativeServingEngine::process_weights_after_loading() {
     std::lock_guard guard(startup_mutex_);
-    group_.process_weights_after_loading();
-    auto cfg = group_.get_cache_config();
+    threads().process_weights_after_loading();
+    auto cfg = threads().get_cache_config();
     const auto *paged = dynamic_cast<const cache::PagedKVCacheConfig *>(cfg.get());
     std::lock_guard lock(scheduler_.scheduler_mutex_);
     if (paged && scheduler_.num_blocks_ != paged->num_blocks()) {
@@ -157,7 +171,9 @@ size_t NativeServingEngine::kv_pages() const {
 
 void NativeServingEngine::start() {
     std::lock_guard guard(startup_mutex_);
-    group_.check_start();
+    if (auto *local = dynamic_cast<engine::ThreadRankGroup *>(group_.get())) {
+        local->check_start();
+    }
     loop_.start();
 }
 void NativeServingEngine::close() { loop_.close(); }

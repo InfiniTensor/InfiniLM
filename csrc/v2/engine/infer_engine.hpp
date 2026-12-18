@@ -5,6 +5,7 @@
 #include "../scheduler/schedule_batch.hpp"
 #include "../scheduler/scheduler_metrics.hpp"
 #include "model_engine.hpp"
+#include "process_rank_group.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -36,13 +37,13 @@ public:
         const std::string &weight_load_mode,
         bool pre_transpose,
         std::size_t max_num_batched_tokens, bool prefix_cache, const std::string &policy, std::size_t chunk_size,
-        GraphCaptureOptions graphs = {}, size_t dp_size = 1, bool grouped_experts = false, const engine::NodeConfig &nodes = {});
+        GraphCaptureOptions graphs = {}, size_t dp_size = 1, bool grouped_experts = false, const engine::NodeConfig &nodes = {}, const engine::ProcessOptions &process = {});
 
     ~NativeServingEngine();
 
-    void load_params(const std::unordered_map<std::string, runtime::Tensor> &params, bool strict = true) { group_.load_params(params, strict); }
-    auto state_dict_keys() { return group_.state_dict_keys(); }
-    auto state_dict() { return group_.state_dict(); }
+    void load_params(const std::unordered_map<std::string, runtime::Tensor> &params, bool strict = true) { threads().load_params(params, strict); }
+    auto state_dict_keys() { return threads().state_dict_keys(); }
+    auto state_dict() { return threads().state_dict(); }
     void process_weights_after_loading();
     void start();
     void close();
@@ -68,7 +69,14 @@ public:
 
 private:
     std::shared_ptr<config::ModelConfig> model_config_;
-    engine::ThreadRankGroup group_;
+    std::unique_ptr<engine::RankGroup> group_;
+    engine::ThreadRankGroup &threads() {
+        auto *local = dynamic_cast<engine::ThreadRankGroup *>(group_.get());
+        if (!local) {
+            throw std::logic_error("process workers load and own their own weights");
+        }
+        return *local;
+    }
     std::mutex startup_mutex_;
     std::vector<int64_t> forward_replicas(const ScheduleBatch &batch);
     Scheduler scheduler_;
