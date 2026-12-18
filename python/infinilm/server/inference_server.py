@@ -1564,6 +1564,8 @@ class InferenceServer:
                         cached = (tokenizer, len(tokenizer))
                         self._serving_vocab = cached
                     vocab_size = cached[1]
+                elif hasattr(tokenizer, "get_vocab_size"):
+                    vocab_size = tokenizer.get_vocab_size()
                 else:
                     vocab_size = len(tokenizer)
                 if not all(type(t) is int and 0 <= t < vocab_size for t in prompt):

@@ -46,8 +46,15 @@ class BatchEngine:
         self.pending.put(None)
         self.worker.join()
 
-    def add_request(self, messages, prompt, sampling_params, request_id, request_data):
-        ids = self.tokenizer.encode(prompt, add_special_tokens=False).ids
+    def add_request(
+        self, messages, prompt, sampling_params, request_id, request_data,
+        prompt_token_ids=None,
+    ):
+        ids = (
+            prompt_token_ids
+            if prompt_token_ids is not None
+            else self.tokenizer.encode(prompt, add_special_tokens=False).ids
+        )
         if not ids or len(ids) + sampling_params.max_tokens > 8192:
             raise ValueError("Require a nonempty prompt and at most 8192 total tokens")
         if sampling_params.temperature != 0 and sampling_params.top_k != 1:

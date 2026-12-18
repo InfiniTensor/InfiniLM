@@ -25,6 +25,17 @@ class Requests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.make(" red" * 4096, max_tokens=4097)
 
+    def test_completion_prompts(self):
+        text = self.engine.add_request(
+            None, "你好", SamplingParams(), "text", {}, prompt_token_ids=None
+        )
+        ids = self.engine.tokenizer.encode("你好", add_special_tokens=False).ids
+        tokens = self.engine.add_request(
+            None, None, SamplingParams(), "tokens", {}, prompt_token_ids=ids
+        )
+        self.assertEqual(list(text.prompt_token_ids), ids)
+        self.assertEqual(list(tokens.prompt_token_ids), ids)
+
     def test_greedy(self):
         with self.assertRaises(ValueError):
             self.make(top_k=5, temperature=0.6)
