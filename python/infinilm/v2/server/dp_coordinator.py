@@ -67,6 +67,8 @@ def _register(args, stack):
         "dp_comm_strategy",
         "skip_load",
         "block_size",
+        "chunked_prefill_size",
+        "max_num_batched_tokens",
         "moe_align_block_size",
         "enable_graph",
         "cuda_graph_bs_decode",
