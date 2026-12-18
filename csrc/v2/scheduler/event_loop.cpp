@@ -1,7 +1,6 @@
 #include "event_loop.hpp"
 #include "../engine/batch_input_builder.hpp"
 #include "../engine/completion_worker.hpp"
-#include "../engine/execution_ticket.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -68,29 +67,25 @@ void EventLoop::close() {
 void EventLoop::run() noexcept {
     const bool trace = std::getenv("INFINILM_V2_TRACE_SCHEDULER") != nullptr;
     try {
-        std::array<std::shared_ptr<ExecutionTicket>, 2> slots;
         std::unique_ptr<CompletionWorker> completions;
         if (tickets_ && !replica_forward_) {
-            for (auto &slot : slots) {
-                slot = std::make_shared<ExecutionTicket>(tp_size_);
-            }
             completions = std::make_unique<CompletionWorker>();
         }
-        size_t sequence = 0;
+        engine::ExecutionHandle previous_handle;
         ScheduleBatch previous;
         BatchInputBuilder::PageSnapshot pages;
         auto attach = [&](auto &input, const ScheduleBatch &batch, const ScheduleBatch &source) {
-            auto ticket = slots[sequence++ % slots.size()];
-            ticket->source_table = input.block_tables.value();
-            ticket->source_rows.clear();
+            input.asynchronous = true;
             for (size_t i = 0; i < batch.num_decode_requests; ++i) {
                 auto it = std::find(source.requests.begin(), source.requests.end(), batch.requests[i]);
                 if (it == source.requests.end()) {
                     break;
                 }
-                ticket->source_rows.push_back(static_cast<size_t>(it - source.requests.begin()));
+                input.source_rows.push_back(static_cast<size_t>(it - source.requests.begin()));
             }
-            input.v2_ticket = ticket;
+            if (!input.source_rows.empty()) {
+                input.previous = previous_handle;
+            }
         };
         for (;;) {
             bool woke_from_idle = false;
@@ -155,7 +150,7 @@ void EventLoop::run() noexcept {
                 scheduler_.timing_metrics_.input_build.record(milliseconds(forward_start - schedule_end));
             }
             auto scheduling_gap = forward_start - scheduler_.previous_step_end_;
-            auto output = forward_(input);
+            auto output = group_.submit(std::move(input));
             const auto forward_end = Clock::now();
             if (tickets_) {
                 std::future<Clock::time_point> done;
@@ -184,7 +179,7 @@ void EventLoop::run() noexcept {
                         }
                         auto &m = scheduler_.timing_metrics_;
                         ++m.ticket_rounds;
-                        const auto &ticket = input.v2_ticket->ranks.front();
+                        const auto &ticket = output;
                         if (ticket.piecewise_graph) {
                             ++(batch.num_decode_requests ? m.piecewise_mixed_steps : m.piecewise_prefill_steps);
                         }
@@ -198,10 +193,8 @@ void EventLoop::run() noexcept {
                         if (batch.provisional) {
                             m.ahead_tokens += batch.num_decode_requests;
                         }
-                        for (const auto &rank : input.v2_ticket->ranks) {
-                            m.table_hits += rank.reused_table;
-                            m.upload_bytes += rank.upload_bytes;
-                        }
+                        m.table_hits += output.table_hits;
+                        m.upload_bytes += output.upload_bytes;
                         m.prefill += prefill;
                         m.queued += queued;
                         m.incomplete += incomplete;
@@ -212,7 +205,8 @@ void EventLoop::run() noexcept {
                         ahead = !(prefill || queued || incomplete || terminal || length || page || scheduler_.stopping_);
                     }
                     ScheduleBatch next;
-                    engine::InferEngine::Input next_input;
+                    engine::StepPlan next_input;
+                    previous_handle = output.handle;
                     auto next_planned = next_start;
                     if (ahead) {
                         next = batch;
@@ -224,12 +218,9 @@ void EventLoop::run() noexcept {
                         next_input = BatchInputBuilder::build(next, scheduler_.block_size_, &pages);
                         attach(next_input, next, batch);
                     }
-                    done = completions->submit([this, batch, ahead, ticket = input.v2_ticket, ids = output.output_ids, prep = forward_start - preparation_start, forward_start, scheduling_gap] {
-                        ticket->wait();
-                        if (!ids || ids->numel() != batch.requests.size() || ids->dtype() != runtime::DataType::kInt64) {
-                            throw std::logic_error("invalid V2 completion");
-                        }
-                        scheduler_.process_batch_result(batch, reinterpret_cast<const int64_t *>(ids->data()), prep, Clock::now() - forward_start, scheduling_gap, ahead);
+                    done = completions->submit([this, batch, ahead, handle = output.handle, prep = forward_start - preparation_start, forward_start, scheduling_gap] {
+                        auto ids = group_.collect(handle);
+                        scheduler_.process_batch_result(batch, ids.data(), prep, Clock::now() - forward_start, scheduling_gap, ahead);
                         return Clock::now();
                     });
                     previous = batch;
@@ -247,17 +238,13 @@ void EventLoop::run() noexcept {
                         scheduler_.timing_metrics_.schedule_round.record(milliseconds(schedule_end - preparation_start));
                         scheduler_.timing_metrics_.input_build.record(milliseconds(forward_start - schedule_end));
                     }
-                    output = forward_(input);
+                    output = group_.submit(std::move(input));
                 }
                 scheduler_.previous_step_end_ = Clock::now();
                 continue;
             }
-            if (!output.output_ids || output.output_ids->device().type() != runtime::Device::Type::kCpu
-                || output.output_ids->dtype() != runtime::DataType::kInt64
-                || output.output_ids->numel() != batch.requests.size()) {
-                throw std::runtime_error("Native scheduler V2 received an invalid sampled-token output");
-            }
-            const auto *token_ids = reinterpret_cast<const std::int64_t *>(output.output_ids->data());
+            const auto ids = group_.collect(output.handle);
+            const auto *token_ids = ids.data();
 
             scheduler_.process_batch_result(
                 batch,

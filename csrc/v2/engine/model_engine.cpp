@@ -17,6 +17,23 @@
 namespace infinilm::v2::engine {
 using namespace ::infinilm::engine;
 namespace {
+template <typename T>
+runtime::Tensor tensor_from_vector(
+    const std::shared_ptr<void> &owner,
+    std::vector<T> &values,
+    runtime::Shape shape,
+    runtime::DataType dtype) {
+    return runtime::Tensor::from_blob(
+        values.data(), shape, dtype, runtime::Device{runtime::Device::Type::kCpu}, owner);
+}
+
+std::vector<int64_t> read_ids(const runtime::Tensor &ids, size_t rows) {
+    if (!ids || ids->device().type() != runtime::Device::Type::kCpu || ids->dtype() != runtime::DataType::kInt64 || ids->numel() != rows) {
+        throw std::logic_error("invalid V2 completion");
+    }
+    auto *data = reinterpret_cast<const int64_t *>(ids->data());
+    return {data, data + rows};
+}
 
 // CommunicationGroup already bootstraps a second, node-major world. Only
 // the transport sees these topology fields; no layer or KV pool is staged.
@@ -122,7 +139,7 @@ std::optional<size_t> first_sequence_length(
 //------------------------------------------------------
 // Constructor
 //------------------------------------------------------
-InferEngine::InferEngine(
+ThreadRankGroup::ThreadRankGroup(
     std::shared_ptr<config::ModelConfig> model_config,
     const distributed::DistConfig &distributed_config,
     infinilm::runtime::Device::Type device_type,
@@ -263,7 +280,7 @@ InferEngine::InferEngine(
 //------------------------------------------------------
 // load_param
 //------------------------------------------------------
-void InferEngine::load_param(const std::string &name, const infinilm::runtime::Tensor &param) {
+void ThreadRankGroup::load_param(const std::string &name, const infinilm::runtime::Tensor &param) {
     if (get_dist_config().moe_ep_size > 1) {
         return load_params({{name, param}}, true);
     }
@@ -286,7 +303,7 @@ void InferEngine::load_param(const std::string &name, const infinilm::runtime::T
     }
 }
 
-void InferEngine::load_params(const std::unordered_map<std::string, infinilm::runtime::Tensor> &params, bool strict) {
+void ThreadRankGroup::load_params(const std::unordered_map<std::string, infinilm::runtime::Tensor> &params, bool strict) {
     std::lock_guard<std::mutex> submission_lock(submission_mutex_);
     if (weight_state_ != WeightState::Loading) {
         throw std::logic_error("weights can only be loaded while the engine is Loading");
@@ -346,7 +363,7 @@ void InferEngine::load_params(const std::unordered_map<std::string, infinilm::ru
 //------------------------------------------------------
 // load_param
 //------------------------------------------------------
-void InferEngine::process_weights_after_loading() {
+void ThreadRankGroup::process_weights_after_loading() {
     std::lock_guard<std::mutex> submission_lock(submission_mutex_);
     if (weight_state_ != WeightState::Loading) {
         throw std::logic_error("weights can only be finalized once from Loading");
@@ -413,7 +430,7 @@ void InferEngine::process_weights_after_loading() {
 //------------------------------------------------------
 // state_dict
 //------------------------------------------------------
-std::vector<std::unordered_map<std::string, infinilm::weights::Weight>> InferEngine::state_dict() {
+std::vector<std::unordered_map<std::string, infinilm::weights::Weight>> ThreadRankGroup::state_dict() {
     std::vector<std::unordered_map<std::string, infinilm::weights::Weight>> results;
     if (0 == workers_.size()) {
         throw std::runtime_error(" Model object not found. ");
@@ -425,7 +442,7 @@ std::vector<std::unordered_map<std::string, infinilm::weights::Weight>> InferEng
     return results;
 }
 
-std::vector<std::string> InferEngine::state_dict_keys() {
+std::vector<std::string> ThreadRankGroup::state_dict_keys() {
     if (0 == workers_.size()) {
         throw std::runtime_error(" Model object not found. ");
     }
@@ -446,7 +463,7 @@ std::vector<std::string> InferEngine::state_dict_keys() {
 // forward
 //------------------------------------------------------
 infinilm::InfinilmModel::Input
-InferEngine::Input::to_model_input(
+RankExecutor::Input::to_model_input(
     infinilm::runtime::Device device,
     ForwardContext &forward_context,
     bool snapshot_static_sequence_lengths,
@@ -568,7 +585,96 @@ InferEngine::Input::to_model_input(
     return input;
 }
 
-InferEngine::Output InferEngine::forward(const InferEngine::Input &input) {
+ThreadRankGroup::Input ThreadRankGroup::materialize(StepPlan plan) {
+    Input input;
+    input.replica_tokens = std::move(plan.replica_tokens);
+    input.global_has_prefill = plan.global_has_prefill;
+    if (plan.input_ids.empty()) {
+        return input;
+    }
+    const auto rows = plan.total_lengths.size();
+    if (!plan.pages.empty()) {
+        if (!plan.table_width || plan.pages.size() != rows * plan.table_width) {
+            throw std::logic_error("invalid V2 table size");
+        }
+        auto pages = std::make_shared<std::vector<int32_t>>(std::move(plan.pages));
+        input.block_tables = tensor_from_vector(pages, *pages, {rows, plan.table_width}, runtime::DataType::kInt32);
+        if (plan.table_version) {
+            cached_table_ = *input.block_tables;
+            table_version_ = plan.table_version;
+        }
+    } else {
+        if (!cached_table_ || !plan.table_version || plan.table_version != table_version_ || cached_table_->size(0) != rows || cached_table_->size(1) != plan.table_width) {
+            throw std::logic_error("stale V2 page snapshot");
+        }
+        input.block_tables = cached_table_;
+    }
+    input.sampling_rows = std::move(plan.sampling_rows);
+    auto storage = std::make_shared<StepPlan>(std::move(plan));
+    const auto owner = std::static_pointer_cast<void>(storage);
+    input.input_ids = tensor_from_vector(
+        owner, storage->input_ids, {1, storage->input_ids.size()}, runtime::DataType::kInt64);
+    input.position_ids = tensor_from_vector(
+        owner, storage->position_ids, {storage->position_ids.size()}, runtime::DataType::kInt64);
+    input.past_sequence_lengths = tensor_from_vector(
+        owner, storage->past_lengths, {storage->past_lengths.size()}, runtime::DataType::kInt32);
+    input.total_sequence_lengths = tensor_from_vector(
+        owner, storage->total_lengths, {storage->total_lengths.size()}, runtime::DataType::kInt32);
+    input.input_offsets = tensor_from_vector(
+        owner, storage->input_offsets, {storage->input_offsets.size()}, runtime::DataType::kInt32);
+    input.cu_seqlens = tensor_from_vector(
+        owner, storage->cu_seqlens, {storage->cu_seqlens.size()}, runtime::DataType::kInt32);
+    input.slot_mapping = tensor_from_vector(
+        owner, storage->slot_mapping, {storage->slot_mapping.size()}, runtime::DataType::kInt64);
+    input.temperature = 0.0f;
+    input.top_p = 1.0f;
+    input.top_k = 1;
+    return input;
+}
+
+Submission ThreadRankGroup::submit(StepPlan plan) {
+    Submission submitted;
+    submitted.handle = ring_.submit(plan, [&](Slot &slot) {
+        const bool async = plan.asynchronous;
+        slot.rows = plan.total_lengths.size();
+        if (async) {
+            if (!slot.ticket) {
+                slot.ticket = std::make_shared<ExecutionTicket>(workers_.size());
+            }
+            slot.ticket->source_rows = std::move(plan.source_rows);
+        }
+        auto input = materialize(std::move(plan));
+        if (async) {
+            input.v2_ticket = slot.ticket;
+            slot.ticket->source_table = input.block_tables.value();
+        }
+        slot.ids = forward(input).output_ids;
+        if (async) {
+            auto &first = slot.ticket->ranks.front();
+            submitted.full_graph = first.full_graph;
+            submitted.piecewise_graph = first.piecewise_graph;
+            submitted.padded_prefill_graph = first.padded_prefill_graph;
+            for (auto &rank : slot.ticket->ranks) {
+                submitted.table_hits += rank.reused_table;
+                submitted.upload_bytes += rank.upload_bytes;
+            }
+        }
+    });
+    return submitted;
+}
+
+std::vector<int64_t> ThreadRankGroup::collect(ExecutionHandle handle) {
+    return ring_.collect(handle, [](Slot &slot) {
+        if (slot.ticket) {
+            slot.ticket->wait();
+        }
+        auto result = read_ids(slot.ids, slot.rows);
+        slot.ids.reset();
+        return result;
+    });
+}
+
+ThreadRankGroup::Output ThreadRankGroup::forward(const ThreadRankGroup::Input &input) {
     if (!attention_groups_.empty()) {
         throw std::logic_error("DP attention requires a coordinated replica batch");
     }
@@ -633,7 +739,7 @@ InferEngine::Output InferEngine::forward(const InferEngine::Input &input) {
     return output;
 }
 
-void InferEngine::compile() {
+void ThreadRankGroup::compile() {
     std::lock_guard<std::mutex> submission_lock(submission_mutex_);
     if (nsa_pool_epoch_) {
         throw std::invalid_argument("NSA owner slice excludes COMPILE before state mutation");
@@ -652,7 +758,7 @@ void InferEngine::compile() {
     }
 }
 
-void InferEngine::compile_workers() {
+void ThreadRankGroup::compile_workers() {
     if (nsa_pool_epoch_) {
         return; // weight finalization/reset must not enter COMPILE
     }
@@ -668,7 +774,7 @@ void InferEngine::compile_workers() {
 //------------------------------------------------------
 // Destructor
 //------------------------------------------------------
-InferEngine::~InferEngine() {
+ThreadRankGroup::~ThreadRankGroup() {
     // Close all workers
     for (auto &worker : workers_) {
         worker->request_stop();
@@ -685,11 +791,11 @@ InferEngine::~InferEngine() {
     workers_.clear();
 }
 
-const distributed::DistConfig &InferEngine::get_dist_config() const {
+const distributed::DistConfig &ThreadRankGroup::get_dist_config() const {
     return communication_group_.get_dist_config();
 }
 
-std::unique_ptr<cache::CacheConfig> InferEngine::get_cache_config() const {
+std::unique_ptr<cache::CacheConfig> ThreadRankGroup::get_cache_config() const {
     std::lock_guard<std::mutex> submission_lock(submission_mutex_);
     return cache_config_ ? cache_config_->unique_copy() : nullptr;
 }
@@ -697,7 +803,7 @@ std::unique_ptr<cache::CacheConfig> InferEngine::get_cache_config() const {
 //------------------------------------------------------
 // reset_cache (overloaded with CacheConfig)
 //------------------------------------------------------
-void InferEngine::reset_cache(const cache::CacheConfig *new_config) {
+void ThreadRankGroup::reset_cache(const cache::CacheConfig *new_config) {
     std::lock_guard<std::mutex> submission_lock(submission_mutex_);
     if (new_config == nullptr) {
         throw std::invalid_argument("reset_cache requires a cache configuration");
@@ -734,7 +840,7 @@ void InferEngine::reset_cache(const cache::CacheConfig *new_config) {
     }
 }
 
-std::uint64_t InferEngine::get_nsa_pool_epoch() {
+std::uint64_t ThreadRankGroup::get_nsa_pool_epoch() {
     std::lock_guard<std::mutex> submission_lock(submission_mutex_);
     if (!nsa_pool_epoch_ || workers_.empty() || weight_state_ == WeightState::Failed) {
         throw std::logic_error("NSA pool query requires a live VideoNSA engine");
@@ -747,14 +853,14 @@ std::uint64_t InferEngine::get_nsa_pool_epoch() {
     return nsa_pool_epoch_;
 }
 
-std::vector<std::vector<infinilm::runtime::Tensor>> InferEngine::get_kv_cache() {
+std::vector<std::vector<infinilm::runtime::Tensor>> ThreadRankGroup::get_kv_cache() {
     std::lock_guard<std::mutex> submission_lock(submission_mutex_);
     if (nsa_pool_epoch_) {
         throw std::invalid_argument("NSA borrowed KV writers are outside owner slice");
     }
     std::vector<std::vector<infinilm::runtime::Tensor>> kv_cache_list;
     if (workers_.empty()) {
-        throw std::runtime_error("InferEngine::get_cache_vec: no workers");
+        throw std::runtime_error("ThreadRankGroup::get_cache_vec: no workers");
     }
 
     kv_cache_list.reserve(workers_.size());
@@ -767,6 +873,83 @@ std::vector<std::vector<infinilm::runtime::Tensor>> InferEngine::get_kv_cache() 
     }
 
     return kv_cache_list;
+}
+
+void ThreadRankGroup::configure_kv_budget(double fraction, size_t max_pages) {
+    std::lock_guard<std::mutex> lock(submission_mutex_);
+    const auto *bootstrap = dynamic_cast<const cache::PagedKVCacheConfig *>(cache_config_.get());
+    if (!(fraction > 0 && fraction < 1) || !max_pages || max_pages >= INT32_MAX
+        || weight_state_ != WeightState::Loading || weight_load_started_ || !bootstrap || bootstrap->num_blocks() != 1) {
+        throw std::invalid_argument("V2 KV sizing requires a one-page bootstrap pool before loading and 0 < fraction < 1");
+    }
+    static_fraction_ = fraction;
+    max_pages_ = max_pages;
+}
+
+void ThreadRankGroup::finalize_cache_before_compile() {
+    if (!max_pages_) {
+        return;
+    }
+    size_t pages = max_pages_;
+    for (const auto &worker : workers_) {
+        pages = std::min(pages, worker->kv_page_budget(static_fraction_));
+    }
+    if (!pages) {
+        throw std::runtime_error("V2 KV budget cannot fit a page after weights and memory reserve");
+    }
+    const auto &bootstrap = static_cast<const cache::PagedKVCacheConfig &>(*cache_config_);
+    auto cfg = std::make_unique<cache::PagedKVCacheConfig>(pages, bootstrap.block_size(), bootstrap.max_batch_size());
+    for (auto &worker : workers_) {
+        worker->reset_cache(cfg.get());
+    }
+    for (auto &worker : workers_) {
+        worker->wait();
+    }
+    cache_config_ = std::move(cfg);
+}
+void ThreadRankGroup::check_start() const {
+    std::lock_guard<std::mutex> lock(submission_mutex_);
+    if (max_pages_ && weight_state_ != WeightState::Ready) {
+        throw std::logic_error("V2 automatic KV sizing requires finalized model weights");
+    }
+}
+
+ThreadRankGroup::ReplicaResults ThreadRankGroup::run_replicas(std::vector<StepPlan> plans) {
+    std::lock_guard lock(submission_mutex_);
+    if (weight_state_ != WeightState::Ready && (weight_state_ != WeightState::Loading || weight_load_started_)) {
+        throw std::logic_error("cannot execute an incomplete or failed weight load");
+    }
+    const size_t dp = attention_groups_.size();
+    const size_t tp = workers_.size() / dp;
+    if (plans.size() != dp) {
+        throw std::logic_error("invalid replica plan count");
+    }
+    std::vector<Input> inputs(dp);
+    while (replica_tickets_.size() < dp) {
+        replica_tickets_.push_back(std::make_shared<ExecutionTicket>(tp));
+    }
+    for (size_t i = 0; i < dp; ++i) {
+        auto &input = inputs[i];
+        input = materialize(std::move(plans[i]));
+        input.v2_ticket = replica_tickets_[i];
+        input.v2_ticket->source_table = input.block_tables.value_or(runtime::Tensor{});
+    }
+    for (size_t rank = 0; rank < workers_.size(); ++rank) {
+        workers_[rank]->run(inputs[rank / tp]);
+    }
+    for (auto &worker : workers_) {
+        worker->wait();
+    }
+    ReplicaResults outputs;
+    outputs.ids.resize(dp);
+    for (size_t i = 0; i < dp; ++i) {
+        replica_tickets_[i]->wait();
+        if (inputs[i].total_sequence_lengths) {
+            outputs.ids[i] = read_ids(workers_[i * tp]->get_output().output_ids, inputs[i].total_sequence_lengths.value()->numel());
+        }
+    }
+    outputs.full_graph = replica_tickets_.front()->ranks.front().full_graph;
+    return outputs;
 }
 
 } // namespace infinilm::v2::engine
