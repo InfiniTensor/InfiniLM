@@ -1,6 +1,13 @@
+import ctypes
+
+import numpy as np
+
 from .device import device as Device
 from .dtype import dtype as DType
 from .lib import _infinicore
+from .utils import infinicore_to_numpy_dtype
+
+_CPU_DEVICE = Device("cpu")
 
 
 class Tensor:
@@ -51,13 +58,7 @@ class Tensor:
 
     def to_numpy(self):
         """Return an owning, C-contiguous NumPy copy of this tensor."""
-        import ctypes
-
-        import numpy as np
-
-        from .utils import infinicore_to_numpy_dtype
-
-        source = self if self.device.type == "cpu" else self.to(Device("cpu"))
+        source = self if self.device.type == "cpu" else self.to(_CPU_DEVICE)
         if not source.is_contiguous():
             source = source.contiguous()
 
@@ -143,12 +144,12 @@ def from_torch(torch_tensor, *, device=None):
     if device is None:
         if owner.device.type == "cuda":
             current = get_device()
-            if current.type not in ("cpu", "cuda"):
+            if current.type not in ("cpu", "cuda", "mars"):
                 raise ValueError(
                     "Torch reports a CUDA-compatible device without its vendor; "
                     "pass device= explicitly"
                 )
-            target = Device("nvidia", index)
+            target = Device("mars" if current.type == "mars" else "nvidia", index)
         else:
             target = Device(owner.device.type, index)
     elif isinstance(device, str) and ":" not in device:
@@ -159,7 +160,7 @@ def from_torch(torch_tensor, *, device=None):
     if target.index != index:
         raise ValueError("device index must match the source Torch tensor")
     if owner.device.type == "cuda":
-        if target.type not in ("cuda", "metax", "iluvatar", "hygon"):
+        if target.type not in ("cuda", "metax", "mars", "iluvatar", "hygon"):
             raise ValueError("device is not compatible with a Torch CUDA tensor")
     elif target.type != owner.device.type:
         raise ValueError("device type must match the source Torch tensor")

@@ -50,49 +50,57 @@ def to_infinicore_dtype(value):
         raise ValueError(f"unsupported torch dtype: {value}") from error
 
 
+_NUMPY_TO_INFINICORE = None
+_INFINICORE_TO_NUMPY = None
+
+
 def numpy_to_infinicore_dtype(value):
+    global _NUMPY_TO_INFINICORE
     import numpy as np
 
-    from .. import _core as infinicore
+    if _NUMPY_TO_INFINICORE is None:
+        from .. import _core as infinicore
 
-    mapping = {
-        np.dtype("int8"): infinicore.int8,
-        np.dtype("int16"): infinicore.int16,
-        np.dtype("int32"): infinicore.int32,
-        np.dtype("int64"): infinicore.int64,
-        np.dtype("uint8"): infinicore.uint8,
-        np.dtype("uint16"): infinicore.uint16,
-        np.dtype("uint32"): infinicore.uint32,
-        np.dtype("uint64"): infinicore.uint64,
-        np.dtype("float16"): infinicore.float16,
-        np.dtype("float32"): infinicore.float32,
-        np.dtype("float64"): infinicore.float64,
-    }
+        _NUMPY_TO_INFINICORE = {
+            np.dtype("int8"): infinicore.int8,
+            np.dtype("int16"): infinicore.int16,
+            np.dtype("int32"): infinicore.int32,
+            np.dtype("int64"): infinicore.int64,
+            np.dtype("uint8"): infinicore.uint8,
+            np.dtype("uint16"): infinicore.uint16,
+            np.dtype("uint32"): infinicore.uint32,
+            np.dtype("uint64"): infinicore.uint64,
+            np.dtype("float16"): infinicore.float16,
+            np.dtype("float32"): infinicore.float32,
+            np.dtype("float64"): infinicore.float64,
+        }
     try:
-        return mapping[np.dtype(value)]
+        return _NUMPY_TO_INFINICORE[np.dtype(value)]
     except KeyError as error:
         raise ValueError(f"unsupported numpy dtype: {value}") from error
 
 
 def infinicore_to_numpy_dtype(value):
-    import numpy as np
+    global _INFINICORE_TO_NUMPY
+    if _INFINICORE_TO_NUMPY is None:
+        import numpy as np
 
-    from .. import _core as infinicore
+        from .. import _core as infinicore
 
-    mapping = {
-        infinicore.int8: np.dtype("int8"),
-        infinicore.int16: np.dtype("int16"),
-        infinicore.int32: np.dtype("int32"),
-        infinicore.int64: np.dtype("int64"),
-        infinicore.uint8: np.dtype("uint8"),
-        infinicore.uint16: np.dtype("uint16"),
-        infinicore.uint32: np.dtype("uint32"),
-        infinicore.uint64: np.dtype("uint64"),
-        infinicore.float16: np.dtype("float16"),
-        infinicore.float32: np.dtype("float32"),
-        infinicore.float64: np.dtype("float64"),
-    }
+        _INFINICORE_TO_NUMPY = {
+            infinicore.int8: np.dtype("int8"),
+            infinicore.int16: np.dtype("int16"),
+            infinicore.int32: np.dtype("int32"),
+            infinicore.int64: np.dtype("int64"),
+            infinicore.uint8: np.dtype("uint8"),
+            infinicore.uint16: np.dtype("uint16"),
+            infinicore.uint32: np.dtype("uint32"),
+            infinicore.uint64: np.dtype("uint64"),
+            infinicore.float16: np.dtype("float16"),
+            infinicore.float32: np.dtype("float32"),
+            infinicore.float64: np.dtype("float64"),
+        }
     try:
-        return mapping[value]
+        return _INFINICORE_TO_NUMPY[value]
     except KeyError as error:
         raise ValueError(f"unsupported infinicore dtype: {value}") from error

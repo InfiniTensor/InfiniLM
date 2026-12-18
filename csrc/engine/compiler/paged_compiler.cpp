@@ -1,3 +1,4 @@
+#include <cstring>
 #include "paged_compiler.hpp"
 #include "../../utils.hpp"
 #include "paged_decode_bucket.hpp"
@@ -348,7 +349,8 @@ void PagedCompiler::compile() {
             }
         }
 
-        if (uses_short_decode_graph(
+        if (graph_blocks_per_request > kShortDecodeBlockTableWidth * 2
+            && uses_short_decode_graph(
                 *paged_config, model_->get_model_config().get(),
                 runtime_.device().type(), graph_config_)) {
             candidate_short_holder = infinilm::runtime::Tensor::empty(
@@ -370,7 +372,15 @@ void PagedCompiler::compile() {
         compiled_short_decode_b1_.swap(candidate_short_decode);
         block_tables_holder_ = std::move(candidate_holder);
         short_block_tables_holder_ = std::move(candidate_short_holder);
+        cached_bt_dev_ptr_ = nullptr;
+        cached_bt_total_bytes_ = 0;
+        cached_bt_rows_ = 0;
+        cached_bt_active_cols_ = 0;
+        cached_bt_values_.clear();
     }
+    // Release staging blocks created by PrepareStateGuard and warmup forwards
+    // so tight-VRAM models (e.g. 31B on 64 GiB) reclaim full headroom.
+    runtime_.trimMemory();
 }
 
 PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &input) {
@@ -511,31 +521,135 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
         std::copy_n(lengths, batch_size, selected_result->host_sequence_lengths->begin());
     }
 
-    graph_input.input_ids.value()->copy_from(runtime_, input.input_ids.value());
-    graph_input.position_ids.value()->copy_from(runtime_, input.position_ids.value());
-    graph_input.total_sequence_lengths.value()->copy_from(runtime_, input.total_sequence_lengths.value());
-    graph_input.input_offsets.value()->copy_from(runtime_, input.input_offsets.value());
-    graph_input.cu_seqlens.value()->copy_from(runtime_, input.cu_seqlens.value());
+    auto async_h2d = [&](infinilm::runtime::Tensor &dst,
+                         const infinilm::runtime::Tensor &src,
+                         std::shared_ptr<infinilm::runtime::Memory> &pinned) {
+        if (src->device().type() == infinilm::runtime::Device::Type::kCpu
+            && src->is_contiguous() && dst->is_contiguous()
+            && src->nbytes() == dst->nbytes() && src->nbytes() > 0) {
+            const size_t nbytes = src->nbytes();
+            if (!pinned || pinned->size() < nbytes) {
+                pinned = runtime_.allocatePinnedHostMemory(nbytes);
+            }
+            std::memcpy(pinned->data(), src->data(), nbytes);
+            runtime_.memcpyH2D(dst->data(), pinned->data(), nbytes, /*async=*/true);
+        } else {
+            dst->copy_from(runtime_, src);
+        }
+    };
+
+    auto async_h2d_cached = [&](infinilm::runtime::Tensor &dst,
+                                const infinilm::runtime::Tensor &src,
+                                std::shared_ptr<infinilm::runtime::Memory> &pinned,
+                                std::vector<uint8_t> &cache) {
+        if (src->device().type() == infinilm::runtime::Device::Type::kCpu
+            && src->is_contiguous() && dst->is_contiguous()
+            && src->nbytes() == dst->nbytes() && src->nbytes() > 0) {
+            const size_t nbytes = src->nbytes();
+            if (cache.size() == nbytes
+                && std::memcmp(cache.data(), src->data(), nbytes) == 0) {
+                return;
+            }
+            cache.resize(nbytes);
+            std::memcpy(cache.data(), src->data(), nbytes);
+            if (!pinned || pinned->size() < nbytes) {
+                pinned = runtime_.allocatePinnedHostMemory(nbytes);
+            }
+            std::memcpy(pinned->data(), src->data(), nbytes);
+            runtime_.memcpyH2D(dst->data(), pinned->data(), nbytes, /*async=*/true);
+        } else {
+            cache.clear();
+            dst->copy_from(runtime_, src);
+        }
+    };
+
+    async_h2d(graph_input.input_ids.value(), input.input_ids.value(),
+              selected_result->pinned_input_ids);
+    async_h2d(graph_input.position_ids.value(), input.position_ids.value(),
+              selected_result->pinned_position_ids);
+    async_h2d(graph_input.total_sequence_lengths.value(),
+              input.total_sequence_lengths.value(),
+              selected_result->pinned_total_seq_lens);
+    async_h2d_cached(graph_input.input_offsets.value(),
+                     input.input_offsets.value(),
+                     selected_result->pinned_input_offsets,
+                     selected_result->cached_input_offsets);
+    async_h2d_cached(graph_input.cu_seqlens.value(),
+                     input.cu_seqlens.value(),
+                     selected_result->pinned_cu_seqlens,
+                     selected_result->cached_cu_seqlens);
 
     auto &graph_block_tables = graph_input.block_tables.value();
-    if (use_short_decode_graph) {
-        runtime_.setDeviceMemoryAsync(graph_block_tables->data(), 0xFF,
-                                      graph_block_tables->nbytes(), runtime_.stream());
-        runtime_.memcpyH2D(
-            graph_block_tables->data(),
-            runtime_block_tables->data(),
-            required_pages * sizeof(int32_t),
-            false);
+    const size_t active_cols = use_short_decode_graph ? required_pages : block_per_req;
+    if (runtime_block_tables->device().type() == infinilm::runtime::Device::Type::kCpu
+        && runtime_block_tables->is_contiguous()
+        && runtime_block_tables->dtype() == infinilm::runtime::DataType::kInt32
+        && graph_block_tables->is_contiguous()) {
+        const auto *src_bt = reinterpret_cast<const int32_t *>(runtime_block_tables->data());
+        const size_t src_stride = block_per_req;
+        const size_t dst_stride = compiled_block_per_req;
+        const size_t active_count = batch_size * active_cols;
+        bool bt_unchanged =
+            (cached_bt_dev_ptr_ == graph_block_tables->data()
+             && cached_bt_total_bytes_ == graph_block_tables->nbytes()
+             && cached_bt_rows_ == batch_size
+             && cached_bt_active_cols_ == active_cols
+             && cached_bt_values_.size() == active_count);
+        if (bt_unchanged) {
+            if (active_cols == src_stride) {
+                bt_unchanged = (std::memcmp(cached_bt_values_.data(), src_bt,
+                                            active_count * sizeof(int32_t)) == 0);
+            } else {
+                for (size_t r = 0; r < batch_size && bt_unchanged; ++r) {
+                    if (std::memcmp(cached_bt_values_.data() + r * active_cols,
+                                    src_bt + r * src_stride,
+                                    active_cols * sizeof(int32_t)) != 0) {
+                        bt_unchanged = false;
+                    }
+                }
+            }
+        }
+        if (!bt_unchanged) {
+            const size_t total_bytes = graph_block_tables->nbytes();
+            if (!pinned_block_tables_ || pinned_block_tables_->size() < total_bytes) {
+                pinned_block_tables_ = runtime_.allocatePinnedHostMemory(total_bytes);
+            }
+            auto *dst_bt = reinterpret_cast<int32_t *>(pinned_block_tables_->data());
+            std::memset(dst_bt, 0xFF, total_bytes);
+            cached_bt_values_.resize(active_count);
+            for (size_t r = 0; r < batch_size; ++r) {
+                std::memcpy(dst_bt + r * dst_stride, src_bt + r * src_stride,
+                            active_cols * sizeof(int32_t));
+                std::memcpy(cached_bt_values_.data() + r * active_cols,
+                            src_bt + r * src_stride,
+                            active_cols * sizeof(int32_t));
+            }
+            runtime_.memcpyH2D(graph_block_tables->data(), dst_bt,
+                               total_bytes, /*async=*/true);
+            cached_bt_dev_ptr_ = graph_block_tables->data();
+            cached_bt_total_bytes_ = total_bytes;
+            cached_bt_rows_ = batch_size;
+            cached_bt_active_cols_ = active_cols;
+        }
     } else {
-        // Initialize only the active graph rows to -1, then overwrite the
-        // runtime logical region. Avoid clearing the full preallocated holder
-        // on every decode token.
-        runtime_.setDeviceMemoryAsync(graph_block_tables->data(), 0xFF,
-                                      graph_block_tables->nbytes(), runtime_.stream());
-        graph_block_tables->narrow({{1, 0, block_per_req}})
-            ->copy_from(runtime_, runtime_block_tables);
+        cached_bt_dev_ptr_ = nullptr;
+        if (use_short_decode_graph) {
+            runtime_.setDeviceMemoryAsync(graph_block_tables->data(), 0xFF,
+                                          graph_block_tables->nbytes(), runtime_.stream());
+            runtime_.memcpyH2D(
+                graph_block_tables->data(),
+                runtime_block_tables->data(),
+                required_pages * sizeof(int32_t),
+                false);
+        } else {
+            runtime_.setDeviceMemoryAsync(graph_block_tables->data(), 0xFF,
+                                          graph_block_tables->nbytes(), runtime_.stream());
+            graph_block_tables->narrow({{1, 0, block_per_req}})
+                ->copy_from(runtime_, runtime_block_tables);
+        }
     }
-    graph_input.slot_mapping.value()->copy_from(runtime_, input.slot_mapping.value());
+    async_h2d(graph_input.slot_mapping.value(), input.slot_mapping.value(),
+              selected_result->pinned_slot_mapping);
 
     const auto &compiled_output = std::get<1>(selected_result->compiled);
     auto shared_output = resume_output(*compiled_output);

@@ -4,6 +4,7 @@
 #include "graph_compiler.hpp"
 #include "paged_decode_bucket.hpp"
 
+#include <cstdint>
 #include <map>
 #include <optional>
 #include <stdexcept>
@@ -64,7 +65,24 @@ private:
         InfinilmModel::Input input;
         Compiled compiled;
         std::shared_ptr<std::vector<int32_t>> host_sequence_lengths;
+        // Reusable pinned-host staging buffers for async H2D uploads and
+        // host-side caches to skip unchanged metadata transfers.
+        std::shared_ptr<infinilm::runtime::Memory> pinned_input_ids;
+        std::shared_ptr<infinilm::runtime::Memory> pinned_position_ids;
+        std::shared_ptr<infinilm::runtime::Memory> pinned_total_seq_lens;
+        std::shared_ptr<infinilm::runtime::Memory> pinned_slot_mapping;
+        std::shared_ptr<infinilm::runtime::Memory> pinned_input_offsets;
+        std::shared_ptr<infinilm::runtime::Memory> pinned_cu_seqlens;
+        std::vector<uint8_t> cached_input_offsets;
+        std::vector<uint8_t> cached_cu_seqlens;
     };
+
+    std::shared_ptr<infinilm::runtime::Memory> pinned_block_tables_;
+    const void *cached_bt_dev_ptr_{nullptr};
+    size_t cached_bt_total_bytes_{0};
+    size_t cached_bt_rows_{0};
+    size_t cached_bt_active_cols_{0};
+    std::vector<int32_t> cached_bt_values_;
 
     std::optional<CompiledResult> compiled_short_decode_b1_;
     std::map<

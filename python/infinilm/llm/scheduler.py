@@ -271,7 +271,8 @@ class Scheduler:
         self._paused_running_requests: List[InferenceRequest] = []
         self._kv_admission_reserve_blocks = (
             max(4, self.max_batch_size // 4)
-            if self.cache_manager.num_blocks >= 4 * self.max_batch_size
+            if self.max_batch_size > 1
+            and self.cache_manager.num_blocks >= 4 * self.max_batch_size
             else 0
         )
         self.connector = connector
@@ -1292,9 +1293,14 @@ class Scheduler:
         if self.chunked_prefill_size is not None:
             return total_required_blocks <= self.cache_manager.get_total_usable_blocks()
 
-        admission_limit = (
-            self.cache_manager.num_blocks - self._kv_admission_reserve_blocks
+        has_other_work = (
+            running_queue_size > 0
+            or bool(self._paused_running_requests)
+            or self.pending_kv_decode_blocks > 0
+            or current_prefill_extra_blocks > 0
         )
+        reserve = self._kv_admission_reserve_blocks if has_other_work else 0
+        admission_limit = self.cache_manager.num_blocks - reserve
         return total_required_blocks <= admission_limit
 
     def _get_prefill_extra_blocks(self, request: InferenceRequest) -> int:

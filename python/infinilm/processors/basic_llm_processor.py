@@ -288,10 +288,45 @@ class BasicLLMProcessor(InfinilmProcessor):
         """
         from .. import _core as infinicore
 
-        if not scheduler_output.scheduled_requests:
+        reqs = scheduler_output.scheduled_requests
+        if not reqs:
             raise RuntimeError(
                 "build_model_inputs called with empty scheduled_requests"
             )
+        if len(reqs) == 1 and scheduler_output.num_decode_requests == 1:
+            req = reqs[0]
+            seq_len = req.get_total_length()
+            last_token = (
+                req.generated_token_ids[-1]
+                if req.generated_token_ids
+                else req.prompt_token_ids[-1]
+            )
+            offsets_t = getattr(self, "_cached_b1_input_offsets", None)
+            if offsets_t is None:
+                offsets_t = infinicore.from_list([0, 1], dtype=infinicore.int32)
+                self._cached_b1_input_offsets = offsets_t
+            bt_key = tuple(req.block_table)
+            cached_bt = getattr(self, "_cached_b1_block_table", None)
+            if cached_bt is not None and cached_bt[0] == bt_key:
+                bt_t = cached_bt[1]
+            else:
+                bt_t = infinicore.from_list([req.block_table], dtype=infinicore.int32)
+                self._cached_b1_block_table = (bt_key, bt_t)
+            return {
+                "input_ids": infinicore.from_list([[last_token]], dtype=infinicore.int64),
+                "position_ids": infinicore.from_list([seq_len - 1], dtype=infinicore.int64),
+                "past_kv_lengths": infinicore.from_list(
+                    [req.num_local_cached_tokens], dtype=infinicore.int32
+                ),
+                "total_kv_lengths": infinicore.from_list([seq_len], dtype=infinicore.int32),
+                "input_offsets": offsets_t,
+                "cu_seqlens": infinicore.from_list([0, seq_len], dtype=infinicore.int32),
+                "block_tables": bt_t,
+                "slot_mapping": infinicore.from_list(req.slot_mapping, dtype=infinicore.int64),
+                "temperature": temperature,
+                "top_k": top_k,
+                "top_p": top_p,
+            }
 
         tokens = []
         seq_lens = []

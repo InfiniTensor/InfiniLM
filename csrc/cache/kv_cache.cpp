@@ -201,7 +201,7 @@ infinilm::runtime::Tensor create_layer_kv_cache(
     infinilm::runtime::Shape kv_shape = {
         2, num_blocks_per_layer, block_size, num_rank_k_heads, k_dim};
 
-    infinilm::runtime::Tensor kv_cache = infinilm::runtime::Tensor::empty(runtime, kv_shape, dtype);
+    infinilm::runtime::Tensor kv_cache = infinilm::runtime::Tensor::empty_parameter(runtime, kv_shape, dtype);
     try {
         if (kv_cache->nbytes() != 0) {
             if (kv_cache->is_contiguous() && !runtime.isGraphRecording()) {
