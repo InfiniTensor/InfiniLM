@@ -1,6 +1,7 @@
 #pragma once
 #include "block_allocator.hpp"
 #include "request_state.hpp"
+#include "state_groups.hpp"
 #include <algorithm>
 #include <map>
 #include <stdexcept>
@@ -15,6 +16,7 @@ class CacheManager {
         std::uint64_t accessed{};
     };
     BlockAllocator pool_;
+    StatePools states_;
     const std::size_t page_;
     const bool enabled_;
     std::map<std::string, Node> roots_;
@@ -64,8 +66,14 @@ class CacheManager {
     }
 
 public:
-    CacheManager(std::size_t blocks, std::size_t page, bool enabled)
-        : pool_(blocks), page_(page), enabled_(enabled) {}
+    CacheManager(std::size_t blocks, std::size_t page, bool enabled, const std::vector<StateGroup> &groups = {})
+        : pool_(blocks), states_(groups), page_(page), enabled_(enabled) {
+        if (enabled && !states_.empty()) {
+            throw std::invalid_argument("hybrid state requires prefix caching disabled until all groups support restore");
+        }
+    }
+    const StatePools &states() const { return states_; }
+    bool supports_lookahead() const { return states_.empty(); }
     std::size_t free_count() const { return pool_.free_count(); }
     bool prefix_enabled() const { return enabled_; }
     void resize_unused_pool(std::size_t blocks) {
@@ -101,7 +109,14 @@ public:
         r.num_computed_tokens = r.num_committed_tokens = matched;
     }
     bool extend(RequestState &r, std::size_t end) {
-        const auto need = (end - 1) / page_ + 1 - r.block_table.size();
+        const auto pages = end == 0 ? 0 : (end - 1) / page_ + 1;
+        if (!pages || pages < r.block_table.size()) {
+            throw std::logic_error("invalid KV extension");
+        }
+        const auto need = pages - r.block_table.size();
+        if (!states_.empty()) {
+            return states_.extend(pool_, need, r, end);
+        }
         while (pool_.free_count() < need && evict_one()) {}
         return pool_.allocate(need, r.block_table);
     }
@@ -122,6 +137,7 @@ public:
         }
     }
     void release(RequestState &r) {
+        states_.release(r);
         pool_.release_all(r.block_table);
         ++r.kv_epoch;
     }

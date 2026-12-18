@@ -202,7 +202,7 @@ void EventLoop::run() noexcept {
                         m.length += length;
                         m.page += page;
                         m.stopping += scheduler_.stopping_;
-                        ahead = !(prefill || queued || incomplete || terminal || length || page || scheduler_.stopping_);
+                        ahead = scheduler_.cache_.supports_lookahead() && !(prefill || queued || incomplete || terminal || length || page || scheduler_.stopping_);
                     }
                     ScheduleBatch next;
                     engine::StepPlan next_input;
