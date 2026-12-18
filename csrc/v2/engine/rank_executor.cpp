@@ -736,14 +736,10 @@ void RankExecutor::on_failure(std::exception_ptr error) noexcept {
         barrier_->abort(error);
     }
     if (nsa_pool_epoch_) {
-        if (model_) {
-            model_->invalidate_paged_owner();
-        }
         forward_context_.nsa_owner.reset();
-        (void)drain_nsa_owner_noexcept();
     }
-    if (runtime_ && model_config_->get<std::string>("model_type") == "kimi_k3") {
-        runtime_->syncStream();
-    }
+    // The failed command still owns device resources. Release graphs and the
+    // previous sampled IDs here, not later on the thread joining this worker.
+    shutdown();
 }
 } // namespace infinilm::v2::engine
