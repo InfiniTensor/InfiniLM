@@ -75,6 +75,11 @@ void Scheduler::submit(
         if (requests_.count(request->request_id) != 0) {
             throw std::invalid_argument("duplicate native scheduler request ID");
         }
+        if (dp_size_ > 1) {
+            // KV pages live on one attention group throughout retraction and replay.
+            request->replica = admissions_ % dp_size_;
+            request->cache_salt = std::to_string(request->replica) + ":" + request->cache_salt;
+        }
         request->admission_id = ++admissions_;
         requests_.emplace(request->request_id, request);
         waiting_queue_.push_back(std::move(request));

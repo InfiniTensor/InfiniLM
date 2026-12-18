@@ -24,6 +24,7 @@ struct RequestState {
     // A reused external request ID or a replay after KV retraction must never
     // hit the compact page-table snapshot of the previous allocation.
     std::uint64_t admission_id{};
+    std::size_t replica{};
     std::uint64_t kv_epoch{};
     std::size_t num_computed_tokens{0};
     std::size_t num_committed_tokens{0};

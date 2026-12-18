@@ -1,5 +1,6 @@
 #pragma once
 #include "../../weights/weights.hpp"
+#include "expert_parallel.hpp"
 
 #include "../../backends/attention_backends.hpp"
 #include "../../cache/cache.hpp"
@@ -110,6 +111,8 @@ public:
 
         std::optional<nsa::Snapshot> nsa_owner_snapshot;
         std::shared_ptr<v2::ExecutionTicket> v2_ticket;
+        std::vector<size_t> replica_tokens;
+        bool global_has_prefill = false;
 
         infinilm::InfinilmModel::Input to_model_input(
             infinilm::runtime::Device device,
@@ -135,7 +138,7 @@ public:
                RankBarrier *barrier,
                bool enable_graph_compiling,
                backends::AttentionBackend attention_backend,
-               std::uint64_t nsa_pool_epoch = 0, GraphCaptureOptions graphs = {});
+               std::uint64_t nsa_pool_epoch = 0, GraphCaptureOptions graphs = {}, std::optional<ExpertParallel> experts = std::nullopt);
 
     void wait_for_init();
 
@@ -160,6 +163,7 @@ public:
     std::vector<std::string> state_required_keys();
 
     // Submit a run (forward + sampling) job.
+    size_t decode_bucket(size_t rows) const;
     void run(const Input &args);
 
     // Reset the internal cache with a new configuration
@@ -196,6 +200,7 @@ private:
     std::shared_ptr<infinilm::global_state::InfinilmConfig> infinilm_config_;
     std::shared_ptr<infinilm::config::ModelConfig> model_config_;
     engine::distributed::RankInfo rank_info_;
+    std::optional<ExpertParallel> experts_;
     // Created on the worker thread and retained until its model and plans die.
     std::shared_ptr<infinilm::runtime::Runtime> runtime_;
     ForwardContext forward_context_;
@@ -215,6 +220,7 @@ private:
     bool enable_graph_compiling_;
     GraphCaptureOptions graphs_;
     size_t initial_free_bytes_{}, loaded_free_bytes_{}, kv_page_bytes_{};
+    bool reserve_scratch_page() const { return graphs_.padded_full || (experts_ && enable_graph_compiling_); }
     std::unique_ptr<RankGraphRunner> graph_runner_;
     StaticDecodeMetadata static_decode_metadata_;
     // Worker-owned cache configuration; refreshed only after model/cache creation.

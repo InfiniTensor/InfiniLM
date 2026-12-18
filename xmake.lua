@@ -164,7 +164,8 @@ target(extension)
         remove_files("csrc/layers/attention/backends/flash_attn.cpp")
         remove_files("csrc/layers/attention/backends/paged_attn.cpp")
         remove_files("csrc/models/qwen3_moe/qwen3_moe_topk_router.cpp",
-                     "csrc/models/qwen3_moe/qwen3_moe_sparse_moe_block.cpp")
+                     "csrc/models/qwen3_moe/qwen3_moe_sparse_moe_block.cpp",
+                     "csrc/models/qwen3_moe/qwen3_moe_experts.cpp")
         remove_files("csrc/pybind11/**.cc", "csrc/pybind11/**.cpp")
         remove_files("csrc/engine/infer_engine.cpp", "csrc/engine/rank_worker.cpp")
         set_installdir("python/infinilm/v2")

@@ -1,9 +1,11 @@
 #pragma once
 
 #include "../execution_ticket.hpp"
+#include "../expert_parallel.hpp"
 #include "capture_plan.hpp"
 #include "engine/compiler/graph_compiler.hpp"
 #include "engine/compiler/prepare_state_guard.hpp"
+#include "layers/moe/fused_moe.hpp"
 #include "padded_prefill.hpp"
 #include "piecewise_prefill.hpp"
 #include "prefill_body.hpp"
@@ -29,6 +31,7 @@ class RankGraphRunner {
         size_t padded_rows{};
         size_t hits{};
     };
+    std::map<size_t, std::unique_ptr<layers::moe::FusedMoE>> capture_runners_;
     std::map<Shape, Plan> plans_;
     size_t width_{};
     size_t row_capacity_{};
@@ -50,8 +53,15 @@ public:
         size_t initial_free{}, total{};
         INFINILM_CHECK_ERROR(infini::rt::runtime::MemGetInfo(&initial_free, &total));
         const auto requested_limit = graphs.decode_limit();
+        const auto groups = active_experts ? active_experts->rank.tp_size / active_experts->attention_tp : 1;
+        if (active_experts && (graphs.padded_full || !graphs.prefill_tokens.empty())) {
+            throw std::invalid_argument("DP+EP supports decode graphs only");
+        }
         size_t limit = requested_limit.value_or(auto_decode_graph_limit(total >> 20, tp_size));
-        if (!requested_limit && tp_size > 1) {
+        if (active_experts && !requested_limit) {
+            // All nodes must capture identical plans, independent of local memory tiers.
+            limit = cfg->max_batch_size();
+        } else if (!requested_limit && tp_size > 1) {
             // Heterogeneous TP ranks must agree on every NCCL capture.
             for (size_t tier : {512, 256, 160, 48, 32, 8}) {
                 if (ranks.all(limit >= tier)) {
@@ -60,13 +70,23 @@ public:
                 }
             }
         }
-        // Capture only sparse, stream-only expert launches. Larger batches
-        // still run eagerly; this ceiling must not reduce scheduler capacity.
+        // Graph coverage is independent of scheduler capacity. By default
+        // keep the direct-route limit to bound graph-pinned workspaces.
         const auto &config = *model.get_model_config();
         if (config.get<std::string>("model_type") == "qwen3_moe") {
 #if __has_include(<base/hygon_moe_policy.h>)
             const auto topk = config.get<size_t>("num_experts_per_tok");
-            const auto routes = infini::ops::hygon_moe::SparseRouteLimit(config.get<size_t>("num_experts"));
+            const auto local_experts = config.get<size_t>("num_experts") / (active_experts ? active_experts->rank.tp_size : 1);
+            // Dense EP sees all groups' routes but only this rank's weights.
+            auto routes = infini::ops::hygon_moe::SparseRouteLimit(local_experts) / groups;
+#ifdef INFINIOPS_HYGON_MOE_GROUPED_CAPTURE
+            // One tile per route is the worst case for the GEMM grid's Y
+            // dimension. Only expand coverage on explicit request, and only
+            // for the bias-free BF16 path with a compatible AOT provider.
+            if (requested_limit && config.get_dtype() == runtime::DataType::kBFloat16 && infini::ops::hygon_moe::HasGroupedCapture() && infini::ops::hygon_moe::GroupedShape(config.get<size_t>("hidden_size"), config.get<size_t>("moe_intermediate_size"), config.get_or<size_t>("moe_align_block_size", 16))) {
+                routes = 65535 / groups;
+            }
+#endif
             if (!topk || topk > routes) {
                 throw std::invalid_argument("Invalid Qwen3 MoE route count for decode graphs");
             }
@@ -75,7 +95,17 @@ public:
             throw std::invalid_argument("Qwen3 MoE graphs require InfiniOps with Hygon sparse decode support");
 #endif
         }
-        const auto usable = pages - size_t(padded_full_);
+        // Warmup and recording use the same rank-local dispatcher. Its
+        // workspace is reused in stream order; weights still belong to each
+        // layer. Restore the ordinary EP context even if capture fails.
+        std::optional<ExpertParallel> capture;
+        std::optional<ExpertScope> scope_ep;
+        if (active_experts && active_experts->graph_comm) {
+            capture.emplace(*active_experts);
+            capture->rank.comm = capture->rank.world_comm = capture->graph_comm;
+            scope_ep.emplace(&*capture);
+        }
+        const auto usable = pages - size_t(padded_full_ || active_experts);
         const auto cap = std::min({usable, cfg->max_batch_size(), limit});
         row_capacity_ = std::min(usable, cfg->max_batch_size());
         auto descriptors = graph_capture_plan(cap, std::getenv("INFINILM_V2_GRAPH_SHAPES"), graphs.decode_sizes);
@@ -95,7 +125,21 @@ public:
 
         const auto budget = std::getenv("INFINILM_V2_GRAPH_BUDGET_MIB");
         const size_t budget_mib = budget ? positive_graph_parameter(budget) : 0;
-        for (auto [key_rows, tokens] : descriptors) {
+        // RCCL network queues must not switch back to eager operations
+        // after the first replay. Warm up every bucket before recording any.
+        auto prepare = [&](Shape shape, bool warm_only) {
+            const auto [key_rows, tokens] = shape;
+            if (capture) {
+                if (warm_only) {
+                    capture_runners_.emplace(tokens, std::make_unique<layers::moe::FusedMoE>(
+                                                         rt, model.get_model_config(), capture->rank, capture->placement, 0));
+                }
+                capture->capture_runner = capture_runners_.at(tokens).get();
+            }
+            if (active_experts) {
+                active_experts->tokens.assign(groups, tokens);
+                active_experts->global_has_prefill = false;
+            }
             const bool full_bucket = !key_rows && padded_full_;
             auto piece = key_rows || full_bucket ? nullptr : std::make_shared<PiecewisePrefill>();
             const auto rows = key_rows ? key_rows : full_bucket ? std::min({row_capacity_ + 1, tokens - 1, pages})
@@ -144,8 +188,15 @@ public:
                 ctx.attn_metadata = {v[2], v[3], v[4], v[5], v[6], v[7], tokens, width * page};
                 // NCCL warmup, capture, and first replay must be collective on the same ranks.
                 ranks.wait();
-                (void)model.forward(input, ctx);
-                rt.syncStream();
+                if (warm_only || !capture) {
+                    (void)model.forward(input, ctx);
+                    rt.syncStream();
+                    if (warm_only) {
+                        restore.restore();
+                        spdlog::info("V2 EP graph warmup complete rows={}", rows);
+                        return;
+                    }
+                }
                 ::infinilm::engine::GraphRecordingGuard recording(rt);
                 PiecewisePrefill::Scope scope(piece.get());
                 auto output = !key_rows ? prefill_body_->forward(input, ctx) : model.forward(input, ctx).logits;
@@ -184,7 +235,20 @@ public:
                 } catch (...) { std::terminate(); }
                 throw;
             }
+        };
+        if (capture) {
+            for (auto shape : descriptors) {
+                prepare(shape, true);
+            }
         }
+        for (auto shape : descriptors) {
+            prepare(shape, false);
+        }
+    }
+
+    size_t decode_bucket(size_t rows) const {
+        auto it = plans_.lower_bound({rows, rows});
+        return it != plans_.end() && it->first.first == it->first.second ? it->first.first : 0;
     }
 
     Tensor replay(runtime::Runtime &rt, RankTicket &ticket, const RankTicket::Fields &fields,
