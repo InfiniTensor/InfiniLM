@@ -45,6 +45,12 @@ option("cxx11-abi")
     set_values("0", "1")
 option_end()
 
+option("use-scheduler-v2")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Build the native V2 scheduler, Python extension and V2 tests")
+option_end()
+
 local cxx11_abi = os.getenv("INFINILM_CXX11_ABI")
 if not cxx11_abi or cxx11_abi == "" then
     cxx11_abi = get_config("cxx11-abi")
@@ -82,6 +88,7 @@ if os.isdir(MUSA_ROOT .. "/include") then
 end
 
 target("infinilm_runtime")
+    set_group("python")
     set_default(false)
     set_kind("shared")
     set_languages("cxx17")
@@ -118,7 +125,13 @@ target("infinilm_runtime")
     end)
 target_end()
 
-target("_infinilm")
+local extensions = {"_infinilm"}
+if has_config("use-scheduler-v2") then
+    table.insert(extensions, "_native_v2")
+end
+for _, extension in ipairs(extensions) do
+target(extension)
+    set_group("python")
     if PYBIND11_INCLUDE then
         add_includedirs(PYBIND11_INCLUDE)
         if PYTHON_INCLUDE_DIR then
@@ -135,9 +148,9 @@ target("_infinilm")
     add_deps("infinilm_runtime")
 
     if is_plat("linux") then
-        add_rpathdirs("$ORIGIN/infinilm/_lib")
+        add_rpathdirs(extension == "_native_v2" and "$ORIGIN/../_lib" or "$ORIGIN/infinilm/_lib")
     elseif is_plat("macosx") then
-        add_rpathdirs("@loader_path/infinilm/_lib")
+        add_rpathdirs(extension == "_native_v2" and "@loader_path/../_lib" or "@loader_path/infinilm/_lib")
     end
 
     add_includedirs("csrc")
@@ -147,13 +160,27 @@ target("_infinilm")
     add_files("csrc/**.cpp|runtime/**.cpp")
     add_files("csrc/**.cc|runtime/**.cc|execution/graph/graph.cc|execution/trace/op_trace.cc")
 
-    set_installdir("python")
+    if extension == "_native_v2" then
+        remove_files("csrc/layers/attention/backends/flash_attn.cpp")
+        remove_files("csrc/layers/attention/backends/paged_attn.cpp")
+        remove_files("csrc/models/qwen3_moe/qwen3_moe_topk_router.cpp",
+                     "csrc/models/qwen3_moe/qwen3_moe_sparse_moe_block.cpp",
+                     "csrc/models/qwen3_moe/qwen3_moe_experts.cpp")
+        remove_files("csrc/pybind11/**.cc", "csrc/pybind11/**.cpp")
+        remove_files("csrc/engine/infer_engine.cpp", "csrc/engine/rank_worker.cpp")
+        set_installdir("python/infinilm/v2")
+    else
+        remove_files("csrc/v2/**.cpp", "csrc/v2/**.cc")
+        set_installdir("python")
+    end
     on_install(function (target)
         os.mkdir(target:installdir())
         os.cp(target:targetfile(), target:installdir())
     end)
 
 target_end()
+
+end
 
 target("test_rank_barrier")
     set_default(false)
@@ -166,6 +193,20 @@ target("test_rank_barrier")
         add_syslinks("pthread")
     end
 target_end()
+
+if has_config("use-scheduler-v2") then
+    target("test_v2_prefill_budget")
+        set_default(false)
+        set_kind("binary")
+        set_languages("cxx17")
+        add_includedirs("csrc")
+        add_files("test/native/v2/prefill_budget_test.cpp",
+                  "csrc/v2/scheduler/scheduler.cpp", "csrc/v2/scheduler/block_allocator.cpp")
+        if is_plat("linux") then
+            add_syslinks("pthread")
+        end
+    target_end()
+end
 
 for _, name in ipairs({"operator_tuning", "tensor_empty_view"}) do
     target("test_" .. name)

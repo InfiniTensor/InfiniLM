@@ -1,0 +1,745 @@
+#include "rank_executor.hpp"
+#include "../../engine/distributed/communication_group.hpp"
+#include "../../layers/moe/ep/ep_config.hpp"
+#include "../../models/model_factory.hpp"
+#include "../../weights/weights.hpp"
+#include "engine/compiler/paged_compiler.hpp"
+#include "engine/compiler/paged_decode_bucket.hpp"
+#include "engine/compiler/static_batching_compiler.hpp"
+#include "engine/nsa_run_failure.hpp"
+#include "engine/request_sampling.hpp"
+#include "execution_ticket.hpp"
+#include "graph/rank_graph_runner.hpp"
+#include "runtime/runtime.hpp"
+#include "v2/models/dp_model.hpp"
+#include <algorithm>
+#include <cstring>
+#include <limits>
+#include <spdlog/spdlog.h>
+#include <stdexcept>
+
+namespace infinilm::v2::engine {
+using namespace ::infinilm::engine;
+
+namespace {
+size_t free_device_bytes() {
+    size_t free{}, total{};
+    INFINILM_CHECK_ERROR(infini::rt::runtime::MemGetInfo(&free, &total));
+    return free;
+}
+
+// Necessary, not sufficient: the dense paged KV tensors alone must fit on each
+// rank. Model weights, graph pools and execution workspaces need additional room.
+size_t check_dense_kv_capacity(const config::ModelConfig &model, const cache::PagedKVCacheConfig &pages,
+                               const distributed::RankInfo &rank, size_t &free) {
+    const auto heads = model.get<size_t>("num_key_value_heads");
+    const auto local_heads = std::max<size_t>(1, heads / static_cast<size_t>(rank.tp_size));
+    const auto layers = model.get<size_t>("num_hidden_layers");
+    size_t bytes = runtime::dsize(model.get_kv_cache_dtype());
+    for (size_t n : {size_t{2}, local_heads, layers, model.get_head_dim(), pages.block_size(), pages.num_blocks()}) {
+        if (n == 0 || bytes > std::numeric_limits<size_t>::max() / n) {
+            throw std::invalid_argument("invalid V2 dense KV pool dimensions");
+        }
+        bytes *= n;
+    }
+    free = free_device_bytes();
+    if (bytes > free) {
+        throw std::invalid_argument("V2 dense KV pool alone needs " + std::to_string(bytes)
+                                    + " bytes on TP rank " + std::to_string(rank.tp_rank)
+                                    + "; only " + std::to_string(free) + " bytes free; reduce --max-total-tokens");
+    }
+    return bytes / pages.num_blocks();
+}
+
+// The scheduler never allocates this private page referenced by padding queries.
+std::unique_ptr<cache::CacheConfig> physical_cache_config(const cache::CacheConfig &cfg, bool padded) {
+    if (!padded) {
+        return cfg.unique_copy();
+    }
+    const auto *p = dynamic_cast<const cache::PagedKVCacheConfig *>(&cfg);
+    if (!p || p->num_blocks() >= INT32_MAX) {
+        throw std::invalid_argument("padded graph requires a paged cache with room for a private page");
+    }
+    return std::make_unique<cache::PagedKVCacheConfig>(p->num_blocks() + 1, p->block_size(), p->max_batch_size());
+}
+infinilm::runtime::Tensor clone_nsa_cpu(const std::optional<infinilm::runtime::Tensor> &value,
+                                        infinilm::runtime::DataType dtype, std::size_t rank) {
+    if (!value || !value.value() || value.value()->device().type() != infinilm::runtime::Device::Type::kCpu
+        || value.value()->dtype() != dtype || value.value()->ndim() != rank || !value.value()->is_contiguous()) {
+        throw std::invalid_argument("NSA requires contiguous original CPU input metadata");
+    }
+    auto storage = std::make_shared<std::vector<std::byte>>(value.value()->nbytes());
+    auto copy = infinilm::runtime::Tensor::from_blob(storage->data(), value.value()->shape(), dtype,
+                                                     infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu}, storage);
+    std::memcpy(copy->data(), value.value()->data(), value.value()->nbytes());
+    return copy;
+}
+template <class T>
+std::vector<T> nsa_values(const std::optional<infinilm::runtime::Tensor> &t) {
+    const auto *p = reinterpret_cast<const T *>(t.value()->data());
+    return {p, p + t.value()->numel()};
+}
+nsa::Upload nsa_upload(const RankExecutor::Input &a) {
+    return {nsa_values<std::int32_t>(a.past_sequence_lengths),
+            nsa_values<std::int32_t>(a.total_sequence_lengths),
+            nsa_values<std::int32_t>(a.input_offsets), nsa_values<std::int32_t>(a.cu_seqlens),
+            nsa_values<std::int32_t>(a.block_tables), a.block_tables.value()->size(1),
+            nsa_values<std::int64_t>(a.slot_mapping)};
+}
+void freeze_nsa_cpu(RankExecutor::Input &a) {
+    using D = infinilm::runtime::DataType;
+    a.past_sequence_lengths = clone_nsa_cpu(a.past_sequence_lengths, D::kInt32, 1);
+    a.total_sequence_lengths = clone_nsa_cpu(a.total_sequence_lengths, D::kInt32, 1);
+    a.input_offsets = clone_nsa_cpu(a.input_offsets, D::kInt32, 1);
+    a.cu_seqlens = clone_nsa_cpu(a.cu_seqlens, D::kInt32, 1);
+    a.block_tables = clone_nsa_cpu(a.block_tables, D::kInt32, 2);
+    a.slot_mapping = clone_nsa_cpu(a.slot_mapping, D::kInt64, 1);
+    a.input_ids = clone_nsa_cpu(a.input_ids, D::kInt64, 2);
+    // Text MRoPE is the actual processor's [3, tokens] CPU tensor.
+    a.position_ids = clone_nsa_cpu(a.position_ids, D::kInt64, 2);
+}
+} // namespace
+
+RankExecutor::RankExecutor(
+    std::shared_ptr<infinilm::global_state::InfinilmConfig> infinilm_config,
+    const distributed::RankInfo &rank_info,
+    const cache::CacheConfig *cache_config,
+    RankBarrier *barrier,
+    bool enable_graph_compiling,
+    backends::AttentionBackend attention_backend,
+    std::uint64_t nsa_pool_epoch, GraphCaptureOptions graphs, std::optional<ExpertParallel> experts)
+    : infinilm_config_(infinilm_config),
+      model_config_(infinilm_config->model_config),
+      rank_info_(rank_info),
+      experts_(std::move(experts)),
+      attention_backend_(attention_backend),
+      enable_graph_compiling_(enable_graph_compiling),
+      graphs_(std::move(graphs)),
+      rng_(std::random_device{}()),
+      barrier_(barrier) {
+    if (graphs_.padded_full && (!enable_graph_compiling_ || attention_backend_ != backends::AttentionBackend::FLASH_ATTN)) {
+        throw std::invalid_argument("padded full prefill graphs require FlashAttention and CUDA graphs");
+    }
+    if (cache_config != nullptr) {
+        pending_cache_config_ = physical_cache_config(*cache_config, reserve_scratch_page());
+    }
+    nsa_pool_epoch_ = nsa_pool_epoch;
+}
+
+void RankExecutor::refresh_finite_paged_decode_profile() {
+    finite_paged_decode_profile_.reset();
+    const auto *paged_config = dynamic_cast<const cache::PagedKVCacheConfig *>(
+        model_->get_cache_config());
+    if (paged_config == nullptr) {
+        return;
+    }
+    const auto profile = make_finite_paged_decode_profile(
+        *paged_config, model_config_.get(), model_->supports_kv_only_prepare(),
+        rank_info_.device.type(),
+        PagedGraphConfig{attention_backend_, rank_info_.tp_size, rank_info_.tp_rank, rank_info_.pp_size});
+    if (supports_finite_paged_decode_bucket(profile)) {
+        finite_paged_decode_profile_ = profile;
+    }
+}
+
+size_t RankExecutor::decode_bucket(size_t rows) const {
+    return graph_runner_ ? graph_runner_->decode_bucket(rows) : 0;
+}
+
+bool RankExecutor::drain_nsa_owner_noexcept() noexcept {
+    if (!nsa_pool_epoch_ || !nsa_drain_required_) {
+        return true;
+    }
+    if (nsa_terminal_undrained_) {
+        return false;
+    }
+    try {
+        if (runtime_ == nullptr) {
+            throw std::logic_error("NSA owner Runtime absent during drain");
+        }
+        runtime_->syncStream();
+        nsa_drain_required_ = false;
+        return true;
+    } catch (...) {
+        nsa_terminal_undrained_ = true; // sticky; model/plans/context remain strongly held
+        try {
+            spdlog::critical("NSA owner drain failed; backing retained; shutdown is fail-stop");
+        } catch (...) {}
+        return false;
+    }
+}
+
+size_t RankExecutor::kv_page_budget(double fraction) const {
+    // All ranks have finalized their weights, but no graphs have been captured.
+    // Keep the bootstrap allocation charged until the replacement is installed.
+    const size_t reserve = initial_free_bytes_ - static_cast<size_t>(initial_free_bytes_ * fraction);
+    const size_t pages = kv_page_bytes_ && loaded_free_bytes_ > reserve ? (loaded_free_bytes_ - reserve) / kv_page_bytes_ : 0;
+    spdlog::info("V2 KV budget: rank={} initial_free={} post_load_free={} reserve={} page_bytes={} physical_pages={}",
+                 rank_info_.tp_rank, initial_free_bytes_, loaded_free_bytes_, reserve, kv_page_bytes_, pages);
+    return pages > size_t(reserve_scratch_page()) ? pages - size_t(reserve_scratch_page()) : 0;
+}
+
+RankExecutor::~RankExecutor() = default;
+
+void RankExecutor::initialize() {
+    ExpertScope expert_scope(experts_ ? &*experts_ : nullptr);
+    runtime_ = infinilm::runtime::Runtime::create(rank_info_.device);
+    runtime_->activate();
+    if (const auto *pages = dynamic_cast<const cache::PagedKVCacheConfig *>(pending_cache_config_.get())) {
+        kv_page_bytes_ = check_dense_kv_capacity(*model_config_, *pages, rank_info_, initial_free_bytes_);
+    }
+    forward_context_.runtime = runtime_.get();
+    // Submission failure is terminal for this dedicated job-host process.
+    // This also opts every worker into the existing strict failure-drain paths.
+    runtime_->enableOwnerDrainFailStop();
+    nsa_drain_required_ = nsa_pool_epoch_ != 0;
+
+    // Create model using factory (may be expensive)
+    // Construction EP configuration uses this worker's owned values.
+    const auto construction_ep = layers::moe::make_ep_config(infinilm_config_->moe_ep_backend,
+                                                             infinilm_config_->moe_ep_size,
+                                                             rank_info_.tp_size, rank_info_.tp_rank);
+    if (experts_ && experts_->attention_tp < static_cast<size_t>(experts_->rank.tp_size)) {
+        model_ = create_dp_model(model_config_, *runtime_, rank_info_, attention_backend_, construction_ep,
+                                 pending_cache_config_.get(), forward_context_);
+    } else {
+        model_ = InfinilmModelFactory::createModel(
+            model_config_, *runtime_, rank_info_, attention_backend_, construction_ep,
+            pending_cache_config_.get(), forward_context_, infinilm_config_->use_mla);
+    }
+    if (model_config_->get<std::string>("model_type") == "kimi_k3") {
+        runtime_->syncStream();
+    }
+    refresh_finite_paged_decode_profile();
+    if (enable_graph_compiling_ && rank_info_.pp_size == 1) {
+        PagedGraphConfig{attention_backend_, rank_info_.tp_size, rank_info_.tp_rank, rank_info_.pp_size}.validate();
+    }
+}
+void RankExecutor::load_param(const std::string &name, const runtime::Tensor &value) {
+    if (nsa_pool_epoch_) {
+        nsa_drain_required_ = true;
+    }
+    model_->load_parameter(*runtime_, name, value);
+}
+void RankExecutor::load_params(const std::unordered_map<std::string, runtime::Tensor> &params, bool strict) {
+    if (nsa_pool_epoch_) {
+        nsa_drain_required_ = true;
+    }
+    model_->load_parameters_no_sync(*runtime_, params, strict);
+    runtime_->syncStream();
+}
+void RankExecutor::preprocess() {
+    ExpertScope expert_scope(experts_ ? &*experts_ : nullptr);
+    if (nsa_pool_epoch_) {
+        nsa_drain_required_ = true;
+    }
+    model_->process_weights_after_loading(*runtime_, infinilm_config_->pre_transpose);
+    runtime_->syncStream();
+    runtime_->trimMemory();
+    loaded_free_bytes_ = free_device_bytes();
+}
+void RankExecutor::finalize_w4(WeightPhase phase) {
+    try {
+        runtime_->assertOwnerThread();
+        if (runtime_->graphCaptureState() != infinilm::execution::graph::GraphManager::CaptureState::kInactive) {
+            throw std::logic_error("W4 finalization requires inactive graph state");
+        }
+        if (phase == WeightPhase::Validate) {
+            if (w4_plan_) {
+                throw std::logic_error("W4 validation is single-use");
+            }
+            w4_plan_ = model_->validate_w4_weights(
+                *runtime_, infinilm_config_->pre_transpose, rank_info_,
+                infinilm_config_->moe_ep_backend, infinilm_config_->moe_ep_size);
+        } else if (phase == WeightPhase::Prepare) {
+            if (!w4_plan_) {
+                throw std::logic_error("W4 prepare lacks validated exact coverage");
+            }
+            w4_plan_->prepare(*runtime_);
+            runtime_->syncStream();
+            runtime_->trimMemory();
+            // Keep the fallible query out of the W4 commit phase.
+            loaded_free_bytes_ = free_device_bytes();
+            w4_plan_->seal();
+        } else {
+            if (!w4_plan_) {
+                throw std::logic_error("W4 commit lacks prepared plan");
+            }
+            w4_plan_->commit();
+            w4_plan_.reset();
+        }
+    } catch (...) {
+
+        // Staged strong owners/candidates remain held until drain.
+        try {
+            runtime_->syncStream();
+        } catch (...) { std::terminate(); }
+        throw;
+    }
+}
+void RankExecutor::run(const Input &local_args) {
+    ExpertScope expert_scope(experts_ ? &*experts_ : nullptr);
+    if (nsa_pool_epoch_) {
+        nsa_drain_required_ = true;
+    }
+    {
+
+        infinilm::runtime::Tensor logits;
+        infinilm::runtime::Tensor hidden_states;
+        std::optional<infinilm::execution::graph::Graph::ExecutionReport> graph_execution;
+        if (experts_) {
+            experts_->tokens = local_args.replica_tokens;
+            experts_->global_has_prefill = local_args.global_has_prefill;
+            if (experts_->idle()) {
+                // No attention rows, but still a participant in every expert
+                // collective. No KV write, sampling or TP token broadcast.
+                auto &ticket = local_args.v2_ticket->ranks.at(rank_info_.tp_rank);
+                ticket.prepare_event(*runtime_);
+                experts_->forward_idle(*runtime_);
+                ticket.record(*runtime_);
+                previous_v2_ids_ = {};
+                output_ = {};
+                return;
+            }
+        }
+        auto effective_args = local_args;
+        std::shared_ptr<const nsa::Proof> nsa_proof;
+        // These retained RUN locals are OUTSIDE the inner try.
+        // Its catch sees the real exception before these locals unwind.
+        try {
+            if (nsa_pool_epoch_) {
+                if (runtime_->isGraphRecording() || rank_info_.pp_size != 1
+                    || local_args.sample_all_positions || local_args.target_hidden_states || local_args.pixel_values
+                    || local_args.image_bound || local_args.tgt_sizes || local_args.image_grid_thw
+                    || local_args.image_req_ids || local_args.visual_token_ranges
+                    || local_args.mamba_init_state_indices || local_args.mamba_final_state_indices
+                    || !local_args.nsa_owner_snapshot || local_args.nsa_owner_snapshot->pool_epoch != nsa_pool_epoch_) {
+                    throw std::invalid_argument("NSA RUN requires current ordinary text owner DTO and eager worker");
+                }
+                freeze_nsa_cpu(effective_args);
+                const auto original = nsa_upload(effective_args);
+                if (!(original == local_args.nsa_owner_snapshot->upload)) {
+                    throw std::invalid_argument("NSA submitted CPU metadata changed after producer freeze");
+                }
+                nsa::validate(*local_args.nsa_owner_snapshot, original);
+                if (effective_args.input_ids.value()->size(0) != 1
+                    || effective_args.input_ids.value()->size(1) != original.slots.size()
+                    || effective_args.position_ids.value()->size(0) != 3
+                    || effective_args.position_ids.value()->size(1) != original.slots.size()) {
+                    throw std::invalid_argument("NSA packed input/position shape mismatch");
+                }
+            }
+            size_t logical_kv_upper_bound = 0;
+            // Dispatch before eager table normalization: graph replay
+            // packs its own fixed-width view directly from the ticket.
+            // A graph includes global EP collectives. A rank must not
+            // replay when a peer is idle, prefilling or has a different shape.
+            const bool balanced_decode = !experts_ || (!experts_->global_has_prefill && std::all_of(experts_->tokens.begin(), experts_->tokens.end(), [&](size_t n) { return n == experts_->tokens.front(); }));
+            if (graph_runner_ && balanced_decode && local_args.v2_ticket && !local_args.sample_all_positions) {
+                const auto &a = local_args;
+                const RankTicket::Fields fields{&a.input_ids, &a.position_ids, &a.past_sequence_lengths, &a.total_sequence_lengths, &a.input_offsets, &a.cu_seqlens, &a.block_tables, &a.slot_mapping};
+                execution::graph::Graph::ExecutionReport report;
+                logits = graph_runner_->replay(*runtime_, a.v2_ticket->ranks.at(rank_info_.tp_rank), fields, previous_v2_ids_, *a.v2_ticket, report);
+                if (logits) {
+                    graph_execution = std::move(report);
+                }
+            }
+            if (!logits && finite_paged_decode_profile_
+                && !local_args.sample_all_positions
+                && effective_args.input_ids && *effective_args.input_ids
+                && effective_args.input_ids.value()->ndim() == 2
+                && effective_args.input_ids.value()->size(0) == 1
+                && effective_args.total_sequence_lengths && *effective_args.total_sequence_lengths
+                && effective_args.input_offsets && *effective_args.input_offsets
+                && effective_args.block_tables && *effective_args.block_tables) {
+                const auto &lengths = effective_args.total_sequence_lengths.value();
+                const auto &offsets = effective_args.input_offsets.value();
+                const auto &blocks = effective_args.block_tables.value();
+                const size_t batch = lengths->ndim() == 1 ? lengths->size(0) : 0;
+                if (offsets->device().type() != infinilm::runtime::Device::Type::kCpu
+                    || offsets->dtype() != infinilm::runtime::DataType::kInt32
+                    || !offsets->is_contiguous() || offsets->ndim() != 1
+                    || offsets->size(0) != batch + 1) {
+                    throw std::invalid_argument("paged decode requires CPU int32 contiguous input offsets");
+                }
+                const auto *offset_data = reinterpret_cast<const int32_t *>(offsets->data());
+                if (is_packed_paged_decode(
+                        effective_args.input_ids.value()->size(0),
+                        effective_args.input_ids.value()->size(1),
+                        offset_data, batch + 1,
+                        batch)) {
+                    if (lengths->device().type() != infinilm::runtime::Device::Type::kCpu
+                        || lengths->dtype() != infinilm::runtime::DataType::kInt32
+                        || !lengths->is_contiguous() || lengths->ndim() != 1
+                        || lengths->size(0) != batch
+                        || blocks->device().type() != infinilm::runtime::Device::Type::kCpu
+                        || blocks->dtype() != infinilm::runtime::DataType::kInt32
+                        || !blocks->is_contiguous() || blocks->ndim() != 2
+                        || blocks->size(0) != batch) {
+                        throw std::invalid_argument("paged decode bucket requires CPU int32 contiguous lengths and table");
+                    }
+                    const size_t source_width = blocks->size(1);
+                    if (source_width == 0) {
+                        throw std::invalid_argument("paged decode bucket requires nonempty table");
+                    }
+                    const auto *length_data = reinterpret_cast<const int32_t *>(lengths->data());
+                    const auto *block_data = reinterpret_cast<const int32_t *>(blocks->data());
+                    auto choice = choose_paged_decode_bucket(
+                        length_data, batch, block_data, blocks->numel(), source_width,
+                        finite_paged_decode_profile_->block_size,
+                        finite_paged_decode_profile_->num_blocks);
+                    auto storage = std::make_shared<std::vector<int32_t>>(std::move(choice.block_table));
+                    auto normalized = infinilm::runtime::Tensor::from_blob(storage->data(),
+                                                                           {choice.batch_size, choice.table_width}, infinilm::runtime::DataType::kInt32,
+                                                                           infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu}, storage);
+                    effective_args.block_tables = std::move(normalized);
+                    logical_kv_upper_bound = choice.logical_kv_upper_bound;
+                }
+            }
+            if (nsa_pool_epoch_) {
+                auto proof = std::make_shared<nsa::Proof>();
+                proof->owner = *local_args.nsa_owner_snapshot;
+                proof->owner.upload = nsa_upload(effective_args); // actual normalized CPU tensor
+                proof->one_tail = nsa::validate(proof->owner, proof->owner.upload);
+                if (nsa_run_serial_ == std::numeric_limits<std::uint64_t>::max()) {
+                    throw std::overflow_error("NSA invocation exhausted");
+                }
+                proof->runtime = runtime_.get();
+                proof->worker = static_cast<std::uint64_t>(rank_info_.tp_rank) + 1;
+                proof->invocation = ++nsa_run_serial_;
+                nsa_proof = proof;
+                forward_context_.nsa_owner = proof;
+                model_->prepare_paged_owner(forward_context_); // all layers BEFORE any input/device/raw write
+            }
+            const char *eager_reason = !enable_graph_compiling_        ? "graphs_disabled"
+                                     : rank_info_.pp_size != 1         ? "pipeline_graph_not_supported"
+                                     : local_args.sample_all_positions ? "all_positions_not_compiled"
+                                                                       : "no_matching_plan";
+            // Fall back to eager mode
+            if (!logits) {
+                auto model_args = effective_args.to_model_input(
+                    rank_info_.device,
+                    forward_context_,
+                    attention_backend_ == backends::AttentionBackend::STATIC_ATTN,
+                    false,
+                    logical_kv_upper_bound, nsa_proof, previous_v2_ids_, rank_info_.tp_rank);
+                if (attention_backend_ == backends::AttentionBackend::STATIC_ATTN
+                    && model_config_->get_kv_quant_scheme() == quantization::KVQuantAlgo::NONE
+                    && model_args.input_ids && model_args.input_ids.value()->ndim() == 2
+                    && model_args.input_ids.value()->size(1) == 1) {
+                    const auto cache = std::find_if(
+                        forward_context_.kv_cache_vec.begin(), forward_context_.kv_cache_vec.end(),
+                        [](const infinilm::runtime::Tensor &t) { return static_cast<bool>(t); });
+                    if (cache != forward_context_.kv_cache_vec.end() && (*cache)->ndim() == 5) {
+                        const auto batch = model_args.input_ids.value()->size(0);
+                        const auto capacity = (*cache)->size(1);
+                        if (batch == 0 || batch > capacity
+                            || !effective_args.past_sequence_lengths
+                            || !effective_args.total_sequence_lengths) {
+                            throw std::invalid_argument("Static decode requires one valid cache row and length pair per request");
+                        }
+                        for (const auto &layer_cache : forward_context_.kv_cache_vec) {
+                            if (layer_cache && (layer_cache->ndim() != 5 || layer_cache->size(1) != capacity || layer_cache->size(3) != (*cache)->size(3))) {
+                                throw std::invalid_argument("Static decode requires matching cache row layouts");
+                            }
+                        }
+                        static_decode_metadata_.prepare(
+                            *runtime_, batch, capacity, (*cache)->size(3));
+                        auto description = static_decode_metadata_.update(
+                            *runtime_, *effective_args.past_sequence_lengths,
+                            *effective_args.total_sequence_lengths,
+                            effective_args.block_tables, local_args.slot_mapping);
+                        model_args.block_tables = static_decode_metadata_.block_tables();
+                        model_args.slot_mapping = static_decode_metadata_.slot_mapping();
+                        forward_context_.attn_metadata.block_tables = model_args.block_tables;
+                        forward_context_.attn_metadata.slot_mapping = model_args.slot_mapping;
+                        forward_context_.attn_metadata.static_decode_host = description;
+                    }
+                }
+                if (attention_backend_ == backends::AttentionBackend::STATIC_ATTN
+                    && model_->supports_kv_only_prepare()
+                    && model_config_->get_kv_quant_scheme() == quantization::KVQuantAlgo::NONE
+                    && model_args.input_ids && model_args.input_ids.value()->ndim() == 2
+                    && model_args.input_ids.value()->size(1) > 1) {
+                    const auto batch = model_args.input_ids.value()->size(0);
+                    const auto query_length = model_args.input_ids.value()->size(1);
+                    const auto cache = std::find_if(
+                        forward_context_.kv_cache_vec.begin(), forward_context_.kv_cache_vec.end(),
+                        [](const infinilm::runtime::Tensor &t) { return static_cast<bool>(t); });
+                    if (cache == forward_context_.kv_cache_vec.end() || (*cache)->ndim() != 5
+                        || !effective_args.past_sequence_lengths || !effective_args.total_sequence_lengths) {
+                        throw std::invalid_argument("Static prefill requires an ordinary 5D KV cache and CPU lengths");
+                    }
+                    const auto capacity = (*cache)->size(1);
+                    const auto page_size = (*cache)->size(3);
+                    for (const auto &layer_cache : forward_context_.kv_cache_vec) {
+                        if (layer_cache && (layer_cache->ndim() != 5 || layer_cache->size(1) != capacity || layer_cache->size(3) != page_size)) {
+                            throw std::invalid_argument("Static prefill requires matching cache row layouts");
+                        }
+                    }
+                    forward_context_.attn_metadata.static_prefill_host = describe_static_prefill(
+                        batch, query_length, capacity, page_size,
+                        *effective_args.past_sequence_lengths,
+                        *effective_args.total_sequence_lengths,
+                        effective_args.input_offsets, local_args.cu_seqlens,
+                        effective_args.block_tables, local_args.slot_mapping);
+                }
+                auto model_output = model_->forward(model_args, forward_context_);
+                logits = model_output.logits;
+                hidden_states = model_output.hidden_states;
+            }
+
+            if (rank_info_.pp_size > 1 && rank_info_.pp_stage + 1 != rank_info_.pp_size) {
+                infinilm::runtime::Tensor output_ids;
+                if (rank_info_.pp_stage == 0 && rank_info_.tp_rank == 0) {
+                    // The last PP stage samples tokens. Return them
+                    // directly to stage-0/rank-0, which owns the
+                    // scheduler and user-facing request lifecycle.
+                    const size_t n_req = effective_args.input_offsets.value()->size(0) - 1;
+                    const auto *input_offsets = reinterpret_cast<const int32_t *>(effective_args.input_offsets.value()->data());
+                    const size_t n_out = local_args.sample_all_positions
+                                           ? static_cast<size_t>(input_offsets[n_req])
+                                           : n_req;
+                    if (runtime_->device() != rank_info_.device) {
+                        throw std::invalid_argument("Recv runtime and requested devices differ");
+                    }
+                    output_ids = infinilm::runtime::Tensor::empty(*runtime_, {n_out}, infinilm::runtime::DataType::kInt64);
+                    infinilm::engine::distributed::recv_(*runtime_, output_ids, (rank_info_.pp_size - 1) * rank_info_.tp_size, rank_info_.world_comm);
+                    output_ids = output_ids->to(*runtime_, infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
+                    runtime_->syncStream();
+                }
+                output_ = Output{
+                    output_ids,
+                    logits,
+                    hidden_states,
+                    std::move(graph_execution),
+                    eager_reason};
+                return;
+            }
+
+            // Random sampling (rank 0 only)
+            if (rank_info_.tp_rank == 0) {
+                auto temperature{local_args.temperature};
+                auto top_p{local_args.top_p};
+                auto top_k{local_args.top_k};
+
+                const auto &logits_shape{logits->shape()};
+                const auto &vocab_size{logits_shape[2]};
+                const auto &total_len{logits_shape[1]};
+                const auto &batch_size{logits_shape[0]};
+
+                auto n_req = effective_args.input_offsets.value()->size(0) - 1;
+                int32_t *input_offsets = (int32_t *)effective_args.input_offsets.value()->data();
+
+                const bool sample_all_positions = local_args.sample_all_positions;
+                const size_t logits_positions = batch_size * total_len;
+                const bool logits_are_last_token_only = !sample_all_positions && logits_positions == n_req;
+                const size_t n_out = sample_all_positions ? static_cast<size_t>(input_offsets[n_req]) : n_req;
+                auto output_ids{infinilm::runtime::Tensor::empty(*runtime_, {n_out}, infinilm::runtime::DataType::kInt64)};
+
+                const bool parameter_greedy = local_args.sampling_rows.has_value()
+                                                ? std::all_of(local_args.sampling_rows->begin(),
+                                                              local_args.sampling_rows->end(),
+                                                              [](const auto &row) {
+                                                                  return std::get<1>(row) == 0.0f
+                                                                      || std::get<2>(row) == 1
+                                                                      || std::get<0>(row) == 0.0f;
+                                                              })
+                                                : top_p == 0.0f || top_k == 1 || temperature == 0.0f;
+                const bool batch_greedy = parameter_greedy
+                                       && n_out > 0
+                                       && logits_positions == n_out
+                                       && logits->is_contiguous()
+                                       && (sample_all_positions || logits_are_last_token_only);
+                if (batch_greedy) {
+                    float random_val = 0.0f;
+                    if (!local_args.random_values.has_value()) {
+                        for (size_t i{0}; i < n_out; ++i) {
+                            random_val = std::uniform_real_distribution<float>(0, 1)(rng_);
+                        }
+                    }
+                    sample_request_token(
+                        *runtime_,
+                        output_ids,
+                        logits->view({logits_positions, vocab_size}),
+                        random_val,
+                        1.0f,
+                        1,
+                        1.0f);
+                } else {
+                    for (size_t i{0}; i < n_out; ++i) {
+                        size_t score_idx = i;
+                        if (!sample_all_positions && !logits_are_last_token_only) {
+                            score_idx = static_cast<size_t>(input_offsets[i + 1] - 1);
+                        }
+                        auto score{logits->view({logits_positions, vocab_size})->narrow({{0, score_idx, 1}})->view({vocab_size})};
+                        auto out{output_ids->narrow({{0, i, 1}})->view({})};
+                        float random_val = local_args.random_values.has_value()
+                                             ? local_args.random_values.value()[i]
+                                             : std::uniform_real_distribution<float>(0, 1)(rng_);
+                        if (local_args.sampling_rows.has_value()) {
+                            std::tie(temperature, top_p, top_k) = local_args.sampling_rows.value()[i];
+                        }
+                        sample_request_token(
+                            *runtime_,
+                            out, score, random_val, top_p, top_k, temperature);
+                    }
+                }
+
+                if (rank_info_.pp_size > 1) {
+                    infinilm::engine::distributed::send(
+                        *runtime_,
+                        output_ids,
+                        0,
+                        rank_info_.world_comm);
+                }
+
+                if (local_args.v2_ticket) {
+                    logits.reset();
+                    hidden_states.reset();
+                } else {
+                    output_ids = output_ids->to(*runtime_, infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
+                    runtime_->syncStream();
+                }
+                if (nsa_pool_epoch_) {
+                    model_->finish_paged_owner(true);
+                    forward_context_.nsa_owner.reset();
+                    nsa_drain_required_ = false;
+                }
+
+                auto out{Output{output_ids, logits, hidden_states,
+                                std::move(graph_execution), eager_reason}};
+
+                output_ = std::move(out);
+            }
+
+            if (local_args.v2_ticket) {
+                const bool root = rank_info_.tp_rank == 0;
+                auto &ticket = local_args.v2_ticket->ranks.at(rank_info_.tp_rank);
+                if (rank_info_.tp_size > 1) {
+                    // Sample once, then relay the exact IDs on the same stream
+                    // as each rank's next forward. Never resample on peers.
+                    const size_t rows = effective_args.input_offsets.value()->size(0) - 1;
+                    previous_v2_ids_ = root ? output_.output_ids : runtime::Tensor::empty(*runtime_, {rows}, runtime::DataType::kInt64);
+                    const auto status = infinicclBcast(previous_v2_ids_->data(), rows, infinicclInt64, 0,
+                                                       rank_info_.comm, reinterpret_cast<void *>(runtime_->stream()));
+                    if (status != infinicclSuccess) {
+                        // As for the other TP collectives, unwinding one worker
+                        // cannot release peers that have already submitted work.
+                        spdlog::critical("V2 sampled-ID broadcast failed on TP rank {}: InfiniCCL status {}", rank_info_.tp_rank, static_cast<int>(status));
+                        std::_Exit(86);
+                    }
+                } else {
+                    previous_v2_ids_ = output_.output_ids;
+                }
+                if (root) {
+                    output_.output_ids = ticket.publish(*runtime_, previous_v2_ids_);
+                } else {
+                    ticket.record(*runtime_);
+                }
+            }
+
+            if (nsa_pool_epoch_ && rank_info_.tp_rank != 0) {
+                model_->finish_paged_owner(false); // host success remains Queued, never Completed
+                forward_context_.nsa_owner.reset();
+            }
+
+        } catch (...) {
+            const auto run_error = std::current_exception(); // active catch, never destructor
+            if (experts_ && barrier_) {
+                barrier_->abort(run_error);
+            }
+            if (local_args.v2_ticket) {
+                try {
+                    runtime_->syncStream();
+                } catch (...) { std::terminate(); }
+            }
+            if (nsa_pool_epoch_) {
+                nsa::retire_caught_run_failure(
+                    run_error,
+                    [&](std::exception_ptr error) {
+                        if (barrier_) {
+                            barrier_->abort(error);
+                        }
+                    },
+                    [&] {
+                        model_->invalidate_paged_owner();
+                        forward_context_.nsa_owner.reset();
+                    },
+                    [&] { return drain_nsa_owner_noexcept(); });
+            }
+            throw; // ordinary model path preserves its existing outer catch
+        }
+    }
+}
+
+void RankExecutor::reset_cache(const cache::CacheConfig *config, std::uint64_t local_nsa_pool_epoch) {
+    ExpertScope expert_scope(experts_ ? &*experts_ : nullptr);
+    auto local_cache_config = physical_cache_config(*config, reserve_scratch_page());
+    if (model_config_->get<std::string>("model_type") == "kimi_k3") {
+        runtime_->syncStream();
+    }
+    if (nsa_pool_epoch_) {
+        model_->invalidate_paged_owner();
+        if (!drain_nsa_owner_noexcept()) {
+            throw std::runtime_error("NSA reset refused after owner drain failure");
+        }
+        nsa_drain_required_ = true; // covers new allocation/initialization work
+    }
+    graph_runner_.reset();
+    static_decode_metadata_.reset();
+    finite_paged_decode_profile_.reset();
+    model_->reset_cache(local_cache_config != nullptr ? local_cache_config.get() : nullptr,
+                        forward_context_, attention_backend_, rank_info_);
+    refresh_finite_paged_decode_profile();
+    if (enable_graph_compiling_ && rank_info_.pp_size == 1) {
+        PagedGraphConfig{attention_backend_, rank_info_.tp_size, rank_info_.tp_rank, rank_info_.pp_size}.validate();
+    }
+    {
+
+        if (nsa_pool_epoch_) {
+            nsa_pool_epoch_ = local_nsa_pool_epoch;
+        }
+        if (model_config_->get<std::string>("model_type") == "kimi_k3") {
+            runtime_->syncStream();
+        }
+    }
+}
+void RankExecutor::compile() {
+    ExpertScope expert_scope(experts_ ? &*experts_ : nullptr);
+    if (nsa_pool_epoch_) {
+        throw std::invalid_argument("NSA COMPILE rejected before compiler/cache touch");
+    }
+    if (enable_graph_compiling_ && rank_info_.pp_size == 1) {
+        graph_runner_.reset();
+        graph_runner_ = std::make_unique<RankGraphRunner>(*model_, *runtime_, forward_context_, *barrier_, rank_info_.tp_size, graphs_);
+    }
+}
+
+void RankExecutor::shutdown() {
+    ExpertScope expert_scope(experts_ ? &*experts_ : nullptr);
+    // Release the graph on the runtime owner before the worker exits.
+    if (runtime_ && model_config_->get<std::string>("model_type") == "kimi_k3") {
+        runtime_->syncStream();
+    }
+    if (nsa_pool_epoch_ && model_) {
+        model_->invalidate_paged_owner();
+    }
+    if (drain_nsa_owner_noexcept()) {
+        graph_runner_.reset();
+    }
+
+    previous_v2_ids_.reset();
+}
+void RankExecutor::on_failure(std::exception_ptr error) noexcept {
+    if (barrier_) {
+        barrier_->abort(error);
+    }
+    if (nsa_pool_epoch_) {
+        forward_context_.nsa_owner.reset();
+    }
+    // The failed command still owns device resources. Release graphs and the
+    // previous sampled IDs here, not later on the thread joining this worker.
+    shutdown();
+}
+} // namespace infinilm::v2::engine
