@@ -1,7 +1,12 @@
 #include "v2/engine/window_layout.hpp"
+#include "v2/models/deepseek_v41/state_plan.hpp"
 #include "v2/scheduler/cache_manager.hpp"
 
+#include <fstream>
+#include <iostream>
+
 using namespace infinilm::v2;
+using deepseek_v41::StatePlan;
 
 static void check(bool ok) {
     if (!ok) {
@@ -17,19 +22,45 @@ static void rejects(F f) {
     throw std::runtime_error("invalid state accepted");
 }
 
-int main() {
-    CacheManager pool(10, 2, false, {{StateGroup::Kind::RequestSlot, 2}});
+int main(int argc, char **argv) {
+    if (argc == 2) {
+        const auto text = nlohmann::json::parse(std::ifstream(argv[1])).at("text_config");
+        const StatePlan plan(text);
+        for (const auto &l : plan.layers) {
+            std::cout << l.ratio << " " << l.kv_source << " " << l.index_source << "\n";
+        }
+        return 0;
+    }
+
+    nlohmann::json cfg = {{"num_hidden_layers", 6}, {"sliding_window", 3}, {"compress_ratios", {0, 2, 2, 1, 1, 1, 0}}, {"kv_source_layer_ids", {1, 3}}, {"index_source_layer_ids", {1, 3, 4}}, {"candidate_source_layer_id", 3}};
+    StatePlan plan(cfg);
+    check(plan.layers.size() == 6 && plan.layers[0].index_source == -1);
+    check(plan.layers[2].kv_source == 1 && plan.layers[5].kv_source == 3 && plan.layers[5].index_source == 4);
+    cfg["kv_source_layer_ids"] = {1};
+    rejects([&] { StatePlan bad(cfg); });
+    cfg["kv_source_layer_ids"] = {1, 1, 3};
+    rejects([&] { StatePlan bad(cfg); });
+
+    CacheManager pool(10, 2, false, plan.groups(2, 6, 2));
     auto a = std::make_shared<RequestState>(), b = std::make_shared<RequestState>();
     for (auto r : {a, b}) {
         r->max_new_tokens = 1;
         r->prompt_token_ids.resize(10);
         check(pool.extend(*r, 10));
     }
-    WindowLayout layout{3, 4, 2, 3, 16};
+    for (size_t i = 0; i < 10; ++i) {
+        check(plan.global_row(*a, 1, i, 2) != plan.global_row(*b, 1, i, 2));
+        const auto pair = plan.global_row(*a, 2, i, 2);
+        check((pair < 0) == (i % 2 == 0));
+        if (pair >= 0) {
+            check(pair != plan.global_row(*b, 2, i, 2));
+        }
+    }
+    WindowLayout layout{plan.window, 4, 2, 3, 16};
     a->num_computed_tokens = 9;
     b->num_computed_tokens = 1;
     ScheduleBatch batch{{a, b}, {10, 10}, 0, 1, 10};
-    auto runs = layout.build(batch, 0, {8, 0});
+    auto runs = layout.build(batch, plan.slot_group, {8, 0});
     check(layout.length(runs[0], 0) == 2 && layout.index(runs[0], 0, 0, 1) == 2);
     check(layout.history_src(runs[0], 1) == layout.zero_row());
     check(layout.length(runs[2], 0) == 0 && layout.commit_loc(runs[2], 0) == -1);
