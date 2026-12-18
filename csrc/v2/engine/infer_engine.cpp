@@ -102,21 +102,19 @@ NativeServingEngine::NativeServingEngine(
     bool pre_transpose,
     std::size_t max_num_batched_tokens, bool prefix_cache, const std::string &policy, std::size_t chunk_size,
     GraphCaptureOptions graphs, size_t dp_size, bool grouped_experts, const engine::NodeConfig &nodes)
-    : InferEngine(
-          checked_config(config_str, distributed_config, device_type, enable_graph_compiling, attention_backend, cache_config, dp_size, grouped_experts, nodes),
-          distributed_config,
-          device_type,
-          cache_config,
-          enable_graph_compiling,
-          attention_backend,
-          kv_cache_dtype,
-          use_mla,
-          weight_load_mode,
-          pre_transpose, std::move(graphs), dp_size, grouped_experts, nodes),
+    : model_config_(checked_config(config_str, distributed_config, device_type, enable_graph_compiling, attention_backend, cache_config, dp_size, grouped_experts, nodes)),
+      group_(model_config_,
+             distributed_config,
+             device_type,
+             cache_config,
+             enable_graph_compiling,
+             attention_backend,
+             kv_cache_dtype,
+             use_mla,
+             weight_load_mode,
+             pre_transpose, std::move(graphs), dp_size, grouped_experts, nodes),
       scheduler_(cache_config ? cache_config->num_blocks() : 0, cache_config ? cache_config->block_size() : 0, cache_config ? cache_config->max_batch_size() : 0, max_num_batched_tokens, prefix_cache, policy, chunk_size),
-      loop_(
-          scheduler_, [this](const Input &input) { return forward(input); },
-          use_tickets(), distributed_config.tp_device_ids.size()) {
+      loop_(scheduler_, group_, use_tickets()) {
     scheduler_.dp_size_ = dp_size;
     if (nodes.count > 1) {
         loop_.connect_nodes(nodes, dp_size);
@@ -131,38 +129,25 @@ NativeServingEngine::~NativeServingEngine() {
 }
 
 void NativeServingEngine::configure_kv_budget(double fraction, size_t max_pages) {
-    std::lock_guard<std::mutex> lock(submission_mutex_);
-    std::lock_guard<std::mutex> scheduler_lock(scheduler_.scheduler_mutex_);
-    if (!(fraction > 0 && fraction < 1) || !max_pages || max_pages >= INT32_MAX
-        || weight_state_ != WeightState::Loading || weight_load_started_ || scheduler_.scheduler_started_ || scheduler_.num_blocks_ != 1) {
-        throw std::invalid_argument("V2 KV sizing requires a one-page bootstrap pool before loading and 0 < fraction < 1");
+
+    std::lock_guard guard(startup_mutex_);
+    std::lock_guard lock(scheduler_.scheduler_mutex_);
+    if (scheduler_.scheduler_started_) {
+        throw std::logic_error("cannot resize a running scheduler");
     }
-    static_fraction_ = fraction;
-    max_pages_ = max_pages;
+    group_.configure_kv_budget(fraction, max_pages);
 }
 
-void NativeServingEngine::finalize_cache_before_compile() {
-    if (!max_pages_) {
-        return;
+void NativeServingEngine::process_weights_after_loading() {
+    std::lock_guard guard(startup_mutex_);
+    group_.process_weights_after_loading();
+    auto cfg = group_.get_cache_config();
+    const auto *paged = dynamic_cast<const cache::PagedKVCacheConfig *>(cfg.get());
+    std::lock_guard lock(scheduler_.scheduler_mutex_);
+    if (paged && scheduler_.num_blocks_ != paged->num_blocks()) {
+        scheduler_.cache_.resize_unused_pool(paged->num_blocks());
+        scheduler_.num_blocks_ = paged->num_blocks();
     }
-    size_t pages = max_pages_;
-    for (const auto &worker : workers_) {
-        pages = std::min(pages, worker->kv_page_budget(static_fraction_));
-    }
-    if (!pages) {
-        throw std::runtime_error("V2 KV budget cannot fit a page after weights and memory reserve");
-    }
-    auto cfg = std::make_unique<cache::PagedKVCacheConfig>(pages, scheduler_.block_size_, scheduler_.max_batch_size_);
-    for (auto &worker : workers_) {
-        worker->reset_cache(cfg.get());
-    }
-    for (auto &worker : workers_) {
-        worker->wait();
-    }
-    cache_config_ = std::move(cfg);
-    std::lock_guard<std::mutex> lock(scheduler_.scheduler_mutex_);
-    scheduler_.cache_.resize_unused_pool(pages);
-    scheduler_.num_blocks_ = pages;
 }
 
 size_t NativeServingEngine::kv_pages() const {
@@ -171,10 +156,8 @@ size_t NativeServingEngine::kv_pages() const {
 }
 
 void NativeServingEngine::start() {
-    std::lock_guard<std::mutex> lock(submission_mutex_);
-    if (max_pages_ && weight_state_ != WeightState::Ready) {
-        throw std::logic_error("V2 automatic KV sizing requires finalized model weights");
-    }
+    std::lock_guard guard(startup_mutex_);
+    group_.check_start();
     loop_.start();
 }
 void NativeServingEngine::close() { loop_.close(); }
