@@ -82,11 +82,14 @@ class NativeModelEngine(_native_v2.NativeServingEngine):
         self.hf_config = dict(
             getattr(args, "model_config", None) or read_hf_config(args.model)
         )
-        self.hf_config["v2_dp_comm_strategy"] = args.dp_comm_strategy
-        if args.moe_align_block_size is not None:
+        self.hf_config["v2_dp_comm_strategy"] = getattr(
+            args, "dp_comm_strategy", "gather"
+        )
+        moe_tile = getattr(args, "moe_align_block_size", None)
+        if moe_tile is not None:
             if self.hf_config.get("model_type") != "qwen3_moe":
                 raise ValueError("--moe-align-block-size requires Qwen3 MoE")
-            self.hf_config["moe_align_block_size"] = args.moe_align_block_size
+            self.hf_config["moe_align_block_size"] = moe_tile
         self.hf_generation_config = read_hf_generation_config(args.model)
         position_axes = _infer_position_id_axes(self.hf_config)
         if position_axes != 1:
