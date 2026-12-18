@@ -1366,7 +1366,9 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
         const std::pair<infinilm::runtime::Tensor *, const infinilm::runtime::Tensor *> inputs[]{
             {&graph_input.input_ids.value(), &input.input_ids.value()},
             {&graph_input.position_ids.value(), &input.position_ids.value()},
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
             {&graph_input.past_sequence_lengths.value(), &input.past_sequence_lengths.value()},
+#endif
             {&graph_input.total_sequence_lengths.value(), &input.total_sequence_lengths.value()},
             {&graph_input.input_offsets.value(), &input.input_offsets.value()},
             {&graph_input.cu_seqlens.value(), &input.cu_seqlens.value()},
