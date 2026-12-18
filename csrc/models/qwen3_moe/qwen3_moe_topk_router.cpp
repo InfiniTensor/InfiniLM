@@ -1,10 +1,10 @@
 #include "qwen3_moe_topk_router.hpp"
 #include "../../execution/submit.hpp"
+#include "ascend_ops.hpp"
 #include "../../layers/linear/dense.hpp"
 #include "../../weights/weights.hpp"
 #include "../models_registry.hpp"
 #include <base/cast.h>
-#include <base/moe_gating_top_k.h>
 #include <base/topk_softmax.h>
 
 #include "../../layers/moe/ep/ep_config.hpp"
@@ -93,6 +93,7 @@ std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> Qwen3MoeTopKRou
     }
 }
 
+#ifdef INFINILM_QWEN3_MOE_EP_OPS
 std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor>
 Qwen3MoeTopKRouter::forward_ascend(
     infinilm::runtime::Runtime &runtime,
@@ -111,12 +112,14 @@ Qwen3MoeTopKRouter::forward_ascend(
         runtime, hidden_states, weight_.tensor(), std::nullopt, 1.0f,
         std::nullopt, false, logits);
     const auto device = runtime.device().type();
-    infinilm::execution::submit<infini::ops::MoeGatingTopK>(
-        runtime, infini::ops::MoeGatingTopK::DefaultConfig(device),
+    infinilm::execution::submit<infini::ops::NpuMoeGatingTopK>(
+        runtime, infini::ops::NpuMoeGatingTopK::DefaultConfig(device),
         logits, norm_topk_prob_, selected_weights, ids, scratch);
     infinilm::execution::submit<infini::ops::Cast>(
         runtime, infini::ops::Cast::DefaultConfig(device), selected_weights, weights);
     return {weights, ids};
 }
+
+#endif
 
 } // namespace infinilm::models::qwen3_moe

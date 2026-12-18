@@ -2,11 +2,10 @@
 
 #include "../../engine/distributed/communication_group.hpp"
 #include "../../execution/submit.hpp"
+#include "ascend_ops.hpp"
 #include "runtime/runtime.hpp"
 
 #include <base/cast.h>
-#include <base/moe_token_permute.h>
-#include <base/moe_token_unpermute.h>
 
 #include <algorithm>
 #include <stdexcept>
@@ -14,6 +13,7 @@
 
 namespace infinilm::models::qwen3_moe {
 
+#ifdef INFINILM_QWEN3_MOE_EP_OPS
 infinilm::runtime::Tensor Qwen3MoeSparseMoeBlock::forward_prefill(
     infinilm::runtime::Runtime &runtime,
     const infinilm::runtime::Tensor &tokens,
@@ -73,9 +73,9 @@ infinilm::runtime::Tensor Qwen3MoeSparseMoeBlock::forward_prefill(
 
     auto send = Tensor::empty(runtime, {assignments, hidden}, dtype);
     auto indices_to_send = Tensor::empty(runtime, {assignments}, DataType::kInt32);
-    const auto permute = infini::ops::MoeTokenPermute::DefaultConfig(device);
-    const auto unpermute = infini::ops::MoeTokenUnpermute::DefaultConfig(device);
-    execution::submit<infini::ops::MoeTokenPermute>(
+    const auto permute = infini::ops::NpuMoeTokenPermute::DefaultConfig(device);
+    const auto unpermute = infini::ops::NpuMoeTokenUnpermute::DefaultConfig(device);
+    execution::submit<infini::ops::NpuMoeTokenPermute>(
         runtime, permute, tokens, ids, send, indices_to_send);
 
     // HCCL requires a backing buffer even on a rank receiving zero rows.
@@ -91,11 +91,11 @@ infinilm::runtime::Tensor Qwen3MoeSparseMoeBlock::forward_prefill(
         runtime.memcpyH2D(device_counts->data(), local_counts.data(), device_counts->nbytes(), false);
         auto sorted = Tensor::empty(runtime, {recv_rows, hidden}, dtype);
         auto indices_to_experts = Tensor::empty(runtime, {recv_rows}, DataType::kInt32);
-        execution::submit<infini::ops::MoeTokenPermute>(
+        execution::submit<infini::ops::NpuMoeTokenPermute>(
             runtime, permute, recv, device_ids, sorted, indices_to_experts);
         auto projected = compute_experts(runtime, sorted, device_counts, weights);
         return_send = Tensor::empty(runtime, {recv_rows, hidden}, dtype);
-        execution::submit<infini::ops::MoeTokenUnpermute>(
+        execution::submit<infini::ops::NpuMoeTokenUnpermute>(
             runtime, unpermute, projected, indices_to_experts,
             std::optional<Tensor>{}, return_send);
     }
@@ -108,10 +108,12 @@ infinilm::runtime::Tensor Qwen3MoeSparseMoeBlock::forward_prefill(
     execution::submit<infini::ops::Cast>(
         runtime, infini::ops::Cast::DefaultConfig(device), scores, local_scores);
     auto combined = Tensor::empty(runtime, tokens->shape(), dtype);
-    execution::submit<infini::ops::MoeTokenUnpermute>(
+    execution::submit<infini::ops::NpuMoeTokenUnpermute>(
         runtime, unpermute, returned, indices_to_send,
         std::optional<Tensor>{local_scores}, combined);
     return combined;
 }
+
+#endif
 
 } // namespace infinilm::models::qwen3_moe

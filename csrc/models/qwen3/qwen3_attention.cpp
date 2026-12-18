@@ -5,7 +5,6 @@
 #include "../../utils.hpp"
 #include "../../weights/weights.hpp"
 #include "../models_registry.hpp"
-#include <base/qk_decode.h>
 #include <cstdlib>
 #include <exception>
 
@@ -167,6 +166,7 @@ infinilm::runtime::Tensor Qwen3Attention::forward_paged_(const infinilm::runtime
     ASSERT_EQ(batch_size, 1);
 
     auto &runtime = *forward_context.runtime;
+#ifdef INFINI_OPS_API_SPLIT_QKV_RMSNORM_ROPE_IMPL
     const auto *fuse = std::getenv("INFINILM_ASCEND_QK_DECODE");
     if (device_.type() == infinilm::runtime::Device::Type::kAscend &&
         fuse && std::string(fuse) == "1" && seq_len > 0 && seq_len <= 16 &&
@@ -174,20 +174,24 @@ infinilm::runtime::Tensor Qwen3Attention::forward_paged_(const infinilm::runtime
         hidden_states->dtype() == infinilm::runtime::DataType::kBFloat16 &&
         rotary_emb_->algo() == layers::RoPE::Algo::GPT_NEOX &&
         rotary_emb_->rotary_dim() == head_dim_ && rotary_emb_->packed_cache() &&
+        position_ids->dtype() == infinilm::runtime::DataType::kInt64 &&
         position_ids->numel() == seq_len && position_ids->is_contiguous()) {
         using infinilm::runtime::Tensor;
         auto packed = qkv_proj_->forward(runtime, hidden_states_mutable)->view({seq_len, 1280});
         auto query = Tensor::empty(runtime, {seq_len, 8, 128}, hidden_states->dtype());
         auto key = Tensor::empty(runtime, {seq_len, 1, 128}, hidden_states->dtype());
         auto value = Tensor::empty(runtime, {seq_len, 1, 128}, hidden_states->dtype());
-        execution::submit<infini::ops::QkDecode>(
-            runtime, infini::ops::QkDecode::DefaultConfig(device_.type()),
-            packed, q_norm_->weight(), k_norm_->weight(), position_ids,
-            rotary_emb_->packed_cache(), static_cast<float>(q_norm_->eps()), query, key, value);
+        execution::submit<infini::ops::SplitQkvRmsnormRopeImpl>(
+            runtime, infini::ops::SplitQkvRmsnormRopeImpl::DefaultConfig(device_.type()),
+            packed, rotary_emb_->packed_cache(), position_ids, q_norm_->weight(), k_norm_->weight(),
+            int64_t{1024}, int64_t{128}, int64_t{128}, static_cast<double>(q_norm_->eps()),
+            std::optional<Tensor>{}, std::optional<Tensor>{},
+            query->view({seq_len, 1024}), key->view({seq_len, 128}), value->view({seq_len, 128}));
         auto attn_output = attn_->forward(query, key, value, forward_context);
         return o_proj_->forward(runtime, attn_output);
     }
 
+#endif
     // 1. Project Q, K, V
     auto qkv_split =
 #if defined(INFINI_OPS_HAS_FUSED_QK_RMS_NORM)

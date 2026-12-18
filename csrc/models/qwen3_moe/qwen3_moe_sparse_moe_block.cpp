@@ -3,14 +3,12 @@
 
 #include "../../engine/distributed/communication_group.hpp"
 #include "../../execution/submit.hpp"
+#include "ascend_ops.hpp"
 #include "../../layers/mlp/fused_activation.hpp"
 #include <base/fill.h>
-#include <base/moe_local_dispatch.h>
-#include <base/moe_local_combine.h>
-#include <base/moe_distribute_combine.h>
-#include <base/moe_distribute_dispatch.h>
-#include <base/moe_grouped_matmul.h>
+#ifdef INFINILM_QWEN3_MOE_EP_OPS
 #include <hccl_comm_name.h>
+#endif
 #include <algorithm>
 
 #include "../../layers/moe/ep/ep_config.hpp"
@@ -34,6 +32,14 @@ Qwen3MoeSparseMoeBlock::Qwen3MoeSparseMoeBlock(infinilm::runtime::Runtime &runti
         experts_ = this->bind_child("experts", std::make_shared<Qwen3MoeExperts>(runtime, model_config, rank_info, ep_config));
         if (runtime.device().type() == infinilm::runtime::Device::Type::kAscend
             && ep_config.backend != layers::moe::EPBackend::Disabled) {
+#ifndef INFINILM_QWEN3_MOE_EP_OPS
+            throw std::runtime_error("Ascend expert parallelism requires the Qwen3 MoE InfiniOps profile");
+#else
+            const auto backend = runtime.device().type();
+            if (infini::ops::NpuGroupedMatmul::active_implementation_indices(backend).empty()
+                || infini::ops::NpuMoeGatingTopK::active_implementation_indices(backend).empty()) {
+                throw std::runtime_error("Missing Ascend grouped matmul or router provider");
+            }
             ep_size_ = ep_config.ep_size;
             ep_rank_ = ep_config.ep_rank;
             expert_count_ = model_config->get<int64_t>("num_experts");
@@ -48,6 +54,7 @@ Qwen3MoeSparseMoeBlock::Qwen3MoeSparseMoeBlock(infinilm::runtime::Runtime &runti
                 throw std::runtime_error("Cannot query the Ascend MoE HCCL group name");
             }
             ascend_group_ = group;
+#endif
         } else {
             fused_moe_ = this->bind_child("fused_moe", std::make_shared<layers::moe::FusedMoE>(runtime, model_config, rank_info, ep_config, layer_idx));
         }
@@ -68,7 +75,11 @@ infinilm::runtime::Tensor Qwen3MoeSparseMoeBlock::forward(
     infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &hidden_states) const {
     gate_->validate_runtime(runtime, hidden_states, !ascend_group_.empty());
     if (!ascend_group_.empty()) {
+#ifdef INFINILM_QWEN3_MOE_EP_OPS
         return forward_ascend(runtime, hidden_states);
+#else
+        throw std::logic_error("Ascend EP operators unavailable");
+#endif
     }
     const auto weights = experts_->moe_weights(runtime);
     ASSERT(hidden_states->ndim() == 3);
@@ -99,6 +110,7 @@ infinilm::runtime::Tensor Qwen3MoeSparseMoeBlock::forward(
     }
 }
 
+#ifdef INFINILM_QWEN3_MOE_EP_OPS
 infinilm::runtime::Tensor Qwen3MoeSparseMoeBlock::forward_ascend(
     infinilm::runtime::Runtime &runtime,
     const infinilm::runtime::Tensor &hidden_states) const {
@@ -132,14 +144,14 @@ infinilm::runtime::Tensor Qwen3MoeSparseMoeBlock::forward_ascend(
         auto expanded = Tensor::empty(runtime, {assignments, hidden}, dtype);
         auto indices = Tensor::empty(runtime, {assignments}, DataType::kInt32);
         auto counts = Tensor::empty(runtime, {layout.placement.local_num_experts}, DataType::kInt64);
-        execution::submit<infini::ops::MoeLocalDispatch>(
-            runtime, infini::ops::MoeLocalDispatch::DefaultConfig(dev),
+        execution::submit<infini::ops::NpuMoeInitRoutingV2>(
+            runtime, infini::ops::NpuMoeInitRoutingV2::DefaultConfig(dev),
             flat, ids, expert_count_, static_cast<int64_t>(layout.placement.local_expert_start),
             expanded, indices, counts);
         auto projected = compute_experts(runtime, expanded, counts, weights);
         auto result = Tensor::empty(runtime, {tokens, hidden}, dtype);
-        execution::submit<infini::ops::MoeLocalCombine>(
-            runtime, infini::ops::MoeLocalCombine::DefaultConfig(dev),
+        execution::submit<infini::ops::NpuMoeFinalizeRouting>(
+            runtime, infini::ops::NpuMoeFinalizeRouting::DefaultConfig(dev),
             projected->view({tokens, top_k_, hidden}), indices, scores, result);
         engine::distributed::allreduce_(runtime, result, result, infinicclSum, ascend_comm_);
         return result->view(shape);
@@ -186,8 +198,8 @@ infinilm::runtime::Tensor Qwen3MoeSparseMoeBlock::forward_ascend(
     auto ep_counts = Tensor::empty(runtime, {ranks * local_experts}, DataType::kInt32);
     auto tp_counts = Tensor::empty(runtime, {1}, DataType::kInt32);
     auto scales = Tensor::empty(runtime, {expanded_rows}, DataType::kFloat32);
-    execution::submit<infini::ops::MoeDistributeDispatch>(
-        runtime, infini::ops::MoeDistributeDispatch::DefaultConfig(dev),
+    execution::submit<infini::ops::NpuMoeDistributeDispatchV2>(
+        runtime, infini::ops::NpuMoeDistributeDispatchV2::DefaultConfig(dev),
         tokens_local, ids, mask, ascend_group_, ep_size_, ep_rank_,
         expert_count_, expanded, dynamic_scales, assist, groups, ep_counts,
         tp_counts, scales);
@@ -195,8 +207,8 @@ infinilm::runtime::Tensor Qwen3MoeSparseMoeBlock::forward_ascend(
     auto projected = compute_experts(runtime, expanded, groups, weights);
 
     auto combined = Tensor::empty(runtime, {rows, hidden}, dtype);
-    execution::submit<infini::ops::MoeDistributeCombine>(
-        runtime, infini::ops::MoeDistributeCombine::DefaultConfig(dev),
+    execution::submit<infini::ops::NpuMoeDistributeCombineV2>(
+        runtime, infini::ops::NpuMoeDistributeCombineV2::DefaultConfig(dev),
         projected, ids, assist, ep_counts, scores, tp_counts, mask, scales,
         ascend_group_, ep_size_, ep_rank_, expert_count_, combined);
 
@@ -213,13 +225,15 @@ infinilm::runtime::Tensor Qwen3MoeSparseMoeBlock::compute_experts(
     auto gate_up = Tensor::empty(runtime, {rows, 2 * intermediate}, tokens->dtype());
     auto activated = Tensor::empty(runtime, {rows, intermediate}, tokens->dtype());
     auto projected = Tensor::empty(runtime, tokens->shape(), tokens->dtype());
-    const auto config = infini::ops::MoeGroupedMatmul::DefaultConfig(runtime.device().type());
-    execution::submit<infini::ops::MoeGroupedMatmul>(
+    const auto config = infini::ops::NpuGroupedMatmul::DefaultConfig(runtime.device().type());
+    execution::submit<infini::ops::NpuGroupedMatmul>(
         runtime, config, tokens, weights.packed_w13, counts, gate_up);
     layers::mlp::packed_activation_into(runtime, activated, gate_up);
-    execution::submit<infini::ops::MoeGroupedMatmul>(
+    execution::submit<infini::ops::NpuGroupedMatmul>(
         runtime, config, activated, weights.packed_w2, counts, projected);
     return projected;
 }
+
+#endif
 
 } // namespace infinilm::models::qwen3_moe

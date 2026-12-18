@@ -48,3 +48,32 @@ token separately. Verify exact prompt and completion lengths from streamed
 usage. Divide total generated tokens by the interval between the first
 client submission and the last completed response. Use the same warmup,
 requests and device set for each engine.
+
+## Build and verification
+
+Build the pinned InfiniRT and InfiniCCL first. Use the same installation
+prefix for all three libraries and the wheel. See
+[the native contracts and tests](../third_party/InfiniCore/submodules/InfiniOps/docs/ascend-moe.md)
+for the CANN environment and build commands. Select
+`scripts/configs/ops_ascend_qwen3_moe_bf16.json` in InfiniOps and set
+`-DINFINI_ASCEND_BUILD_QK_DECODE=ON` for fused decode. The bundled kernel
+is compiled into the existing AscendC archive. A standalone archive from
+the previous kernel ABI must be rebuilt.
+
+The Qwen3 attention layer submits split, RMS normalization and RoPE to
+InfiniOps. It uses the same attention and output projection layers as the
+unfused path. Only BF16, full NeoX rotation, a packed table, 8/1/1 local
+heads of width 128, int64 positions and up to 16 tokens select this fusion.
+The paged graph compiler checks incremental attention registration, KV
+precision, block size and sliding-window settings. The fixed-width mask
+covers cache padding during decode. Prefill can run eagerly. A profile
+omitting the EP operators still allows the ordinary non-EP model to build.
+
+Run `xmake build test_qwen3_moe_ascend_layout` followed by
+`xmake run test_qwen3_moe_ascend_layout` to check placement and malformed
+rank, expert and shard configurations. Validate real requests separately
+after graph capture. Inspect the execution report during decode and compare
+tokenized prompts, returned lengths and wall time through the last stream
+event. Keep model loading, warmup and natural-stop quality probes outside
+timed rounds. The 8192-token service limit above is a deployment setting.
+The checkpoint retains its original positional configuration.

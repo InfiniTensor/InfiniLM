@@ -1,5 +1,4 @@
 #include "flash_attn.hpp"
-#include "../../../execution/submit.hpp"
 #include "attention_layer.hpp"
 
 #include "../../../execution/paged_cache_checks.hpp"
@@ -8,7 +7,6 @@
 #include "../attention_checks.hpp"
 #include "runtime/runtime.hpp"
 #include <algorithm>
-#include <base/flash_attn_paged_masked.h>
 #include <base/flash_attn_varlen_func.h>
 #include <base/reshape_and_cache_flash.h>
 #include <limits>
@@ -97,16 +95,18 @@ infinilm::runtime::Tensor FlashAttentionImpl::forward(const AttentionLayer &laye
         // k/v cache:  [num_blocks, block_size, num_kv_heads, head_dim]
         auto q_for_fa = query->view({seq_len, 1, num_heads_, head_dim_});
         auto attn_out_4d = attn_output->view({seq_len, 1, num_heads_, head_dim_});
+#ifdef INFINI_OPS_API_NPU_INCRE_FLASH_ATTENTION
         if (attn_metadata.paged_decode_mask) {
-            const auto config = infini::ops::FlashAttnPagedMasked::DefaultConfig(
+            const auto config = infini::ops::NpuIncreFlashAttention::DefaultConfig(
                 runtime.device().type());
-            infinilm::execution::submit<infini::ops::FlashAttnPagedMasked>(
+            infinilm::execution::submit<infini::ops::NpuIncreFlashAttention>(
                 runtime, infinilm::execution::RecordingPolicy::DeviceOnly, config,
                 q_for_fa, k_total, v_total, block_tables.value(),
                 attn_metadata.paged_decode_mask, scale_, attn_out_4d);
             INFINILM_TRACE_OP(MhaKVCache, attn_out_4d);
             return attn_output->view({1, seq_len, num_heads_ * head_dim_});
         }
+#endif
         const auto kv_window = layer.window_size();
         const auto kv_bound = infinilm::layers::attention::detail::check_kvcache(
             runtime, attn_out_4d, q_for_fa, k_total, v_total, total_sequence_lengths.value(), block_tables.value(),
