@@ -56,8 +56,12 @@ def _close(workers, sockets, stopping):
     except subprocess.TimeoutExpired:
         _terminate(workers)
     finally:
-        for worker in workers:
-            worker.wait()
+        for rank, worker in enumerate(workers):
+            status = worker.wait()
+            if status:
+                logger.error(
+                    "V2 rank %d (pid=%d) shutdown status=%d", rank, worker.pid, status
+                )
         for channel in sockets:
             channel.close()
 
@@ -66,15 +70,14 @@ class RankProcesses:
     def __init__(self, args):
         if sys.platform != "linux":
             raise RuntimeError("V2 process ranks require Linux")
-        if getattr(args, "nnodes", 1) != 1:
-            raise ValueError("V2 process ranks currently support one node")
         workers = []
+        self._workers = workers
         sockets = []
         stopping = threading.Event()
         self.close = weakref.finalize(self, _close, workers, sockets, stopping)
         self.channels = []
         try:
-            for rank in range(args.tp):
+            for rank in range(args.tp // getattr(args, "nnodes", 1)):
                 command, child_command = socket.socketpair()
                 result, child_result = socket.socketpair()
                 sockets.extend([command, result])

@@ -72,6 +72,30 @@ class ServerArgsTest(unittest.TestCase):
                 path.write_text(json.dumps({**config, **change}))
                 self.assertIsNone(parse_args(flags).moe_align_block_size)
 
+    def test_rank_executor(self):
+        flags = ["--model", "x", "--device", "hygon", "--tp", "2"]
+        self.assertEqual(parse_args(flags).rank_executor, "thread")
+        flags.extend(["--rank-executor", "process"])
+        self.assertEqual(parse_args(flags).rank_executor, "process")
+        with redirect_stderr(StringIO()) as err, self.assertRaises(SystemExit):
+            parse_args(flags + ["--moe-a2a-backend", "sparse"])
+        self.assertIn("sparse EP dispatch", err.getvalue())
+
+    def test_expert_ownership(self):
+        from infinilm.v2.server.weight_ownership import owns_weight
+
+        def owners(key):
+            return [
+                rank
+                for rank in range(4)
+                if owns_weight({"num_experts": 8}, key, rank, 4)
+            ]
+
+        self.assertEqual(owners("model.layers.2.mlp.experts.3.up_proj.weight"), [1])
+        self.assertEqual(owners("model.layers.2.mlp.gate.weight"), [0, 1, 2, 3])
+        with self.assertRaises(ValueError):
+            owners("model.layers.2.mlp.experts.8.up_proj.weight")
+
     def test_multi_node(self):
         flags = (
             "--model x --nnodes 2 --node-rank 1 --tp-size 16 "

@@ -57,6 +57,7 @@ def _register(args, stack):
     host, port = parse_address(args.dist_init_addr)
     fields = (
         "nnodes",
+        "rank_executor",
         "tp",
         "dp_size",
         "ep_size",
