@@ -84,6 +84,8 @@ struct Bootstrap {
     infinicclUniqueId world_id;
     bool capture, padded_full;
     size_t decode_limit;
+    infinicclUniqueId attention_id;
+    size_t ep;
 };
 struct Communicator {
     infinicclComm_t comm{};
@@ -125,15 +127,18 @@ ipc::Packet ipc::Packet::receive(int fd) {
 ProcessRankGroup::ProcessRankGroup(const ProcessOptions &process, const std::string &config,
                                    const distributed::DistConfig &dist, runtime::Device::Type type, const cache::PagedKVCacheConfig &cache,
                                    bool capture, backends::AttentionBackend attention, const GraphCaptureOptions &graphs, size_t dp)
-    : peers_(process.sockets), dp_(dp), tp_(peers_.size() / dp), pages_(cache.num_blocks()) {
-    if (peers_.size() != dist.tp_device_ids.size() || peers_.size() % dp) {
+    : peers_(process.sockets), dp_(dp), tp_(dp ? peers_.size() / dp : 0), pages_(cache.num_blocks()) {
+    if (!tp_ || peers_.size() != dist.tp_device_ids.size() || peers_.size() % dp) {
         throw std::invalid_argument("invalid process rank count");
-    }
-    if (dp != 1 || dist.moe_ep_size != 1) {
-        throw std::invalid_argument("process ranks currently require TP");
     }
     infini::rt::set_runtime_device_type(type);
     const auto id = unique_id();
+    std::vector<infinicclUniqueId> attention_ids(dp_);
+    if (dp_ > 1 && tp_ > 1) {
+        for (auto &group : attention_ids) {
+            group = unique_id();
+        }
+    }
     Packet config_message;
     config_message.put(std::vector<char>(config.begin(), config.end()));
     config_message.put(graphs.decode_sizes);
@@ -141,7 +146,7 @@ ProcessRankGroup::ProcessRankGroup(const ProcessOptions &process, const std::str
     for (size_t i = 0; i < peers_.size(); ++i) {
         int fd = peers_[i].first;
         write_value(fd, Bootstrap{i, peers_.size(), dp, pages_, cache.block_size(), cache.max_batch_size(),
-                                  dist.tp_device_ids[i], type, attention, process.fraction, id, capture, graphs.padded_full, graphs.max_decode_bs.value_or(0)});
+                                  dist.tp_device_ids[i], type, attention, process.fraction, id, capture, graphs.padded_full, graphs.max_decode_bs.value_or(0), attention_ids[i / tp_], static_cast<size_t>(dist.moe_ep_size)});
         config_message.send(fd);
     }
     pages_ = process.fraction ? process.max_pages : cache.num_blocks();
@@ -324,13 +329,32 @@ void serve_rank(int command, int completion, const LoadRank &load) {
     rank.tp_size = rank.world_size = static_cast<int>(b.world);
     rank.tp_rank = rank.world_rank = static_cast<int>(b.rank);
     rank.comm = world.comm;
+
+    // Preserve the global communicator for routed experts before narrowing
+    // the model's rank and collective domain to one attention replica.
+    const size_t tp = b.world / b.replicas;
+    std::optional<ExpertParallel> experts;
+    if (b.ep > 1) {
+        auto placement = layers::moe::make_ep_config("local_allreduce", b.ep, rank.tp_size, rank.tp_rank);
+        experts.emplace(ExpertParallel{rank, placement, b.rank / tp, tp, model->get<size_t>("hidden_size"), model->get_dtype(), {}, {}, {}});
+        if (model->get_or<std::string>("v2_dp_comm_strategy", "gather") == "sum-len") {
+            experts->exchange = ExpertParallel::Exchange::SumLen;
+        }
+    }
+    Communicator attention;
+    if (b.replicas > 1) {
+        attention.init(b.attention_id, tp, b.rank % tp);
+        rank.comm = attention.comm;
+        rank.tp_size = rank.world_size = static_cast<int>(tp);
+        rank.tp_rank = rank.world_rank = static_cast<int>(b.rank % tp);
+    }
     auto ctx = std::make_shared<global_state::InfinilmConfig>(b.attention, model, false, "disabled", 1, false);
     cache::PagedKVCacheConfig cache(b.pages, b.block_size, b.max_batch);
     RankBarrier barrier(1);
-    RankExecutor executor(ctx, rank, &cache, &barrier, b.capture, b.attention, 0, graphs);
+    RankExecutor executor(ctx, rank, &cache, &barrier, b.capture, b.attention, 0, graphs, std::move(experts));
     try {
         executor.initialize();
-        load(executor, config_text, b.rank, 1);
+        load(executor, config_text, b.rank, b.ep);
         write_value(command, b.fraction ? executor.kv_page_budget(b.fraction) : b.pages);
         const auto pages = read_value<size_t>(command);
         if (b.fraction) {
