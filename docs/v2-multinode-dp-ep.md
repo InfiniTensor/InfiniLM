@@ -5,6 +5,26 @@ coordinator or its sockets. Initial scope: homogeneous nodes,
 BF16 Qwen3 MoE, whole attention groups on each node, one global EP rank layout.
 This is not pipeline parallelism.
 
+## Automatic serving defaults
+
+For the full BF16 Qwen3-235B MoE on Hygon (two nodes, TP world 16,
+attention DP2 with TP8 per replica, EP16, dense exchange), V2 defaults to
+FlashAttention, 64-token pages, eager execution, gather, expert tile 64,
+and 2048 tokens each for chunking and prefill admission. The match uses
+model metadata, not directory names. Reduced-layer, quantized and sparse
+variants do not inherit this profile. KV capacity and network settings
+remain deployment choices.
+
+For example, adding `--dp-comm-strategy sum-len --enable-graph` overrides
+only those choices. The startup log identifies the overridden defaults.
+The coordinator compares effective settings across nodes, not their sources.
+
+On two Hygon hosts with SHCA, 40 SPEED-Bench 2048/2048 requests after
+32 warmups at 0.05/0.08/0.16 requests per second measured 85.46/111.55/146.91
+output tokens/s for eager gather and 82.03/105.23/136.34 for eager SUM_LEN.
+This supports the communication preference, not independent optimality of every
+setting or a claim about other hardware.
+
 ## Two control paths
 
 ```text
