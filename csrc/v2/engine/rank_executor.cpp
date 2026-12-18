@@ -705,14 +705,14 @@ void RankExecutor::reset_cache(const cache::CacheConfig *config, std::uint64_t l
         }
     }
 }
-void RankExecutor::compile() {
+void RankExecutor::compile(const std::function<bool(bool)> &process_vote) {
     ExpertScope expert_scope(experts_ ? &*experts_ : nullptr);
     if (nsa_pool_epoch_) {
         throw std::invalid_argument("NSA COMPILE rejected before compiler/cache touch");
     }
     if (enable_graph_compiling_ && rank_info_.pp_size == 1) {
         graph_runner_.reset();
-        graph_runner_ = std::make_unique<RankGraphRunner>(*model_, *runtime_, forward_context_, *barrier_, rank_info_.tp_size, graphs_);
+        graph_runner_ = std::make_unique<RankGraphRunner>(*model_, *runtime_, forward_context_, *barrier_, rank_info_.tp_size, graphs_, process_vote);
     }
 }
 
