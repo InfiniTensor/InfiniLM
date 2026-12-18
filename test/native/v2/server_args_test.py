@@ -1,6 +1,9 @@
+import json
 import unittest
 from contextlib import redirect_stderr
 from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -9,6 +12,66 @@ from infinilm.v2.server.inference_server import NativeServer, parse_args
 
 
 class ServerArgsTest(unittest.TestCase):
+    def test_serving_policy(self):
+        config = {
+            "model_type": "qwen3_moe",
+            "num_hidden_layers": 94,
+            "hidden_size": 4096,
+            "moe_intermediate_size": 1536,
+            "num_experts": 128,
+            "num_experts_per_tok": 8,
+            "torch_dtype": "bfloat16",
+        }
+        with TemporaryDirectory() as model:
+            path = Path(model) / "config.json"
+            path.write_text(json.dumps(config))
+            flags = ["--model", model] + (
+                "--device hygon --tp 16 --ep 16 --attn-dp-size 2 "
+                "--nnodes 2 --dist-init-addr 10.0.0.1:20000"
+            ).split()
+            with self.assertLogs("infinilm.v2.server.serving_policy") as logs:
+                tuned = parse_args(flags)
+            self.assertIn("hygon/qwen3-235b-bf16", logs.output[0])
+            self.assertEqual(tuned.moe_align_block_size, 64)
+            self.assertEqual(tuned.dp_comm_strategy, "gather")
+            self.assertFalse(tuned.enable_graph)
+            self.assertEqual(tuned.chunked_prefill_size, 2048)
+            self.assertEqual(tuned.max_num_batched_tokens, 2048)
+
+            with self.assertLogs("infinilm.v2.server.serving_policy") as logs:
+                explicit = parse_args(
+                    flags
+                    + (
+                        "--dp-comm-strategy sum-len --moe-align-block-size 16 "
+                        "--max-num-batched-tokens 16384 --chunked-prefill-size 0 "
+                        "--cuda-graph-backend-decode full --cuda-graph-bs-decode 4 16"
+                    ).split()
+                )
+            self.assertIn("sum-len (CLI, overrides", logs.output[0])
+            self.assertEqual(explicit.dp_comm_strategy, "sum-len")
+            self.assertEqual(explicit.moe_align_block_size, 16)
+            self.assertEqual(explicit.chunked_prefill_size, 0)
+            self.assertEqual(explicit.max_num_batched_tokens, 16384)
+            self.assertTrue(explicit.enable_graph)
+            self.assertEqual(explicit.cuda_graph_bs_decode, [4, 16])
+
+            with redirect_stderr(StringIO()) as err, self.assertRaises(SystemExit):
+                parse_args(flags + ["--page-size", "256"])
+            self.assertIn("requires --page-size 64", err.getvalue())
+            for other in (
+                ["--device", "cuda"],
+                ["--tp", "8", "--ep", "8"],
+                ["--moe-a2a-backend", "sparse-prefill"],
+            ):
+                self.assertIsNone(parse_args(flags + other).moe_align_block_size)
+            for change in (
+                {"num_hidden_layers": 4},
+                {"torch_dtype": "float16"},
+                {"quantization_config": {"quant_method": "fp8"}},
+            ):
+                path.write_text(json.dumps({**config, **change}))
+                self.assertIsNone(parse_args(flags).moe_align_block_size)
+
     def test_multi_node(self):
         flags = (
             "--model x --nnodes 2 --node-rank 1 --tp-size 16 "
@@ -204,7 +267,7 @@ class ServerArgsTest(unittest.TestCase):
         self.assertEqual(resolve(None, 49152, {"text_config": cfg}), 3072)
         self.assertEqual(resolve(None, 511, cfg), 255)
         self.assertEqual(resolve(32, 147456, {}), 32)
-        self.assertEqual(resolve(4096, 512, cfg), 256)
+        self.assertEqual(resolve(4096, 512, cfg), 4096)
         for requested, capacity, config in (
             (None, 1, cfg),
             (None, 512, {}),

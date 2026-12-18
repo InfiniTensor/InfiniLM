@@ -112,12 +112,12 @@ responses still use the tokenizer's usual one-shot decode.
 | `--model-path`, `--device`, `--tp-size` | required, `cuda`, 1 | Local checkpoint, accelerator, intra-node tensor parallel size. |
 | `--load-format auto\|dummy` | `auto` | Load the checkpoint or skip weights for compute-only tests. Dummy outputs are not meaningful. |
 | `--attention-backend` | `flash-attn` | V2 paged backend names: `flash-attn`, `paged-attn`, `default`. |
-| `--page-size`, `--max-total-tokens` | 256 tokens/page, 128 pages | KV capacity rounds down to full pages. Alternatively set `--num-blocks`; cannot set both capacities. |
-| `--max-running-requests` | auto | Dense scheduler request slots, independent of graph coverage. For usable KV capacity T (after page rounding) and model context length L, auto uses `min(T // 2, clamp(T * 512 // L, 2048, 4096))`. An explicit cap uses `min(T // 2, cap)`. Actual concurrency can be lower under KV pressure. This does not resize the KV pool. |
+| `--page-size`, `--max-total-tokens` | 64 tokens/page on Hygon, otherwise 256; 128 pages | KV capacity rounds down to full pages. Alternatively set `--num-blocks`; cannot set both capacities. |
+| `--max-running-requests` | auto | Dense scheduler request slots, independent of graph coverage. For usable KV capacity T (after page rounding) and model context length L, auto uses `min(T // 2, clamp(T * 512 // L, 2048, 4096))`. An explicit value bypasses auto-sizing. Actual concurrency can be lower under KV pressure. This does not resize the KV pool. |
 | `--schedule-policy`, `--disable-radix-cache` | `fcfs`, cache enabled | Choose `fcfs` or `lpm`; disabling the cache turns off prefix reuse. |
 | `--mem-fraction-static` | unset (fixed pool) | Opt in to post-load KV sizing. Each rank charges the bootstrap pool, subtracts `(1 - fraction) * initial_free_bytes` from free memory after weight loading, and rounds down to physical pages. All ranks use the minimum usable count, capped by `--max-total-tokens` or `--num-blocks`. Requires real weights. Reserve space for graph pools, activations, communication and temporary workspaces; this is not a worst-case memory guarantee. |
-| `--max-prefill-tokens` | 16384 | Prefill admission budget. Pure decode is not limited by this flag. In mixed batches each scheduled decode row uses one token of the budget. |
-| `--chunked-prefill-size` | 8192 | Per-request chunk limit (fixed A100-80GB reference default, not hardware auto-tuned). `-1` disables chunking; `0` is a legacy alias. |
+| `--max-prefill-tokens` | 16384 unless tuned | Prefill admission budget. Pure decode is not limited by this flag. In mixed batches each scheduled decode row uses one token of the budget. |
+| `--chunked-prefill-size` | 8192 unless tuned | Per-request chunk limit. `-1` disables chunking; `0` is a legacy alias. |
 | `--enable-graph`, `--disable-cuda-graph` | eager | Capture V2 full forward graphs after real weight loading. Supports NVIDIA TP1 and single-node tensor-parallel dense Qwen2 with execution tickets. |
 | `--sampling-defaults model\|openai` | `model` | For supported fields, read the checkpoint's generation defaults, or use temperature 1, top_p 1 and top_k -1 (unrestricted). |
 
@@ -128,6 +128,16 @@ For example, `--max-total-tokens 131072 --mem-fraction-static 0.85` requests at 
 Previous V2 flag spellings remain aliases, including `--model`, `--tp`,
 `--block-size`, `--max-batch-size`, `--max-num-batched-tokens`,
 `--disable-prefix-caching`, `--attn`, and `--skip-load`.
+
+### Automatic serving policy
+
+[V2 serving policy](../python/infinilm/v2/server/serving_policy.py) resolves omitted
+options once, before capacity calculations and node registration. Precedence:
+explicit CLI (including aliases and explicit disable flags), then matched model
+and topology profile, platform defaults, generic defaults. The startup log
+identifies the source of each selection. Validation runs separately: an
+unsupported combination produces an error, never a hidden backend switch.
+See the [two-node Hygon profile](v2-multinode-dp-ep.md#automatic-serving-defaults).
 
 ### Hygon Qwen3 MoE
 

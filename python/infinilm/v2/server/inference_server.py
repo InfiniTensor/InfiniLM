@@ -29,6 +29,7 @@ from infinilm.infer_engine import (
 from infinilm.modeling_utils import load_model_state_dict_by_file, parse_dtype
 from infinilm.v2 import _native_v2
 from infinilm.v2.server.detokenizer import DecoderFactory
+from infinilm.v2.server.serving_policy import resolve_defaults, validate_backends
 
 logger = logging.getLogger("infinilm.server.native_v2")
 
@@ -68,15 +69,19 @@ def resolve_max_running_requests(requested, token_capacity, model_config):
                 "Automatic max-running-requests needs a positive "
                 "max_position_embeddings; specify --max-running-requests"
             )
-        requested = min(4096, max(2048, token_capacity * 512 // context_len))
-    elif requested <= 0:
+        return min(
+            token_capacity // 2, 4096, max(2048, token_capacity * 512 // context_len)
+        )
+    if requested <= 0:
         raise ValueError("max-running-requests must be positive")
-    return min(requested, token_capacity // 2)
+    return requested
 
 
 class NativeModelEngine(_native_v2.NativeServingEngine):
     def __init__(self, args):
-        self.hf_config = read_hf_config(args.model)
+        self.hf_config = dict(
+            getattr(args, "model_config", None) or read_hf_config(args.model)
+        )
         self.hf_config["v2_dp_comm_strategy"] = args.dp_comm_strategy
         if args.moe_align_block_size is not None:
             if self.hf_config.get("model_type") != "qwen3_moe":
@@ -739,7 +744,6 @@ def parse_args(argv=None):
         "--max-num-batched-tokens",
         dest="max_num_batched_tokens",
         type=int,
-        default=16384,
         help="Prefill admission budget; mixed decode rows count, pure decode is uncapped by this option",
     )
     parser.add_argument(
@@ -758,7 +762,6 @@ def parse_args(argv=None):
     parser.add_argument(
         "--chunked-prefill-size",
         type=int,
-        default=8192,
         help="Per-request prefill chunk limit; -1 disables chunking (first prefill may exceed the budget)",
     )
     parser.add_argument(
@@ -776,7 +779,6 @@ def parse_args(argv=None):
         "--attn",
         dest="attn",
         choices=("flash-attn", "paged-attn", "default"),
-        default="flash-attn",
     )
     parser.add_argument(
         "--ignore-eos",
@@ -787,7 +789,7 @@ def parse_args(argv=None):
         "--moe-align-block-size",
         type=int,
         choices=(16, 32, 64),
-        help="Expert routing tile size for Qwen3 MoE (default: model setting or 16).",
+        help="Qwen3 MoE routing tile (default: tuned profile, model setting or 16).",
     )
     graph = parser.add_mutually_exclusive_group()
     graph.add_argument("--cuda-graph-backend-decode", choices=("full", "disabled"))
@@ -798,7 +800,7 @@ def parse_args(argv=None):
         action="store_false",
     )
     graph.add_argument("--enable-graph", dest="enable_graph", action="store_true")
-    parser.set_defaults(enable_graph=False)  # V2's validated default path is eager.
+    parser.set_defaults(enable_graph=None)
     load = parser.add_mutually_exclusive_group()
     load.add_argument("--load-format", choices=("auto", "dummy"), default="auto")
     load.add_argument(
@@ -865,7 +867,6 @@ def parse_args(argv=None):
     parser.add_argument(
         "--dp-comm-strategy",
         choices=["gather", "sum-len"],
-        default="gather",
         help="Dense attention-to-MoE exchange: local TP reduction plus gather, or one global packed reduction.",
     )
     parser.add_argument(
@@ -889,6 +890,17 @@ def parse_args(argv=None):
         args.enable_dp_attention = args.attn_dp_size > 1
     if args.cuda_graph_backend_decode is not None:
         args.enable_graph = args.cuda_graph_backend_decode == "full"
+    # Resolve before graph sizing, page rounding and the cross-node handshake.
+    args.model_config = (
+        read_hf_config(args.model)
+        if os.path.isfile(os.path.join(args.model, "config.json"))
+        else {}
+    )
+    resolve_defaults(args, args.model_config)
+    try:
+        validate_backends(args)
+    except ValueError as error:
+        parser.error(str(error))
     if (
         args.prefill_cuda_graph_backend == "disabled"
         and args.piecewise_cuda_graph_tokens is not None
@@ -900,35 +912,12 @@ def parse_args(argv=None):
         )
     if (args.dp_size > 1) != args.enable_dp_attention:
         parser.error("DP > 1 requires --enable-dp-attention and vice versa")
-    if args.dp_comm_strategy == "sum-len" and (
-        args.dp_size < 2 or args.moe_a2a_backend == "sparse"
-    ):
-        parser.error("sum-len requires DP attention and a dense expert exchange")
-    if args.moe_runner_backend == "deep_gemm" and args.moe_a2a_backend == "none":
-        parser.error("DeepGEMM requires sparse or sparse-prefill dispatch")
-    if args.moe_a2a_backend != "none" and (args.dp_size == 1 or args.device != "hygon"):
-        parser.error("sparse EP requires Hygon DP attention")
     if args.dp_size > 1 or args.ep_size > 1:
         if args.ep_size != args.tp:
             parser.error("V2 expert parallelism requires --ep-size equal to --tp-size")
     if not 0 <= args.node_rank < args.nnodes or args.dp_size % args.nnodes:
         parser.error(
             "each node must contain whole attention groups and have a valid --node-rank"
-        )
-    if (
-        args.ep_size > 1
-        and args.enable_graph
-        and (
-            args.device != "hygon"
-            or args.dp_size < 2
-            or args.moe_a2a_backend == "sparse"
-            or args.piecewise_cuda_graph_tokens is not None
-            or args.prefill_cuda_graph_backend == "full"
-            or args.mem_fraction_static is not None
-        )
-    ):
-        parser.error(
-            "EP graphs require Hygon DP attention, fixed KV capacity, dense decode and eager prefill"
         )
     if args.watchdog_timeout is not None and (
         args.nnodes == 1
@@ -948,14 +937,6 @@ def parse_args(argv=None):
         args.bootstrap_port = port + 1
         if args.port in (port, port + 1):
             parser.error("the HTTP port conflicts with a distributed port")
-    if args.block_size is None:
-        args.block_size = 64 if args.device == "hygon" else 256
-    if (
-        args.device == "hygon"
-        and args.attn in ("flash-attn", "paged-attn")
-        and args.block_size != 64
-    ):
-        parser.error("Hygon V2 paged decode requires --page-size 64")
     if args.max_queued_requests is not None and args.max_queued_requests < 0:
         parser.error("--max-queued-requests must be nonnegative")
     if min(args.max_request_bytes, args.max_buffered_events) < 1:
@@ -964,8 +945,6 @@ def parse_args(argv=None):
         math.isfinite(args.request_timeout) and args.request_timeout > 0
     ):
         parser.error("--request-timeout must be finite and positive")
-    if args.prefill_cuda_graph_backend == "full" and args.attn != "flash-attn":
-        parser.error("full prefill graphs require --attention-backend flash-attn")
     if (
         args.prefill_cuda_graph_backend == "full"
         and args.piecewise_cuda_graph_tokens is None
