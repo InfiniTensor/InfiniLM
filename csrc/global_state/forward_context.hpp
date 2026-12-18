@@ -30,6 +30,13 @@ struct StaticPrefillHostDescription {
     size_t total{};
 };
 
+struct PagedPrefillChunk {
+    size_t query_start{};
+    size_t query_length{};
+    size_t kv_length{};
+    size_t request_index{};
+};
+
 struct AttentionMetadata {
     bool diffusion_preview{false};
     /// Past Lengths of cached sequence for each request, of shape `[num_requests]`.
@@ -51,6 +58,10 @@ struct AttentionMetadata {
     /// Zero preserves the physical-table scheduling bound; nonzero is the
     /// validated per-forward decode planning upper bound in tokens.
     size_t logical_kv_upper_bound{0};
+    /// True for a paged prefill whose requests have no cached prefix tokens.
+    bool prefill_all_past_zero{false};
+    /// Host chunk plan for paged prefills that must attend to cached prefixes.
+    std::vector<PagedPrefillChunk> paged_prefill_chunks;
     /// Element 0 of past_sequence_lengths, snapshotted for static eager attention.
     std::optional<size_t> first_past_sequence_length;
     /// Element 0 of total_sequence_lengths, snapshotted for static eager attention.

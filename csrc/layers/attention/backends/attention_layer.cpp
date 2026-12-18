@@ -54,7 +54,9 @@ infinilm::runtime::Tensor AttentionLayer::forward(
     infinilm::runtime::Tensor &key,
     infinilm::runtime::Tensor &value,
     infinilm::global_state::ForwardContext &forward_context,
-    bool update_kv_cache) const {
+    bool update_kv_cache,
+    const infinilm::runtime::Tensor *prefill_key,
+    const infinilm::runtime::Tensor *prefill_value) const {
     if (layer_idx_ >= forward_context.kv_cache_vec.size()) {
         throw std::runtime_error("AttentionLayer: KV cache is missing for this layer");
     }
@@ -72,6 +74,14 @@ infinilm::runtime::Tensor AttentionLayer::forward(
                                       attn_metadata, runtime,
                                       forward_context.pre_transpose,
                                       update_kv_cache);
+    }
+
+    if (const auto *paged_impl =
+            std::get_if<std::shared_ptr<backends::PagedAttentionImpl>>(
+                &attn_backend_impl_)) {
+        return (*paged_impl)->forward(*this, query, key, value, kv_cache,
+                                      attn_metadata, runtime, update_kv_cache,
+                                      prefill_key, prefill_value);
     }
 
     return std::visit(

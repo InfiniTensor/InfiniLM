@@ -378,6 +378,27 @@ InferEngine::Input::to_model_input(
     if (device.type() != infinilm::runtime::Device::Type::kCpu && runtime.device() != device) {
         throw std::invalid_argument("input transfer Runtime and target device differ");
     }
+    struct AsyncHostCopyGuard {
+        infinilm::runtime::Runtime *runtime{nullptr};
+        std::vector<infinilm::runtime::Tensor> keepalive;
+        bool pending{false};
+        ~AsyncHostCopyGuard() {
+            if (pending && runtime != nullptr) {
+                try {
+                    runtime->syncStream();
+                } catch (...) {
+                }
+            }
+        }
+        void finish() {
+            if (pending) {
+                runtime->syncStream();
+                pending = false;
+            }
+        }
+    };
+    AsyncHostCopyGuard host_copies{&runtime, {}, false};
+    host_copies.keepalive.reserve(16);
     auto to_device = [&](const std::optional<infinilm::runtime::Tensor> &t)
         -> std::optional<infinilm::runtime::Tensor> {
         if (!t.has_value() || t.value()->device() == device) {
@@ -386,7 +407,15 @@ InferEngine::Input::to_model_input(
         if (t.value()->device().type() == infinilm::runtime::Device::Type::kCpu
             && device.type() != infinilm::runtime::Device::Type::kCpu) {
             auto result = infinilm::runtime::Tensor::empty(runtime, t.value()->shape(), t.value()->dtype());
-            result->copy_from(runtime, t.value());
+            if (t.value()->is_contiguous()) {
+                // Batch metadata uploads onto one stream and synchronize once
+                // at the end of to_model_input instead of once per tensor.
+                runtime.memcpyH2D(result->data(), t.value()->data(), t.value()->nbytes(), true);
+                host_copies.keepalive.push_back(t.value());
+                host_copies.pending = true;
+            } else {
+                result->copy_from(runtime, t.value());
+            }
             return result;
         }
         auto source = t.value()->allocation_owner();
@@ -416,6 +445,23 @@ InferEngine::Input::to_model_input(
                                 != total_sequence_lengths.value()->numel();
     const size_t max_query_length = is_prefill ? max_length_from_offsets(input_offsets, "input_offsets") : 0;
     const size_t max_sequence_length = is_prefill ? max_length_from_offsets(cu_seqlens, "cu_seqlens") : 0;
+    bool prefill_all_past_zero = false;
+    if (is_prefill && past_sequence_lengths.has_value() && *past_sequence_lengths) {
+        auto cpu_past = past_sequence_lengths.value();
+        if (cpu_past->device().type() != infinilm::runtime::Device::Type::kCpu) {
+            cpu_past = cpu_past->to(infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
+        }
+        if (cpu_past->dtype() == infinilm::runtime::DataType::kInt32 && cpu_past->ndim() == 1) {
+            const auto *past_values = reinterpret_cast<const int32_t *>(cpu_past->data());
+            prefill_all_past_zero = true;
+            for (size_t i = 0; i < cpu_past->size(0); ++i) {
+                if (past_values[i] != 0) {
+                    prefill_all_past_zero = false;
+                    break;
+                }
+            }
+        }
+    }
 
     std::optional<size_t> first_past_sequence_length;
     std::optional<size_t> first_total_sequence_length;
@@ -464,6 +510,58 @@ InferEngine::Input::to_model_input(
     attn_metadata.first_past_sequence_length = first_past_sequence_length;
     attn_metadata.first_total_sequence_length = first_total_sequence_length;
     attn_metadata.logical_kv_upper_bound = logical_kv_upper_bound;
+    attn_metadata.prefill_all_past_zero = prefill_all_past_zero;
+    attn_metadata.paged_prefill_chunks.clear();
+    if (is_prefill && !prefill_all_past_zero) {
+        auto read_i32_vector = [](const std::optional<infinilm::runtime::Tensor> &tensor) {
+            std::vector<int32_t> values;
+            if (!tensor.has_value() || !*tensor) {
+                return values;
+            }
+            auto cpu_tensor = tensor.value();
+            if (cpu_tensor->device().type() != infinilm::runtime::Device::Type::kCpu) {
+                cpu_tensor = cpu_tensor->to(infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
+            }
+            if (cpu_tensor->dtype() != infinilm::runtime::DataType::kInt32 || cpu_tensor->ndim() != 1) {
+                return values;
+            }
+            const auto *data = reinterpret_cast<const int32_t *>(cpu_tensor->data());
+            values.assign(data, data + cpu_tensor->size(0));
+            return values;
+        };
+        const auto offsets = read_i32_vector(input_offsets);
+        const auto sequence_lengths = read_i32_vector(cu_seqlens);
+        if (!offsets.empty() && offsets.size() == sequence_lengths.size() && offsets.size() >= 2) {
+            bool valid = true;
+            std::vector<infinilm::global_state::PagedPrefillChunk> chunks;
+            for (size_t b = 0; b + 1 < offsets.size() && valid; ++b) {
+                if (offsets[b] < 0 || offsets[b + 1] < offsets[b]
+                    || sequence_lengths[b] < 0 || sequence_lengths[b + 1] < sequence_lengths[b]) {
+                    valid = false;
+                    break;
+                }
+                const size_t q_start = static_cast<size_t>(offsets[b]);
+                const size_t q_len = static_cast<size_t>(offsets[b + 1] - offsets[b]);
+                const size_t total_len = static_cast<size_t>(sequence_lengths[b + 1] - sequence_lengths[b]);
+                if (total_len < q_len) {
+                    valid = false;
+                    break;
+                }
+                for (size_t offset = 0; offset < q_len; offset += 16) {
+                    const size_t chunk_len = std::min<size_t>(16, q_len - offset);
+                    const size_t kv_len = total_len - (q_len - offset - chunk_len);
+                    if (kv_len > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+                        valid = false;
+                        break;
+                    }
+                    chunks.push_back({q_start + offset, chunk_len, kv_len, b});
+                }
+            }
+            if (valid) {
+                attn_metadata.paged_prefill_chunks = std::move(chunks);
+            }
+        }
+    }
 
     forward_context.mamba_metadata = {
         input.input_offsets,
@@ -474,6 +572,7 @@ InferEngine::Input::to_model_input(
         image_req_ids,
         visual_token_ranges};
 
+    host_copies.finish();
     return input;
 }
 

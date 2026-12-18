@@ -33,7 +33,9 @@ infinilm::runtime::Tensor PagedAttentionImpl::forward(const AttentionLayer &laye
                                                       infinilm::runtime::Tensor &kv_cache,
                                                       const infinilm::global_state::AttentionMetadata &attn_metadata,
                                                       infinilm::runtime::Runtime &runtime,
-                                                      bool update_kv_cache) const {
+                                                      bool update_kv_cache,
+                                                      const infinilm::runtime::Tensor *prefill_key,
+                                                      const infinilm::runtime::Tensor *prefill_value) const {
     runtime.assertOwnerThread();
     if (runtime.device() != query->device() || runtime.device() != kv_cache->device()) {
         throw std::invalid_argument("Paged Attention Runtime and tensor devices differ");
@@ -69,22 +71,96 @@ infinilm::runtime::Tensor PagedAttentionImpl::forward(const AttentionLayer &laye
     if (is_prefill) {
         ASSERT(input_offsets.has_value());
         ASSERT(cu_seqlens.has_value());
-        const auto block_width = block_tables.value()->shape().at(1);
-        const auto page_size = k_total->shape().at(1);
-        const auto max_length = static_cast<size_t>(std::numeric_limits<int64_t>::max());
-        if (seq_len > max_length || (page_size != 0 && block_width > max_length / page_size)) {
-            throw std::invalid_argument("Paged prefill maximum length exceeds int64");
+        const infinilm::runtime::Tensor *unpaged_key = nullptr;
+        const infinilm::runtime::Tensor *unpaged_value = nullptr;
+        if (attn_metadata.prefill_all_past_zero) {
+            if (update_kv_cache) {
+                unpaged_key = &key;
+                unpaged_value = &value;
+            } else if (prefill_key != nullptr && prefill_value != nullptr
+                       && *prefill_key && *prefill_value) {
+                unpaged_key = prefill_key;
+                unpaged_value = prefill_value;
+            }
         }
-        const auto max_seqlen_k = block_width * page_size;
-        infinilm::execution::submit<infini::ops::FlashAttnVarlenFunc>(
-            runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-            infini::ops::Config::Automatic(),
-            query, k_total, v_total, input_offsets.value(), cu_seqlens.value(),
-            std::optional<infinilm::runtime::Tensor>{}, std::optional<infinilm::runtime::Tensor>{block_tables.value()},
-            static_cast<int64_t>(seq_len), static_cast<int64_t>(max_seqlen_k),
-            0.0, std::optional<double>{scale_}, true, layer.window_size(), 0.0, false, false,
-            attn_output, std::optional<infinilm::runtime::Tensor>{}, std::optional<infinilm::runtime::Tensor>{});
-        INFINILM_TRACE_OP(MultiheadAttentionVarlen, attn_output);
+        if (unpaged_key != nullptr && unpaged_value != nullptr
+            && (*unpaged_key)->ndim() == 3 && (*unpaged_value)->ndim() == 3
+            && (*unpaged_key)->size(0) == seq_len
+            && (*unpaged_value)->size(0) == seq_len
+            && (*unpaged_key)->size(2) == query->size(query->ndim() - 1)
+            && (*unpaged_value)->size(2) == query->size(query->ndim() - 1)) {
+            // The Mars linked FlashAttn varlen provider changes split policy
+            // with max_seqlen_q, which changes rounding for the same prefix
+            // tokens across prompt lengths. Keep a stable upper bound so KV
+            // blocks reused by prefix caching stay bitwise identical.
+            constexpr int64_t kStablePrefillMaxQueryLength = 262144;
+            const auto max_seqlen_q = std::max<int64_t>(
+                kStablePrefillMaxQueryLength, static_cast<int64_t>(seq_len));
+            const auto max_seqlen_k = static_cast<int64_t>(
+                std::max<size_t>(1, attn_metadata.max_sequence_length ? attn_metadata.max_sequence_length : seq_len));
+            infinilm::execution::submit<infini::ops::FlashAttnVarlenFunc>(
+                runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                infini::ops::Config::Automatic(),
+                query, *unpaged_key, *unpaged_value, input_offsets.value(), cu_seqlens.value(),
+                std::optional<infinilm::runtime::Tensor>{}, std::optional<infinilm::runtime::Tensor>{},
+                max_seqlen_q, max_seqlen_k,
+                0.0, std::optional<double>{scale_}, true, layer.window_size(), 0.0, false, false,
+                attn_output, std::optional<infinilm::runtime::Tensor>{}, std::optional<infinilm::runtime::Tensor>{});
+            INFINILM_TRACE_OP(MultiheadAttentionVarlen, attn_output);
+        } else {
+            const auto block_width = block_tables.value()->shape().at(1);
+            const auto page_size = k_total->shape().at(1);
+            const auto max_length = static_cast<size_t>(std::numeric_limits<int64_t>::max());
+            if (seq_len > max_length || (page_size != 0 && block_width > max_length / page_size)) {
+                throw std::invalid_argument("Paged prefill maximum length exceeds int64");
+            }
+            const auto max_seqlen_k = block_width * page_size;
+            if (!attn_metadata.paged_prefill_chunks.empty()) {
+                const auto block_tables_contig = block_tables.value()->is_contiguous()
+                                                     ? block_tables.value()
+                                                     : block_tables.value()->contiguous(runtime);
+                for (const auto &chunk : attn_metadata.paged_prefill_chunks) {
+                    if (chunk.query_start + chunk.query_length > seq_len
+                        || chunk.request_index >= block_tables_contig->size(0)
+                        || chunk.query_length == 0 || chunk.query_length > 16
+                        || chunk.kv_length > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+                        throw std::invalid_argument("Paged prefill chunk plan is out of range");
+                    }
+                    const auto query_chunk = query->narrow(
+                        {{0, chunk.query_start, chunk.query_length}});
+                    const auto output_chunk = attn_output->narrow(
+                        {{0, chunk.query_start, chunk.query_length}});
+                    const auto block_row = block_tables_contig->narrow(
+                        {{0, chunk.request_index, 1}});
+                    const int32_t cu_q_values[2] = {0, static_cast<int32_t>(chunk.query_length)};
+                    const int32_t cu_k_values[2] = {0, static_cast<int32_t>(chunk.kv_length)};
+                    auto cu_q_tensor = infinilm::runtime::Tensor::empty(
+                        runtime, {2}, infinilm::runtime::DataType::kInt32);
+                    auto cu_k_tensor = infinilm::runtime::Tensor::empty(
+                        runtime, {2}, infinilm::runtime::DataType::kInt32);
+                    runtime.memcpyH2D(cu_q_tensor->data(), cu_q_values, sizeof(cu_q_values), false);
+                    runtime.memcpyH2D(cu_k_tensor->data(), cu_k_values, sizeof(cu_k_values), false);
+                    infinilm::execution::submit<infini::ops::FlashAttnVarlenFunc>(
+                        runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                        infini::ops::Config::Automatic(),
+                        query_chunk, k_total, v_total, cu_q_tensor, cu_k_tensor,
+                        std::optional<infinilm::runtime::Tensor>{}, std::optional<infinilm::runtime::Tensor>{block_row},
+                        static_cast<int64_t>(chunk.query_length), static_cast<int64_t>(max_seqlen_k),
+                        0.0, std::optional<double>{scale_}, true, layer.window_size(), 0.0, false, false,
+                        output_chunk, std::optional<infinilm::runtime::Tensor>{}, std::optional<infinilm::runtime::Tensor>{});
+                }
+            } else {
+                infinilm::execution::submit<infini::ops::FlashAttnVarlenFunc>(
+                    runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                    infini::ops::Config::Automatic(),
+                    query, k_total, v_total, input_offsets.value(), cu_seqlens.value(),
+                    std::optional<infinilm::runtime::Tensor>{}, std::optional<infinilm::runtime::Tensor>{block_tables.value()},
+                    static_cast<int64_t>(seq_len), static_cast<int64_t>(max_seqlen_k),
+                    0.0, std::optional<double>{scale_}, true, layer.window_size(), 0.0, false, false,
+                    attn_output, std::optional<infinilm::runtime::Tensor>{}, std::optional<infinilm::runtime::Tensor>{});
+            }
+            INFINILM_TRACE_OP(MultiheadAttentionVarlen, attn_output);
+        }
     } else {
         ASSERT(query->ndim() == 3 && attn_output->shape() == query->shape());
         const auto kv_query = query->unsqueeze(1);

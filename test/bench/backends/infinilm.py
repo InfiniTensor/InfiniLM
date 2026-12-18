@@ -28,6 +28,7 @@ class InfiniLMBenchmark(BaseBenchmark):
             "cambricon": "mlu",
             "ascend": "npu",
             "metax": "metax",
+            "mars": "mars",
             "moore": "musa",
             "iluvatar": "iluvatar",
             "hygon": "hygon",

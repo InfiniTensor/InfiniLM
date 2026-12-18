@@ -43,7 +43,9 @@ public:
         infinilm::runtime::Tensor &key,
         infinilm::runtime::Tensor &value,
         infinilm::global_state::ForwardContext &forward_context,
-        bool update_kv_cache = true) const;
+        bool update_kv_cache = true,
+        const infinilm::runtime::Tensor *prefill_key = nullptr,
+        const infinilm::runtime::Tensor *prefill_value = nullptr) const;
 
     // LM composition for eager prefill with live device KV lengths.
     void prefill_paged(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor out,
