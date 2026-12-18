@@ -5,7 +5,6 @@
 #include "rank_inputs.hpp"
 #include "rank_protocol.hpp"
 #include <cerrno>
-#include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 #include <system_error>
 #ifdef __linux__
@@ -15,7 +14,10 @@
 namespace infinilm::v2::engine {
 namespace {
 using ipc::Packet;
-using Json = nlohmann::json;
+enum class Capture : uint8_t { No,
+                               Yes,
+                               Ready };
+
 #ifdef __linux__
 void transfer(int fd, void *data, size_t size, bool send) {
     char *p = static_cast<char *>(data);
@@ -50,6 +52,29 @@ T read_value(int fd) {
     return value;
 }
 
+// Only startup has CPU barriers. Every participant must agree on capture
+// limits and finish recording before any participant starts replay.
+void coordinate_capture(const std::vector<std::pair<int, int>> &peers) {
+    for (;;) {
+        size_t ready = 0;
+        bool all = true;
+        for (auto [fd, _] : peers) {
+            const auto vote = read_value<Capture>(fd);
+            ready += vote == Capture::Ready;
+            all &= vote == Capture::Yes;
+        }
+        if (ready == peers.size()) {
+            return;
+        }
+        if (ready) {
+            throw std::runtime_error("inconsistent graph coverage across process ranks");
+        }
+        for (auto [fd, _] : peers) {
+            write_value(fd, all);
+        }
+    }
+}
+
 struct Bootstrap {
     size_t rank, world, replicas, pages, block_size, max_batch;
     int device;
@@ -57,6 +82,8 @@ struct Bootstrap {
     backends::AttentionBackend attention;
     double fraction;
     infinicclUniqueId world_id;
+    bool capture, padded_full;
+    size_t decode_limit;
 };
 struct Communicator {
     infinicclComm_t comm{};
@@ -102,17 +129,19 @@ ProcessRankGroup::ProcessRankGroup(const ProcessOptions &process, const std::str
     if (peers_.size() != dist.tp_device_ids.size() || peers_.size() % dp) {
         throw std::invalid_argument("invalid process rank count");
     }
-    if (capture || dp != 1 || dist.moe_ep_size != 1) {
-        throw std::invalid_argument("process ranks currently require TP eager");
+    if (dp != 1 || dist.moe_ep_size != 1) {
+        throw std::invalid_argument("process ranks currently require TP");
     }
     infini::rt::set_runtime_device_type(type);
     const auto id = unique_id();
     Packet config_message;
     config_message.put(std::vector<char>(config.begin(), config.end()));
+    config_message.put(graphs.decode_sizes);
+    config_message.put(graphs.prefill_tokens);
     for (size_t i = 0; i < peers_.size(); ++i) {
         int fd = peers_[i].first;
         write_value(fd, Bootstrap{i, peers_.size(), dp, pages_, cache.block_size(), cache.max_batch_size(),
-                                  dist.tp_device_ids[i], type, attention, process.fraction, id});
+                                  dist.tp_device_ids[i], type, attention, process.fraction, id, capture, graphs.padded_full, graphs.max_decode_bs.value_or(0)});
         config_message.send(fd);
     }
     pages_ = process.fraction ? process.max_pages : cache.num_blocks();
@@ -129,6 +158,9 @@ ProcessRankGroup::ProcessRankGroup(const ProcessOptions &process, const std::str
         if (read_value<size_t>(fd) != pages_) {
             throw std::runtime_error("rank cache size mismatch");
         }
+    }
+    if (capture) {
+        coordinate_capture(peers_);
     }
     spdlog::info("V2 process ranks ready: ranks={} attention_tp={} dp={} KV pages={}", peers_.size(), tp_, dp_, pages_);
 }
@@ -275,6 +307,14 @@ void serve_rank(int command, int completion, const LoadRank &load) {
     auto config_packet = Packet::receive(command);
     auto bytes = config_packet.vector<char>();
     const std::string config_text(bytes.begin(), bytes.end());
+    GraphCaptureOptions graphs;
+    if (b.decode_limit) {
+        graphs.max_decode_bs = b.decode_limit;
+    }
+    graphs.decode_sizes = config_packet.vector<size_t>();
+    graphs.prefill_tokens = config_packet.vector<size_t>();
+    graphs.padded_full = b.padded_full;
+    config_packet.finish();
     auto model = config::ConfigFactory::createConfig(config_text);
     infini::rt::set_runtime_device_type(b.type);
     INFINILM_CHECK_ERROR(infini::rt::runtime::SetDevice(b.device));
@@ -287,7 +327,7 @@ void serve_rank(int command, int completion, const LoadRank &load) {
     auto ctx = std::make_shared<global_state::InfinilmConfig>(b.attention, model, false, "disabled", 1, false);
     cache::PagedKVCacheConfig cache(b.pages, b.block_size, b.max_batch);
     RankBarrier barrier(1);
-    RankExecutor executor(ctx, rank, &cache, &barrier, false, b.attention);
+    RankExecutor executor(ctx, rank, &cache, &barrier, b.capture, b.attention, 0, graphs);
     try {
         executor.initialize();
         load(executor, config_text, b.rank, 1);
@@ -298,6 +338,13 @@ void serve_rank(int command, int completion, const LoadRank &load) {
             executor.reset_cache(&sized, 0);
         }
         write_value(command, pages);
+        if (b.capture) {
+            executor.compile([command](bool vote) {
+                write_value(command, vote ? Capture::Yes : Capture::No);
+                return read_value<bool>(command);
+            });
+            write_value(command, Capture::Ready);
+        }
         serve_steps(executor, command, completion);
     } catch (...) {
         executor.on_failure(std::current_exception());
