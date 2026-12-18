@@ -25,6 +25,7 @@
 
 namespace infinilm::v2 {
 struct ExecutionTicket;
+class DeviceResourceCache;
 class RankGraphRunner;
 } // namespace infinilm::v2
 namespace infinilm::v2::engine {
@@ -178,6 +179,7 @@ private:
     GraphCaptureOptions graphs_;
     size_t initial_free_bytes_{}, loaded_free_bytes_{}, kv_page_bytes_{};
     bool reserve_scratch_page() const { return graphs_.padded_full || (experts_ && enable_graph_compiling_); }
+    std::unique_ptr<DeviceResourceCache> resources_;
     std::unique_ptr<RankGraphRunner> graph_runner_;
     StaticDecodeMetadata static_decode_metadata_;
     // Worker-owned cache configuration; refreshed only after model/cache creation.
