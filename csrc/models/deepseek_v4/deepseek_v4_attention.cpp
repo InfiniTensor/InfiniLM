@@ -60,7 +60,7 @@ Tensor DeepseekV4QueryInput::project(Runtime &runtime, const nn::BaseLinear &lin
 
 bool DeepseekV4Attention::accepts_packed_input() const {
     return !wqkv_a_->has_bias() && wqkv_a_->alpha() == 1.0f && wqkv_a_->get_quantization()
-           && wqkv_a_->get_quantization()->get_quant_scheme() == quantization::QuantScheme::BLOCK_FP8;
+        && wqkv_a_->get_quantization()->get_quant_scheme() == quantization::QuantScheme::BLOCK_FP8;
 }
 
 DeepseekV4Attention::Projection DeepseekV4Attention::project(Runtime &runtime, const Tensor &x,
@@ -74,7 +74,7 @@ DeepseekV4Attention::Projection DeepseekV4Attention::project(Runtime &runtime, c
     const auto raw_query = projected->narrow({{1, 0, q_rank}});
     DeepseekV4QueryInput qr;
 #if defined(INFINI_OPS_BASE_RMS_NORM_PACK_INFINILM_H_)
-    if (plan && type == runtime::Device::Type::kMoore && tokens < 64 && q_rank == 1024) {
+    if (plan && tokens < 64 && q_rank == 1024) {
         using Pack = infini::ops::RmsNormPackInfinilm;
         qr.values = Tensor::empty(runtime, {tokens, q_rank}, DataType::kUInt8);
         qr.scales = Tensor::empty(runtime, {tokens, q_rank / 128}, DataType::kFloat32);
@@ -89,7 +89,7 @@ DeepseekV4Attention::Projection DeepseekV4Attention::project(Runtime &runtime, c
     Tensor raw_batch;
 #if defined(INFINI_OPS_BASE_QK_NORM_ROPE_INFINILM_H_)
     // This specialization preserves the original reduction trees for small decode batches.
-    if (plan && type == runtime::Device::Type::kMoore && tokens < 64
+    if (plan && tokens < 64
         && tokens * heads_ < 512 && table->size(1) == 64 && table->is_contiguous()
         && positions->is_contiguous() && q->is_contiguous() && q->dtype() == DataType::kBFloat16
         && key->dtype() == DataType::kBFloat16) {
@@ -378,7 +378,7 @@ Tensor DeepseekV4Attention::forward(Runtime &runtime, const Tensor &x,
                                                                        selected_rows, index_starts, static_cast<int64_t>(window_), static_cast<int64_t>(ratio_),
                                                                        raw_offsets, extra_offsets, raw_capacities, consecutive_counts, raw_index_rows, extra_index_rows, raw_length_rows, extra_length_rows);
         if (!schedule->metadata) {
-            schedule->metadata = Tensor::empty(runtime, {mla_schedule_parts(type), 8}, DataType::kInt32);
+            schedule->metadata = Tensor::empty(runtime, {kMlaScheduleParts, 8}, DataType::kInt32);
             schedule->splits = Tensor::empty(runtime, {paged_tokens + 1}, DataType::kInt32);
             execution::submit<infini::ops::MlaMetadataInfinilm>(runtime, infini::ops::MlaMetadataInfinilm::DefaultConfig(type), lengths, extra_lengths,
                                                                 static_cast<int64_t>(window_), static_cast<int64_t>(paged_width - window_), schedule->metadata, schedule->splits);
@@ -435,15 +435,13 @@ Tensor DeepseekV4Attention::forward_prepared(Runtime &runtime, const Tensor &x,
 #if defined(INFINI_OPS_BASE_PAGED_INDEXER_TOPK_INFINILM_H_)
     // Direct physical indexing requires the MQA row stride to equal the
     // compressed KV stride. The two layouts can differ on a partial page.
-    physical = type == runtime::Device::Type::kMoore && indexer_ && plan.mqa_scores && count <= 2
-               && indexer_->topk() == 512 && m.extra->size(2) == 512
-               && compressed_stride == plan.storage->capacity / 4 && compressed_stride <= 2048;
+    physical = indexer_ && plan.mqa_scores && count <= 2
+            && indexer_->topk() == 512 && m.extra->size(2) == 512
+            && compressed_stride == plan.storage->capacity / 4 && compressed_stride <= 2048;
 #endif
     // Both pools must be updated before MQA reads the index. Keep the
     // projection references for MTP checkpoint and rollback in either path.
-    const bool stored = p.pools_stored || (compressor_ && compressor_->store_decode(runtime, p.compressed, plan.starts, plan.slots, cache,
-                                                                compressed_stride, table, indexer_ ? &indexer_->compressor() : nullptr,
-                                                                p.indexed.compressed, plan.storage->capacity / 4));
+    const bool stored = p.pools_stored || (compressor_ && compressor_->store_decode(runtime, p.compressed, plan.starts, plan.slots, cache, compressed_stride, table, indexer_ ? &indexer_->compressor() : nullptr, p.indexed.compressed, plan.storage->capacity / 4));
     auto selected = indexer_ ? indexer_->forward_prepared(runtime, p.indexed, plan, layer, table, physical, stored)
                              : Tensor::empty(runtime, {batch, count, 0}, DataType::kInt32);
     if (compressor_) {
@@ -502,6 +500,8 @@ Tensor DeepseekV4Attention::forward_prepared(Runtime &runtime, const Tensor &x,
 #include <base/gather_paged_kv_cache.h>
 #include <base/masked_indexer_select_paged_kv.h>
 #include <base/rms_norm.h>
+#include <base/rms_rope_cache.h>
+#include <base/rms_rope_query.h>
 #include <base/rotary_embedding.h>
 #include <base/scatter_paged_kv_cache.h>
 #include <base/single_query_cached_kv_attn.h>
@@ -634,19 +634,46 @@ Tensor Attention::forward(Runtime &runtime, const Tensor &hidden, const Tensor &
     const auto low_rank = fused ? fused->narrow({{1, 0, q_rank_}})
                                 : layers::linear::dense_projection(runtime, hidden, wq_a_, std::nullopt);
     const auto normalized_q = q_norm_->forward(runtime, low_rank);
-    auto raw_q = wq_b_->forward(runtime, normalized_q)->view({rows * heads_, dim_});
-    auto q = empty(runtime, raw_q->shape());
-    run<infini::ops::RmsNorm>(runtime, raw_q, unit_norm_, epsilon_, q);
-    q = q->view({rows, heads_, dim_});
+    Tensor q, kv;
     const auto rotary_dim = dim_ - rotary_.offset;
-    rotary_.rope->forward(runtime, q->narrow({{2, rotary_.offset, rotary_dim}}), positions, true);
-
-    const auto kv_input = fused ? fused->narrow({{1, q_rank_, dim_}})
-                                : layers::linear::dense_projection(runtime, hidden, wkv_, std::nullopt);
-    auto kv = kv_norm_->forward(runtime, kv_input);
-    rotary_.rope->forward(runtime, kv->view({rows, 1, dim_})->narrow({{2, rotary_.offset, rotary_dim}}),
-                          positions, true);
-    run<infini::ops::ScatterPagedKvCache>(runtime, kv, slots, cache);
+    const auto query = [&] {
+        auto raw_q = wq_b_->forward(runtime, normalized_q)->view({rows * heads_, dim_});
+        q = empty(runtime, raw_q->shape());
+        const auto &packed_rope = rotary_.rope->packed_cos_sin_cache();
+        if (heads_ == 8 && dim_ == 512 && rotary_dim == 64 && packed_rope && positions->dtype() == DataType::kInt64 && raw_q->dtype() == DataType::kBFloat16 && !infini::ops::RmsRopeQuery::active_implementation_indices(runtime.device().type()).empty()) {
+            run<infini::ops::RmsRopeQuery>(runtime, raw_q, unit_norm_, positions, packed_rope, epsilon_, q);
+            q = q->view({rows, heads_, dim_});
+            return;
+        }
+        run<infini::ops::RmsNorm>(runtime, raw_q, unit_norm_, epsilon_, q);
+        q = q->view({rows, heads_, dim_});
+        rotary_.rope->forward(runtime, q->narrow({{2, rotary_.offset, rotary_dim}}), positions, true);
+    };
+    const auto update_kv = [&] {
+        const auto kv_input = fused ? fused->narrow({{1, q_rank_, dim_}})
+                                    : layers::linear::dense_projection(runtime, hidden, wkv_, std::nullopt);
+        // Paged decode reads the cache directly. Prefill also needs the
+        // standalone KV rows for contiguous attention.
+        const auto &packed_rope = rotary_.rope->packed_cos_sin_cache();
+        if (requests.empty() && dim_ == 512 && rotary_dim == 64 && packed_rope && positions->dtype() == DataType::kInt64 && kv_input->dtype() == DataType::kBFloat16 && !infini::ops::RmsRopeCache::active_implementation_indices(runtime.device().type()).empty()) {
+            run<infini::ops::RmsRopeCache>(runtime, kv_input, kv_norm_->weight(), positions,
+                                           packed_rope, slots, epsilon_, cache);
+            return;
+        }
+        kv = kv_norm_->forward(runtime, kv_input);
+        rotary_.rope->forward(runtime, kv->view({rows, 1, dim_})->narrow({{2, rotary_.offset, rotary_dim}}),
+                              positions, true);
+        run<infini::ops::ScatterPagedKvCache>(runtime, kv, slots, cache);
+    };
+    const auto project = [&] {
+        query();
+        update_kv();
+    };
+    const bool overlap = compressed_kv_ && runtime.isGraphRecording()
+                      && std::getenv("INFINILM_V4_PARALLEL_ATTENTION");
+    if (!overlap) {
+        project();
+    }
 
     auto output = empty(runtime, {rows, heads_, dim_});
     const double softmax_scale = 1.0 / std::sqrt(static_cast<double>(dim_));
@@ -677,38 +704,78 @@ Tensor Attention::forward(Runtime &runtime, const Tensor &hidden, const Tensor &
                 csa, false, state, state_table, static_cast<int64_t>(width),
                 ratio, offsets, compressed.speculative_tokens);
         };
-        compress(main_offset, main_width, compression_ape_, compression_gamma_,
-                 compressed_kv_, compression_state_);
-
-        std::optional<Tensor> topk;
-        if (csa) {
-            const auto index_offset = main_offset + 2 * main_width;
-            compress(index_offset, 256, index_ape_, index_gamma_, index_kv_, index_state_);
-        }
-        if (csa && !compressed.use_all_compressed_rows) {
-            const auto index_offset = main_offset + 2 * main_width;
-            auto index_q = layers::linear::dense_projection(runtime, normalized_q, index_query_, std::nullopt)->view({rows, 64, 128});
-            run<infini::ops::RotaryEmbedding>(
-                runtime, positions, index_q, none, compression_rope_.packed,
-                int64_t{128}, false, int64_t{64}, false);
-            // The orthogonal Hadamard factors in the BF16 indexer cancel in QK.
-            const auto weights = fused->narrow({{1, index_offset + 512, 64}})->contiguous(runtime);
-            topk = empty(runtime, {rows, topk_width}, DataType::kInt32);
-            auto index_lengths = empty(runtime, {rows}, DataType::kInt32);
-            run<infini::ops::MaskedIndexerSelectPagedKv>(
-                runtime, index_q, index_kv_, weights, blocks, offsets, positions,
-                static_cast<int64_t>(topk_width), 1.0 / std::sqrt(128.0), *topk,
-                index_lengths, ratio);
-        }
         auto indices = compressed.shared_indices;
         auto lengths = compressed.shared_lengths;
-        if (!indices) {
-            indices = empty(runtime, {rows, 1, sparse_width}, DataType::kInt32);
-            lengths = empty(runtime, {rows}, DataType::kInt32);
-            auto unused_slots = empty(runtime, {rows}, DataType::kInt32);
-            run<infini::ops::CombineTopkSwaIndices>(
-                runtime, positions, topk, offsets, blocks, pages, page_size,
-                static_cast<int64_t>(window_), ratio, indices, lengths, unused_slots);
+        const auto compress_main = [&] {
+            compress(main_offset, main_width, compression_ape_, compression_gamma_,
+                     compressed_kv_, compression_state_);
+        };
+        const auto select_sparse = [&] {
+            std::optional<Tensor> topk;
+            if (csa) {
+                const auto index_offset = main_offset + 2 * main_width;
+                compress(index_offset, 256, index_ape_, index_gamma_, index_kv_, index_state_);
+            }
+            if (csa && !compressed.use_all_compressed_rows) {
+                const auto index_offset = main_offset + 2 * main_width;
+                const bool sharded = compressed.index_rows != 0;
+                const auto count = sharded ? compressed.index_rows : rows;
+                const auto first = compressed.index_first;
+                const auto local_q = sharded ? normalized_q->narrow({{0, first, count}}) : normalized_q;
+                const auto local_pos = sharded ? positions->narrow({{0, first, count}}) : positions;
+                const auto local_offsets = sharded ? std::optional<Tensor>{compressed.local_index_offsets} : offsets;
+                auto index_q = layers::linear::dense_projection(runtime, local_q, index_query_, std::nullopt)
+                                   ->view({count, 64, 128});
+                run<infini::ops::RotaryEmbedding>(
+                    runtime, local_pos, index_q, none, compression_rope_.packed,
+                    int64_t{128}, false, int64_t{64}, false);
+                // The orthogonal Hadamard factors in the BF16 indexer cancel in QK.
+                const auto weights = fused->narrow({{0, first, count}, {1, index_offset + 512, 64}})
+                                         ->contiguous(runtime);
+                auto selected = empty(runtime, {count, topk_width}, DataType::kInt32);
+                auto index_lengths = empty(runtime, {count}, DataType::kInt32);
+                run<infini::ops::MaskedIndexerSelectPagedKv>(
+                    runtime, index_q, index_kv_, weights, blocks, local_offsets, local_pos,
+                    static_cast<int64_t>(topk_width), 1.0 / std::sqrt(128.0), selected,
+                    index_lengths, ratio, compressed.index_pages, compressed.index_contexts);
+                if (sharded) {
+                    topk = empty(runtime, {rows, topk_width}, DataType::kInt32);
+                    engine::distributed::allgather_(runtime, *topk, selected, comm_);
+                } else {
+                    topk = selected;
+                }
+            }
+            if (!indices) {
+                indices = empty(runtime, {rows, 1, sparse_width}, DataType::kInt32);
+                lengths = empty(runtime, {rows}, DataType::kInt32);
+                auto unused_slots = empty(runtime, {rows}, DataType::kInt32);
+                run<infini::ops::CombineTopkSwaIndices>(
+                    runtime, positions, topk, offsets, blocks, pages, page_size,
+                    static_cast<int64_t>(window_), ratio, indices, lengths, unused_slots);
+            }
+        };
+        const auto prepare_sparse = [&] {
+            compress_main();
+            select_sparse();
+        };
+        if (overlap && std::getenv("INFINILM_V4_BALANCE_ATTENTION")) {
+            const bool indexed = csa && !compressed.use_all_compressed_rows;
+            if (indexed) {
+                runtime.recordGraphParallelBranches([&] {
+                    project();
+                    compress_main();
+                },
+                                                    select_sparse);
+            } else {
+                runtime.recordGraphParallelBranches(query, [&] {
+                    update_kv();
+                    prepare_sparse();
+                });
+            }
+        } else if (overlap) {
+            runtime.recordGraphParallelBranches(project, prepare_sparse);
+        } else {
+            prepare_sparse();
         }
         if (requests.empty()) {
             const auto pages_of_tokens = sparse_kv_->view({sparse_kv_->size(0), 1, 1, dim_});
@@ -722,8 +789,9 @@ Tensor Attention::forward(Runtime &runtime, const Tensor &hidden, const Tensor &
             auto max_logits = empty(runtime, {rows, heads_}, kScale);
             auto lse = empty(runtime, {rows, heads_}, kScale);
             run<infini::ops::FlashMlaSparseFwd>(
-                runtime, q, sparse_kv_, indices, softmax_scale, static_cast<int64_t>(dim_),
-                std::optional<Tensor>{sink_}, std::optional<Tensor>{lengths}, output, max_logits, lse);
+                runtime, q, sparse_kv_, indices,
+                std::optional<Tensor>{sink_}, std::optional<Tensor>{lengths},
+                softmax_scale, static_cast<int64_t>(dim_), output, max_logits, lse);
         }
         run<infini::ops::RotaryEmbedding>(
             runtime, positions, output, none, compression_rope_.packed,
@@ -733,8 +801,9 @@ Tensor Attention::forward(Runtime &runtime, const Tensor &hidden, const Tensor &
         auto lse = empty(runtime, {rows, heads_}, kScale);
         auto raw_cache = cache->view({cache->size(0) * cache->size(1), 1, dim_});
         run<infini::ops::FlashMlaSparseFwd>(
-            runtime, q, raw_cache, compressed.shared_indices, softmax_scale, static_cast<int64_t>(dim_),
-            std::optional<Tensor>{sink_}, std::optional<Tensor>{compressed.shared_lengths}, output, max_logits, lse);
+            runtime, q, raw_cache, compressed.shared_indices,
+            std::optional<Tensor>{sink_}, std::optional<Tensor>{compressed.shared_lengths},
+            softmax_scale, static_cast<int64_t>(dim_), output, max_logits, lse);
         run<infini::ops::RotaryEmbedding>(
             runtime, positions, output, std::optional<Tensor>{}, compressed.window_rope,
             static_cast<int64_t>(dim_), false, static_cast<int64_t>(rotary_.offset), true);

@@ -35,7 +35,7 @@ void InfinilmModel::reset_cache(const cache::CacheConfig *cache_config,
                                 backends::AttentionBackend attention_backend,
                                 const engine::distributed::RankInfo &rank) {
     reset_default_cache(cache_config, forward_context, attention_backend, rank);
-#if defined(INFINILM_V4_CHANNEL_INT8)
+#if (defined(INFINILM_V4_CHANNEL_INT8) || defined(INFINILM_V4_PACKED_INT4))
 }
 
 void InfinilmModel::clone_v4_cache_pages(

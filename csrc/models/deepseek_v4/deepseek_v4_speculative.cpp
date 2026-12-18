@@ -169,7 +169,7 @@ InfinilmModel::Output DeepseekV4ForCausalLM::forward_speculative(const Input &in
     }
     // With no EOS list, a resumed one-draft round commits at least the
     // anchor, even when the remaining output budget is just one token.
-    const bool overlap = resumed && depth == 1 && limit_width == 2 && type == runtime::Device::Type::kMoore;
+    const bool overlap = resumed && depth == 1 && limit_width == 2;
     if (overlap) {
         cache::DeepseekV4Cache::save_overlap(runtime, states);
     } else {

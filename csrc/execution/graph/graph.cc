@@ -131,7 +131,7 @@ struct Graph::DeviceGraph {
     }
 
     void launch() {
-#if defined(INFINILM_V4_CHANNEL_INT8)
+#if (defined(INFINILM_V4_CHANNEL_INT8) || defined(INFINILM_V4_PACKED_INT4))
         // A replay on its already-current device does not need a device
         // switch or restore. Keep the guarded path for mixed-device callers.
         // GraphLaunch uses the captured stream and does not change selection.
@@ -169,7 +169,7 @@ Graph::Segment::Segment(bool capture_safe_) : capture_safe(capture_safe_) {
 
 Graph::Segment::~Segment() noexcept = default;
 
-#if defined(INFINILM_V4_FULL_INT8)
+#if defined(INFINILM_V4_FULL_INT8) || defined(INFINILM_V4_PACKED_INT4)
 void Graph::Segment::run(runtime::Memory *workspace) const {
 #else
 void Graph::Segment::run() const {
@@ -181,7 +181,7 @@ void Graph::Segment::run() const {
     }
 #endif
     for (const auto &op : ops) {
-#if defined(INFINILM_V4_FULL_INT8)
+#if defined(INFINILM_V4_FULL_INT8) || defined(INFINILM_V4_PACKED_INT4)
         op->run(workspace);
 #else
         op->run();
@@ -215,7 +215,7 @@ void Graph::run() const {
     try {
         if (segments_.empty()) {
             for (const auto &op : op_list_) {
-#if defined(INFINILM_V4_FULL_INT8)
+#if defined(INFINILM_V4_FULL_INT8) || defined(INFINILM_V4_PACKED_INT4)
                 op->run(workspace_.get());
 #else
                 op->run();
@@ -225,7 +225,7 @@ void Graph::run() const {
         }
         const Segment *previous = nullptr;
         for (const auto &segment : segments_) {
-#if defined(INFINILM_V4_FULL_INT8)
+#if defined(INFINILM_V4_FULL_INT8) || defined(INFINILM_V4_PACKED_INT4)
             segment->run(workspace_.get());
 #else
             segment->run();
@@ -246,7 +246,7 @@ Graph::ExecutionReport Graph::execution_report() const {
 
 void Graph::add_operator(std::shared_ptr<RecordedCall> op) {
     op_list_.push_back(std::move(op));
-#if defined(INFINILM_V4_FULL_INT8)
+#if defined(INFINILM_V4_FULL_INT8) || defined(INFINILM_V4_PACKED_INT4)
 }
 
 void Graph::allocate_workspace(runtime::Runtime &runtime) {
@@ -353,7 +353,7 @@ void Graph::instantiate(const infini::ops::HostInputLookup &host_input) {
         }
 
         for (const auto &op : segment->ops) {
-#if defined(INFINILM_V4_FULL_INT8)
+#if defined(INFINILM_V4_FULL_INT8) || defined(INFINILM_V4_PACKED_INT4)
             op->capture(segment->device_graph_->updates, workspace_.get());
 #else
             op->capture(segment->device_graph_->updates);

@@ -1,8 +1,8 @@
 """Probability arithmetic and owned host logit rows for classic NextN sampling."""
 
-from collections import Counter
 import ctypes
 import math
+from collections import Counter
 
 import numpy as np
 

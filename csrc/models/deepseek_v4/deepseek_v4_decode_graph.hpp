@@ -28,10 +28,8 @@ struct DecodeStaging {
     size_t used{0};
 };
 
-// Match the S5000's 56 MPs so a full MLA schedule fits in one wave.
-inline size_t mla_schedule_parts(runtime::Device::Type type) {
-    return type == runtime::Device::Type::kMoore ? 56 : 64;
-}
+// Number of independent partitions in the block-FP8 sparse MLA schedule.
+inline constexpr size_t kMlaScheduleParts = 56;
 
 struct DecodeAttentionMetadata {
     runtime::Tensor raw, extra, lengths, extra_lengths, write_slots, metadata, splits;

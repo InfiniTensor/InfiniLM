@@ -1,5 +1,3 @@
-from infinilm._v4_profile import PROFILE as _v4_profile
-
 import argparse
 import importlib
 import json
@@ -7,6 +5,7 @@ import os
 import shutil
 import warnings
 
+from infinilm._v4_profile import PROFILE as _v4_profile
 from infinilm.moe_config import MOE_EP_BACKEND_HELP
 
 
@@ -63,7 +62,7 @@ class BaseConfig:
         self.model = self.args.model
         self.draft_model = self.args.draft_model
         self.num_draft_tokens = self.args.num_draft_tokens
-        if _v4_profile == "channel_int8":
+        if _v4_profile in ("channel_int8", "packed_int4"):
             self.enable_deepseek_v4_mtp = self.args.enable_deepseek_v4_mtp
             self.nextn_branch_draft_lengths = self.args.nextn_branch_draft_lengths
             self.nextn_branch_execution = self.args.nextn_branch_execution
@@ -173,7 +172,7 @@ class BaseConfig:
             default=None,
             help="optional Eagle/MTP draft model directory",
         )
-        if _v4_profile == "channel_int8":
+        if _v4_profile in ("channel_int8", "packed_int4"):
             self.parser.add_argument(
                 "--num-draft-tokens",
                 type=int,
@@ -192,8 +191,58 @@ class BaseConfig:
                 help="ordered draft depths for classic NextN branches (C1 only)",
             )
             self.parser.add_argument(
-                "--nextn-branch-execution", choices=("serial", "packed", "packed-stepwise"), default="serial",
+                "--nextn-branch-execution",
+                choices=("serial", "packed", "packed-stepwise"),
+                default="serial",
                 help="verify classic NextN candidates serially, packed once, or packed one row at a time",
+            )
+            self.parser.add_argument(
+                "--device",
+                type=str,
+                default="auto",
+                help=(
+                    "device platform: auto, cpu, nvidia, metax, moore, iluvatar, "
+                    "cambricon, ascend, hygon, or backend name "
+                    "(cuda/mlu/musa/npu)"
+                ),
+            )
+        elif _v4_profile == "dynamic_offset":
+            self.parser.add_argument(
+                "--num-draft-tokens",
+                type=int,
+                default=1,
+                help=(
+                    "number of draft tokens to verify per target step; DeepSeek V4 "
+                    "uses its checkpoint MTP layer when positive, and 0 disables "
+                    "speculative decoding"
+                ),
+            )
+            self.parser.add_argument(
+                "--device",
+                type=str,
+                default="auto",
+                help=(
+                    "device platform: auto, cpu, nvidia, metax, moore, iluvatar, "
+                    "cambricon, ascend, hygon, or backend name "
+                    "(cuda/mlu/musa/npu)"
+                ),
+            )
+        elif _v4_profile == "dspark":
+            self.parser.add_argument(
+                "--num-draft-tokens",
+                type=int,
+                default=1,
+                help="number of Eagle draft tokens to verify per target step",
+            )
+            self.parser.add_argument(
+                "--device",
+                type=str,
+                default="auto",
+                help=(
+                    "device platform: auto, cpu, nvidia, mars, metax, moore, iluvatar, "
+                    "cambricon, ascend, hygon, or backend name "
+                    "(cuda/mlu/musa/npu)"
+                ),
             )
         else:
             self.parser.add_argument(
@@ -202,16 +251,16 @@ class BaseConfig:
                 default=1,
                 help="number of Eagle draft tokens to verify per target step",
             )
-        self.parser.add_argument(
-            "--device",
-            type=str,
-            default="auto",
-            help=(
-                "device platform: auto, cpu, nvidia, metax, moore, iluvatar, "
-                "cambricon, ascend, hygon, or backend name "
-                "(cuda/mlu/musa/npu)"
-            ),
-        )
+            self.parser.add_argument(
+                "--device",
+                type=str,
+                default="auto",
+                help=(
+                    "device platform: auto, cpu, nvidia, metax, moore, iluvatar, "
+                    "cambricon, ascend, hygon, or backend name "
+                    "(cuda/mlu/musa/npu)"
+                ),
+            )
         self.parser.add_argument("--tp", "--tensor-parallel-size", type=int, default=1)
         self.parser.add_argument(
             "--pp", "--pipeline-parallel-size", type=int, default=1
@@ -544,17 +593,31 @@ class BaseConfig:
             # The native backend must not infer availability from a vendor CLI
             # or require an optional Torch provider to be installed.
             infinicore = importlib.import_module("infinilm._core")
-            for device_name in (
-                "cambricon",
-                "ascend",
-                "moore",
-                "metax",
-                "hygon",
-                "iluvatar",
-                "nvidia",
-            ):
-                if infinicore.get_device_count(device_name) > 0:
-                    return device_name
+            if _v4_profile == "dspark":
+                for device_name in (
+                    "cambricon",
+                    "ascend",
+                    "moore",
+                    "mars",
+                    "metax",
+                    "hygon",
+                    "iluvatar",
+                    "nvidia",
+                ):
+                    if infinicore.get_device_count(device_name) > 0:
+                        return device_name
+            else:
+                for device_name in (
+                    "cambricon",
+                    "ascend",
+                    "moore",
+                    "metax",
+                    "hygon",
+                    "iluvatar",
+                    "nvidia",
+                ):
+                    if infinicore.get_device_count(device_name) > 0:
+                        return device_name
             return "cpu"
 
         # Reference backends retain their original Torch/provider detection.
@@ -566,24 +629,41 @@ class BaseConfig:
         for device_name, device_type in torch_checks:
             if self._torch_device_available(device_type):
                 return device_name
-
-        env_checks = [
-            ("metax", ["MACA_PATH", "MACA_HOME", "MACA_ROOT"]),
-            ("hygon", ["DTK_HOME", "DTK_PATH"]),
-        ]
+        if _v4_profile == "dspark":
+            env_checks = [
+                ("mars", ["HPCC_PATH"]),
+                ("metax", ["MACA_PATH", "MACA_HOME", "MACA_ROOT"]),
+                ("hygon", ["DTK_HOME", "DTK_PATH"]),
+            ]
+        else:
+            env_checks = [
+                ("metax", ["MACA_PATH", "MACA_HOME", "MACA_ROOT"]),
+                ("hygon", ["DTK_HOME", "DTK_PATH"]),
+            ]
         for device_name, env_names in env_checks:
             if any(os.getenv(env_name) for env_name in env_names):
                 return device_name
-
-        command_checks = [
-            ("cambricon", ["cnmon"]),
-            ("ascend", ["npu-smi"]),
-            ("moore", ["mthreads-gmi"]),
-            ("metax", ["mx-smi", "ht-smi"]),
-            ("hygon", ["hy-smi"]),
-            ("iluvatar", ["ixsmi"]),
-            ("nvidia", ["nvidia-smi"]),
-        ]
+        if _v4_profile == "dspark":
+            command_checks = [
+                ("cambricon", ["cnmon"]),
+                ("ascend", ["npu-smi"]),
+                ("moore", ["mthreads-gmi"]),
+                ("mars", ["ht-smi"]),
+                ("metax", ["mx-smi", "ht-smi"]),
+                ("hygon", ["hy-smi"]),
+                ("iluvatar", ["ixsmi"]),
+                ("nvidia", ["nvidia-smi"]),
+            ]
+        else:
+            command_checks = [
+                ("cambricon", ["cnmon"]),
+                ("ascend", ["npu-smi"]),
+                ("moore", ["mthreads-gmi"]),
+                ("metax", ["mx-smi", "ht-smi"]),
+                ("hygon", ["hy-smi"]),
+                ("iluvatar", ["ixsmi"]),
+                ("nvidia", ["nvidia-smi"]),
+            ]
         for device_name, commands in command_checks:
             if any(shutil.which(command) for command in commands):
                 return device_name
@@ -595,20 +675,37 @@ class BaseConfig:
 
     def get_device_str(self, device):
         """Convert device name to backend string (cuda/cpu/musa/mlu)"""
-        DEVICE_STR_MAP = {
-            "cpu": "cpu",
-            "cuda": "cuda",
-            "mlu": "mlu",
-            "musa": "musa",
-            "npu": "npu",
-            "nvidia": "cuda",
-            "cambricon": "mlu",
-            "ascend": "npu",
-            "metax": "metax",
-            "moore": "musa",
-            "iluvatar": "iluvatar",
-            "hygon": "hygon",
-        }
+        if _v4_profile == "dspark":
+            DEVICE_STR_MAP = {
+                "cpu": "cpu",
+                "cuda": "cuda",
+                "mlu": "mlu",
+                "musa": "musa",
+                "npu": "npu",
+                "nvidia": "cuda",
+                "cambricon": "mlu",
+                "ascend": "npu",
+                "mars": "mars",
+                "metax": "metax",
+                "moore": "musa",
+                "iluvatar": "iluvatar",
+                "hygon": "hygon",
+            }
+        else:
+            DEVICE_STR_MAP = {
+                "cpu": "cpu",
+                "cuda": "cuda",
+                "mlu": "mlu",
+                "musa": "musa",
+                "npu": "npu",
+                "nvidia": "cuda",
+                "cambricon": "mlu",
+                "ascend": "npu",
+                "metax": "metax",
+                "moore": "musa",
+                "iluvatar": "iluvatar",
+                "hygon": "hygon",
+            }
         device = device.lower()
         if device == "auto":
             if self._auto_detected_device is None:

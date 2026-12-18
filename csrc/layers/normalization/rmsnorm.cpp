@@ -55,6 +55,9 @@ void RMSNorm::forward_inplace(Runtime &runtime, Tensor &x, Tensor &residual) con
         if (device_.type() == Device::Type::kCpu
             || device_.type() == Device::Type::kNvidia
             || device_.type() == Device::Type::kIluvatar
+#if defined(INFINILM_V4_DSPARK)
+            || device_.type() == Device::Type::kMars
+#endif
             || device_.type() == Device::Type::kMetax
             || device_.type() == Device::Type::kMoore
             || device_.type() == Device::Type::kCambricon

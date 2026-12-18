@@ -1,6 +1,6 @@
-from infinilm._v4_profile import PROFILE as _v4_profile
-
 import importlib
+
+from infinilm._v4_profile import PROFILE as _v4_profile
 
 
 class InfinilmProcessor:
@@ -10,8 +10,8 @@ class InfinilmProcessor:
     to return tokenized text-chat inputs directly. The engine uses this optional
     hook only for text conversations; raw prompts and media use ``__call__``.
     """
-    if _v4_profile == "block_fp8":
 
+    if _v4_profile == "block_fp8":
         supports_static_prefill_batching = False
 
         @classmethod
@@ -111,8 +111,9 @@ def register_processor(model_type: str):
         return cls
 
     return decorator
-if _v4_profile == "block_fp8":
 
+
+if _v4_profile == "block_fp8":
 
     def has_registered_processor(model_type: str) -> bool:
         """Check for an explicit processor before resolving a fallback."""

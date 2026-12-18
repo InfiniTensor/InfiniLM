@@ -9,8 +9,15 @@
 
 #include <atomic>
 #include <cstdint>
+#if defined(INFINILM_V4_DYNAMIC_OFFSET) || defined(INFINILM_V4_FULL_INT8) || defined(INFINILM_V4_PACKED_INT4)
+#include <cstdio>
+#include <cstdlib>
+#endif
 #include <exception>
 #include <limits>
+#if defined(INFINILM_V4_DYNAMIC_OFFSET) || defined(INFINILM_V4_FULL_INT8) || defined(INFINILM_V4_PACKED_INT4)
+#include <memory>
+#endif
 #include <stdexcept>
 
 namespace infinilm::runtime {
@@ -108,6 +115,16 @@ Runtime::~Runtime() noexcept {
     }
 
     graph_manager_.reset();
+#if defined(INFINILM_V4_DYNAMIC_OFFSET) || defined(INFINILM_V4_FULL_INT8) || defined(INFINILM_V4_PACKED_INT4)
+    if (graph_extra_stream_) {
+        auto status = infini::rt::runtime::StreamDestroy(graph_extra_stream_);
+        warn_runtime_cleanup_failure("destroying the extra graph stream", status);
+    }
+    if (graph_aux_stream_) {
+        auto status = infini::rt::runtime::StreamDestroy(graph_aux_stream_);
+        warn_runtime_cleanup_failure("destroying the graph auxiliary stream", status);
+    }
+#endif
     device_memory_allocator_.reset();
     stream_ = nullptr; // Pool state drains/frees/destroys after its last lease.
 }
@@ -131,6 +148,132 @@ Device Runtime::device() const {
 
 infini::rt::runtime::Stream Runtime::stream() const {
     return stream_;
+#if defined(INFINILM_V4_DYNAMIC_OFFSET) || defined(INFINILM_V4_FULL_INT8) || defined(INFINILM_V4_PACKED_INT4)
+}
+
+infini::rt::runtime::Stream Runtime::graphSubmissionStream() const {
+    return recording_aux_stream_ ? recording_aux_stream_ : stream_;
+}
+
+bool Runtime::recordingParallelRegion() const {
+    return recording_parallel_region_;
+}
+
+void Runtime::recordGraphStreamDependency(infini::rt::runtime::Stream source,
+                                          infini::rt::runtime::Stream target) {
+    namespace rt = infini::rt::runtime;
+    rt::Event event{};
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+    // ACL_EVENT_SYNC uses the naturally reusable event path of torch_npu.
+    constexpr unsigned int ascend_capture_event = 1;
+    INFINILM_CHECK_ERROR(rt::EventCreateWithFlags(&event, ascend_capture_event));
+#elif defined(INFINILM_V4_PACKED_INT4)
+    INFINILM_CHECK_ERROR(rt::EventCreateWithFlags(&event, 2u));
+#else
+    INFINILM_CHECK_ERROR(rt::EventCreate(&event));
+#endif
+    auto keep_event = std::shared_ptr<void>(event, [device = device_](void *value) {
+        infini::rt::DeviceGuard guard{device.type(), device.index()};
+        warn_runtime_cleanup_failure("destroying a graph capture event", rt::EventDestroy(value));
+    });
+    addGraphOperator(std::make_shared<::infinilm::execution::graph::RecordedCall>(
+        [source, target, keep_event = std::move(keep_event)] {
+            INFINILM_CHECK_ERROR(rt::EventRecord(keep_event.get(), source));
+            INFINILM_CHECK_ERROR(rt::StreamWaitEvent(target, keep_event.get(), 0));
+        },
+        true, false));
+}
+
+void Runtime::recordGraphParallelBranches(const std::function<void()> &auxiliary,
+                                          const std::function<void()> &primary, const std::function<void()> &extra) {
+    assertOwnerThread();
+    if (!isGraphRecording() || recording_parallel_region_) {
+        throw std::logic_error("parallel graph branches require an outer graph capture");
+    }
+    infini::rt::DeviceGuard guard{device_.type(), device_.index(), true};
+#if defined(INFINILM_V4_PACKED_INT4) && defined(INFINIRT_HAS_CAPTURE_DEPENDENCIES)
+    if (device_.type() == Device::Type::kIluvatar && !extra) {
+        // Capture two independent paths with one stream. Both start at
+        // the producer of the inputs. The next node depends on both tails.
+        namespace rt = infini::rt::runtime;
+        using Nodes = std::vector<void *>;
+        auto branch = std::make_shared<Nodes>();
+        auto read = [stream = stream_, branch]() {
+            size_t count = 0;
+            INFINILM_CHECK_ERROR(rt::StreamGetCaptureDependencies(stream, nullptr, &count));
+            if (!count) {
+                throw std::logic_error("parallel graph branches require an input dependency");
+            }
+            branch->resize(count);
+            INFINILM_CHECK_ERROR(rt::StreamGetCaptureDependencies(stream, branch->data(), &count));
+        };
+        auto record = [&](std::function<void()> fn) {
+            addGraphOperator(std::make_shared<::infinilm::execution::graph::RecordedCall>(
+                std::move(fn), true, false));
+        };
+        recording_parallel_region_ = true;
+        try {
+            record(read);
+            // Retain all auxiliary allocations to prevent memory reuse by
+            // the primary branch, even though both record on one stream.
+            recording_aux_stream_ = stream_;
+            auxiliary();
+            recording_aux_stream_ = nullptr;
+            record([stream = stream_, branch, read] {
+                auto inputs = *branch;
+                read();
+                INFINILM_CHECK_ERROR(rt::StreamUpdateCaptureDependencies(
+                    stream, inputs.data(), inputs.size(), true));
+            });
+            primary();
+            record([stream = stream_, branch] {
+                INFINILM_CHECK_ERROR(rt::StreamUpdateCaptureDependencies(
+                    stream, branch->data(), branch->size(), false));
+            });
+        } catch (...) {
+            recording_aux_stream_ = nullptr;
+            graph_aux_branch_allocations_.clear();
+            recording_parallel_region_ = false;
+            throw;
+        }
+        graph_aux_branch_allocations_.clear();
+        recording_parallel_region_ = false;
+        return;
+    }
+#endif
+    if (!graph_aux_stream_) {
+        INFINILM_CHECK_ERROR(infini::rt::runtime::StreamCreate(&graph_aux_stream_));
+    }
+    if (extra && !graph_extra_stream_) {
+        INFINILM_CHECK_ERROR(infini::rt::runtime::StreamCreate(&graph_extra_stream_));
+    }
+    recording_parallel_region_ = true;
+    try {
+        recordGraphStreamDependency(stream_, graph_aux_stream_);
+        // Both auxiliary streams only depend on the preceding primary work.
+        // Their allocations stay live until all joins have been recorded.
+        if (extra) {
+            recordGraphStreamDependency(stream_, graph_extra_stream_);
+            recording_aux_stream_ = graph_extra_stream_;
+            extra();
+        }
+        recording_aux_stream_ = graph_aux_stream_;
+        auxiliary();
+        recording_aux_stream_ = nullptr;
+        primary();
+        recordGraphStreamDependency(graph_aux_stream_, stream_);
+        if (extra) {
+            recordGraphStreamDependency(graph_extra_stream_, stream_);
+        }
+        graph_aux_branch_allocations_.clear();
+    } catch (...) {
+        graph_aux_branch_allocations_.clear();
+        recording_aux_stream_ = nullptr;
+        recording_parallel_region_ = false;
+        throw;
+    }
+    recording_parallel_region_ = false;
+#endif
 }
 
 void Runtime::enableOwnerDrainFailStop() {
@@ -242,8 +385,15 @@ std::shared_ptr<Memory> Runtime::allocateMemory(size_t size) {
     infini::rt::DeviceGuard device_guard{device_.type(), device_.index(), true};
     auto runtime = shared_from_this();
     std::byte *data_ptr = runtime->device_memory_allocator_->allocate(size);
+#if defined(INFINILM_V4_DYNAMIC_OFFSET) || defined(INFINILM_V4_FULL_INT8) || defined(INFINILM_V4_PACKED_INT4)
+    std::shared_ptr<Memory> memory;
+#endif
     try {
+#if defined(INFINILM_V4_DYNAMIC_OFFSET) || defined(INFINILM_V4_FULL_INT8) || defined(INFINILM_V4_PACKED_INT4)
+        memory = std::make_shared<Memory>(
+#else
         return std::make_shared<Memory>(
+#endif
             data_ptr, size, device_,
             [runtime](std::byte *p) { runtime->releaseDeviceMemory(p); },
             false, size > 0, runtime);
@@ -251,9 +401,45 @@ std::shared_ptr<Memory> Runtime::allocateMemory(size_t size) {
         runtime->device_memory_allocator_->deallocate(data_ptr);
         throw;
     }
+#if defined(INFINILM_V4_DYNAMIC_OFFSET) || defined(INFINILM_V4_FULL_INT8) || defined(INFINILM_V4_PACKED_INT4)
+    if (size != 0 && currentOwnerGeneration() == owner_generation_ && recording_aux_stream_) {
+        // Pinning preserves graph addresses but allows allocator reuse.
+        // Hold auxiliary leases until the join is recorded so the primary
+        // branch cannot reuse memory that it may access concurrently.
+        graph_aux_branch_allocations_.push_back(memory);
+    }
+    return memory;
+#endif
 }
 
 std::shared_ptr<Memory> Runtime::allocateParameterMemory(size_t size) {
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+    // Coalesce medium-sized Ascend parameter tensors while leaving large
+    // MoE banks, graph metadata and short-lived scalar allocations separate.
+    constexpr size_t block_bytes = 128U << 20;
+    constexpr size_t alignment = 512;
+    constexpr size_t padding = 32;
+    if (device_.type() == Device::Type::kAscend && size >= (64U << 10) && size <= (8U << 20)
+        && currentOwnerGeneration() == owner_generation_
+        && std::getenv("INFINILM_ASCEND_PARAMETER_BLOCKS") != nullptr) {
+        auto block = parameter_block_.lock();
+        if (!block || block->size() - parameter_cursor_ < size + padding + alignment - 1) {
+            block = allocateParameterMemory(block_bytes);
+            parameter_block_ = block;
+            parameter_cursor_ = 0;
+        }
+        void *address = block->data() + parameter_cursor_;
+        size_t available = block->size() - parameter_cursor_;
+        if (!std::align(alignment, size + padding, address, available)) {
+            throw std::bad_alloc();
+        }
+        auto slice = std::make_shared<Memory>(
+            static_cast<std::byte *>(address), size, device_,
+            [block](std::byte *) {}, false, false, shared_from_this());
+        parameter_cursor_ = block->size() - available + size + padding;
+        return slice;
+    }
+#endif
     infini::rt::DeviceGuard device_guard{device_.type(), device_.index(), true};
     auto runtime = shared_from_this();
     void *raw_ptr = nullptr;
@@ -349,13 +535,45 @@ void Runtime::memcpyH2D(void *dst, const void *src, size_t size, bool async) {
         }
 
         const auto current_stream = stream();
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+        auto h2d_status = infini::rt::runtime::MemcpyAsync(
+            dst, src, size, infini::rt::runtime::kMemcpyHostToDevice, current_stream);
+        if (h2d_status != infini::rt::runtime::kSuccess) {
+            std::fprintf(stderr, "H2D_FAIL size=%zu dst=%p src=%p async=%d stream=%p status=%d\n",
+                         size, dst, src, static_cast<int>(async),
+                         static_cast<void *>(current_stream),
+                         static_cast<int>(h2d_status));
+        }
+        INFINILM_CHECK_ERROR(h2d_status);
+#else
         INFINILM_CHECK_ERROR(
             infini::rt::runtime::MemcpyAsync(dst, src, size, infini::rt::runtime::kMemcpyHostToDevice, current_stream));
+#endif
         if (!async) {
             syncStream();
         }
     } catch (...) {
         drainBeforeHostCopyUnwind(); // before deep host buffer destructors
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+        throw;
+    }
+}
+
+void Runtime::memcpyH2DBatch(const std::vector<HostUpload> &uploads) {
+    assertOwnerThread();
+    if (uploads.empty()) {
+        return;
+    }
+    try {
+        for (const auto &upload : uploads) {
+            memcpyH2D(upload.destination, upload.source, upload.size, /*async=*/true);
+        }
+        if (device_.type() != Device::Type::kCpu) {
+            syncStream();
+        }
+    } catch (...) {
+        drainBeforeHostCopyUnwind();
+#endif
         throw;
     }
 }
@@ -421,12 +639,51 @@ void Runtime::setDeviceMemoryAsync(void *ptr, int value, size_t count, infini::r
     return graph_manager_->capture_state();
 }
 
+#if defined(INFINILM_V4_PACKED_INT4)
+// The two-branch capture joins before the next fork. Only the ordered
+// auxiliary side can reuse this lease. Recorded calls retain its storage.
+std::shared_ptr<Memory> Runtime::leaseGraphAuxScratch(size_t bytes) {
+    assertOwnerThread();
+    if (!isGraphRecording() || !recordingAuxiliaryBranch() || graphSubmissionStream() != stream_) {
+        throw std::logic_error("expected a single-stream auxiliary graph branch");
+    }
+    auto lease = graph_aux_scratch_.lock();
+    if (!lease || lease->size() < bytes) {
+        lease = allocateMemory(bytes);
+        graph_aux_scratch_ = lease;
+    }
+    return lease;
+}
+#endif
+
 bool Runtime::isGraphRecording() const {
     return graph_manager_->is_recording();
 }
 
+#if defined(INFINILM_V4_FULL_INT8)
+// Recorded operators keep the buffer alive. Reuse is safe only on the
+// same stream, and only within the current graph.
+std::shared_ptr<Memory> Runtime::auxiliaryWorkspace(size_t size) {
+    if (recording_aux_stream_ != graph_aux_stream_ || !recording_aux_stream_) {
+        return allocateMemory(size);
+    }
+    auto memory = graph_aux_workspace_.lock();
+    if (!memory || memory->size() < size) {
+        memory = allocateMemory(size);
+        graph_aux_workspace_ = memory;
+    }
+    return memory;
+}
+#endif
+
 void Runtime::startGraphRecording(bool require_device_graph) {
+#if defined(INFINILM_V4_FULL_INT8)
+    graph_aux_workspace_.reset();
+#endif
     graph_manager_->start_recording(require_device_graph);
+#if defined(INFINILM_V4_PACKED_INT4)
+    graph_aux_scratch_.reset();
+#endif
     try {
         device_memory_allocator_->begin_pin_mode();
     } catch (...) {
@@ -451,7 +708,7 @@ std::shared_ptr<::infinilm::execution::graph::Graph> Runtime::stopGraphRecording
     std::shared_ptr<::infinilm::execution::graph::Graph> graph;
     try {
         graph = graph_manager_->stop_recording();
-#if defined(INFINILM_V4_FULL_INT8)
+#if defined(INFINILM_V4_FULL_INT8) || defined(INFINILM_V4_PACKED_INT4)
         graph->allocate_workspace(*this);
 #endif
     } catch (...) {
@@ -464,12 +721,26 @@ std::shared_ptr<::infinilm::execution::graph::Graph> Runtime::stopGraphRecording
         std::rethrow_exception(original_error);
     }
 
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+    if (std::getenv("INFINILM_LOG_GRAPH_LOOKUP") != nullptr) {
+        std::fprintf(stderr, "V4_STOP_GRAPH_RETURNED\n");
+    }
+#endif
     std::shared_ptr<infini::rt::ReusableMemoryPool::PinLease> allocation_lease;
     try {
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+        if (std::getenv("INFINILM_LOG_GRAPH_LOOKUP") != nullptr) {
+            std::fprintf(stderr, "V4_COMMIT_PIN_BEGIN\n");
+        }
+#endif
         allocation_lease = device_memory_allocator_->commit_pin_mode();
 #if defined(INFINILM_V4_BLOCK_FP8)
         if (retain_intermediates) {
             allocation_lease->retain_allocations();
+        }
+#elif defined(INFINILM_V4_DYNAMIC_OFFSET)
+        if (std::getenv("INFINILM_LOG_GRAPH_LOOKUP") != nullptr) {
+            std::fprintf(stderr, "V4_COMMIT_PIN_END\n");
         }
 #endif
     } catch (...) {

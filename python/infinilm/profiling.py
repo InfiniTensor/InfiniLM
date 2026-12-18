@@ -4,7 +4,6 @@ import ctypes
 from contextlib import contextmanager
 from pathlib import Path
 
-
 _runtime = None
 _recording = False
 

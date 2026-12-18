@@ -1,15 +1,16 @@
 """
 Inference Server - HTTP API server for LLM inference.
 """
-from infinilm._v4_profile import PROFILE as _v4_profile
-
 
 import asyncio
 import json
 import logging
 import os
 import sys
-if _v4_profile == "channel_int8":
+
+from infinilm._v4_profile import PROFILE as _v4_profile
+
+if _v4_profile in ("channel_int8", "packed_int4"):
     import threading
 import time
 import uuid
@@ -24,8 +25,12 @@ from infinilm.base_config import BaseConfig
 from infinilm.config import KVTransferConfig
 from infinilm.llm import AsyncLLMEngine, FinishReason, SamplingParams
 from infinilm.llm.request import RequestBudgetError
-if _v4_profile == "channel_int8":
-    from infinilm.llm.sampling_params import validate_stop_strings, validate_stop_token_ids
+
+if _v4_profile in ("channel_int8", "packed_int4"):
+    from infinilm.llm.sampling_params import (
+        validate_stop_strings,
+        validate_stop_token_ids,
+    )
 from infinilm.moe_config import configure_moe_ep_backend
 from infinilm.server.agent_protocol import (
     AgentProtocolError,
@@ -38,9 +43,14 @@ from infinilm.server.tool_parsers import TOOL_CALL_FORMATS, ToolCallParser
 logger = logging.getLogger(__name__)
 
 DEFAULT_STREAM_TIMEOUT = 100.0
-DEFAULT_REQUEST_TIMEOUT = float(
-    os.environ.get("INFINILM_SERVER_REQUEST_TIMEOUT", "1000.0")
-)
+if _v4_profile == "dynamic_offset":
+    DEFAULT_REQUEST_TIMEOUT = float(
+        os.environ.get("INFINILM_SERVER_REQUEST_TIMEOUT", "21600.0")
+    )
+else:
+    DEFAULT_REQUEST_TIMEOUT = float(
+        os.environ.get("INFINILM_SERVER_REQUEST_TIMEOUT", "1000.0")
+    )
 
 
 def sse_json(payload):
@@ -123,6 +133,7 @@ def completion_json(
 
 class InferenceServer:
     """HTTP server for LLM inference."""
+
     if _v4_profile == "block_fp8":
 
         def __init__(
@@ -165,34 +176,34 @@ class InferenceServer:
         ):
             """Initialize inference server.
 
-        Args:
-            model_path: Path to the model directory.
-            draft_model_path: Optional Eagle/MTP draft model directory.
-            num_draft_tokens: Number of draft tokens to verify per step.
-            device: Device type ('cpu', 'cuda', 'mlu', 'moore').
-            dtype: Data type ('float16', 'bfloat16', 'float32').
-            tensor_parallel_size: Number of devices for tensor parallelism.
-            moe_ep_backend: MoE expert-parallel backend.
-            moe_ep_size: MoE expert-parallel size.
-            cache_type: Cache type ('paged' or 'static').
-            max_tokens: Default maximum tokens to generate.
-            max_batch_size: Maximum batch size for inference (only for paged cache).
-            num_blocks: Number of KV cache blocks (only for paged cache).
-            block_size: Size of each KV cache block (only for paged cache).
-            max_cache_len: Maximum sequence length (only for static cache).
-            temperature: Default sampling temperature.
-            top_p: Default top-p sampling parameter.
-            top_k: Default top-k sampling parameter.
-            host: Server host address.
-            port: Server port number.
-            enable_graph: Whether to enable graph compiling.
-            attn_backend: Attention backend to use ('default', 'flash-attn').
-            use_mla: Whether to use DeepSeek V2 MLA attention when supported.
-            skip_load: Whether to skip loading model weights.
-            weight_load_mode: Weight loading mode across tensor-parallel workers.
-            ignore_eos: Whether to ignore EOS tokens during generation.
-            kv_transfer_config: Optional configuration for the KV transfer mechanism.
-        """
+            Args:
+                model_path: Path to the model directory.
+                draft_model_path: Optional Eagle/MTP draft model directory.
+                num_draft_tokens: Number of draft tokens to verify per step.
+                device: Device type ('cpu', 'cuda', 'mlu', 'moore').
+                dtype: Data type ('float16', 'bfloat16', 'float32').
+                tensor_parallel_size: Number of devices for tensor parallelism.
+                moe_ep_backend: MoE expert-parallel backend.
+                moe_ep_size: MoE expert-parallel size.
+                cache_type: Cache type ('paged' or 'static').
+                max_tokens: Default maximum tokens to generate.
+                max_batch_size: Maximum batch size for inference (only for paged cache).
+                num_blocks: Number of KV cache blocks (only for paged cache).
+                block_size: Size of each KV cache block (only for paged cache).
+                max_cache_len: Maximum sequence length (only for static cache).
+                temperature: Default sampling temperature.
+                top_p: Default top-p sampling parameter.
+                top_k: Default top-k sampling parameter.
+                host: Server host address.
+                port: Server port number.
+                enable_graph: Whether to enable graph compiling.
+                attn_backend: Attention backend to use ('default', 'flash-attn').
+                use_mla: Whether to use DeepSeek V2 MLA attention when supported.
+                skip_load: Whether to skip loading model weights.
+                weight_load_mode: Weight loading mode across tensor-parallel workers.
+                ignore_eos: Whether to ignore EOS tokens during generation.
+                kv_transfer_config: Optional configuration for the KV transfer mechanism.
+            """
             self.model_path = model_path
             # vLLM-like served model id: directory name of model_path
             self.model_id = os.path.basename(os.path.normpath(model_path)) or "model"
@@ -244,7 +255,7 @@ class InferenceServer:
             logger.info(f"Starting API Server at {self.host}:{self.port}...")
             uvicorn.run(app, host=self.host, port=self.port)
             logger.info("Inference Server stopped")
-    elif _v4_profile == "channel_int8":
+    elif _v4_profile in ("channel_int8", "packed_int4"):
 
         def __init__(
             self,
@@ -289,32 +300,32 @@ class InferenceServer:
         ):
             """Initialize inference server.
 
-        Args:
-            model_path: Path to the model directory.
-            device: Device type ('cpu', 'cuda', 'mlu', 'moore').
-            dtype: Data type ('float16', 'bfloat16', 'float32').
-            tensor_parallel_size: Number of devices for tensor parallelism.
-            moe_ep_backend: MoE expert-parallel backend.
-            moe_ep_size: MoE expert-parallel size.
-            cache_type: Cache type ('paged' or 'static').
-            max_tokens: Default maximum tokens to generate.
-            max_batch_size: Maximum batch size for inference (only for paged cache).
-            num_blocks: Number of KV cache blocks (only for paged cache).
-            block_size: Size of each KV cache block (only for paged cache).
-            max_cache_len: Maximum sequence length (only for static cache).
-            temperature: Default sampling temperature.
-            top_p: Default top-p sampling parameter.
-            top_k: Default top-k sampling parameter.
-            host: Server host address.
-            port: Server port number.
-            enable_graph: Whether to enable graph compiling.
-            attn_backend: Attention backend to use ('default', 'flash-attn').
-            use_mla: Whether to use DeepSeek V2 MLA attention when supported.
-            skip_load: Whether to skip loading model weights.
-            weight_load_mode: Weight loading mode across tensor-parallel workers.
-            ignore_eos: Whether to ignore EOS tokens during generation.
-            kv_transfer_config: Optional configuration for the KV transfer mechanism.
-        """
+            Args:
+                model_path: Path to the model directory.
+                device: Device type ('cpu', 'cuda', 'mlu', 'moore').
+                dtype: Data type ('float16', 'bfloat16', 'float32').
+                tensor_parallel_size: Number of devices for tensor parallelism.
+                moe_ep_backend: MoE expert-parallel backend.
+                moe_ep_size: MoE expert-parallel size.
+                cache_type: Cache type ('paged' or 'static').
+                max_tokens: Default maximum tokens to generate.
+                max_batch_size: Maximum batch size for inference (only for paged cache).
+                num_blocks: Number of KV cache blocks (only for paged cache).
+                block_size: Size of each KV cache block (only for paged cache).
+                max_cache_len: Maximum sequence length (only for static cache).
+                temperature: Default sampling temperature.
+                top_p: Default top-p sampling parameter.
+                top_k: Default top-k sampling parameter.
+                host: Server host address.
+                port: Server port number.
+                enable_graph: Whether to enable graph compiling.
+                attn_backend: Attention backend to use ('default', 'flash-attn').
+                use_mla: Whether to use DeepSeek V2 MLA attention when supported.
+                skip_load: Whether to skip loading model weights.
+                weight_load_mode: Weight loading mode across tensor-parallel workers.
+                ignore_eos: Whether to ignore EOS tokens during generation.
+                kv_transfer_config: Optional configuration for the KV transfer mechanism.
+            """
             self.model_path = model_path
             # vLLM-like served model id: directory name of model_path
             self.model_id = os.path.basename(os.path.normpath(model_path)) or "model"
@@ -385,7 +396,127 @@ class InferenceServer:
                 timer.start()
             except Exception:
                 os._exit(70)
-            logger.critical("Fatal classic MTP failure, standalone server exiting with code 70: %s", error)
+            logger.critical(
+                "Fatal classic MTP failure, standalone server exiting with code 70: %s",
+                error,
+            )
+    elif _v4_profile == "dynamic_offset":
+
+        def __init__(
+            self,
+            model_path: str,
+            device: str = "cuda",
+            dtype: str = "float16",
+            tensor_parallel_size: int = 1,
+            pipeline_parallel_size: int = 1,
+            pipeline_parallel_stage: int = 0,
+            master_addr: str = "127.0.0.1",
+            master_port: int = 29500,
+            moe_ep_backend: str = "disabled",
+            moe_ep_size: int = 1,
+            cache_type: str = "paged",
+            max_tokens: int = 4096,
+            num_draft_tokens: int = 1,
+            max_batch_size: int = 16,
+            num_blocks: int = 512,
+            block_size: int = 256,
+            max_cache_len: int = 4096,
+            temperature: float = 1.0,
+            top_p: float = 0.8,
+            top_k: int = 1,
+            host: str = "0.0.0.0",
+            port: int = 8000,
+            enable_graph: bool = False,
+            attn_backend: str = "default",
+            use_mla: bool = False,
+            skip_load: bool = False,
+            weight_load_mode: str = "async",
+            ignore_eos: bool = False,
+            kv_transfer_config: Optional[KVTransferConfig] = None,
+            enable_prefix_caching: bool = True,
+            pre_transpose: bool = False,
+            tool_call_parser: str = "none",
+            chunked_prefill_size: int = 0,
+            enable_mixed_batching: bool = False,
+        ):
+            """Initialize inference server.
+
+            Args:
+                model_path: Path to the model directory.
+                device: Device type ('cpu', 'cuda', 'mlu', 'moore').
+                dtype: Data type ('float16', 'bfloat16', 'float32').
+                tensor_parallel_size: Number of devices for tensor parallelism.
+                moe_ep_backend: MoE expert-parallel backend.
+                moe_ep_size: MoE expert-parallel size.
+                cache_type: Cache type ('paged' or 'static').
+                max_tokens: Default maximum tokens to generate.
+                max_batch_size: Maximum batch size for inference (only for paged cache).
+                num_blocks: Number of KV cache blocks (only for paged cache).
+                block_size: Size of each KV cache block (only for paged cache).
+                max_cache_len: Maximum sequence length (only for static cache).
+                temperature: Default sampling temperature.
+                top_p: Default top-p sampling parameter.
+                top_k: Default top-k sampling parameter.
+                host: Server host address.
+                port: Server port number.
+                enable_graph: Whether to enable graph compiling.
+                attn_backend: Attention backend to use ('default', 'flash-attn').
+                use_mla: Whether to use DeepSeek V2 MLA attention when supported.
+                skip_load: Whether to skip loading model weights.
+                weight_load_mode: Weight loading mode across tensor-parallel workers.
+                ignore_eos: Whether to ignore EOS tokens during generation.
+                kv_transfer_config: Optional configuration for the KV transfer mechanism.
+            """
+            self.model_path = model_path
+            # vLLM-like served model id: directory name of model_path
+            self.model_id = os.path.basename(os.path.normpath(model_path)) or "model"
+            self.device = device
+            self.dtype = dtype
+            self.tensor_parallel_size = tensor_parallel_size
+            self.pipeline_parallel_size = pipeline_parallel_size
+            self.pipeline_parallel_stage = pipeline_parallel_stage
+            self.master_addr = master_addr
+            self.master_port = master_port
+            self.moe_ep_backend = moe_ep_backend
+            self.moe_ep_size = moe_ep_size
+            self.cache_type = cache_type
+            self.max_tokens = max_tokens
+            self.num_draft_tokens = num_draft_tokens
+            self.max_batch_size = max_batch_size
+            self.num_blocks = num_blocks
+            self.block_size = block_size
+            self.max_cache_len = max_cache_len
+            self.temperature = temperature
+            self.top_p = top_p
+            self.top_k = top_k
+            self.host = host
+            self.port = port
+            self.enable_graph = enable_graph
+            self.attn_backend = attn_backend
+            self.use_mla = use_mla
+            self.skip_load = skip_load
+            self.weight_load_mode = weight_load_mode
+            self.ignore_eos = ignore_eos
+            self.kv_transfer_config = kv_transfer_config
+            self.enable_prefix_caching = enable_prefix_caching
+            self.pre_transpose = pre_transpose
+            if tool_call_parser != "none" and tool_call_parser not in TOOL_CALL_FORMATS:
+                raise ValueError("Unsupported tool call parser")
+            self.tool_call_parser = tool_call_parser
+            self.chunked_prefill_size = chunked_prefill_size
+            self.enable_mixed_batching = enable_mixed_batching
+
+            self.engine: AsyncLLMEngine = None
+            # Set during lifespan after the engine (and its tokenizer) is up;
+            # None until then, which makes prepare_agent_request use its fallback.
+            self.template_variables: Optional[frozenset] = None
+
+        def start(self):
+            """Start the HTTP server."""
+            app = self._create_app()
+            logger.info(f"Starting API Server at {self.host}:{self.port}...")
+            uvicorn.run(app, host=self.host, port=self.port)
+            logger.info("Inference Server stopped")
     else:
 
         def __init__(
@@ -426,32 +557,32 @@ class InferenceServer:
         ):
             """Initialize inference server.
 
-        Args:
-            model_path: Path to the model directory.
-            device: Device type ('cpu', 'cuda', 'mlu', 'moore').
-            dtype: Data type ('float16', 'bfloat16', 'float32').
-            tensor_parallel_size: Number of devices for tensor parallelism.
-            moe_ep_backend: MoE expert-parallel backend.
-            moe_ep_size: MoE expert-parallel size.
-            cache_type: Cache type ('paged' or 'static').
-            max_tokens: Default maximum tokens to generate.
-            max_batch_size: Maximum batch size for inference (only for paged cache).
-            num_blocks: Number of KV cache blocks (only for paged cache).
-            block_size: Size of each KV cache block (only for paged cache).
-            max_cache_len: Maximum sequence length (only for static cache).
-            temperature: Default sampling temperature.
-            top_p: Default top-p sampling parameter.
-            top_k: Default top-k sampling parameter.
-            host: Server host address.
-            port: Server port number.
-            enable_graph: Whether to enable graph compiling.
-            attn_backend: Attention backend to use ('default', 'flash-attn').
-            use_mla: Whether to use DeepSeek V2 MLA attention when supported.
-            skip_load: Whether to skip loading model weights.
-            weight_load_mode: Weight loading mode across tensor-parallel workers.
-            ignore_eos: Whether to ignore EOS tokens during generation.
-            kv_transfer_config: Optional configuration for the KV transfer mechanism.
-        """
+            Args:
+                model_path: Path to the model directory.
+                device: Device type ('cpu', 'cuda', 'mlu', 'moore').
+                dtype: Data type ('float16', 'bfloat16', 'float32').
+                tensor_parallel_size: Number of devices for tensor parallelism.
+                moe_ep_backend: MoE expert-parallel backend.
+                moe_ep_size: MoE expert-parallel size.
+                cache_type: Cache type ('paged' or 'static').
+                max_tokens: Default maximum tokens to generate.
+                max_batch_size: Maximum batch size for inference (only for paged cache).
+                num_blocks: Number of KV cache blocks (only for paged cache).
+                block_size: Size of each KV cache block (only for paged cache).
+                max_cache_len: Maximum sequence length (only for static cache).
+                temperature: Default sampling temperature.
+                top_p: Default top-p sampling parameter.
+                top_k: Default top-k sampling parameter.
+                host: Server host address.
+                port: Server port number.
+                enable_graph: Whether to enable graph compiling.
+                attn_backend: Attention backend to use ('default', 'flash-attn').
+                use_mla: Whether to use DeepSeek V2 MLA attention when supported.
+                skip_load: Whether to skip loading model weights.
+                weight_load_mode: Weight loading mode across tensor-parallel workers.
+                ignore_eos: Whether to ignore EOS tokens during generation.
+                kv_transfer_config: Optional configuration for the KV transfer mechanism.
+            """
             self.model_path = model_path
             # vLLM-like served model id: directory name of model_path
             self.model_id = os.path.basename(os.path.normpath(model_path)) or "model"
@@ -502,6 +633,47 @@ class InferenceServer:
             uvicorn.run(app, host=self.host, port=self.port)
             logger.info("Inference Server stopped")
 
+    async def _warm_paged_decode(self):
+        """Populate the largest scheduler batch through regular engine requests."""
+        async def drain(request):
+            async for output in self.engine.stream_request(
+                request, timeout=DEFAULT_STREAM_TIMEOUT, request_timeout=DEFAULT_REQUEST_TIMEOUT
+            ):
+                if output.finished:
+                    if output.finish_reason != FinishReason.LENGTH:
+                        raise RuntimeError(f"Graph warmup stopped with {output.finish_reason}")
+                    return
+            raise RuntimeError("Missing Graph warmup completion")
+
+        start = asyncio.get_running_loop().time()
+        # Keep warmup in a single page per request. Limit speculative
+        # decoding to one verification to avoid creating tail-batch plans.
+        batch_size = min(self.max_batch_size, self.num_blocks)
+        steps = 3 if self.enable_deepseek_v4_mtp else 8
+        budget = int(os.getenv("INFINILM_MAX_NUM_BATCHED_TOKENS", batch_size * self.block_size))
+        length = min(self.block_size, budget // batch_size, self.max_cache_len) - steps
+        if length <= 0:
+            logger.info("Skipping decode warmup for a small paged cache")
+            return
+        seed = self.engine.engine.tokenize("Graph warmup.")
+        prompt = (seed * ((length + len(seed) - 1) // len(seed)))[:length]
+        requests = [
+            self.engine.add_request(
+                messages=None,
+                prompt_token_ids=prompt.copy(),
+                sampling_params=SamplingParams(
+                    temperature=0.0, top_p=1.0, top_k=1, max_tokens=steps, ignore_eos=True
+                ),
+                request_id=f"startup-graph-{idx}",
+            )
+            for idx in range(batch_size)
+        ]
+        await asyncio.gather(*(drain(request) for request in requests))
+        logger.info(
+            "Paged decode warmup completed for %d requests in %.3f seconds",
+            batch_size, asyncio.get_running_loop().time() - start,
+        )
+
     def _create_app(self):
         """Create FastAPI application."""
 
@@ -541,7 +713,7 @@ class InferenceServer:
                     chunked_prefill_size=self.chunked_prefill_size,
                     enable_mixed_batching=self.enable_mixed_batching,
                 )
-            elif _v4_profile == "channel_int8":
+            elif _v4_profile in ("channel_int8", "packed_int4"):
                 self.engine = AsyncLLMEngine(
                     model_path=self.model_path,
                     draft_model_path=self.draft_model_path,
@@ -580,6 +752,71 @@ class InferenceServer:
                 )
                 if self._standalone_mtp:
                     self.engine._fatal_error_handler = self._exit_failed_standalone_mtp
+            elif _v4_profile == "dynamic_offset":
+                self.engine = AsyncLLMEngine(
+                    model_path=self.model_path,
+                    device=self.device,
+                    dtype=self.dtype,
+                    tensor_parallel_size=self.tensor_parallel_size,
+                    pipeline_parallel_size=self.pipeline_parallel_size,
+                    pipeline_parallel_stage=self.pipeline_parallel_stage,
+                    master_addr=self.master_addr,
+                    master_port=self.master_port,
+                    moe_ep_backend=self.moe_ep_backend,
+                    moe_ep_size=self.moe_ep_size,
+                    cache_type=self.cache_type,
+                    max_batch_size=self.max_batch_size,
+                    max_tokens=self.max_tokens,
+                    num_draft_tokens=self.num_draft_tokens,
+                    num_blocks=self.num_blocks,
+                    block_size=self.block_size,
+                    max_cache_len=self.max_cache_len,
+                    temperature=self.temperature,
+                    top_p=self.top_p,
+                    top_k=self.top_k,
+                    enable_graph=self.enable_graph,
+                    attn_backend=self.attn_backend,
+                    use_mla=self.use_mla,
+                    skip_load=self.skip_load,
+                    weight_load_mode=self.weight_load_mode,
+                    kv_transfer_config=self.kv_transfer_config,
+                    enable_prefix_caching=self.enable_prefix_caching,
+                    pre_transpose=self.pre_transpose,
+                    chunked_prefill_size=self.chunked_prefill_size,
+                    enable_mixed_batching=self.enable_mixed_batching,
+                )
+            elif _v4_profile == "dspark":
+                self.engine = getattr(self, "engine_factory", AsyncLLMEngine)(
+                    model_path=self.model_path,
+                    device=self.device,
+                    dtype=self.dtype,
+                    tensor_parallel_size=self.tensor_parallel_size,
+                    pipeline_parallel_size=self.pipeline_parallel_size,
+                    pipeline_parallel_stage=self.pipeline_parallel_stage,
+                    master_addr=self.master_addr,
+                    master_port=self.master_port,
+                    moe_ep_backend=self.moe_ep_backend,
+                    moe_ep_size=self.moe_ep_size,
+                    cache_type=self.cache_type,
+                    max_batch_size=self.max_batch_size,
+                    max_tokens=self.max_tokens,
+                    num_blocks=self.num_blocks,
+                    block_size=self.block_size,
+                    max_cache_len=self.max_cache_len,
+                    temperature=self.temperature,
+                    top_p=self.top_p,
+                    top_k=self.top_k,
+                    enable_graph=self.enable_graph,
+                    attn_backend=self.attn_backend,
+                    use_mla=self.use_mla,
+                    skip_load=self.skip_load,
+                    weight_load_mode=self.weight_load_mode,
+                    kv_transfer_config=self.kv_transfer_config,
+                    enable_prefix_caching=self.enable_prefix_caching,
+                    pre_transpose=self.pre_transpose,
+                    chunked_prefill_size=self.chunked_prefill_size,
+                    enable_mixed_batching=self.enable_mixed_batching,
+                )
             else:
                 self.engine = AsyncLLMEngine(
                     model_path=self.model_path,
@@ -613,6 +850,19 @@ class InferenceServer:
                     enable_mixed_batching=self.enable_mixed_batching,
                 )
             self.engine.start()
+            if (
+                _v4_profile == "packed_int4"
+                and self.enable_graph
+                and self.kv_transfer_config is None
+                and not self.enable_prefix_caching
+                and self.cache_type == "paged"
+                and os.getenv("INFINILM_DSV4_WARM_DECODE") == "1"
+            ):
+                try:
+                    await self._warm_paged_decode()
+                except BaseException:
+                    self.engine.stop()
+                    raise
             # Discover which thinking switch (if any) the model's chat template
             # references, so protocol translation injects only what the
             # template understands. Unavailable template source -> None, and
@@ -814,10 +1064,12 @@ class InferenceServer:
             self.max_tokens,
         )
         if max_tokens is not None:
-            if _v4_profile == "channel_int8":
+            if _v4_profile in ("channel_int8", "packed_int4"):
                 if self.enable_deepseek_v4_mtp:
                     if type(max_tokens) is not int or max_tokens < 0:
-                        raise ValueError("classic MTP max_tokens must be a non-negative integer")
+                        raise ValueError(
+                            "classic MTP max_tokens must be a non-negative integer"
+                        )
                 else:
                     max_tokens = int(max_tokens)
                     if max_tokens <= 0:
@@ -834,11 +1086,13 @@ class InferenceServer:
         stop = pick("stop", None)
         if isinstance(stop, str):
             stop = [stop]
-        if _v4_profile == "channel_int8":
+        if _v4_profile in ("channel_int8", "packed_int4"):
             stop_token_ids = None
             nextn_options = {}
             temperature, top_p, top_k = (
-                pick("temperature", self.temperature), pick("top_p", self.top_p), pick("top_k", self.top_k)
+                pick("temperature", self.temperature),
+                pick("top_p", self.top_p),
+                pick("top_k", self.top_k),
             )
             if self.enable_deepseek_v4_mtp:
                 n = pick("n", 1)
@@ -857,14 +1111,27 @@ class InferenceServer:
                 }
                 if nextn_options["do_sample"] is True:
                     if self.enable_graph:
-                        raise ValueError("classic stochastic MTP requires eager execution")
+                        raise ValueError(
+                            "classic stochastic MTP requires eager execution"
+                        )
                     if getattr(self, "nextn_branch_draft_lengths", None):
-                        raise ValueError("classic stochastic MTP requires a single draft chain")
-                    for key, default in (("min_p", 0), ("typical_p", 1), ("min_tokens", 0), ("min_new_tokens", 0)):
+                        raise ValueError(
+                            "classic stochastic MTP requires a single draft chain"
+                        )
+                    for key, default in (
+                        ("min_p", 0),
+                        ("typical_p", 1),
+                        ("min_tokens", 0),
+                        ("min_new_tokens", 0),
+                    ):
                         if pick(key, default) != default:
-                            raise ValueError(f"classic stochastic MTP does not support nondefault {key}")
+                            raise ValueError(
+                                f"classic stochastic MTP does not support nondefault {key}"
+                            )
                     if pick("logit_bias", {}):
-                        raise ValueError("classic stochastic MTP does not support logit_bias")
+                        raise ValueError(
+                            "classic stochastic MTP does not support logit_bias"
+                        )
             if nextn_options.get("do_sample") is not True:
                 temperature, top_p, top_k = float(temperature), float(top_p), int(top_k)
             params = SamplingParams(
@@ -878,12 +1145,13 @@ class InferenceServer:
                 **nextn_options,
             )
             if self.enable_deepseek_v4_mtp:
-                from infinilm.llm.model_runner.deepseek_v4_mtp_sampling import validate_request_sampling
+                from infinilm.llm.model_runner.deepseek_v4_mtp_sampling import (
+                    validate_request_sampling,
+                )
 
                 validate_request_sampling(params)
             return params
         else:
-
             return SamplingParams(
                 temperature=float(pick("temperature", self.temperature)),
                 top_p=float(pick("top_p", self.top_p)),
@@ -1051,108 +1319,229 @@ class InferenceServer:
         """Handle non-streaming chat request."""
         req = None
         _abort_reason = FinishReason.CANCELED
+        if _v4_profile == "dynamic_offset":
+            try:
+                messages = data.get("messages", [])
+                sampling_params = self._build_sampling_params(data)
 
-        try:
-            messages = data.get("messages", [])
-            sampling_params = self._build_sampling_params(data)
+                req = self.engine.add_chat_request(
+                    messages=messages,
+                    sampling_params=sampling_params,
+                    request_id=request_id,
+                    request_data=data,
+                    add_generation_prompt=bool(data.get("add_generation_prompt", True)),
+                    chat_template_kwargs=data.get("chat_template_kwargs") or {},
+                )
 
-            req = self.engine.add_chat_request(
-                messages=messages,
-                sampling_params=sampling_params,
-                request_id=request_id,
-                request_data=data,
-                add_generation_prompt=bool(data.get("add_generation_prompt", True)),
-                chat_template_kwargs=data.get("chat_template_kwargs") or {},
-            )
+                # Collect all generated tokens
+                output_text = ""
+                async for token_output in self.engine.stream_request(
+                    req,
+                    timeout=DEFAULT_STREAM_TIMEOUT,
+                    request_timeout=DEFAULT_REQUEST_TIMEOUT,
+                ):
+                    # Check client disconnect
+                    if await http_request.is_disconnected():
+                        logger.info(f"Client disconnected for request {request_id}")
+                        break
 
-            # Collect all generated tokens
-            output_text = ""
-            async for token_output in self.engine.stream_request(
-                req,
-                timeout=DEFAULT_STREAM_TIMEOUT,
-                request_timeout=DEFAULT_REQUEST_TIMEOUT,
-            ):
-                # Check client disconnect
-                if await http_request.is_disconnected():
-                    logger.info(f"Client disconnected for request {request_id}")
-                    break
+                    # Request-level timeout is handled inside stream_request.
+                    if token_output.finish_reason == FinishReason.TIMEOUT:
+                        _abort_reason = FinishReason.TIMEOUT
+                        logger.warning(f"Request {request_id} exceeded its deadline")
+                        if req and not req.is_finished():
+                            self.engine.add_aborted_req(req, FinishReason.TIMEOUT)
+                        return JSONResponse(
+                            content={
+                                "error": {
+                                    "message": "Request deadline exceeded",
+                                    "type": "timeout_error",
+                                }
+                            },
+                            status_code=504,
+                        )
 
-                # Request-level timeout is handled inside stream_request.
-                if token_output.finish_reason == FinishReason.TIMEOUT:
-                    _abort_reason = FinishReason.TIMEOUT
-                    logger.warning(f"Request {request_id} exceeded its deadline")
-                    if req and not req.is_finished():
-                        self.engine.add_aborted_req(req, FinishReason.TIMEOUT)
+                    if token_output.token_text:
+                        output_text += token_output.token_text
+
+                    if token_output.finished:
+                        break
+
+                output_text = output_text.strip()
+                finish_reason = self._convert_finish_reason(req.finish_reason)
+
+                if req.finish_reason == FinishReason.ERROR:
                     return JSONResponse(
                         content={
                             "error": {
-                                "message": "Request deadline exceeded",
-                                "type": "timeout_error",
+                                "message": "inference engine failed",
+                                "type": "engine_error",
                             }
                         },
-                        status_code=504,
+                        status_code=500,
                     )
 
-                if token_output.token_text:
-                    output_text += token_output.token_text
-
-                if token_output.finished:
-                    break
-
-            output_text = output_text.strip()
-            finish_reason = self._convert_finish_reason(req.finish_reason)
-
-            response = completion_json(
-                request_id,
-                content=output_text,
-                role="assistant",
-                finish_reason=finish_reason or "stop",
-                model=self.model_id,
-                prompt_tokens=req.get_prompt_length(),
-                completion_tokens=req.get_num_generated_tokens(),
-                total_tokens=req.get_total_length(),
-            )
-            parser = self._agent_parser(data, req)
-            if parser:
-                response["choices"][0]["message"] = collect_message(
-                    parser.feed(
-                        output_text, final=True, finish_reason=finish_reason or "stop"
+                response = completion_json(
+                    request_id,
+                    content=output_text,
+                    role="assistant",
+                    finish_reason=finish_reason or "stop",
+                    model=self.model_id,
+                    prompt_tokens=req.get_prompt_length(),
+                    completion_tokens=req.get_num_generated_tokens(),
+                    total_tokens=req.get_total_length(),
+                )
+                parser = self._agent_parser(data, req)
+                if parser:
+                    response["choices"][0]["message"] = collect_message(
+                        parser.feed(
+                            output_text,
+                            final=True,
+                            finish_reason=finish_reason or "stop",
+                        )
                     )
+                    response["choices"][0]["finish_reason"] = parser.finish_reason(
+                        finish_reason or "stop"
+                    )
+                return response
+
+            except asyncio.CancelledError:
+                logger.info(f"Request {request_id} was cancelled")
+                raise
+
+            except RequestBudgetError as e:
+                # Client-input error (e.g. prompt+max_tokens beyond the KV
+                # admission budget): 400. Model-output protocol errors are not
+                # this type, so they keep reaching the 502 handler below.
+                logger.info(f"Rejected request {request_id}: {e}")
+                return JSONResponse(
+                    content={
+                        "error": {"message": str(e), "type": "invalid_request_error"}
+                    },
+                    status_code=400,
                 )
-                response["choices"][0]["finish_reason"] = parser.finish_reason(
-                    finish_reason or "stop"
+
+            except Exception as e:
+                logger.error(f"Chat error for {request_id}: {e}", exc_info=True)
+                _abort_reason = FinishReason.ERROR
+                if self.tool_call_parser == "none":
+                    return JSONResponse(content={"error": str(e)}, status_code=500)
+                return JSONResponse(
+                    content=error_json(e),
+                    status_code=502 if isinstance(e, AgentProtocolError) else 500,
                 )
-            return response
 
-        except asyncio.CancelledError:
-            logger.info(f"Request {request_id} was cancelled")
-            raise
+            finally:
+                # Unified abort: reason is ERROR if we got here via Exception, else CANCELED.
+                # req.close() is handled by stream_request.finally.
+                if req and not req.is_finished():
+                    self.engine.add_aborted_req(req, _abort_reason)
+        else:
+            try:
+                messages = data.get("messages", [])
+                sampling_params = self._build_sampling_params(data)
 
-        except RequestBudgetError as e:
-            # Client-input error (e.g. prompt+max_tokens beyond the KV
-            # admission budget): 400. Model-output protocol errors are not
-            # this type, so they keep reaching the 502 handler below.
-            logger.info(f"Rejected request {request_id}: {e}")
-            return JSONResponse(
-                content={"error": {"message": str(e), "type": "invalid_request_error"}},
-                status_code=400,
-            )
+                req = self.engine.add_chat_request(
+                    messages=messages,
+                    sampling_params=sampling_params,
+                    request_id=request_id,
+                    request_data=data,
+                    add_generation_prompt=bool(data.get("add_generation_prompt", True)),
+                    chat_template_kwargs=data.get("chat_template_kwargs") or {},
+                )
 
-        except Exception as e:
-            logger.error(f"Chat error for {request_id}: {e}", exc_info=True)
-            _abort_reason = FinishReason.ERROR
-            if self.tool_call_parser == "none":
-                return JSONResponse(content={"error": str(e)}, status_code=500)
-            return JSONResponse(
-                content=error_json(e),
-                status_code=502 if isinstance(e, AgentProtocolError) else 500,
-            )
+                # Collect all generated tokens
+                output_text = ""
+                async for token_output in self.engine.stream_request(
+                    req,
+                    timeout=DEFAULT_STREAM_TIMEOUT,
+                    request_timeout=DEFAULT_REQUEST_TIMEOUT,
+                ):
+                    # Check client disconnect
+                    if await http_request.is_disconnected():
+                        logger.info(f"Client disconnected for request {request_id}")
+                        break
 
-        finally:
-            # Unified abort: reason is ERROR if we got here via Exception, else CANCELED.
-            # req.close() is handled by stream_request.finally.
-            if req and not req.is_finished():
-                self.engine.add_aborted_req(req, _abort_reason)
+                    # Request-level timeout is handled inside stream_request.
+                    if token_output.finish_reason == FinishReason.TIMEOUT:
+                        _abort_reason = FinishReason.TIMEOUT
+                        logger.warning(f"Request {request_id} exceeded its deadline")
+                        if req and not req.is_finished():
+                            self.engine.add_aborted_req(req, FinishReason.TIMEOUT)
+                        return JSONResponse(
+                            content={
+                                "error": {
+                                    "message": "Request deadline exceeded",
+                                    "type": "timeout_error",
+                                }
+                            },
+                            status_code=504,
+                        )
+
+                    if token_output.token_text:
+                        output_text += token_output.token_text
+
+                    if token_output.finished:
+                        break
+
+                output_text = output_text.strip()
+                finish_reason = self._convert_finish_reason(req.finish_reason)
+
+                response = completion_json(
+                    request_id,
+                    content=output_text,
+                    role="assistant",
+                    finish_reason=finish_reason or "stop",
+                    model=self.model_id,
+                    prompt_tokens=req.get_prompt_length(),
+                    completion_tokens=req.get_num_generated_tokens(),
+                    total_tokens=req.get_total_length(),
+                )
+                parser = self._agent_parser(data, req)
+                if parser:
+                    response["choices"][0]["message"] = collect_message(
+                        parser.feed(
+                            output_text,
+                            final=True,
+                            finish_reason=finish_reason or "stop",
+                        )
+                    )
+                    response["choices"][0]["finish_reason"] = parser.finish_reason(
+                        finish_reason or "stop"
+                    )
+                return response
+
+            except asyncio.CancelledError:
+                logger.info(f"Request {request_id} was cancelled")
+                raise
+
+            except RequestBudgetError as e:
+                # Client-input error (e.g. prompt+max_tokens beyond the KV
+                # admission budget): 400. Model-output protocol errors are not
+                # this type, so they keep reaching the 502 handler below.
+                logger.info(f"Rejected request {request_id}: {e}")
+                return JSONResponse(
+                    content={
+                        "error": {"message": str(e), "type": "invalid_request_error"}
+                    },
+                    status_code=400,
+                )
+
+            except Exception as e:
+                logger.error(f"Chat error for {request_id}: {e}", exc_info=True)
+                _abort_reason = FinishReason.ERROR
+                if self.tool_call_parser == "none":
+                    return JSONResponse(content={"error": str(e)}, status_code=500)
+                return JSONResponse(
+                    content=error_json(e),
+                    status_code=502 if isinstance(e, AgentProtocolError) else 500,
+                )
+
+            finally:
+                # Unified abort: reason is ERROR if we got here via Exception, else CANCELED.
+                # req.close() is handled by stream_request.finally.
+                if req and not req.is_finished():
+                    self.engine.add_aborted_req(req, _abort_reason)
 
     async def _completions(self, request_id: str, data: dict, http_request: Request):
         """Handle a non-streaming OpenAI-compatible text completion."""
@@ -1163,9 +1552,28 @@ class InferenceServer:
         prompt = data.get("prompt")
 
         try:
-            if not isinstance(prompt, str) or not prompt:
+            prompt_ids = None
+            if isinstance(prompt, list) and prompt and not echo and not logprobs_requested:
+                tokenizer = self.engine.tokenizer
+                # The serving tokenizer has a fixed vocabulary for the lifetime
+                # of the loaded model. Some tokenizers enumerate all tokens in
+                # __len__, serializing simultaneous HTTP requests on this loop.
+                if _v4_profile == "packed_int4":
+                    cached = getattr(self, "_serving_vocab", None)
+                    if cached is None or cached[0] is not tokenizer:
+                        cached = (tokenizer, len(tokenizer))
+                        self._serving_vocab = cached
+                    vocab_size = cached[1]
+                elif hasattr(tokenizer, "get_vocab_size"):
+                    vocab_size = tokenizer.get_vocab_size()
+                else:
+                    vocab_size = len(tokenizer)
+                if not all(type(t) is int and 0 <= t < vocab_size for t in prompt):
+                    return JSONResponse(content={"error": "Invalid prompt token ID"}, status_code=400)
+                prompt_ids, prompt = prompt, None
+            elif not isinstance(prompt, str) or not prompt:
                 return JSONResponse(
-                    content={"error": "prompt must be a non-empty string"},
+                    content={"error": "Provide text or token IDs (text required for echo and logprobs)"},
                     status_code=400,
                 )
             if logprobs_requested and not echo:
@@ -1211,9 +1619,18 @@ class InferenceServer:
             req = self.engine.add_request(
                 messages=None,
                 prompt=prompt,
+                prompt_token_ids=prompt_ids,
                 sampling_params=sampling_params,
                 request_id=request_id,
                 request_data=data,
+                **(
+                    {"_coalesce_completion": True}
+                    if _v4_profile == "packed_int4"
+                    and os.getenv("INFINILM_DSV4_COALESCE_COMPLETION") == "1"
+                    and not data.get("stream")
+                    and (not DEFAULT_REQUEST_TIMEOUT or DEFAULT_REQUEST_TIMEOUT >= 1.0)
+                    else {}
+                ),
             )
 
             output_text = ""
@@ -1346,9 +1763,11 @@ def parse_kv_transfer_config(kv_transfer_config_str: str) -> KVTransferConfig:
 def main():
     cfg = BaseConfig()
     setup_logging(cfg.log_level)
-    if _v4_profile == "channel_int8":
+    if _v4_profile in ("channel_int8", "packed_int4"):
         if cfg.enable_deepseek_v4_mtp and cfg.pp != 1:
-            raise ValueError("classic DeepSeek V4 MTP does not support pipeline parallelism")
+            raise ValueError(
+                "classic DeepSeek V4 MTP does not support pipeline parallelism"
+            )
     if cfg.pp > 1 and cfg.node_rank > 0:
         from infinilm.server.pipeline_worker import run_worker
 
@@ -1372,7 +1791,6 @@ def main():
         ep,
     )
     if _v4_profile == "block_fp8":
-
         server = InferenceServer(
             model_path=cfg.model,
             device=device,
@@ -1411,8 +1829,7 @@ def main():
             num_draft_tokens=cfg.num_draft_tokens,
         )
         server.start()
-    elif _v4_profile == "channel_int8":
-
+    elif _v4_profile in ("channel_int8", "packed_int4"):
         server = InferenceServer(
             model_path=cfg.model,
             draft_model_path=cfg.draft_model if cfg.enable_deepseek_v4_mtp else None,
@@ -1454,8 +1871,45 @@ def main():
             enable_mixed_batching=cfg.enable_mixed_batching,
         )
         server.start(standalone=True)
+    elif _v4_profile == "dynamic_offset":
+        server = InferenceServer(
+            model_path=cfg.model,
+            device=device,
+            dtype=cfg.dtype,
+            tensor_parallel_size=cfg.tp,
+            pipeline_parallel_size=cfg.pp,
+            pipeline_parallel_stage=cfg.node_rank,
+            master_addr=cfg.master_addr,
+            master_port=cfg.master_port,
+            moe_ep_backend=moe_ep_backend,
+            moe_ep_size=ep,
+            cache_type="paged" if cfg.enable_paged_attn else "static",
+            max_tokens=cfg.max_new_tokens,
+            num_draft_tokens=cfg.num_draft_tokens,
+            max_batch_size=cfg.max_batch_size,
+            num_blocks=cfg.num_blocks,
+            block_size=cfg.block_size,
+            max_cache_len=cfg.max_cache_len,
+            temperature=cfg.temperature,
+            top_p=cfg.top_p,
+            top_k=cfg.top_k,
+            host=cfg.host,
+            port=cfg.port,
+            enable_graph=cfg.enable_graph,
+            attn_backend=cfg.attn,
+            use_mla=cfg.use_mla,
+            skip_load=cfg.skip_load,
+            weight_load_mode=cfg.weight_load_mode,
+            ignore_eos=cfg.ignore_eos,
+            kv_transfer_config=kv_transfer_config,
+            enable_prefix_caching=cfg.enable_prefix_caching,
+            pre_transpose=cfg.pre_transpose,
+            tool_call_parser=cfg.tool_call_parser,
+            chunked_prefill_size=cfg.chunked_prefill_size,
+            enable_mixed_batching=cfg.enable_mixed_batching,
+        )
+        server.start()
     else:
-
         server = InferenceServer(
             model_path=cfg.model,
             device=device,

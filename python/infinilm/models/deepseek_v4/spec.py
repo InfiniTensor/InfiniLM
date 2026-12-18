@@ -1,4 +1,5 @@
 """DeepSeek V4 Flash architecture and quantization metadata."""
+
 from __future__ import annotations
 
 import copy

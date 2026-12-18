@@ -2,14 +2,18 @@
 
 import argparse
 import json
-from pathlib import Path
+import os
 import struct
+from pathlib import Path
 
 
 def detect(config, metadata, keys, spec):
     """Return the required execution profile, rejecting inconsistent layouts."""
-    if (config.get("model_type"), config.get("hidden_size"),
-            config.get("num_hidden_layers")) != ("deepseek_v4", 4096, 43):
+    if (
+        config.get("model_type"),
+        config.get("hidden_size"),
+        config.get("num_hidden_layers"),
+    ) != ("deepseek_v4", 4096, 43):
         raise ValueError("Expected a DeepSeek V4 Flash checkpoint")
     drafts = {k.split(".")[1] for k in keys if k.startswith("mtp.")}
     expert = "layers.2.ffn.experts.0.w1."
@@ -26,14 +30,18 @@ def detect(config, metadata, keys, spec):
         raise ValueError("Expected one NextN layer")
     if metadata.get("model_quant_type") == "W8A8_DYNAMIC":
         q = "layers.0.attn.wq_a."
-        if (spec(q + "weight") == ("I8", (1024, 4096))
-                and spec(q + "weight_offset") == ("F32", (1024, 1))
-                and spec(q + "weight_scale") == ("F32", (1024, 1))):
+        if (
+            spec(q + "weight") == ("I8", (1024, 4096))
+            and spec(q + "weight_offset") == ("F32", (1024, 1))
+            and spec(q + "weight_scale") == ("F32", (1024, 1))
+        ):
             return "dynamic_offset"
         raise ValueError("Invalid W8A8 scale or offset")
     quant = config.get("quantization_config") or config.get("compression_config") or {}
     weight = spec(expert + "weight")
-    scale = spec(expert + ("weight_scale" if expert + "weight_scale" in keys else "scale"))
+    scale = spec(
+        expert + ("weight_scale" if expert + "weight_scale" in keys else "scale")
+    )
     if config.get("expert_dtype") == "fp8":
         if weight == ("F8_E4M3", (2048, 4096)) and scale == ("F32", (16, 32)):
             return "block_fp8"
@@ -46,9 +54,10 @@ def detect(config, metadata, keys, spec):
         output = spec("layers.0.attn.wo_a.weight")
         if output == ("BF16", (8192, 4096)):
             return "channel_int8"
-        if output == ("I8", (8192, 4096)) and spec(
-            "layers.0.attn.wo_a.scale"
-        ) == ("F32", (8192, 1)):
+        if output == ("I8", (8192, 4096)) and spec("layers.0.attn.wo_a.scale") == (
+            "F32",
+            (8192, 1),
+        ):
             return "full_int8"
     raise ValueError("Unsupported expert or output projection layout")
 
@@ -71,7 +80,7 @@ def identify(path):
             raise ValueError("Invalid shard filename")
         if shard not in headers:
             with (root / shard).open("rb") as stream:
-                size, = struct.unpack("<Q", stream.read(8))
+                (size,) = struct.unpack("<Q", stream.read(8))
                 if not 0 < size <= 100_000_000:
                     raise ValueError("Invalid safetensors header length")
                 headers[shard] = json.loads(stream.read(size))
@@ -81,11 +90,27 @@ def identify(path):
         tensor = header[name]
         return tensor["dtype"], tuple(tensor["shape"])
 
-    return detect(config, json.loads(metadata.read_text()) if metadata.exists() else {},
-                  {k[6:] if k.startswith("model.") else k for k in index}, spec)
+    return detect(
+        config,
+        json.loads(metadata.read_text()) if metadata.exists() else {},
+        {k[6:] if k.startswith("model.") else k for k in index},
+        spec,
+    )
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
-    print(identify(parser.parse_args().checkpoint))
+    parser.add_argument("--run", nargs=argparse.REMAINDER, metavar="COMMAND")
+    args = parser.parse_args()
+    try:
+        profile = identify(args.checkpoint)
+    except (OSError, KeyError, ValueError, struct.error) as error:
+        parser.error(f"Cannot identify checkpoint {args.checkpoint}: {error}")
+    if args.run is None:
+        print(profile)
+    elif not args.run:
+        parser.error("--run requires a command")
+    else:
+        env = dict(os.environ, INFINILM_V4_PROFILE=profile)
+        os.execvpe(args.run[0], args.run, env)

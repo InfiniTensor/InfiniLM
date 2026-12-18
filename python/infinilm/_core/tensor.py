@@ -1,3 +1,5 @@
+from infinilm._v4_profile import PROFILE as _v4_profile
+
 from .device import device as Device
 from .dtype import dtype as DType
 from .lib import _infinicore
@@ -158,11 +160,18 @@ def from_torch(torch_tensor, *, device=None):
 
     if target.index != index:
         raise ValueError("device index must match the source Torch tensor")
-    if owner.device.type == "cuda":
-        if target.type not in ("cuda", "metax", "iluvatar", "hygon"):
-            raise ValueError("device is not compatible with a Torch CUDA tensor")
-    elif target.type != owner.device.type:
-        raise ValueError("device type must match the source Torch tensor")
+    if _v4_profile == "dspark":
+        if owner.device.type == "cuda":
+            if target.type not in ("cuda", "mars", "metax", "iluvatar", "hygon"):
+                raise ValueError("device is not compatible with a Torch CUDA tensor")
+        elif target.type != owner.device.type:
+            raise ValueError("device type must match the source Torch tensor")
+    else:
+        if owner.device.type == "cuda":
+            if target.type not in ("cuda", "metax", "iluvatar", "hygon"):
+                raise ValueError("device is not compatible with a Torch CUDA tensor")
+        elif target.type != owner.device.type:
+            raise ValueError("device type must match the source Torch tensor")
 
     dtype = to_infinicore_dtype(owner.dtype)
     borrowed = Tensor(
@@ -208,3 +217,20 @@ def from_list(data, *, dtype):
     if dtype is None:
         raise TypeError("from_list() requires dtype")
     return Tensor(_infinicore.from_list(data, dtype._underlying))
+
+
+if _v4_profile == "dynamic_offset":
+
+    def from_list_host(data, *, dtype):
+        if dtype is None:
+            raise TypeError("from_list_host() requires dtype")
+        return Tensor(_infinicore.from_list_host(data, dtype._underlying))
+
+    def from_list_on_device(data, *, dtype, device):
+        if dtype is None:
+            raise TypeError("from_list_on_device() requires dtype")
+        return Tensor(
+            _infinicore.from_list_on_device(
+                data, dtype._underlying, Device(device)._underlying
+            )
+        )

@@ -1,4 +1,4 @@
-#if defined(INFINILM_V4_CHANNEL_INT8)
+#if (defined(INFINILM_V4_CHANNEL_INT8) || defined(INFINILM_V4_PACKED_INT4))
 #include "native_ops.hpp"
 #include "request_rows.hpp"
 
@@ -44,7 +44,7 @@ void store_swa_rows(runtime::Runtime &runtime, const runtime::Tensor &key,
                     const runtime::Tensor &weight, const runtime::Tensor &positions,
                     const runtime::Tensor &frequencies, const runtime::Tensor &slots,
                     float epsilon, const runtime::Tensor &pages) {
-    using Op = infini::ops::DeepseekV4StoreSwa;
+    using Op = infini::ops::StoreSwaInfinilm;
     execution::submit<Op>(runtime, execution::RecordingPolicy::DeviceOnly,
                           Op::DefaultConfig(runtime.device().type()),
                           key, weight, positions, frequencies, slots, epsilon, pages);
@@ -56,7 +56,7 @@ void store_mla_rows(runtime::Runtime &runtime, const runtime::Tensor &kv,
     if (page_tokens != 256 && page_tokens != 64 && page_tokens != 2) {
         throw std::invalid_argument("Unsupported DeepSeek V4 packed cache page size");
     }
-    using Op = infini::ops::DeepseekV4StoreMla;
+    using Op = infini::ops::StoreMlaInfinilm;
     execution::submit<Op>(runtime, execution::RecordingPolicy::DeviceOnly,
                           Op::DefaultConfig(runtime.device().type()), kv, slots,
                           static_cast<int64_t>(page_tokens), pages);
@@ -65,7 +65,10 @@ void store_mla_rows(runtime::Runtime &runtime, const runtime::Tensor &kv,
 runtime::Tensor prepare_sparse_mla_schedule(runtime::Runtime &runtime,
                                             const runtime::Tensor &swa_lengths, size_t swa_width,
                                             const runtime::Tensor &extra_lengths, size_t extra_width) {
-    using Op = infini::ops::DeepseekV4PrepareSparseMlaSchedule;
+#if defined(INFINILM_V4_PACKED_INT4)
+    throw std::logic_error("Packed INT4 attention uses the inline sparse schedule");
+#else
+    using Op = infini::ops::PrepareSparseMlaScheduleInfinilm;
     using Opt = std::optional<runtime::Tensor>;
     auto schedule = runtime::Tensor::empty(runtime, {Op::kScheduleBytes}, runtime::DataType::kUInt8);
     execution::submit<Op>(runtime, execution::RecordingPolicy::DeviceOnly,
@@ -73,6 +76,7 @@ runtime::Tensor prepare_sparse_mla_schedule(runtime::Runtime &runtime,
                           extra_lengths ? Opt{extra_lengths} : Opt{}, static_cast<int64_t>(swa_width),
                           static_cast<int64_t>(extra_width), schedule);
     return schedule;
+#endif
 }
 
 runtime::Tensor sparse_mla(runtime::Runtime &runtime, const runtime::Tensor &query,
@@ -96,21 +100,36 @@ runtime::Tensor sparse_mla(runtime::Runtime &runtime, const runtime::Tensor &que
     const auto extra_lengths = ratio ? Opt{compressed_lengths} : Opt{};
     const auto extra_page_size = static_cast<int64_t>(ratio ? kV4PageSize / ratio : 0);
     if (schedule) {
-        using Op = infini::ops::DeepseekV4SparseMlaWithSchedule;
+#if defined(INFINILM_V4_PACKED_INT4)
+        throw std::logic_error("Unexpected external sparse schedule for packed INT4");
+#else
+        using Op = infini::ops::SparseMlaWithScheduleInfinilm;
         execution::submit<Op>(runtime, execution::RecordingPolicy::DeviceOnly,
                               Op::DefaultConfig(runtime.device().type()), query, cache.swa,
                               swa_indices, swa_lengths, sink, extra, extra_indices, extra_lengths,
                               extra_page_size, scale, schedule, output);
+#endif
     } else {
-        using Op = infini::ops::DeepseekV4SparseMla;
+        using Op = infini::ops::SparseMlaInfinilm;
         const auto default_config = Op::DefaultConfig(runtime.device().type());
         infini::ops::DeepseekV4PrefillPageWindowConfig window(first_prefill_page, prefill_pages);
         window.set_implementation_index(default_config.implementation_index());
         const auto &config = prefill_pages && query->size(0) > 3072
                                ? static_cast<const infini::ops::Config &>(window)
                                : default_config;
+        auto pages = cache.swa;
+#if defined(INFINILM_V4_PACKED_INT4)
+        // Wide verification spans exceed the safe dual-page tile. A single
+        // compact index list lets the provider issue one attention call
+        // without changing either cache's physical location or ownership.
+        const auto *flat_decode = std::getenv("INFINILM_DSV4_FLAT_DECODE_KV");
+        const bool wide = query->size(0) > 16 && flat_decode && std::string_view(flat_decode) == "1";
+        if (cache.flat_kv && (wide || (query->size(0) >= 64 && !runtime.isGraphRecording()))) {
+            pages = cache.flat_kv;
+        }
+#endif
         execution::submit<Op>(runtime, execution::RecordingPolicy::DeviceOnly,
-                              config, query, cache.swa,
+                              config, query, pages,
                               swa_indices, swa_lengths, sink, extra, extra_indices, extra_lengths,
                               extra_page_size, scale, output);
     }
@@ -119,16 +138,27 @@ runtime::Tensor sparse_mla(runtime::Runtime &runtime, const runtime::Tensor &que
 
 runtime::Tensor run_routed_experts(runtime::Runtime &runtime, const runtime::Tensor &input,
                                    const RoutedExperts &routing, const W8A8ExpertWeights &weights,
-                                   double swiglu_limit, std::optional<double> routed_scale, size_t decode_tile_rows) {
+                                   double swiglu_limit, std::optional<double> routed_scale, size_t decode_tile_rows,
+                                   bool unit_shared, const runtime::Tensor &accumulate) {
     if (!input) {
         throw std::invalid_argument("DeepSeek V4 routed experts require input");
     }
-    using Op = infini::ops::DeepseekV4W8a8Experts;
-    auto output = runtime::Tensor::empty(runtime, input->shape(), input->dtype());
+    using Op = infini::ops::W8a8ExpertsInfinilm;
+    if ((unit_shared && routed_scale) || (accumulate && !routed_scale)) {
+        throw std::invalid_argument("Invalid expert reduction epilogue");
+    }
+    using Ep = infini::ops::DeepseekV4ExpertEpilogue;
+    const auto defaults = Op::DefaultConfig(runtime.device().type());
+    Ep ep(unit_shared ? Ep::UnitShared : Ep::AddRouted);
+    ep.set_implementation_index(defaults.implementation_index());
+    const infini::ops::Config &config = unit_shared || accumulate
+                                          ? static_cast<const infini::ops::Config &>(ep)
+                                          : defaults;
+    auto output = accumulate ? accumulate : runtime::Tensor::empty(runtime, input->shape(), input->dtype());
     const auto submit_rows = [&](const runtime::Tensor &rows, const RoutedExperts &routes,
                                  const runtime::Tensor &result) {
         execution::submit<Op>(runtime, execution::RecordingPolicy::DeviceOnly,
-                              Op::DefaultConfig(runtime.device().type()), rows, routes.weights,
+                              config, rows, routes.weights,
                               routes.indices, weights.gate_up(), weights.gate_up_scale(),
                               weights.down(), weights.down_scale(), swiglu_limit, routed_scale, result);
     };
@@ -136,6 +166,14 @@ runtime::Tensor run_routed_experts(runtime::Runtime &runtime, const runtime::Ten
     // across a large packed prefill. Each route is local to its token.
     constexpr size_t grouped_max_rows = 8192;
     const auto rows = input->size(0);
+    if (runtime.device().type() == runtime::Device::Type::kIluvatar && weights.down()->size(1) == 256 && rows > 4096) {
+        for (size_t start = 0; start < rows; start += 4096) {
+            const RequestRows part{start, std::min<size_t>(4096, rows - start)};
+            submit_rows(part.slice(input), {part.slice(routing.weights), part.slice(routing.indices)},
+                        part.slice(output));
+        }
+        return output;
+    }
     const bool grouped_shape = runtime.device().type() == runtime::Device::Type::kHygon
                             && input->dtype() == runtime::DataType::kBFloat16 && input->size(1) == 4096
                             && weights.down()->size(2) == 256

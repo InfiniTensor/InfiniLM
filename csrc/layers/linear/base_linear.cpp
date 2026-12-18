@@ -115,6 +115,17 @@ infinilm::runtime::Tensor BaseLinear::compute_linear_allreduce(
 
 infinilm::runtime::Tensor BaseLinear::forward(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor &input) const {
     return compute_linear(runtime, input);
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+}
+
+infinilm::runtime::Tensor BaseLinear::forward_quantized(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &packed,
+    const infinilm::runtime::Tensor &scale) const {
+    runtime.assertOwnerThread();
+    return quantization_->forward_quantized(
+        runtime, bound_params_, packed, scale, has_bias_, alpha_, dtype_);
+#endif
 }
 
 infinilm::runtime::Tensor BaseLinear::forward(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor &input,

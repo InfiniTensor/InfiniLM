@@ -4,10 +4,11 @@ Use a paged Cambricon build with the V4 TMO provider in the environment.
 This example owns its entire cache. Verification changes batch width and can
 change greedy results through BF16 rounding. EOS is ignored to fix the output length.
 """
+
 import argparse
 import os
-from pathlib import Path
 import time
+from pathlib import Path
 
 
 def mtp_profile(max_new_tokens):
@@ -83,10 +84,10 @@ def main():
         INFINILM_DSV4_TMO_INDEXER="1",
         INFINILM_DSV4_MTP=str(int(use_mtp)),
     )
-    from tokenizers import Tokenizer
     from infinilm.llm.llm import LLM
     from infinilm.llm.sampling_params import SamplingParams
     from infinilm.models.deepseek_v4.greedy import generate
+    from tokenizers import Tokenizer
 
     tokenizer = Tokenizer.from_file(str(args.model / "tokenizer.json"))
     model = LLM(
@@ -149,7 +150,7 @@ def main():
             dict(
                 seconds=elapsed,
                 output_tokens_per_second=sum(map(len, ids)) / elapsed,
-                **stats
+                **stats,
             )
         )
     finally:

@@ -90,7 +90,18 @@ public:
     virtual ~GraphCompiler() = default;
 
     virtual void compile() = 0;
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+    // Optionally return the live input buffers owned by the selected graph.
+    // A caller that uses inputs after replay must read those buffers, since
+    // staging allocations can overlap the graph's recorded temporaries.
+    virtual Compiled get_compiled(
+        const InfinilmModel::Input &input,
+        const infinilm::runtime::Tensor &host_input_offsets = {},
+        InfinilmModel::Input *captured_inputs = nullptr)
+        = 0;
+#else
     virtual Compiled get_compiled(const InfinilmModel::Input &input) = 0;
+#endif
 
 protected:
     void skip_unavailable_prepare(const char *reason) const {

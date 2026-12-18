@@ -118,7 +118,7 @@ protected:
 
 private:
     void collect(std::unordered_map<std::string, Weight> &out, const std::string &prefix) const;
-#if defined(INFINILM_V4_CHANNEL_INT8)
+#if (defined(INFINILM_V4_CHANNEL_INT8) || defined(INFINILM_V4_PACKED_INT4))
     Weight *find_weight(const std::string &name);
 #endif
     Weight &resolve(const std::string &name);

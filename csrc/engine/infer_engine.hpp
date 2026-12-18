@@ -16,7 +16,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
-#if defined(INFINILM_V4_CHANNEL_INT8)
+#if (defined(INFINILM_V4_CHANNEL_INT8) || defined(INFINILM_V4_PACKED_INT4))
 #include <utility>
 #endif
 #include <vector>
@@ -63,7 +63,7 @@ public:
 
     void reset_cache(const cache::CacheConfig *new_config);
 
-#if defined(INFINILM_V4_CHANNEL_INT8)
+#if (defined(INFINILM_V4_CHANNEL_INT8) || defined(INFINILM_V4_PACKED_INT4))
     // Copy currently leased source pages into private destination pages.
     // A successful return proves completion on every rank's owning stream.
     void clone_v4_cache_pages(const std::vector<std::pair<size_t, size_t>> &copies);
@@ -105,7 +105,10 @@ protected:
     // time. RankWorker queues are not reentrant for concurrent callers.
     mutable std::mutex submission_mutex_;
     bool use_mla_{false};
-#if defined(INFINILM_V4_CHANNEL_INT8)
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+    bool retire_before_graphs_{false};
+#endif
+#if (defined(INFINILM_V4_CHANNEL_INT8) || defined(INFINILM_V4_PACKED_INT4))
     bool enable_graph_compiling_{false};
     bool classic_mtp_target_{false};
 #endif

@@ -74,6 +74,9 @@ struct CompressedBatch {
     Tensor shared_indices, shared_lengths, window_rope;
     int64_t speculative_tokens = 0;
     bool use_all_compressed_rows = false;
+    Tensor local_index_offsets;
+    std::optional<Tensor> index_pages, index_contexts;
+    size_t index_first = 0, index_rows = 0;
 };
 
 struct CompressionRope {

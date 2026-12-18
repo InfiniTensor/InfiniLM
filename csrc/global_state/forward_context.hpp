@@ -1,5 +1,13 @@
 #pragma once
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+#include <functional>
+#include <map>
+#include <memory>
+#endif
 #include <stdexcept>
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+#include <utility>
+#endif
 
 #include "../engine/nsa_owner_input.hpp"
 #include "../models/infinilm_model.hpp"
@@ -11,7 +19,7 @@ class Runtime;
 
 namespace infinilm::cache {
 class Cache;
-#elif defined(INFINILM_V4_CHANNEL_INT8)
+#elif (defined(INFINILM_V4_CHANNEL_INT8) || defined(INFINILM_V4_PACKED_INT4))
 }
 
 namespace infinilm::engine {
@@ -62,8 +70,21 @@ struct AttentionMetadata {
     std::optional<infinilm::runtime::Tensor> cu_seqlens;
     /// Block ids for each request `[batch, max_block_table_length]`. Used for paged cache.
     std::optional<infinilm::runtime::Tensor> block_tables;
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+    std::optional<infinilm::runtime::Tensor> ratio4_block_tables;
+    std::optional<infinilm::runtime::Tensor> ratio128_block_tables;
+    std::optional<infinilm::runtime::Tensor> state4_block_tables;
+    std::optional<infinilm::runtime::Tensor> state128_block_tables;
+#endif
     /// Slot ids for each token `[seq]`. Used for paged cache.
     std::optional<infinilm::runtime::Tensor> slot_mapping;
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+    /// Device indices of each request's final prefill token.
+    std::optional<infinilm::runtime::Tensor> last_token_ids;
+    // Original paging metadata for CPU-side prefill planning.
+    infinilm::runtime::Tensor host_input_offsets;
+    infinilm::runtime::Tensor host_total_sequence_lengths;
+#endif
     /// Maximum query length in the current batch.
     size_t max_query_length{0};
     /// Maximum total sequence length in the current batch.
@@ -79,9 +100,21 @@ struct AttentionMetadata {
     std::optional<StaticDecodeHostDescription> static_decode_host;
     // Compiler-only warmup probe; cleared before recording and restored with metadata.
     bool *static_decode_recordable = nullptr;
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+    bool masked_kv_slots = false;
+    bool packed_mtp_draft = false;
+    // All causal compressed keys fit in the indexer's top-k for this step.
+    infinilm::runtime::Tensor exhaustive_indices;
+#endif
     std::optional<StaticPrefillHostDescription> static_prefill_host;
 #if defined(INFINILM_V4_BLOCK_FP8)
     std::optional<StaticHostInputs> static_host_inputs;
+#elif defined(INFINILM_V4_DYNAMIC_OFFSET)
+    // Exact compressed-output rows per ratio, set by the rank worker from
+    // CPU past lengths. The vendor metadata op emits [-1,31] sentinel slots
+    // for incomplete groups; scattering those corrupts shared cache memory.
+    std::optional<size_t> compressed_rows_ratio4;
+    std::optional<size_t> compressed_rows_ratio128;
 #endif
 
     AttentionMetadata() = default;
@@ -121,6 +154,43 @@ struct MultiModalMetadata {
     std::optional<std::vector<size_t>> visual_token_ranges;
 };
 
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+// Two positions per request must not reuse the one-token decode entry
+// whose total token count happens to match.
+inline constexpr size_t kDeepseekV4PackedVerifyQliKey = static_cast<size_t>(-1);
+
+struct DeepseekV4QliMetadataState {
+    infinilm::runtime::Tensor tensor;
+    size_t query_length{};
+    size_t last_key_length{SIZE_MAX};
+    std::function<void(size_t)> refresh;
+    bool pre_uploaded{false};
+};
+
+struct DeepseekV4SasMetadataState {
+    infinilm::runtime::Tensor tensor;
+    bool ready{false};
+};
+
+struct DeepseekV4CompressorMetadataState {
+    infinilm::runtime::Tensor cos;
+    infinilm::runtime::Tensor sin;
+    infinilm::runtime::Tensor slots;
+    bool ready{false};
+};
+
+struct DeepseekV4RopeState {
+    // Stable [rows, 1, 1, rotary_dim] buffers rebound by graph replay.
+    infinilm::runtime::Tensor cos;
+    infinilm::runtime::Tensor sin;
+    infinilm::runtime::Tensor inverse_sin;
+    std::function<void(size_t)> refresh;
+    // True when graph replay gathers rows from position_ids on device.
+    bool device_gathered{false};
+    bool gathered_this_forward{false};
+};
+
+#endif
 struct MambaMetadata {
     /// Offsets of each request in a continous-batched sequence, of shape `[num_requests + 1]`.
     std::optional<infinilm::runtime::Tensor> input_offsets;
@@ -139,7 +209,7 @@ struct ForwardContext {
     }
     // Worker-owned; the context is used only while that worker is alive.
     infinilm::runtime::Runtime *runtime{nullptr};
-#if defined(INFINILM_V4_CHANNEL_INT8)
+#if (defined(INFINILM_V4_CHANNEL_INT8) || defined(INFINILM_V4_PACKED_INT4))
     engine::RankBarrier *model_decode_barrier{nullptr};
     engine::RankBarrier *mtp_snapshot_barrier{nullptr};
     engine::RankBarrier *mtp_graph_barrier{nullptr};
@@ -164,6 +234,15 @@ struct ForwardContext {
     std::vector<infinilm::runtime::Tensor> kv_cache_vec;
     std::vector<infinilm::runtime::Tensor> conv_state_vec;
     std::vector<infinilm::runtime::Tensor> ssm_state_vec;
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+    std::map<size_t, std::shared_ptr<DeepseekV4QliMetadataState>> deepseek_v4_qli_metadata;
+    std::map<size_t, std::shared_ptr<DeepseekV4SasMetadataState>> deepseek_v4_sas_metadata;
+    std::map<size_t, std::shared_ptr<DeepseekV4CompressorMetadataState>>
+        deepseek_v4_compressor_metadata;
+    std::map<std::pair<size_t, size_t>,
+             std::shared_ptr<DeepseekV4RopeState>>
+        deepseek_v4_rope;
+#endif
 };
 
 } // namespace infinilm::global_state

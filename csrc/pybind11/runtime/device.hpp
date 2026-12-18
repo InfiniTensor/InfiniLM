@@ -16,6 +16,9 @@ inline void bind(py::module &m) {
         .value("NVIDIA", Device::Type::kNvidia)
         .value("CAMBRICON", Device::Type::kCambricon)
         .value("ASCEND", Device::Type::kAscend)
+#if defined(INFINILM_V4_DSPARK)
+        .value("MARS", Device::Type::kMars)
+#endif
         .value("METAX", Device::Type::kMetax)
         .value("MOORE", Device::Type::kMoore)
         .value("ILUVATAR", Device::Type::kIluvatar)
