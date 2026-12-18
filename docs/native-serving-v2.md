@@ -149,11 +149,11 @@ This is the default when `--ep-size` is omitted. The optional
 the KV page size. Start with 64 for large prefill batches on gfx936 with
 the Triton provider. Without an override the model setting or 16 is used.
 
-`--enable-graph` automatically covers direct-route decode up to
+`--enable-graph` automatically budgets MoE decode workspaces for up to
 `min(65535, 4 * num_experts) / num_experts_per_tok` whole rows (64 rows
 for 128 experts and top-8 routing). This further limits the graph coverage
-below, not request admission. Explicit decode sizes can also use the
-Hygon AOT Triton BF16 MoE kernel when built and warmed on the owner. See
+below, not request admission. Explicit decode sizes bypass this MoE budget.
+V2 checks the actual graph after warmup instead of querying kernel support. See
 [graph limits and EP groups](v2-multinode-dp-ep.md#hygon-expert-dispatch-and-graphs).
 Prefill and mixed batches run eagerly for Qwen3 MoE.
 
