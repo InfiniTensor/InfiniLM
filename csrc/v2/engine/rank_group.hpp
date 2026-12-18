@@ -47,11 +47,19 @@ struct Submission {
     std::size_t table_hits{}, upload_bytes{};
 };
 
+struct ReplicaResults {
+    std::vector<std::vector<int64_t>> ids;
+    bool full_graph{};
+};
+
 // One scheduler submits in order. Its completion thread may collect the
 // preceding step while the next step is being submitted.
 class RankGroup {
 public:
     virtual ~RankGroup() = default;
+    virtual size_t replica_count() const = 0;
+    virtual size_t decode_bucket(size_t rows) const = 0;
+    virtual ReplicaResults run_replicas(std::vector<StepPlan> plans) = 0;
     virtual Submission submit(StepPlan plan) = 0;
     virtual std::vector<std::int64_t> collect(ExecutionHandle handle) = 0;
 };

@@ -17,16 +17,6 @@
 namespace infinilm::v2::engine {
 using namespace ::infinilm::engine;
 namespace {
-template <typename T>
-runtime::Tensor tensor_from_vector(
-    const std::shared_ptr<void> &owner,
-    std::vector<T> &values,
-    runtime::Shape shape,
-    runtime::DataType dtype) {
-    return runtime::Tensor::from_blob(
-        values.data(), shape, dtype, runtime::Device{runtime::Device::Type::kCpu}, owner);
-}
-
 std::vector<int64_t> read_ids(const runtime::Tensor &ids, size_t rows) {
     if (!ids || ids->device().type() != runtime::Device::Type::kCpu || ids->dtype() != runtime::DataType::kInt64 || ids->numel() != rows) {
         throw std::logic_error("invalid V2 completion");
@@ -399,53 +389,6 @@ std::vector<std::string> ThreadRankGroup::state_dict_keys() {
     return ordered_keys;
 }
 
-ThreadRankGroup::Input ThreadRankGroup::materialize(StepPlan plan) {
-    Input input;
-    input.replica_tokens = std::move(plan.replica_tokens);
-    input.global_has_prefill = plan.global_has_prefill;
-    if (plan.input_ids.empty()) {
-        return input;
-    }
-    const auto rows = plan.total_lengths.size();
-    if (!plan.pages.empty()) {
-        if (!plan.table_width || plan.pages.size() != rows * plan.table_width) {
-            throw std::logic_error("invalid V2 table size");
-        }
-        auto pages = std::make_shared<std::vector<int32_t>>(std::move(plan.pages));
-        input.block_tables = tensor_from_vector(pages, *pages, {rows, plan.table_width}, runtime::DataType::kInt32);
-        if (plan.table_version) {
-            cached_table_ = *input.block_tables;
-            table_version_ = plan.table_version;
-        }
-    } else {
-        if (!cached_table_ || !plan.table_version || plan.table_version != table_version_ || cached_table_->size(0) != rows || cached_table_->size(1) != plan.table_width) {
-            throw std::logic_error("stale V2 page snapshot");
-        }
-        input.block_tables = cached_table_;
-    }
-    input.sampling_rows = std::move(plan.sampling_rows);
-    auto storage = std::make_shared<StepPlan>(std::move(plan));
-    const auto owner = std::static_pointer_cast<void>(storage);
-    input.input_ids = tensor_from_vector(
-        owner, storage->input_ids, {1, storage->input_ids.size()}, runtime::DataType::kInt64);
-    input.position_ids = tensor_from_vector(
-        owner, storage->position_ids, {storage->position_ids.size()}, runtime::DataType::kInt64);
-    input.past_sequence_lengths = tensor_from_vector(
-        owner, storage->past_lengths, {storage->past_lengths.size()}, runtime::DataType::kInt32);
-    input.total_sequence_lengths = tensor_from_vector(
-        owner, storage->total_lengths, {storage->total_lengths.size()}, runtime::DataType::kInt32);
-    input.input_offsets = tensor_from_vector(
-        owner, storage->input_offsets, {storage->input_offsets.size()}, runtime::DataType::kInt32);
-    input.cu_seqlens = tensor_from_vector(
-        owner, storage->cu_seqlens, {storage->cu_seqlens.size()}, runtime::DataType::kInt32);
-    input.slot_mapping = tensor_from_vector(
-        owner, storage->slot_mapping, {storage->slot_mapping.size()}, runtime::DataType::kInt64);
-    input.temperature = 0.0f;
-    input.top_p = 1.0f;
-    input.top_k = 1;
-    return input;
-}
-
 Submission ThreadRankGroup::submit(StepPlan plan) {
     Submission submitted;
     submitted.handle = ring_.submit(plan, [&](Slot &slot) {
@@ -457,7 +400,7 @@ Submission ThreadRankGroup::submit(StepPlan plan) {
             }
             slot.ticket->source_rows = std::move(plan.source_rows);
         }
-        auto input = materialize(std::move(plan));
+        auto input = inputs_.materialize(std::move(plan));
         if (async) {
             input.v2_ticket = slot.ticket;
             slot.ticket->source_table = input.block_tables.value();
@@ -728,7 +671,7 @@ void ThreadRankGroup::check_start() const {
     }
 }
 
-ThreadRankGroup::ReplicaResults ThreadRankGroup::run_replicas(std::vector<StepPlan> plans) {
+ReplicaResults ThreadRankGroup::run_replicas(std::vector<StepPlan> plans) {
     std::lock_guard lock(submission_mutex_);
     if (weight_state_ != WeightState::Ready && (weight_state_ != WeightState::Loading || weight_load_started_)) {
         throw std::logic_error("cannot execute an incomplete or failed weight load");
@@ -744,7 +687,7 @@ ThreadRankGroup::ReplicaResults ThreadRankGroup::run_replicas(std::vector<StepPl
     }
     for (size_t i = 0; i < dp; ++i) {
         auto &input = inputs[i];
-        input = materialize(std::move(plans[i]));
+        input = inputs_.materialize(std::move(plans[i]));
         input.v2_ticket = replica_tickets_[i];
         input.v2_ticket->source_table = input.block_tables.value_or(runtime::Tensor{});
     }

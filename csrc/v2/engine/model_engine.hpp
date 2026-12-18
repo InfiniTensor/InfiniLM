@@ -7,6 +7,7 @@
 #include "engine/distributed/distributed.hpp"
 #include "engine/rank_barrier.hpp"
 #include "execution_ring.hpp"
+#include "rank_inputs.hpp"
 #include "rank_worker.hpp"
 #include "runtime/tensor.hpp"
 
@@ -75,13 +76,10 @@ public:
     void configure_kv_budget(double fraction, size_t max_pages);
     void check_start() const;
 
-    size_t replica_count() const { return attention_groups_.size(); }
-    size_t decode_bucket(size_t rows) const { return workers_.front()->decode_bucket(rows); }
-    struct ReplicaResults {
-        std::vector<std::vector<int64_t>> ids;
-        bool full_graph{};
-    };
-    ReplicaResults run_replicas(std::vector<StepPlan> plans);
+    size_t replica_count() const override { return attention_groups_.size(); }
+    size_t decode_bucket(size_t rows) const override { return workers_.front()->decode_bucket(rows); }
+
+    ReplicaResults run_replicas(std::vector<StepPlan> plans) override;
     size_t replica_width() const { return workers_.size() / replica_count(); }
 
 private:
@@ -92,9 +90,7 @@ private:
     };
     ExecutionRing<Slot> ring_;
     std::vector<std::shared_ptr<ExecutionTicket>> replica_tickets_;
-    runtime::Tensor cached_table_;
-    uint64_t table_version_{};
-    Input materialize(StepPlan plan);
+    RankInputs inputs_;
     Output forward(const Input &input);
     void finalize_cache_before_compile();
     double static_fraction_{};

@@ -10,6 +10,26 @@ namespace py = pybind11;
 namespace infinilm::v2 {
 
 void bind_native_serving_engine(py::module_ &module) {
+    using Executor = engine::RankExecutor;
+    py::class_<Executor>(module, "_RankLoader")
+        .def("state_dict_keyname", &Executor::state_dict_keys)
+        .def("required_keys", &Executor::state_required_keys)
+        .def("state_dict", [](Executor &worker) {
+            py::dict params;
+            for (const auto &[name, param] : worker.state_dict()) {
+                params[py::cast(name)] = runtime::Tensor(param);
+            }
+            return py::make_tuple(params);
+        })
+        .def("load_params", &Executor::load_params, py::call_guard<py::gil_scoped_release>())
+        .def("preprocess", &Executor::preprocess, py::call_guard<py::gil_scoped_release>());
+    module.def("_run_rank", [](int command, int completion, py::function load) {
+        py::gil_scoped_release release;
+        engine::serve_rank(command, completion, [&](Executor &rank, const std::string &config, size_t index, size_t experts) {
+            py::gil_scoped_acquire acquire;
+            load(py::cast(&rank, py::return_value_policy::reference), config, index, experts);
+        });
+    });
     module.def("supports_stochastic_sampling", [](runtime::Device::Type device) {
         return !infini::ops::TopKTopPSamplingFromLogits::active_implementation_indices(device).empty();
     });
@@ -31,7 +51,7 @@ void bind_native_serving_engine(py::module_ &module) {
                          bool pre_transpose,
                          std::size_t max_num_batched_tokens, bool prefix_cache, const std::string &policy, std::size_t chunk_size,
                          std::optional<size_t> cuda_graph_max_bs, std::vector<size_t> prefill_graph_tokens, bool padded_full, std::vector<size_t> cuda_graph_bs_decode, size_t dp_size, bool grouped_experts,
-                         size_t nnodes, size_t node_rank, const std::string &master_address, int master_port, std::vector<int> step_peers) {
+                         size_t nnodes, size_t node_rank, const std::string &master_address, int master_port, std::vector<int> step_peers, std::vector<std::pair<int, int>> sockets, double fraction, size_t max_pages) {
                 const auto *paged_cache = dynamic_cast<const cache::PagedKVCacheConfig *>(cache_config.get());
                 if (paged_cache == nullptr) {
                     throw py::value_error("NativeServingEngine requires PagedKVCacheConfig");
@@ -50,7 +70,7 @@ void bind_native_serving_engine(py::module_ &module) {
                     weight_load_mode,
                     pre_transpose,
                     max_num_batched_tokens, prefix_cache, policy, chunk_size,
-                    GraphCaptureOptions{cuda_graph_max_bs, std::move(cuda_graph_bs_decode), std::move(prefill_graph_tokens), padded_full}, dp_size, grouped_experts, engine::NodeConfig{nnodes, node_rank, master_address, master_port, std::move(step_peers)});
+                    GraphCaptureOptions{cuda_graph_max_bs, std::move(cuda_graph_bs_decode), std::move(prefill_graph_tokens), padded_full}, dp_size, grouped_experts, engine::NodeConfig{nnodes, node_rank, master_address, master_port, std::move(step_peers)}, engine::ProcessOptions{std::move(sockets), fraction, max_pages});
             }),
             py::arg("config_str"),
             py::arg("distributed_config"),
@@ -64,7 +84,7 @@ void bind_native_serving_engine(py::module_ &module) {
             py::arg("pre_transpose") = false,
             py::arg("max_num_batched_tokens") = 8192, py::arg("prefix_cache") = true, py::arg("policy") = "fcfs", py::arg("chunk_size") = 0, py::arg("cuda_graph_max_bs") = py::none(), py::arg("prefill_graph_tokens") = std::vector<size_t>{}, py::arg("padded_full") = false,
             py::arg("cuda_graph_bs_decode") = std::vector<size_t>{}, py::arg("dp_size") = 1, py::arg("grouped_experts") = false, py::arg("nnodes") = 1, py::arg("node_rank") = 0,
-            py::arg("master_address") = "", py::arg("master_port") = 0, py::arg("step_peers") = std::vector<int>{})
+            py::arg("master_address") = "", py::arg("master_port") = 0, py::arg("step_peers") = std::vector<int>{}, py::arg("rank_sockets") = std::vector<std::pair<int, int>>{}, py::arg("fraction") = 0.0, py::arg("max_pages") = 0)
         .def("load_params", &NativeServingEngine::load_params, py::arg("params"), py::arg("strict") = true, py::call_guard<py::gil_scoped_release>())
         .def("state_dict_keyname", &NativeServingEngine::state_dict_keys)
         .def("state_dict", [](NativeServingEngine &self) {

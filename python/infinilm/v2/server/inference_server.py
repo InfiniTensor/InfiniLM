@@ -136,35 +136,55 @@ class NativeModelEngine(_native_v2.NativeServingEngine):
             args.block_size,
             self.max_running_requests,
         )
-        super().__init__(
-            json.dumps(self.hf_config),
-            distributed._underlying,
-            device._underlying.type,
-            cache_config,
-            args.enable_graph,
-            args.attn,
-            None,
-            False,
-            "async",
-            False,
-            args.max_num_batched_tokens,
-            not args.disable_prefix_caching,
-            args.schedule_policy,
-            args.chunked_prefill_size,
-            args.cuda_graph_max_bs_decode,
-            getattr(args, "piecewise_cuda_graph_tokens", None) or [],
-            getattr(args, "prefill_cuda_graph_backend", "piecewise") == "full",
-            getattr(args, "cuda_graph_bs_decode", None) or [],
-            getattr(args, "dp_size", 1) // nodes,
-            grouped,
-            nodes,
-            self._node_rank,
-            getattr(args, "master_address", ""),
-            getattr(args, "bootstrap_port", 0),
-            getattr(args, "step_peers", []),
-        )
-        if fraction is not None:
+        self._processes = None
+        if getattr(args, "rank_executor", "thread") == "process":
+            from infinilm.v2.server.rank_process import RankProcesses
+
+            self._processes = RankProcesses(args)
+        try:
+            super().__init__(
+                json.dumps(self.hf_config),
+                distributed._underlying,
+                device._underlying.type,
+                cache_config,
+                args.enable_graph,
+                args.attn,
+                None,
+                False,
+                "async",
+                False,
+                args.max_num_batched_tokens,
+                not args.disable_prefix_caching,
+                args.schedule_policy,
+                args.chunked_prefill_size,
+                args.cuda_graph_max_bs_decode,
+                getattr(args, "piecewise_cuda_graph_tokens", None) or [],
+                getattr(args, "prefill_cuda_graph_backend", "piecewise") == "full",
+                getattr(args, "cuda_graph_bs_decode", None) or [],
+                getattr(args, "dp_size", 1) // nodes,
+                grouped,
+                nodes,
+                self._node_rank,
+                getattr(args, "master_address", ""),
+                getattr(args, "bootstrap_port", 0),
+                getattr(args, "step_peers", []),
+                self._processes.channels if self._processes else [],
+                fraction or 0.0,
+                args.num_blocks,
+            )
+        except BaseException:
+            if self._processes:
+                self._processes.close()
+            raise
+        if fraction is not None and not self._processes:
             self.configure_kv_budget(fraction, args.num_blocks)
+
+    def close(self):
+        try:
+            super().close()
+        finally:
+            if self._processes:
+                self._processes.close()
 
     @property
     def dtype(self):
@@ -244,11 +264,10 @@ class NativeServer:
             )
         if not args.skip_load:
             started = time.perf_counter()
-            load_model_state_dict_by_file(
-                self.engine,
-                args.model,
-                dtype=self.engine.dtype,
-            )
+            if not self.engine._processes:
+                load_model_state_dict_by_file(
+                    self.engine, args.model, dtype=self.engine.dtype
+                )
             logger.info("Loaded model weights in %.2f s", time.perf_counter() - started)
             if getattr(args, "mem_fraction_static", None) is not None:
                 self.kv_capacity = self.engine.kv_pages() * args.block_size
@@ -676,6 +695,12 @@ def parse_args(argv=None):
     )
     parser.add_argument("--model-path", "--model", dest="model", required=True)
     parser.add_argument("--device", default="cuda")
+    parser.add_argument(
+        "--rank-executor",
+        choices=("thread", "process"),
+        default="thread",
+        help="One thread or one process per device (process mode: Linux, single node)",
+    )
     parser.add_argument(
         "--tp-size", "--tensor-parallel-size", "--tp", dest="tp", type=int, default=1
     )
