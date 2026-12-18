@@ -204,14 +204,9 @@ class NativeModelEngine(_native_v2.NativeServingEngine):
         return list(super().state_dict_keyname())
 
     def _owns_weight(self, key):
-        _, matched, suffix = key.partition(".mlp.experts.")
-        if not matched:
-            return True
-        expert = int(suffix.split(".", 1)[0])
-        total = self.hf_config["num_experts"]
-        if not 0 <= expert < total:
-            raise ValueError(f"Invalid expert index: {key}")
-        return expert // (total // self._nodes) == self._node_rank
+        from infinilm.v2.server.weight_ownership import owns_weight
+
+        return owns_weight(self.hf_config, key, self._node_rank, self._nodes)
 
     def load_state_dict(self, state_dict, strict=None):
         if self._nodes > 1:

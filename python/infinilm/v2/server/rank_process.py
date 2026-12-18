@@ -121,6 +121,7 @@ def _serve():
         raise RuntimeError("V2 rank parent is unavailable")
     from infinilm.modeling_utils import load_model_state_dict_by_file, parse_dtype
     from infinilm.v2 import _native_v2
+    from infinilm.v2.server.weight_ownership import owns_weight
 
     class LocalWeights:
         def __init__(self, worker, config, rank, ep):
@@ -139,6 +140,10 @@ def _serve():
         def load_state_dict(self, state_dict, strict=True):
             params = {}
             for key, value in state_dict.items():
+                if self.ep > 1 and not owns_weight(
+                    self.hf_config, key, self.rank, self.ep
+                ):
+                    continue
                 if key in self.loaded:
                     raise ValueError(f"duplicate parameter: {key}")
                 params[key] = value._underlying
