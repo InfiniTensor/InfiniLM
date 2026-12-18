@@ -166,13 +166,12 @@ use `sum-len` with all-sparse execution.
   and replay. It costs additional communication buffers, not another set of
   model weights. Workers destroy recorded graphs before releasing either group.
 - With local expert count E, top-k K and G attention groups, the automatic
-  direct-route ceiling is floor(min(4E, 65535) / (K G)) rows per group.
-  Explicit `--cuda-graph-bs-decode` or `--cuda-graph-max-bs-decode` can go
-  beyond it when InfiniOps was built with WITH_HYGON_TRITON_MOE and the
-  bias-free BF16 projections support grouped tiles (16/32/64, hidden
-  divisible by 64, intermediate divisible by 32). V2 conservatively caps the
-  global route count at 65535. Capture requires the matching module to have
-  been loaded on the execution device and thread; BLAS is not capture-safe.
+  workspace budget covers floor(min(4E, 65535) / (K G)) rows per group.
+  Explicit `--cuda-graph-bs-decode` or `--cuda-graph-max-bs-decode` bypass
+  this estimate. V2 warms the requested shapes on the execution thread
+  and verifies a device-only graph, without querying backend build flags or
+  predicting kernel dispatch. An unsupported capture fails startup with
+  the offending shape instead of silently reducing the requested coverage.
   This decode provider is independent of the sparse-prefill runner selection.
 - For Qwen3-235B, EP16 and two attention groups, a 32-request balanced wave
   needs 16 rows **per group**. For example, use

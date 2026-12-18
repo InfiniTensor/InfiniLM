@@ -26,6 +26,9 @@ int main() {
             throw std::logic_error("incorrect automatic decode coverage");
         }
     }
+    if (auto_moe_decode_graph_limit(128, 8, 1) != 64 || auto_moe_decode_graph_limit(8, 8, 2) != 2 || auto_moe_decode_graph_limit(65536, 8, 2) != 4095) {
+        throw std::logic_error("incorrect MoE graph workspace budget");
+    }
     for (size_t cap : {1, 7, 32}) {
         const auto plan = graph_capture_plan(cap);
         if (plan.size() != cap) {
