@@ -29,6 +29,14 @@ public:
     // Forward pass with residual connection
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor &input,
                                       infinilm::runtime::Tensor &residual) const;
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+
+    // Execute with an already quantized dynamic-INT8 activation.
+    infinilm::runtime::Tensor forward_quantized(
+        infinilm::runtime::Runtime &runtime,
+        const infinilm::runtime::Tensor &packed,
+        const infinilm::runtime::Tensor &scale) const;
+#endif
 
     // Module information
     size_t in_features() const { return in_features_; }

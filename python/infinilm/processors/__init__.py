@@ -1,12 +1,15 @@
-from infinilm._v4_profile import PROFILE as _v4_profile
-
 import json
 from pathlib import Path
+
+from infinilm._v4_profile import PROFILE as _v4_profile
+
 if _v4_profile == "block_fp8":
-
-    from .processor import InfinilmProcessor, get_processor_class, has_registered_processor
+    from .processor import (
+        InfinilmProcessor,
+        get_processor_class,
+        has_registered_processor,
+    )
 else:
-
     from .processor import InfinilmProcessor, get_processor_class
 
 
@@ -34,15 +37,19 @@ class AutoInfinilmProcessor:
             else:
                 from transformers import AutoConfig
 
-                config = AutoConfig.from_pretrained(model_dir_path, trust_remote_code=True)
+                config = AutoConfig.from_pretrained(
+                    model_dir_path, trust_remote_code=True
+                )
                 model_type = config.model_type.lower()
-        elif _v4_profile == "channel_int8":
+        elif _v4_profile in ("channel_int8", "packed_int4"):
             if raw_model_type in {"qwen3_5", "qwen3_5_moe", "deepseek_v4"}:
                 model_type = raw_model_type
             else:
                 from transformers import AutoConfig
 
-                config = AutoConfig.from_pretrained(model_dir_path, trust_remote_code=True)
+                config = AutoConfig.from_pretrained(
+                    model_dir_path, trust_remote_code=True
+                )
                 model_type = config.model_type.lower()
         else:
             if raw_model_type in {"qwen3_5", "qwen3_5_moe"}:
@@ -50,7 +57,9 @@ class AutoInfinilmProcessor:
             else:
                 from transformers import AutoConfig
 
-                config = AutoConfig.from_pretrained(model_dir_path, trust_remote_code=True)
+                config = AutoConfig.from_pretrained(
+                    model_dir_path, trust_remote_code=True
+                )
                 model_type = config.model_type.lower()
 
         architectures = raw_config.get("architectures", []) or []

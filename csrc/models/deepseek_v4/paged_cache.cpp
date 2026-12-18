@@ -1,4 +1,4 @@
-#if defined(INFINILM_V4_CHANNEL_INT8)
+#if (defined(INFINILM_V4_CHANNEL_INT8) || defined(INFINILM_V4_PACKED_INT4))
 #include "paged_cache.hpp"
 
 #include "engine/rank_barrier.hpp"
@@ -6,9 +6,11 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_set>
 
 namespace infinilm::models::deepseek_v4 {
@@ -33,7 +35,14 @@ size_t align(size_t x, size_t multiple) {
 
 runtime::Tensor zeros(runtime::Runtime &rt, size_t rows, size_t width, runtime::DataType type) {
     const auto bytes = product(product(rows, width), runtime::dsize(type));
-    auto result = runtime::Tensor::empty(rt, {rows, width}, type);
+    // These buffers are resident for the lifetime of all decode graphs.
+    // Use the same exact-size storage as weights to avoid pool class padding.
+    const auto *exact = std::getenv("INFINILM_DSV4_EXACT_CACHE");
+    const bool exact_cache = rt.device().type() == runtime::Device::Type::kIluvatar
+                          || (rt.device().type() == runtime::Device::Type::kHygon && exact && std::string_view(exact) == "1");
+    auto result = exact_cache
+                    ? runtime::Tensor::empty_parameter(rt, {rows, width}, type)
+                    : runtime::Tensor::empty(rt, {rows, width}, type);
     rt.setDeviceMemory(result->data(), 0, bytes);
     return result;
 }
@@ -93,7 +102,7 @@ runtime::Tensor LayerPagedCache::compressed_flashmla_view() const {
 
 LayerPagedCache allocate_layer_paged_cache(runtime::Runtime &rt, size_t full_blocks,
                                            size_t swa_blocks, size_t ratio, size_t index_head_dim,
-                                           bool classic_mtp_target) {
+                                           bool classic_mtp_target, bool stage_inputs) {
     rt.assertOwnerThread();
     if (rt.isGraphRecording()) {
         throw std::logic_error("DeepSeek V4 cache allocation cannot run during graph recording");
@@ -109,15 +118,40 @@ LayerPagedCache allocate_layer_paged_cache(runtime::Runtime &rt, size_t full_blo
     cache.compression_ratio = ratio;
     cache.swa_blocks = swa_blocks;
     cache.full_blocks = full_blocks;
-    cache.swa = zeros(rt, swa_blocks, align(kV4PageSize * kV4FlashMlaWidth, kFlashMlaAlignment),
-                      DataType::kUInt8);
+    const auto page_bytes = [&](size_t tokens) {
+        if (rt.device().type() == runtime::Device::Type::kIluvatar && std::getenv("INFINILM_DSV4_BF16_CACHE")
+            && std::string_view(std::getenv("INFINILM_DSV4_BF16_CACHE")) == "1") {
+            return tokens * 512 * sizeof(uint16_t);
+        }
+        return align(tokens * kV4FlashMlaWidth, kFlashMlaAlignment);
+    };
+    const auto swa_bytes = page_bytes(kV4PageSize);
     if (!ratio) {
+        cache.swa = zeros(rt, swa_blocks, swa_bytes, DataType::kUInt8);
         return cache;
     }
 
     const auto page_tokens = kV4PageSize / ratio;
-    cache.compressed = zeros(rt, full_blocks, align(page_tokens * kV4FlashMlaWidth, kFlashMlaAlignment),
-                             DataType::kUInt8);
+    const auto compressed_bytes = page_bytes(page_tokens);
+#if defined(INFINILM_V4_PACKED_INT4)
+    const auto *flat = std::getenv("INFINILM_DSV4_FLAT_PREFILL_KV");
+    if (flat && std::string_view(flat) == "1" && rt.device().type() == runtime::Device::Type::kIluvatar
+        && swa_bytes == kV4PageSize * kV4HeadDim * sizeof(uint16_t)) {
+        const size_t main_rows = product(swa_blocks, kV4PageSize);
+        const size_t extra_rows = product(full_blocks, page_tokens);
+        if (main_rows > std::numeric_limits<int32_t>::max()
+            || extra_rows > std::numeric_limits<int32_t>::max() - main_rows) {
+            throw std::overflow_error("DeepSeek V4 flat cache indices exceed int32");
+        }
+        cache.flat_kv = zeros(rt, main_rows + extra_rows, kV4HeadDim * sizeof(uint16_t), DataType::kUInt8);
+        cache.swa = cache.flat_kv->narrow({{0, 0, main_rows}})->view({swa_blocks, swa_bytes});
+        cache.compressed = cache.flat_kv->narrow({{0, main_rows, extra_rows}})->view({full_blocks, compressed_bytes});
+    } else
+#endif
+    {
+        cache.swa = zeros(rt, swa_blocks, swa_bytes, DataType::kUInt8);
+        cache.compressed = zeros(rt, full_blocks, compressed_bytes, DataType::kUInt8);
+    }
     const size_t ring = (classic_mtp_target && ratio == 128) ? 136 : compressor_ring_rows(ratio, classic_mtp_target);
     cache.compressor_ring_size = ring;
     const size_t coeff = ratio == 4 ? 2 : 1;
@@ -125,6 +159,9 @@ LayerPagedCache allocate_layer_paged_cache(runtime::Runtime &rt, size_t full_blo
         throw std::overflow_error("DeepSeek V4 compressor ring size overflows");
     }
     const auto state_rows = align((swa_blocks + 1) * ring + 1, ratio);
+    if (stage_inputs) {
+        cache.staged_hidden = zeros(rt, state_rows, 4096, DataType::kBFloat16);
+    }
     cache.compressor_state = zeros(rt, state_rows, 2 * coeff * kV4HeadDim, DataType::kFloat32);
     if (ratio == 4) {
         const auto index_page_bytes = product(page_tokens, product(index_head_dim / kIndexQuantBlock, kIndexQuantBlock + sizeof(float)));
@@ -216,6 +253,9 @@ void clone_cache_pages(
         // copied physical page never spans the padding.
         const auto state_rows = align((page_count + 1) * ring + 1, ratio);
         append(layer.compressed, DataType::kUInt8, 1, page_count);
+        if (layer.staged_hidden) {
+            append(layer.staged_hidden, DataType::kBFloat16, ring, state_rows);
+        }
         append(layer.compressor_state, DataType::kFloat32, ring, state_rows);
         if (ratio == 4) {
             append(layer.indexer, DataType::kUInt8, 1, page_count);
@@ -300,6 +340,9 @@ PagedCacheSnapshot::PagedCacheSnapshot(runtime::Runtime &rt,
             break;
         case 128:
             append(layer.compressed, DataType::kUInt8, c128);
+            if (layer.staged_hidden) {
+                append(layer.staged_hidden, DataType::kBFloat16, c128_state);
+            }
             append(layer.compressor_state, DataType::kFloat32, c128_state);
             break;
         default:

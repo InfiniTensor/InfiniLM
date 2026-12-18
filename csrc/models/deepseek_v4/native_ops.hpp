@@ -1,4 +1,4 @@
-#if defined(INFINILM_V4_CHANNEL_INT8)
+#if (defined(INFINILM_V4_CHANNEL_INT8) || defined(INFINILM_V4_PACKED_INT4))
 #pragma once
 
 #include "expert_weights.hpp"
@@ -38,7 +38,8 @@ runtime::Tensor sparse_mla(runtime::Runtime &runtime, const runtime::Tensor &que
 // and combine shared expert output before applying the residual.
 runtime::Tensor run_routed_experts(runtime::Runtime &runtime, const runtime::Tensor &input,
                                    const RoutedExperts &routing, const W8A8ExpertWeights &weights,
-                                   double swiglu_limit, std::optional<double> routed_scale, size_t decode_tile_rows = 0);
+                                   double swiglu_limit, std::optional<double> routed_scale, size_t decode_tile_rows = 0,
+                                   bool unit_shared = false, const runtime::Tensor &accumulate = {});
 
 } // namespace infinilm::models::deepseek_v4
 #endif

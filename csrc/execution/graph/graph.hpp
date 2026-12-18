@@ -1,15 +1,6 @@
 #pragma once
 
-#if defined(INFINILM_V4_BLOCK_FP8)
-#if __has_include(<capture_handle.h>)
-#endif
 #include <capture_handle.h>
-#if defined(INFINILM_V4_BLOCK_FP8)
-#else
-// The pinned Moore SDK predates the upstream InfiniOps capture interface.
-#include "moore_capture_handle.hpp"
-#endif
-#endif
 #include <functional>
 #include <memory>
 #include <string>
@@ -47,7 +38,7 @@ public:
                        device_graph_capture_safe, explicit_host_replay) {}
     RecordedCall(std::function<void(infini::ops::Handle &)> call,
                  bool device_graph_capture_safe, bool explicit_host_replay,
-#if defined(INFINILM_V4_FULL_INT8)
+#if defined(INFINILM_V4_FULL_INT8) || defined(INFINILM_V4_PACKED_INT4)
                  std::function<bool(const infini::ops::HostInputLookup &)> prepare_capture = {},
                  size_t workspace_bytes = 0)
 #else
@@ -56,10 +47,12 @@ public:
         : call_(std::move(call)),
           device_graph_capture_safe_(device_graph_capture_safe),
           explicit_host_replay_(explicit_host_replay),
-#if defined(INFINILM_V4_FULL_INT8)
-          prepare_capture_(std::move(prepare_capture)), workspace_bytes_(workspace_bytes) {}
+#if defined(INFINILM_V4_FULL_INT8) || defined(INFINILM_V4_PACKED_INT4)
+          prepare_capture_(std::move(prepare_capture)), workspace_bytes_(workspace_bytes) {
+    }
 #else
-          prepare_capture_(std::move(prepare_capture)) {}
+          prepare_capture_(std::move(prepare_capture)) {
+    }
 #endif
 
     void prepare_capture(const infini::ops::HostInputLookup &host_input) {
@@ -68,26 +61,26 @@ public:
         }
     }
 
-#if defined(INFINILM_V4_FULL_INT8)
+#if defined(INFINILM_V4_FULL_INT8) || defined(INFINILM_V4_PACKED_INT4)
     size_t workspace_bytes() const { return workspace_bytes_; }
     void run(runtime::Memory *workspace = nullptr) const {
 #else
     void run() const {
 #endif
         infini::ops::Handle handle;
-#if defined(INFINILM_V4_FULL_INT8)
+#if defined(INFINILM_V4_FULL_INT8) || defined(INFINILM_V4_PACKED_INT4)
         set_workspace(handle, workspace);
 #endif
         call_(handle);
     }
     // Only a device-qualified call reaches capture. Ordinary calls keep their base handle.
-#if defined(INFINILM_V4_FULL_INT8)
+#if defined(INFINILM_V4_FULL_INT8) || defined(INFINILM_V4_PACKED_INT4)
     void capture(std::shared_ptr<infini::ops::CaptureHandle::Updates> &updates, runtime::Memory *workspace) const {
 #else
     void capture(std::shared_ptr<infini::ops::CaptureHandle::Updates> &updates) const {
 #endif
         if (!prepare_capture_) {
-#if defined(INFINILM_V4_FULL_INT8)
+#if defined(INFINILM_V4_FULL_INT8) || defined(INFINILM_V4_PACKED_INT4)
             run(workspace);
 #else
             run();
@@ -98,7 +91,7 @@ public:
             updates = std::make_shared<infini::ops::CaptureHandle::Updates>();
         }
         infini::ops::CaptureHandle handle{updates};
-#if defined(INFINILM_V4_FULL_INT8)
+#if defined(INFINILM_V4_FULL_INT8) || defined(INFINILM_V4_PACKED_INT4)
         set_workspace(handle, workspace);
 #endif
         call_(handle);
@@ -111,7 +104,7 @@ public:
     }
 
 private:
-#if defined(INFINILM_V4_FULL_INT8)
+#if defined(INFINILM_V4_FULL_INT8) || defined(INFINILM_V4_PACKED_INT4)
     void set_workspace(infini::ops::Handle &handle, runtime::Memory *workspace) const {
         if (workspace_bytes_ != 0) {
             handle.set_workspace(workspace->data());
@@ -124,7 +117,7 @@ private:
     bool device_graph_capture_safe_;
     bool explicit_host_replay_;
     std::function<bool(const infini::ops::HostInputLookup &)> prepare_capture_;
-#if defined(INFINILM_V4_FULL_INT8)
+#if defined(INFINILM_V4_FULL_INT8) || defined(INFINILM_V4_PACKED_INT4)
     size_t workspace_bytes_ = 0;
 #endif
 };
@@ -134,7 +127,7 @@ private:
     // Declared first so it outlives operators and all segment device graphs.
     std::shared_ptr<::infinilm::runtime::Runtime> runtime_lease_;
     std::shared_ptr<void> allocation_lease_;
-#if defined(INFINILM_V4_FULL_INT8)
+#if defined(INFINILM_V4_FULL_INT8) || defined(INFINILM_V4_PACKED_INT4)
     std::shared_ptr<runtime::Memory> workspace_;
 #endif
 
@@ -147,7 +140,7 @@ public:
         std::string fallback_reason;
 #if defined(INFINILM_V4_BLOCK_FP8)
         size_t eager_model_steps = 0;
-#elif defined(INFINILM_V4_CHANNEL_INT8)
+#elif (defined(INFINILM_V4_CHANNEL_INT8) || defined(INFINILM_V4_PACKED_INT4))
         const char *mtp_graph_plan = nullptr;
         size_t mtp_packed_mhc_calls = 0;
         bool mtp_c128_state_only = false;
@@ -163,7 +156,7 @@ public:
 
 protected:
     void add_operator(std::shared_ptr<RecordedCall> op);
-#if defined(INFINILM_V4_FULL_INT8)
+#if defined(INFINILM_V4_FULL_INT8) || defined(INFINILM_V4_PACKED_INT4)
     void allocate_workspace(runtime::Runtime &runtime);
 #endif
     void instantiate(const infini::ops::HostInputLookup &host_input);
@@ -184,7 +177,7 @@ private:
         explicit Segment(bool capture_safe);
         ~Segment() noexcept;
 
-#if defined(INFINILM_V4_FULL_INT8)
+#if defined(INFINILM_V4_FULL_INT8) || defined(INFINILM_V4_PACKED_INT4)
         void run(runtime::Memory *workspace) const;
 #else
         void run() const;

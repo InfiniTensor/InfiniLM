@@ -1,9 +1,15 @@
+import logging
+
 from infinilm._v4_profile import PROFILE as _v4_profile
 
-import logging
+if _v4_profile == "dynamic_offset":
+    import os
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Generator
+
+if _v4_profile == "dynamic_offset":
+    from torch_npu.profiler import ProfilerActivity, profile
 
 from infinilm.cache.cache import PagedKVCacheConfig, StaticKVCacheConfig
 from infinilm.config.engine_config import EngineConfig
@@ -14,9 +20,16 @@ from infinilm.kv_connector import (
     KVConnectorFactory,
     KVConnectorRole,
 )
+
+if _v4_profile == "dynamic_offset":
+    from infinilm.llm.model_runner.deepseek_v4_mtp_runner import DeepseekV4MtpRunner
 from infinilm.llm.model_runner.speculative_runner import SpeculativeRunner
 from infinilm.llm.nsa_paged_owner import freeze_model_input
+
+if _v4_profile == "dynamic_offset":
+    from infinilm.llm.scheduler import SchedulerOutput
 from infinilm.modeling_utils import load_model_state_dict_by_file
+
 if _v4_profile == "block_fp8":
     from infinilm.processors import AutoInfinilmProcessor, get_processor_class
 else:
@@ -54,19 +67,19 @@ class ModelRunner:
         self.config = config
         self._closed = False
         self._nsa_scheduler = None
-        if _v4_profile == "channel_int8":
+        if _v4_profile in ("channel_int8", "packed_int4"):
             self.deepseek_v4_mtp_runner = None
+        elif _v4_profile == "dynamic_offset":
+            self._profile_forward_step = 0
         self.kv_transfer_config = config.kv_transfer_config
         logger.info(f"kv_transfer_config: {self.kv_transfer_config}")
         if _v4_profile == "block_fp8":
-
             hf_config = read_hf_config(config.model_path)
             model_type = hf_config["model_type"]
             self._nsa_paged_owner = (
                 config.cache_type == "paged" and model_type == "videonsa"
             )
-        elif _v4_profile == "channel_int8":
-
+        elif _v4_profile in ("channel_int8", "packed_int4"):
             model_type = (
                 read_hf_config(config.model_path).get("model_type")
                 if config.cache_type == "paged"
@@ -83,8 +96,34 @@ class ModelRunner:
                 )
 
                 require_classic_v4_mtp_abi()
-        else:
+        elif _v4_profile == "dynamic_offset":
+            if (
+                config.enable_graph
+                and config.device.lower() in {"ascend", "npu"}
+                and config.tensor_parallel_size > 1
+            ):
+                os.environ.setdefault("HCCL_OP_EXPANSION_MODE", "AIV")
+                os.environ.setdefault("HCCL_DETERMINISTIC", "strict")
+                logger.info(
+                    "Ascend graph capture uses HCCL_OP_EXPANSION_MODE=%s HCCL_DETERMINISTIC=%s",
+                    os.environ["HCCL_OP_EXPANSION_MODE"],
+                    os.environ["HCCL_DETERMINISTIC"],
+                )
 
+            hf_model_type = read_hf_config(config.model_path).get("model_type")
+            self.dsv4_split_prefill_decode = (
+                hf_model_type == "deepseek_v4"
+                and config.enable_mixed_batching
+                and config.num_draft_tokens == 1
+                and config.pipeline_parallel_size == 1
+                and config.kv_transfer_config is None
+                and os.environ.get("INFINILM_DSV4_SPLIT_MIXED_BATCH") == "1"
+            )
+
+            self._nsa_paged_owner = (
+                config.cache_type == "paged" and hf_model_type == "videonsa"
+            )
+        else:
             self._nsa_paged_owner = (
                 config.cache_type == "paged"
                 and read_hf_config(config.model_path).get("model_type") == "videonsa"
@@ -102,10 +141,19 @@ class ModelRunner:
         if _v4_profile == "block_fp8":
             native_runner = None
             if config.pipeline_parallel_size == 1:
-                native_runner = get_processor_class(model_type).native_speculative_runner()
+                native_runner = get_processor_class(
+                    model_type
+                ).native_speculative_runner()
                 if native_runner is not None:
                     native_runner.configure_model(config, hf_config)
         self._init_device()
+        if _v4_profile == "dynamic_offset":
+            # The MTP layer is only needed by the speculative runner. Avoid loading
+            # its weights in normal serving so they remain available for KV cache.
+            if config.num_draft_tokens > 0:
+                os.environ.pop("INFINILM_DISABLE_MTP", None)
+            else:
+                os.environ["INFINILM_DISABLE_MTP"] = "1"
 
         # Initialize KV cache based on cache type
         if config.cache_type == "static":
@@ -126,7 +174,6 @@ class ModelRunner:
         else:
             raise ValueError(f"Unsupported cache_type: {config.cache_type}")
         if _v4_profile == "block_fp8":
-
             # InferEngine creates the per-node TP communicator first. For PP it then
             # uses the short-lived C++ TCP rendezvous to bootstrap one global
             # InfiniCCL communicator spanning every (PP stage, TP rank) pair.
@@ -150,8 +197,7 @@ class ModelRunner:
                 pre_transpose=config.pre_transpose,
                 hf_config=hf_config,
             )
-        elif _v4_profile == "channel_int8":
-
+        elif _v4_profile in ("channel_int8", "packed_int4"):
             # InferEngine creates the per-node TP communicator first. For PP it then
             # uses the short-lived C++ TCP rendezvous to bootstrap one global
             # InfiniCCL communicator spanning every (PP stage, TP rank) pair.
@@ -176,7 +222,6 @@ class ModelRunner:
                 classic_mtp_target=config.enable_deepseek_v4_mtp,
             )
         else:
-
             # InferEngine creates the per-node TP communicator first. For PP it then
             # uses the short-lived C++ TCP rendezvous to bootstrap one global
             # InfiniCCL communicator spanning every (PP stage, TP rank) pair.
@@ -220,11 +265,13 @@ class ModelRunner:
                 self.speculative_runner = runner_type(
                     config, self.model_engine, self.device
                 )
-        elif _v4_profile == "channel_int8":
+        elif _v4_profile in ("channel_int8", "packed_int4"):
             if config.enable_deepseek_v4_mtp:
                 self.deepseek_v4_mtp_runner = DeepSeekV4MTPRunner(
                     self.model_engine,
-                    create_deepseek_v4_mtp_transport(config, self.model_engine, self.device),
+                    create_deepseek_v4_mtp_transport(
+                        config, self.model_engine, self.device
+                    ),
                     config.num_blocks * config.block_size,
                     num_draft_tokens=config.num_draft_tokens,
                     branch_draft_lengths=config.nextn_branch_draft_lengths,
@@ -236,6 +283,21 @@ class ModelRunner:
                 self.speculative_runner = SpeculativeRunner(
                     config, self.model_engine, self.device
                 )
+        elif _v4_profile == "dynamic_offset":
+            if config.draft_model_path is not None:
+                self.speculative_runner = SpeculativeRunner(
+                    config, self.model_engine, self.device
+                )
+            else:
+                hf_config = read_hf_config(config.model_path)
+                if (
+                    config.num_draft_tokens > 0
+                    and self.model_engine.model_type == "deepseek_v4"
+                    and hf_config.get("num_nextn_predict_layers", 0) > 0
+                ):
+                    self.speculative_runner = DeepseekV4MtpRunner(
+                        config, self.model_engine
+                    )
         else:
             if config.draft_model_path is not None:
                 self.speculative_runner = SpeculativeRunner(
@@ -247,6 +309,11 @@ class ModelRunner:
             if initialize_processor
             else None
         )
+        if _v4_profile == "dynamic_offset":
+            if self.processor is not None and hasattr(
+                self.processor, "set_input_device"
+            ):
+                self.processor.set_input_device(self.device)
 
         self.pipeline_control = None
         if config.pipeline_parallel_size > 1 and config.pipeline_parallel_stage == 0:
@@ -311,16 +378,29 @@ class ModelRunner:
 
     def _init_device(self):
         """Initialize infinicore device and dtype."""
-        supported_devices = [
-            "cpu",
-            "cuda",
-            "hygon",
-            "iluvatar",
-            "metax",
-            "mlu",
-            "musa",
-            "npu",
-        ]
+        if _v4_profile == "dspark":
+            supported_devices = [
+                "cpu",
+                "cuda",
+                "hygon",
+                "iluvatar",
+                "mars",
+                "metax",
+                "mlu",
+                "musa",
+                "npu",
+            ]
+        else:
+            supported_devices = [
+                "cpu",
+                "cuda",
+                "hygon",
+                "iluvatar",
+                "metax",
+                "mlu",
+                "musa",
+                "npu",
+            ]
         device_str = self.config.device
         if device_str not in supported_devices:
             raise ValueError(
@@ -367,6 +447,26 @@ class ModelRunner:
         )
 
     def _model_forward(self, scheduler_output):
+        if _v4_profile == "dynamic_offset":
+            if (
+                getattr(self, "dsv4_split_prefill_decode", False)
+                and scheduler_output.is_prefill
+            ):
+                split = scheduler_output.num_decode_requests
+                if 0 < split < len(scheduler_output.scheduled_requests):
+                    requests = scheduler_output.scheduled_requests
+                    cache_ops = scheduler_output.speculative_cache_ops
+                    decode = SchedulerOutput(
+                        requests[:split], speculative_cache_ops=cache_ops
+                    )
+                    prefill = SchedulerOutput(
+                        requests[split:],
+                        is_prefill=True,
+                        speculative_cache_ops=cache_ops,
+                    )
+                    # The scheduler fills the remaining token budget with prefill
+                    # after scheduling decode. Keep decode on its existing graph.
+                    return self._model_forward(decode) + self._model_forward(prefill)
         nsa_owner = None
         if self._nsa_paged_owner:
             if self._nsa_scheduler is None:
@@ -374,6 +474,13 @@ class ModelRunner:
                     "NSA managed forward requires the actual bound Scheduler"
                 )
             nsa_owner = self._nsa_scheduler.take_nsa_owner_batch(scheduler_output)
+        if _v4_profile == "dynamic_offset":
+            if (
+                not self._nsa_paged_owner
+                and isinstance(self.speculative_runner, DeepseekV4MtpRunner)
+                and self.speculative_runner.can_reuse_decode_rows(scheduler_output)
+            ):
+                return self._model_forward_with_speculative(scheduler_output, None)
         # Build model inputs
         requests = scheduler_output.scheduled_requests
         first_params = requests[0].sampling_params if requests else self.config
@@ -392,15 +499,15 @@ class ModelRunner:
         if self._nsa_paged_owner:
             freeze_model_input(self.model_engine, nsa_owner, model_input, infinicore)
         if _v4_profile == "block_fp8":
-
             if (
                 self.speculative_runner is not None
                 and not any(request.chunked_prefill_pending for request in requests)
                 and all(request.sampling_params.is_greedy for request in requests)
             ):
-                return self._model_forward_with_speculative(scheduler_output, model_input)
-        elif _v4_profile == "channel_int8":
-
+                return self._model_forward_with_speculative(
+                    scheduler_output, model_input
+                )
+        elif _v4_profile in ("channel_int8", "packed_int4"):
             mtp_runner = getattr(self, "deepseek_v4_mtp_runner", None)
             if mtp_runner is not None:
                 return mtp_runner.forward(scheduler_output, model_input)
@@ -415,9 +522,32 @@ class ModelRunner:
                     for request in requests
                 )
             ):
-                return self._model_forward_with_speculative(scheduler_output, model_input)
+                return self._model_forward_with_speculative(
+                    scheduler_output, model_input
+                )
+        elif _v4_profile == "dynamic_offset":
+            prime_chunked_prefill = (
+                isinstance(self.speculative_runner, DeepseekV4MtpRunner)
+                and self.speculative_runner.prime_prefill
+                and scheduler_output.is_prefill
+            )
+            if (
+                self.speculative_runner is not None
+                and (
+                    prime_chunked_prefill
+                    or not any(request.chunked_prefill_pending for request in requests)
+                )
+                and all(
+                    request.sampling_params.top_k == 1
+                    or request.sampling_params.top_p == 0.0
+                    or request.sampling_params.temperature == 0.0
+                    for request in requests
+                )
+            ):
+                return self._model_forward_with_speculative(
+                    scheduler_output, model_input
+                )
         else:
-
             if (
                 self.speculative_runner is not None
                 and not any(request.chunked_prefill_pending for request in requests)
@@ -428,7 +558,9 @@ class ModelRunner:
                     for request in requests
                 )
             ):
-                return self._model_forward_with_speculative(scheduler_output, model_input)
+                return self._model_forward_with_speculative(
+                    scheduler_output, model_input
+                )
 
         model_input["sampling_rows"] = [
             (
@@ -441,24 +573,92 @@ class ModelRunner:
         model_input["random_values"] = [
             request.next_sampling_random_value() for request in requests
         ]
+        if _v4_profile == "dynamic_offset":
+            debug_file = os.environ.get("INFINILM_INPUT_DEBUG_FILE")
+            if debug_file:
+                try:
+                    with open(debug_file, "w", encoding="utf-8") as stream:
+                        for name, value in model_input.items():
+                            if hasattr(value, "device"):
+                                stream.write(
+                                    f"{name}: shape={value.shape} dtype={value.dtype} device={value.device}\n"
+                                )
+                            else:
+                                stream.write(f"{name}: {type(value).__name__}\n")
+                except Exception:
+                    pass
 
-        # Wake every stage before stage 0 enters forward. Each worker receives
-        # the same metadata and then blocks in its model on the activation from
-        # the preceding stage. Stage 0 waits for all acknowledgements afterward.
-        try:
-            if self.pipeline_control is not None:
-                self.pipeline_control.dispatch_forward(model_input)
-            sampled_tokens = self.model_engine.forward(**model_input)
-        except BaseException:
-            if self.pipeline_control is not None:
-                # A downstream stage may already be blocked waiting for an
-                # activation that this stage failed to produce. Waiting for its
-                # acknowledgement here would deadlock the coordinator.
-                self.pipeline_control.abort()
-            raise
+            # Wake every stage before stage 0 enters forward. Each worker receives
+            # the same metadata and then blocks in its model on the activation from
+            # the preceding stage. Stage 0 waits for all acknowledgements afterward.
+            profile_start = int(os.environ.get("INFINILM_PROFILE_FORWARD_START", "-1"))
+            profile_count = int(os.environ.get("INFINILM_PROFILE_FORWARD_COUNT", "0"))
+            profile_step = self._profile_forward_step
+            self._profile_forward_step += 1
+            should_profile = (
+                0 <= profile_start <= profile_step < profile_start + profile_count
+            )
+            profiler = None
+            if should_profile:
+                output_dir = os.environ.get(
+                    "INFINILM_PROFILE_DIR", "/tmp/infinilm_profile"
+                )
+                os.makedirs(output_dir, exist_ok=True)
+                profiler = profile(
+                    activities=[ProfilerActivity.CPU, ProfilerActivity.NPU],
+                    record_shapes=True,
+                    profile_memory=False,
+                )
+                profiler.start()
+            try:
+                if self.pipeline_control is not None:
+                    self.pipeline_control.dispatch_forward(model_input)
+                if os.environ.get("INFINILM_LOG_EXECUTION_REPORT") == "1":
+                    raw_output = self.model_engine.forward_raw(**model_input)
+                    logger.info(
+                        "model execution report: %s", raw_output["execution_report"]
+                    )
+                    sampled_tokens = raw_output["output_ids"]
+                else:
+                    sampled_tokens = self.model_engine.forward(**model_input)
+            except BaseException:
+                if self.pipeline_control is not None:
+                    # A downstream stage may already be blocked waiting for an
+                    # activation that this stage failed to produce. Waiting for its
+                    # acknowledgement here would deadlock the coordinator.
+                    self.pipeline_control.abort()
+                raise
+            finally:
+                if profiler is not None:
+                    profiler.stop()
+                    profiler.export_chrome_trace(
+                        os.path.join(output_dir, f"forward-{profile_step}.json")
+                    )
+        else:
+            # Wake every stage before stage 0 enters forward. Each worker receives
+            # the same metadata and then blocks in its model on the activation from
+            # the preceding stage. Stage 0 waits for all acknowledgements afterward.
+            try:
+                if self.pipeline_control is not None:
+                    self.pipeline_control.dispatch_forward(model_input)
+                sampled_tokens = self.model_engine.forward(**model_input)
+            except BaseException:
+                if self.pipeline_control is not None:
+                    # A downstream stage may already be blocked waiting for an
+                    # activation that this stage failed to produce. Waiting for its
+                    # acknowledgement here would deadlock the coordinator.
+                    self.pipeline_control.abort()
+                raise
         if self.pipeline_control is not None:
             self.pipeline_control.wait_forward()
         sampled_tokens_list = sampled_tokens.to_numpy().tolist()
+        if _v4_profile == "dynamic_offset":
+            if os.environ.get("INFINILM_STEP_TIMING") == "1":
+                logger.info(
+                    "model output shape=%s sample=%s",
+                    tuple(sampled_tokens.shape),
+                    sampled_tokens_list,
+                )
 
         return sampled_tokens_list
 
@@ -533,7 +733,7 @@ class ModelRunner:
             except BaseException as error:
                 if first_error is None:
                     first_error = error
-        if _v4_profile == "channel_int8":
+        if _v4_profile in ("channel_int8", "packed_int4"):
             mtp_runner = getattr(self, "deepseek_v4_mtp_runner", None)
             if mtp_runner is not None:
                 try:

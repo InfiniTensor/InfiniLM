@@ -63,7 +63,7 @@ bool RankBarrier::all(bool value) {
     return result;
 }
 
-#if defined(INFINILM_V4_CHANNEL_INT8)
+#if (defined(INFINILM_V4_CHANNEL_INT8) || defined(INFINILM_V4_PACKED_INT4))
 unsigned RankBarrier::common_decode_slots(unsigned slots) {
     std::unique_lock<std::mutex> lock(mutex_);
     if (!broken_) {

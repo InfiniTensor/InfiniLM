@@ -1,4 +1,4 @@
-#if defined(INFINILM_V4_CHANNEL_INT8)
+#if (defined(INFINILM_V4_CHANNEL_INT8) || defined(INFINILM_V4_PACKED_INT4))
 #include "model_config.hpp"
 
 #include "models/models_registry.hpp"

@@ -11,7 +11,7 @@ public:
 
     void wait();
     bool all(bool value);
-#if defined(INFINILM_V4_CHANNEL_INT8)
+#if (defined(INFINILM_V4_CHANNEL_INT8) || defined(INFINILM_V4_PACKED_INT4))
     // Every rank calls this once in the same round with its matching decode slots.
     unsigned common_decode_slots(unsigned slots);
 #endif
@@ -24,7 +24,7 @@ private:
     size_t generation_ = 0;
     bool broken_ = false;
     bool all_value_ = true;
-#if defined(INFINILM_V4_CHANNEL_INT8)
+#if (defined(INFINILM_V4_CHANNEL_INT8) || defined(INFINILM_V4_PACKED_INT4))
     unsigned decode_slots_ = ~0u;
     unsigned completed_decode_slots_ = 0;
 #endif

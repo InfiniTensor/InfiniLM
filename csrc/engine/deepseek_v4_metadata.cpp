@@ -1,4 +1,4 @@
-#if defined(INFINILM_V4_CHANNEL_INT8)
+#if (defined(INFINILM_V4_CHANNEL_INT8) || defined(INFINILM_V4_PACKED_INT4))
 #include "deepseek_v4_metadata.hpp"
 
 #include "models/deepseek_v4/cache_geometry.hpp"
@@ -233,6 +233,30 @@ int32_t state_loc_for_mapped_position(
     return checked_i32(state_loc(mapped_slot, ratio, block_size, ring_size), "state_loc_for_mapped_position");
 }
 
+// The physical slot within one SWA page advances exactly as the token
+// offset. Resolve the page once per contiguous run, including unmapped
+// pages and the invalid prefix before position zero.
+inline void write_swa_window(int32_t *output, size_t width, int64_t position,
+                             const int32_t *table, size_t columns, size_t block_size,
+                             const std::optional<std::vector<int64_t>> &mapping) {
+    while (width && position >= 0) {
+        const auto count = std::min(width, size_t(position) % block_size + 1);
+        const auto full = slot_for_position(table, columns, position, block_size);
+        const auto last = checked_i32(full_slot_to_swa_slot(full, mapping, block_size), "swa_indices");
+        if (last < 0) {
+            std::fill_n(output, count, -1);
+        } else {
+            for (size_t i = 0; i < count; ++i) {
+                output[i] = last - static_cast<int32_t>(i);
+            }
+        }
+        position -= static_cast<int64_t>(count);
+        output += count;
+        width -= count;
+    }
+    std::fill_n(output, width, -1);
+}
+
 } // namespace
 
 DeepSeekV4HostBatch::DeepSeekV4HostBatch(
@@ -437,12 +461,8 @@ DeepSeekV4AttentionMetadata build_deepseek_v4_attention_metadata(
                 raw_out_loc_ptr[row] = checked_i32(full_slot_to_swa_slot(slot, full_to_swa_block_ids, block_size),
                                                    "raw_out_loc");
 
-                for (size_t offset = 0; offset < swa_window_size; ++offset) {
-                    const int64_t full_slot = slot_for_position(
-                        block_table, max_block_table_len, position - static_cast<int64_t>(offset), block_size);
-                    swa_indices_ptr[row * swa_window_size + offset] = checked_i32(full_slot_to_swa_slot(full_slot, full_to_swa_block_ids, block_size),
-                                                                                  "swa_indices");
-                }
+                write_swa_window(swa_indices_ptr + row * swa_window_size, swa_window_size, position,
+                                 block_table, max_block_table_len, block_size, full_to_swa_block_ids);
                 swa_topk_lengths_ptr[row] = checked_i32(std::min<int64_t>(position + 1, 128), "swa_topk_lengths");
 
                 const int64_t c4_visible = (position + 1) / 4;
@@ -460,11 +480,8 @@ DeepSeekV4AttentionMetadata build_deepseek_v4_attention_metadata(
                 const int64_t c128_visible = (position + 1) / 128;
                 const int64_t c128_clamp1 = std::max<int64_t>(c128_visible, 1);
                 c128_topk_lengths_clamp1_ptr[row] = checked_i32(c128_clamp1, "c128_topk_lengths_clamp1");
-                for (size_t compressed_idx = 0; compressed_idx < c128_width; ++compressed_idx) {
-                    if (static_cast<int64_t>(compressed_idx) >= c128_visible) {
-                        c128_page_indices_ptr[row * c128_width + compressed_idx] = -1;
-                        continue;
-                    }
+                // The tail was initialized to -1 once for the complete batch.
+                for (size_t compressed_idx = 0; compressed_idx < static_cast<size_t>(c128_visible); ++compressed_idx) {
                     const int64_t raw_position = (static_cast<int64_t>(compressed_idx) + 1) * 128 - 1;
                     const int64_t raw_slot = slot_for_position(block_table, max_block_table_len, raw_position, block_size);
                     c128_page_indices_ptr[row * c128_width + compressed_idx] = checked_i32(raw_slot >= 0 ? raw_slot / 128 : -1, "c128_page_indices");

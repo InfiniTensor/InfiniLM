@@ -1,4 +1,4 @@
-#if defined(INFINILM_V4_CHANNEL_INT8)
+#if (defined(INFINILM_V4_CHANNEL_INT8) || defined(INFINILM_V4_PACKED_INT4))
 #pragma once
 
 #include "cache_geometry.hpp"
@@ -19,9 +19,14 @@ constexpr size_t kV4HeadDim = 512;
 struct LayerPagedCache {
     runtime::Tensor swa;
     runtime::Tensor compressed;
+#if defined(INFINILM_V4_PACKED_INT4)
+    // Optional flat BF16 backing store for SWA and compressed pages.
+    runtime::Tensor flat_kv;
+#endif
     runtime::Tensor indexer;
     runtime::Tensor compressor_state;
     runtime::Tensor indexer_state;
+    runtime::Tensor staged_hidden;
     size_t compression_ratio{};
     size_t swa_blocks{};
     size_t full_blocks{};
@@ -36,7 +41,7 @@ struct LayerPagedCache {
 // mapping and compressor state updates are separate from this allocation.
 LayerPagedCache allocate_layer_paged_cache(
     runtime::Runtime &runtime, size_t full_blocks, size_t swa_blocks,
-    size_t compression_ratio, size_t index_head_dim = 128, bool classic_mtp_target = false);
+    size_t compression_ratio, size_t index_head_dim = 128, bool classic_mtp_target = false, bool stage_inputs = false);
 
 // The caller owns the source pages and all private destination leases.
 void validate_cache_page_copies(
