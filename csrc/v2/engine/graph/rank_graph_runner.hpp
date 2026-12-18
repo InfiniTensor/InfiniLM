@@ -9,9 +9,6 @@
 #include "padded_prefill.hpp"
 #include "piecewise_prefill.hpp"
 #include "prefill_body.hpp"
-#if __has_include(<base/hygon_moe_policy.h>)
-#include <base/hygon_moe_policy.h>
-#endif
 #include <cstdlib>
 #include <map>
 #include <spdlog/spdlog.h>
@@ -70,30 +67,11 @@ public:
                 }
             }
         }
-        // Graph coverage is independent of scheduler capacity. By default
-        // keep the direct-route limit to bound graph-pinned workspaces.
+        const auto *override_shapes = std::getenv("INFINILM_V2_GRAPH_SHAPES");
         const auto &config = *model.get_model_config();
-        if (config.get<std::string>("model_type") == "qwen3_moe") {
-#if __has_include(<base/hygon_moe_policy.h>)
-            const auto topk = config.get<size_t>("num_experts_per_tok");
+        if (!requested_limit && !override_shapes && config.get<std::string>("model_type") == "qwen3_moe") {
             const auto local_experts = config.get<size_t>("num_experts") / (active_experts ? active_experts->rank.tp_size : 1);
-            // Dense EP sees all groups' routes but only this rank's weights.
-            auto routes = infini::ops::hygon_moe::SparseRouteLimit(local_experts) / groups;
-#ifdef INFINIOPS_HYGON_MOE_GROUPED_CAPTURE
-            // One tile per route is the worst case for the GEMM grid's Y
-            // dimension. Only expand coverage on explicit request, and only
-            // for the bias-free BF16 path with a compatible AOT provider.
-            if (requested_limit && config.get_dtype() == runtime::DataType::kBFloat16 && infini::ops::hygon_moe::HasGroupedCapture() && infini::ops::hygon_moe::GroupedShape(config.get<size_t>("hidden_size"), config.get<size_t>("moe_intermediate_size"), config.get_or<size_t>("moe_align_block_size", 16))) {
-                routes = 65535 / groups;
-            }
-#endif
-            if (!topk || topk > routes) {
-                throw std::invalid_argument("Invalid Qwen3 MoE route count for decode graphs");
-            }
-            limit = std::min(limit, routes / topk);
-#else
-            throw std::invalid_argument("Qwen3 MoE graphs require InfiniOps with Hygon sparse decode support");
-#endif
+            limit = std::min(limit, auto_moe_decode_graph_limit(local_experts, config.get<size_t>("num_experts_per_tok"), groups));
         }
         // Warmup and recording use the same rank-local dispatcher. Its
         // workspace is reused in stream order; weights still belong to each
@@ -108,7 +86,7 @@ public:
         const auto usable = pages - size_t(padded_full_ || active_experts);
         const auto cap = std::min({usable, cfg->max_batch_size(), limit});
         row_capacity_ = std::min(usable, cfg->max_batch_size());
-        auto descriptors = graph_capture_plan(cap, std::getenv("INFINILM_V2_GRAPH_SHAPES"), graphs.decode_sizes);
+        auto descriptors = graph_capture_plan(cap, override_shapes, graphs.decode_sizes);
         const auto prefill_tokens = normalized_prefill_tokens(graphs.prefill_tokens);
         for (auto n : prefill_tokens) {
             descriptors.emplace_back(0, n);
@@ -204,7 +182,7 @@ public:
                 auto graph = recording.finish();
                 const auto report = graph->execution_report();
                 if (!report.device_graph_segments || report.host_segments) {
-                    throw std::runtime_error("V2 full capture did not produce a device-only graph: " + report.fallback_reason);
+                    throw std::runtime_error("V2 full capture did not produce a device-only graph for rows=" + std::to_string(rows) + " tokens=" + std::to_string(tokens) + ": " + report.fallback_reason);
                 }
                 auto result = execution::graph::GraphTensor(rt, output, execution::graph::GraphTensor::SnapshotPolicy::kBlob);
                 ranks.wait();

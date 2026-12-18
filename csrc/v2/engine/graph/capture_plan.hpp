@@ -60,6 +60,18 @@ inline size_t auto_decode_graph_limit(size_t total_mib, size_t tp_size) {
     return 512;
 }
 
+// Budget pinned workspaces for automatic MoE capture. Each EP rank sees
+// routes from every attention group. Explicit shapes bypass this estimate;
+// warmup and recording determine whether the actual operators can capture.
+inline size_t auto_moe_decode_graph_limit(size_t local_experts, size_t topk, size_t groups) {
+    constexpr size_t route_budget = 65535;
+    const size_t routes = local_experts > route_budget / 4 ? route_budget : 4 * local_experts;
+    if (!groups || !topk || routes / groups < topk) {
+        throw std::invalid_argument("MoE automatic graph budget cannot cover a decode row; specify explicit decode sizes");
+    }
+    return routes / groups / topk;
+}
+
 inline size_t positive_graph_parameter(std::string_view s) {
     size_t n{};
     auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), n);
