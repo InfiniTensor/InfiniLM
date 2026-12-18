@@ -3,6 +3,7 @@
 #include "../../weights/weights.hpp"
 #include "execution_ticket.hpp"
 #include "runtime/runtime.hpp"
+#include "sparse/dispatch.hpp"
 #include "spdlog/spdlog.h"
 #include <algorithm>
 #include <atomic>
@@ -16,6 +17,18 @@
 namespace infinilm::v2::engine {
 using namespace ::infinilm::engine;
 namespace {
+
+// CommunicationGroup already bootstraps a second, node-major world. Only
+// the transport sees these topology fields; no layer or KV pool is staged.
+distributed::DistConfig bootstrap_layout(distributed::DistConfig layout, const NodeConfig &nodes) {
+    if (nodes.count > 1) {
+        layout.pp_size = static_cast<int>(nodes.count);
+        layout.pp_stage = static_cast<int>(nodes.rank);
+        layout.master_addr = nodes.address;
+        layout.master_port = nodes.port;
+    }
+    return layout;
+}
 
 // Checked value issuer only: no identities/leases/requests stored globally.
 // Unique across live engines/resets in this native process; never wraps.
@@ -119,8 +132,8 @@ InferEngine::InferEngine(
     std::optional<infinilm::runtime::DataType> kv_cache_dtype,
     bool use_mla,
     const std::string &weight_load_mode,
-    bool pre_transpose, GraphCaptureOptions graphs)
-    : communication_group_(distributed_config, device_type),
+    bool pre_transpose, GraphCaptureOptions graphs, size_t dp_size, bool grouped_experts, const NodeConfig &nodes)
+    : communication_group_(bootstrap_layout(distributed_config, nodes), device_type),
       model_config_(std::move(model_config)),
       attention_backend_(attention_backend),
       weight_load_mode_(weight_load_mode),
@@ -150,8 +163,8 @@ InferEngine::InferEngine(
         attention_backend,
         this->model_config_,
         use_mla,
-        distributed_config.moe_ep_backend,
-        distributed_config.moe_ep_size,
+        // Only the sparse blocks see EP. The model factory and KV cache use attention TP.
+        "disabled", 1,
         pre_transpose);
 
     // Only support offline int8 kv cache quantization in this version
@@ -164,17 +177,67 @@ InferEngine::InferEngine(
     }
     // Create one RankWorker per rank
     int local_tp_size = communication_group_.tp_size();
+    if (!dp_size || local_tp_size % dp_size) {
+        throw std::invalid_argument("attention DP must divide the number of devices");
+    }
+    const size_t tp = local_tp_size / dp_size;
+    const auto &devices = distributed_config.tp_device_ids;
+    const bool replicas = dp_size > 1 || nodes.count > 1;
+    if (nodes.count > 1 && enable_graph_compiling) {
+        // Bootstrap sequentially on the same rendezvous endpoint. Captured
+        // network collectives must not share the eager EP submission queue.
+        graph_expert_group_ = std::make_unique<distributed::CommunicationGroup>(
+            bootstrap_layout(distributed_config, nodes), device_type);
+    }
+    if (replicas) {
+        for (size_t dp = 0; dp < dp_size; ++dp) {
+            auto first = devices.begin() + dp * tp;
+            distributed::DistConfig group(std::vector<int>(first, first + tp));
+            attention_groups_.push_back(std::make_unique<distributed::CommunicationGroup>(group, device_type));
+        }
+        spdlog::info("V2 parallel groups: attention TP={} DP={}, expert EP={} ({}) exchange={}", tp, nodes.count * dp_size, nodes.count * local_tp_size, distributed_config.moe_ep_backend, model_config_->get_or<std::string>("v2_dp_comm_strategy", "gather"));
+    }
     barrier_ = std::make_unique<RankBarrier>((size_t)local_tp_size);
     workers_.reserve(local_tp_size);
     try {
         for (int r = 0; r < local_tp_size; ++r) {
+            auto world = communication_group_.get_rank_info(r);
+            if (nodes.count > 1) {
+                world.tp_size = world.world_size;
+                world.tp_rank = world.world_rank;
+                world.comm = world.world_comm;
+                world.pp_size = 1;
+                world.pp_stage = 0;
+            }
+            std::optional<ExpertParallel> experts;
+            if (distributed_config.moe_ep_size > 1) {
+                const bool sparse_prefill = distributed_config.moe_ep_backend == "sparse-prefill";
+                const bool sparse = sparse_prefill || distributed_config.moe_ep_backend == "sparse";
+                auto placement = layers::moe::make_ep_config(sparse ? "local_allreduce" : distributed_config.moe_ep_backend,
+                                                             distributed_config.moe_ep_size, world.tp_size, world.tp_rank);
+                experts.emplace(ExpertParallel{world, placement, nodes.rank * dp_size + r / tp, tp, model_config_->get<size_t>("hidden_size"), model_config_->get_dtype(), {}, {}, {}});
+                if (model_config_->get_or<std::string>("v2_dp_comm_strategy", "gather") == "sum-len") {
+                    experts->exchange = ExpertParallel::Exchange::SumLen;
+                }
+                if (graph_expert_group_) {
+                    experts->graph_comm = graph_expert_group_->get_rank_info(r).world_comm;
+                }
+                if (sparse) {
+                    experts->sparse_prefill_only = sparse_prefill;
+                    experts->sparse = std::make_shared<SparseDispatch>(
+                        barrier_.get(), attention_groups_.at(r / tp)->get_rank_info(r % tp).comm,
+                        model_config_->get<size_t>("num_experts") / world.tp_size,
+                        model_config_->get<size_t>("num_experts_per_tok"), experts->hidden_size,
+                        model_config_->get<size_t>("moe_intermediate_size"), model_config_->get_or<size_t>("moe_align_block_size", 16), grouped_experts);
+                }
+            }
             workers_.emplace_back(std::make_unique<RankWorker>(
                 infinilm_config,
-                communication_group_.get_rank_info(r),
+                replicas ? attention_groups_[r / tp]->get_rank_info(r % tp) : world,
                 cache_config_ != nullptr ? cache_config_.get() : nullptr,
                 barrier_.get(),
                 enable_graph_compiling,
-                attention_backend_, nsa_pool_epoch_, graphs));
+                attention_backend_, nsa_pool_epoch_, graphs, std::move(experts)));
         }
 
         for (auto &worker : workers_) {
@@ -201,6 +264,9 @@ InferEngine::InferEngine(
 // load_param
 //------------------------------------------------------
 void InferEngine::load_param(const std::string &name, const infinilm::runtime::Tensor &param) {
+    if (get_dist_config().moe_ep_size > 1) {
+        return load_params({{name, param}}, true);
+    }
     std::lock_guard<std::mutex> submission_lock(submission_mutex_);
     if (weight_state_ != WeightState::Loading) {
         throw std::logic_error("weights can only be loaded while the engine is Loading");
@@ -237,6 +303,20 @@ void InferEngine::load_params(const std::unordered_map<std::string, infinilm::ru
         }
         if (!duplicates.empty()) {
             throw std::runtime_error(weight_key_error("Duplicate", std::move(duplicates)));
+        }
+        if (get_dist_config().moe_ep_size > 1) {
+            // Non-owners omit the parameter entirely. Validate against the union
+            // before per-rank loading; finalization still checks exact coverage.
+            if (strict) {
+                const auto keys = state_dict_keys();
+                const std::unordered_set<std::string> expected(keys.begin(), keys.end());
+                for (const auto &[key, _] : params) {
+                    if (!expected.count(key)) {
+                        throw std::runtime_error("Unexpected EP parameter: " + key);
+                    }
+                }
+            }
+            strict = false;
         }
         if (workers_.size() <= 1 || weight_load_mode_ == "sync") {
             for (auto &worker : workers_) {
@@ -489,6 +569,9 @@ InferEngine::Input::to_model_input(
 }
 
 InferEngine::Output InferEngine::forward(const InferEngine::Input &input) {
+    if (!attention_groups_.empty()) {
+        throw std::logic_error("DP attention requires a coordinated replica batch");
+    }
     std::lock_guard<std::mutex> submission_lock(submission_mutex_);
     if (weight_state_ == WeightState::Failed
         || weight_state_ == WeightState::Finalizing

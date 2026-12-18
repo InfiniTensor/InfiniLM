@@ -48,20 +48,24 @@ struct RankTicket {
         pending = false;
     }
 
-    std::array<Tensor, 8> stage(runtime::Runtime &rt, const Fields &fields, const Tensor &previous,
-                                const std::vector<size_t> &source_rows, const Tensor &source_table,
-                                const std::shared_ptr<runtime::Memory> &fixed_gpu = {}, size_t fixed_width = 0,
-                                size_t piecewise_rows = 0) {
+    void prepare_event(runtime::Runtime &rt) {
         if (pending) {
             throw std::logic_error("reused a pending V2 ticket");
         }
         device = rt.device();
-        padded_prefill_graph = false;
-        piecewise_graph = fixed_gpu && piecewise_rows;
-        full_graph = fixed_gpu && !piecewise_graph;
         if (!event) {
             INFINILM_CHECK_ERROR(infini::rt::runtime::EventCreate(&event));
         }
+    }
+
+    std::array<Tensor, 8> stage(runtime::Runtime &rt, const Fields &fields, const Tensor &previous,
+                                const std::vector<size_t> &source_rows, const Tensor &source_table,
+                                const std::shared_ptr<runtime::Memory> &fixed_gpu = {}, size_t fixed_width = 0,
+                                size_t piecewise_rows = 0) {
+        prepare_event(rt);
+        padded_prefill_graph = false;
+        piecewise_graph = fixed_gpu && piecewise_rows;
+        full_graph = fixed_gpu && !piecewise_graph;
         const auto rows = source_rows.size();
         auto ids = fields[0]->value();
         if (rows > ids->numel() || (rows && !previous)) {

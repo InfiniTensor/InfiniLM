@@ -30,7 +30,8 @@ void bind_native_serving_engine(py::module_ &module) {
                          const std::string &weight_load_mode,
                          bool pre_transpose,
                          std::size_t max_num_batched_tokens, bool prefix_cache, const std::string &policy, std::size_t chunk_size,
-                         std::optional<size_t> cuda_graph_max_bs, std::vector<size_t> prefill_graph_tokens, bool padded_full, std::vector<size_t> cuda_graph_bs_decode) {
+                         std::optional<size_t> cuda_graph_max_bs, std::vector<size_t> prefill_graph_tokens, bool padded_full, std::vector<size_t> cuda_graph_bs_decode, size_t dp_size, bool grouped_experts,
+                         size_t nnodes, size_t node_rank, const std::string &master_address, int master_port, std::vector<int> step_peers) {
                 const auto *paged_cache = dynamic_cast<const cache::PagedKVCacheConfig *>(cache_config.get());
                 if (paged_cache == nullptr) {
                     throw py::value_error("NativeServingEngine requires PagedKVCacheConfig");
@@ -49,7 +50,7 @@ void bind_native_serving_engine(py::module_ &module) {
                     weight_load_mode,
                     pre_transpose,
                     max_num_batched_tokens, prefix_cache, policy, chunk_size,
-                    GraphCaptureOptions{cuda_graph_max_bs, std::move(cuda_graph_bs_decode), std::move(prefill_graph_tokens), padded_full});
+                    GraphCaptureOptions{cuda_graph_max_bs, std::move(cuda_graph_bs_decode), std::move(prefill_graph_tokens), padded_full}, dp_size, grouped_experts, engine::NodeConfig{nnodes, node_rank, master_address, master_port, std::move(step_peers)});
             }),
             py::arg("config_str"),
             py::arg("distributed_config"),
@@ -62,7 +63,8 @@ void bind_native_serving_engine(py::module_ &module) {
             py::arg("weight_load_mode") = "async",
             py::arg("pre_transpose") = false,
             py::arg("max_num_batched_tokens") = 8192, py::arg("prefix_cache") = true, py::arg("policy") = "fcfs", py::arg("chunk_size") = 0, py::arg("cuda_graph_max_bs") = py::none(), py::arg("prefill_graph_tokens") = std::vector<size_t>{}, py::arg("padded_full") = false,
-            py::arg("cuda_graph_bs_decode") = std::vector<size_t>{})
+            py::arg("cuda_graph_bs_decode") = std::vector<size_t>{}, py::arg("dp_size") = 1, py::arg("grouped_experts") = false, py::arg("nnodes") = 1, py::arg("node_rank") = 0,
+            py::arg("master_address") = "", py::arg("master_port") = 0, py::arg("step_peers") = std::vector<int>{})
         .def("load_params", &NativeServingEngine::load_params, py::arg("params"), py::arg("strict") = true, py::call_guard<py::gil_scoped_release>())
         .def("state_dict_keyname", &NativeServingEngine::state_dict_keys)
         .def("state_dict", [](NativeServingEngine &self) {
@@ -84,6 +86,8 @@ void bind_native_serving_engine(py::module_ &module) {
         .def("close", &NativeServingEngine::close, py::call_guard<py::gil_scoped_release>())
         .def("submit", &NativeServingEngine::submit, py::arg("request_id"), py::arg("prompt_token_ids"), py::arg("max_new_tokens"), py::arg("eos_token_ids"), py::arg("ignore_eos") = false, py::arg("temperature") = 0.0f, py::arg("top_p") = 1.0f, py::arg("top_k") = 1, py::arg("server_pre_submit_ms") = 0.0, py::arg("cache_salt") = "", py::call_guard<py::gil_scoped_release>())
         .def("abort", &NativeServingEngine::abort, py::call_guard<py::gil_scoped_release>())
+        .def_property_readonly("active_cluster_step", &NativeServingEngine::active_cluster_step)
+        .def_property_readonly("cluster_stopped", &NativeServingEngine::cluster_stopped)
         .def("poll", [](NativeServingEngine &engine, std::size_t max_events, std::size_t timeout_ms) {
                 std::vector<NativeServingEngine::Event> events;
                 {

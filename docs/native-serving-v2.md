@@ -58,7 +58,7 @@ or require a FlashInfer installation.
 
 For opt-in **padded full prefill** on NVIDIA FlashAttention:
 ```bash
---enable-graph --prefill-cuda-graph-backend full --prefill-cuda-graph-tokens 16 64 256
+--enable-graph --cuda-graph-backend-prefill full --prefill-cuda-graph-tokens 16 64 256
 ```
 Each bucket captures the entire dense transformer body, attention included, once at
 startup, largest prefill bucket first. A single capture accepts different live row
@@ -134,16 +134,193 @@ Previous V2 flag spellings remain aliases, including `--model`, `--tp`,
 For tensor-sharded BF16 Qwen3 MoE, build InfiniOps with
 `-DWITH_HYGON_TRITON_MOE=ON` for the grouped prefill kernels. Use V2 with
 `--device hygon --tp-size 8 --attention-backend flash-attn --page-size 64`.
-EP and PP are not supported on this path. The optional
+This is the default when `--ep-size` is omitted. The optional
 `--moe-align-block-size {16,32,64}` sets the expert routing tile, **not**
 the KV page size. Start with 64 for large prefill batches on gfx936 with
 the Triton provider. Without an override the model setting or 16 is used.
 
-`--enable-graph` covers sparse decode only. InfiniOps limits capture to
+`--enable-graph` automatically covers direct-route decode up to
 `min(65535, 4 * num_experts) / num_experts_per_tok` whole rows (64 rows
 for 128 experts and top-8 routing). This further limits the graph coverage
-below, not request admission. Larger batches, prefill and mixed batches
-run eagerly. Do not enable prefill graph buckets for this model.
+below, not request admission. Explicit decode sizes can also use the
+Hygon AOT Triton BF16 MoE kernel when built and warmed on the owner. See
+[graph limits and EP groups](v2-multinode-dp-ep.md#hygon-expert-dispatch-and-graphs).
+Prefill and mixed batches run eagerly for Qwen3 MoE.
+
+### Backend names
+
+Use [upstream SGLang names](https://docs.sglang.io/docs/advanced_features/server_arguments)
+where the behavior matches. V2 implements a subset, not the vendor fork's whole CLI.
+
+- `--attn-dp-size N` (also `--attention-data-parallel-size N`) divides the TP
+  world into attention groups. V2 uses one
+  scheduler, not independent model replicas. The earlier `--dp-size N
+  --enable-dp-attention` remains valid; do not combine the two forms.
+- `--moe-runner-backend auto` keeps the native runner. `deep_gemm` is the
+  canonical spelling; the earlier `deepgemm` remains an alias. V2's
+  `sparse` and `sparse-prefill` transports are not DeepEP.
+- `--cuda-graph-backend-decode full|disabled` selects decode graphs or eager.
+  V2 still defaults to eager. `--cuda-graph-backend-prefill full|disabled`
+  selects padded full graphs or no prefill capture. V2 also supports its own
+  `piecewise` mode, not SGLang's `breakable`. Prefill capture requires decode
+  capture. Use token buckets for packed tokens, not row counts.
+- `--enable-graph`, `--disable-cuda-graph` and the old prefill flag remain
+  compatible. Attention choices `flash-attn` and `paged-attn` identify the
+  actual V2 implementations; neither is an alias for FA3.
+
+### Single-node DP attention and expert parallelism
+
+For BF16 Qwen3 MoE on eight Hygon devices, run:
+
+```bash
+python3 -m infinilm.v2.server.inference_server \
+    --model-path /models/Qwen3-30B-A3B --device hygon \
+    --tp-size 8 --attn-dp-size 2 --ep-size 8 \
+    --attention-backend flash-attn --page-size 64 --max-total-tokens 8192 \
+    --max-running-requests 16 --chunked-prefill-size 256 --max-prefill-tokens 512 \
+    --disable-cuda-graph --host 127.0.0.1 --port 18946
+```
+
+- `--tp-size` is the device world size. Attention TP is world size divided by
+  DP size: ranks 0-3 and 4-7 process different requests. The scheduler assigns
+  replicas round-robin on admission. KV pages and radix matches never migrate.
+- `--ep-size` must equal the world size for EP, and divide the expert count.
+  Each rank owns 16 complete experts in this example. Omit the attention DP flag to
+  test EP with one attention group.
+- The global scheduler allocates from a **single** logical page budget, not
+  two independent pools. An idle replica has zero rows. It runs the expert
+  layers in model order without attention, KV writes, logits or sampling.
+- When all groups contribute equally many tokens and the activation length
+  divides evenly among TP lanes, each lane contributes a disjoint slice to
+  one world all-gather. Otherwise, broadcast only nonempty groups in replica
+  order, without padding. Both paths sum expert outputs across the EP world.
+  The coordinator waits for all group tickets before scheduling the next step.
+  See [multi-node DP + EP](v2-multinode-dp-ep.md) for routing across hosts,
+  graph limits, coordinated shutdown and multi-node failure semantics.
+
+To check replica transitions, first run the example server without the DP and
+EP flags and record a TP-only reference. Restart with the example flags and
+then with `--attn-dp-size 8` for the second command. Use the same model, tokenizer,
+attention backend and page size in all runs.
+
+```bash
+python3 test/native/v2/dp_ep_parity.py --model /models/Qwen3-30B-A3B --output /tmp/tp.json
+python3 test/native/v2/dp_ep_parity.py --model /models/Qwen3-30B-A3B --reference /tmp/tp.json --output /tmp/dp.json
+```
+
+The probe compares greedy content, completion counts and finish reasons across
+waves of 1, 4, 1, 8 and 1 requests. The four-request wave includes a prompt
+longer than the example chunk size. This checks idle groups rejoining without
+a dummy user request; it is not a logit comparison.
+
+#### Selecting the expert transport
+
+`--moe-a2a-backend none` (default) uses the dense exchange above. The optional
+Hygon BF16 provider offers two alternatives:
+
+- `sparse`: send a row once per distinct expert owner, including owner-local
+  IDs and scores, then return weighted partial sums. Idle ranks can still
+  receive and compute expert work. Empty receives skip the local MoE runner.
+- `sparse-prefill`: use sparse routing for prefill and mixed batches, and
+  dense exchange for pure decode. The coordinator tags the **global** batch
+  before submission. Idle replicas and replicas with only decode rows never
+  choose their collective sequence from local row counts.
+
+Build the optional provider from the InfiniLM root after installing InfiniCCL
+and V2. This example uses gfx936. Use the architecture of the target device
+and the same RCCL library as InfiniCCL. The default path needs no provider.
+
+```bash
+export LD_LIBRARY_PATH="$INFINI_ROOT/lib:/opt/dtk/lib:$LD_LIBRARY_PATH"
+/opt/dtk/bin/hipcc -std=c++17 -O3 --offload-arch=gfx936 \
+    -shared -fPIC -I"$INFINI_ROOT/include" csrc/v2/engine/sparse/hygon.hip \
+    -L"$INFINI_ROOT/lib" -linfiniccl -lrccl -o "$INFINI_ROOT/lib/libinfinilm_v2_sparse_hygon.so"
+```
+
+Add `--moe-a2a-backend sparse-prefill` to the example above. The provider
+uses grouped point-to-point exchanges, not DeepEP. Counts and route bounds
+are synchronized to the host once per layer; activations remain on device.
+The all-sparse backend is eager-only. Hygon DP + EP decode graphs are
+experimental with dense or split dispatch and a fixed KV capacity. Only
+uniform physical decode waves replay global collectives. Multi-node EP can
+pad short groups, including idle ones, to the same captured size. Replay
+requires identical binaries and graph settings on all nodes.
+
+For a device-side routing check and a full-weight lifecycle test (stop the
+server first):
+
+```bash
+/opt/dtk/bin/hipcc -std=c++17 --offload-arch=gfx936 -Icsrc \
+    test/native/v2/sparse_routes.hip -L"$INFINI_ROOT/lib" \
+    -linfinilm_v2_sparse_hygon -o /tmp/v2-routes
+/tmp/v2-routes
+timeout -k 5s 135s python3 -u test/native/v2/dp_ep_lifecycle.py \
+    --model /models/Qwen3-30B-A3B --device hygon --tp 8 --ep-size 8 --attn-dp-size 2 \
+    --max-total-tokens 16384 --max-running-requests 16 --attention-backend flash-attn --page-size 64 --temperature 0 \
+    --chunked-prefill-size 2048 --max-prefill-tokens 2048 --moe-a2a-backend sparse-prefill
+```
+
+The lifecycle probe checks in-flight and queued cancellation, subsequent
+progress and page reclamation. Run fault injection only in a disposable
+process. The test proxy `test/native/v2/ep_pack_fault.cc` injects a pack
+failure before exchanging rows (use `--expect-failure` and set
+`V2_TEST_REAL_PROVIDER` to the absolute provider path). The EP8-only
+`ep_fault.cc` preload shim reports a collective failure after enqueue.
+The expected result is process exit 86, not recovery or a retry.
+
+#### Grouped BF16 experts on Hygon
+
+On the qualified Hygon DTK 26.04.1 / gfx936 image, install the sparse provider
+above and build the optional grouped provider. Use the DeepGEMM package from
+the same image. This is a vendor code object, not the NVIDIA DeepGEMM API.
+
+```bash
+/opt/dtk/bin/hipcc -O3 -std=c++17 --offload-arch=gfx936 -shared -fPIC \
+    csrc/v2/engine/sparse/grouped.hip \
+    -o "$INFINI_ROOT/lib/libinfinilm_v2_grouped_hygon.so"
+```
+
+Add these flags to the eager DP+EP command:
+
+```text
+--moe-a2a-backend sparse-prefill --moe-runner-backend deep_gemm
+```
+
+The runner setting applies only to sparse exchanges. Pure decode in this
+configuration still uses V2's native expert path. Use `--moe-runner-backend native` with the same transport for a control. The default engine
+does not import DeepGEMM or open either provider. An explicit request for an
+unavailable provider is an error, not a silent downgrade.
+
+The Python import sets the vendor assembly path. The provider loads the
+W16A16 BF16 contiguous **mode 1000** assembly in each worker's HIP context:
+the vendor Python binding caches a process-wide function handle which was
+unsafe with multiple devices in one process. V2 builds the two indirect
+descriptors on the worker stream and uses the original BF16 expert weights.
+The assembly ABI is vendor-specific. Requalify when changing DTK/DeepGEMM.
+The reference image contains
+`DeepGemm_W16A16_BF16_PERCHANNEL_ASM_TN_MT256X256X64_BF16.co`, SHA256
+`1a93ae1148dbf7359f3b243893bced86f64a226748741b0a065d13029493e66c`.
+
+No request count or context length selects this kernel. Per-expert counts
+travel with the existing split exchange, including on idle ranks. Each
+nonempty expert gets as many 256-row tiles as needed, empty experts get
+none. Projection output widths H and 2*D must be 256-aligned and matrix
+strides must fit the assembly's 32-bit fields. Scratch space follows routed
+rows in the **current step**, not the entire context. Chunk prefill bounds
+that step; routing skew and tile padding still affect peak memory. The
+sparse exchange itself cannot replay; split dispatch uses dense exchange
+for decode graphs.
+
+For a single-device check in the image, use `python3 test/native/v2/grouped_bf16.py`
+after setting the library path above.
+
+### Multi-node DP attention + EP (experimental)
+
+See [the V2 multi-node guide](v2-multinode-dp-ep.md) for the Qwen3 MoE
+server commands. With `--nnodes`, the TP, attention-DP and EP sizes are
+global. Each node runs an engine with its own scheduler and KV pool. The
+public endpoint and placement coordinator run on node 0. This is an eager
+path; no cross-node graph replay or pipeline stages are implied.
 
 ### CUDA graph coverage
 

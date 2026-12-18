@@ -53,6 +53,9 @@ void EventLoop::close() {
         }
         scheduler_.stopping_ = true;
     }
+    if (steps_) {
+        steps_->request_stop();
+    }
     scheduler_.scheduler_cv_.notify_all();
     scheduler_.event_cv_.notify_all();
     if (scheduler_thread_.joinable()) {
@@ -67,7 +70,7 @@ void EventLoop::run() noexcept {
     try {
         std::array<std::shared_ptr<ExecutionTicket>, 2> slots;
         std::unique_ptr<CompletionWorker> completions;
-        if (tickets_) {
+        if (tickets_ && !replica_forward_) {
             for (auto &slot : slots) {
                 slot = std::make_shared<ExecutionTicket>(tp_size_);
             }
@@ -95,9 +98,14 @@ void EventLoop::run() noexcept {
                 std::unique_lock<std::mutex> lock(scheduler_.scheduler_mutex_);
                 woke_from_idle = scheduler_.waiting_queue_.empty() && scheduler_.running_batch_.empty();
                 scheduler_.scheduler_cv_.wait(lock, [&] {
-                    return scheduler_.stopping_ || !scheduler_.waiting_queue_.empty() || !scheduler_.running_batch_.empty();
+                    return steps_ || scheduler_.stopping_ || !scheduler_.waiting_queue_.empty() || !scheduler_.running_batch_.empty();
                 });
                 if (scheduler_.stopping_) {
+                    if (steps_) {
+                        lock.unlock();
+                        steps_->request_stop();
+                        steps_->agree(std::vector<size_t>(scheduler_.dp_size_), false);
+                    }
                     break;
                 }
                 if (woke_from_idle) {
@@ -111,8 +119,29 @@ void EventLoop::run() noexcept {
             auto preparation_start = Clock::now();
             auto batch = scheduler_.get_next_batch_to_run();
             auto schedule_end = Clock::now();
-            if (batch.empty()) {
+            if (batch.empty() && !steps_) {
                 std::this_thread::yield();
+                continue;
+            }
+            if (replica_forward_) {
+                // A step spans all attention groups, including those with zero live requests.
+                auto ids = replica_forward_(batch);
+                if (steps_ && steps_->stopped()) {
+                    std::lock_guard lock(scheduler_.scheduler_mutex_);
+                    scheduler_.stopping_ = true;
+                    scheduler_.event_cv_.notify_all();
+                    spdlog::info("V2 DP coordinator: all nodes agreed to stop");
+                    return;
+                }
+                if (batch.empty()) {
+                    continue;
+                }
+                if (ids.size() != batch.requests.size()) {
+                    throw std::logic_error("invalid DP completion");
+                }
+                scheduler_.process_batch_result(batch, ids.data(), schedule_end - preparation_start,
+                                                Clock::now() - schedule_end, schedule_end - scheduler_.previous_step_end_);
+                scheduler_.previous_step_end_ = Clock::now();
                 continue;
             }
             auto input = BatchInputBuilder::build(batch, scheduler_.block_size_, tickets_ ? &pages : nullptr);
@@ -242,9 +271,15 @@ void EventLoop::run() noexcept {
             scheduler_.previous_step_end_ = Clock::now();
         }
     } catch (...) {
+        if (steps_) {
+            steps_->interrupt();
+        }
         const auto failure = std::current_exception();
         {
             std::lock_guard<std::mutex> lock(scheduler_.scheduler_mutex_);
+            if (scheduler_.stopping_) {
+                return;
+            }
             scheduler_.scheduler_failure_ = failure;
             scheduler_.stopping_ = true;
         }

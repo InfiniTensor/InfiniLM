@@ -36,12 +36,14 @@ public:
         const std::string &weight_load_mode,
         bool pre_transpose,
         std::size_t max_num_batched_tokens, bool prefix_cache, const std::string &policy, std::size_t chunk_size,
-        GraphCaptureOptions graphs = {});
+        GraphCaptureOptions graphs = {}, size_t dp_size = 1, bool grouped_experts = false, const engine::NodeConfig &nodes = {});
 
     ~NativeServingEngine();
 
     void start();
     void close();
+    uint64_t active_cluster_step() { return loop_.steps() ? loop_.steps()->active_step() : 0; }
+    bool cluster_stopped() { return loop_.steps() && loop_.steps()->stopped(); }
     void configure_kv_budget(double fraction, size_t max_pages);
     size_t kv_pages() const;
 
@@ -64,6 +66,8 @@ private:
     void finalize_cache_before_compile() override;
     double static_fraction_{};
     size_t max_pages_{};
+    std::vector<int64_t> forward_replicas(const ScheduleBatch &batch);
+    std::vector<std::shared_ptr<ExecutionTicket>> replica_tickets_;
     Scheduler scheduler_;
     EventLoop loop_;
 };

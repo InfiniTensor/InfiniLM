@@ -77,6 +77,7 @@ def resolve_max_running_requests(requested, token_capacity, model_config):
 class NativeModelEngine(_native_v2.NativeServingEngine):
     def __init__(self, args):
         self.hf_config = read_hf_config(args.model)
+        self.hf_config["v2_dp_comm_strategy"] = args.dp_comm_strategy
         if args.moe_align_block_size is not None:
             if self.hf_config.get("model_type") != "qwen3_moe":
                 raise ValueError("--moe-align-block-size requires Qwen3 MoE")
@@ -94,7 +95,23 @@ class NativeModelEngine(_native_v2.NativeServingEngine):
         self.supports_stochastic_sampling = _native_v2.supports_stochastic_sampling(
             device._underlying.type
         )
-        distributed = DistConfig(args.tp)
+        ep = getattr(args, "ep_size", 1)
+        grouped = getattr(args, "moe_runner_backend", "auto") == "deep_gemm"
+        if grouped:
+            # DTK initializes the assembly search path and compute-unit count here.
+            import deepgemm  # noqa: F401
+
+        transport = getattr(args, "moe_a2a_backend", "none")
+        nodes = getattr(args, "nnodes", 1)
+        self._node_rank = getattr(args, "node_rank", 0)
+        self._nodes = nodes
+        distributed = DistConfig(
+            args.tp // nodes,
+            moe_ep_backend=transport
+            if transport != "none"
+            else ("local_allreduce" if ep > 1 else "disabled"),
+            moe_ep_size=ep,
+        )
         tokens = args.num_blocks * args.block_size
         self.max_running_requests = resolve_max_running_requests(
             args.max_batch_size, tokens, self.hf_config
@@ -130,6 +147,13 @@ class NativeModelEngine(_native_v2.NativeServingEngine):
             getattr(args, "piecewise_cuda_graph_tokens", None) or [],
             getattr(args, "prefill_cuda_graph_backend", "piecewise") == "full",
             getattr(args, "cuda_graph_bs_decode", None) or [],
+            getattr(args, "dp_size", 1) // nodes,
+            grouped,
+            nodes,
+            self._node_rank,
+            getattr(args, "master_address", ""),
+            getattr(args, "bootstrap_port", 0),
+            getattr(args, "step_peers", []),
         )
         if fraction is not None:
             self.configure_kv_budget(fraction, args.num_blocks)
@@ -151,7 +175,25 @@ class NativeModelEngine(_native_v2.NativeServingEngine):
     def state_dict_keyname(self):
         return list(super().state_dict_keyname())
 
+    def _owns_weight(self, key):
+        _, matched, suffix = key.partition(".mlp.experts.")
+        if not matched:
+            return True
+        expert = int(suffix.split(".", 1)[0])
+        total = self.hf_config["num_experts"]
+        if not 0 <= expert < total:
+            raise ValueError(f"Invalid expert index: {key}")
+        return expert // (total // self._nodes) == self._node_rank
+
     def load_state_dict(self, state_dict, strict=None):
+        if self._nodes > 1:
+            # Only filter experts of other nodes. Keep strict validation of all
+            # shared keys and of every expert that this node actually owns.
+            state_dict = {
+                key: value
+                for key, value in state_dict.items()
+                if self._owns_weight(key)
+            }
         super().load_params(
             {name: parameter._underlying for name, parameter in state_dict.items()},
             strict=True if strict is None else strict,
@@ -230,6 +272,14 @@ class NativeServer:
                     if queue.full():
                         queue.get_nowait()
                     queue.put_nowait(None)
+                return
+            if (
+                not events
+                and getattr(self.args, "nnodes", 1) > 1
+                and self.engine.cluster_stopped
+            ):
+                for request_id in list(self.request_queues):
+                    self.interrupt(request_id, 503, "DP cluster stopping")
                 return
             for event in events:
                 queue = self.request_queues.get(event["request_id"])
@@ -621,6 +671,18 @@ def parse_args(argv=None):
     parser.add_argument(
         "--tp-size", "--tensor-parallel-size", "--tp", dest="tp", type=int, default=1
     )
+    parser.add_argument(
+        "--watchdog-timeout",
+        type=float,
+        default=None,
+        help="Multi-node EP only: terminate an unresponsive forward step after this many seconds (default 300).",
+    )
+    parser.add_argument("--nnodes", type=int, default=1)
+    parser.add_argument("--node-rank", type=int, default=0)
+    parser.add_argument(
+        "--dist-init-addr",
+        help="Coordinator IPv4 address:port; next port reserved for InfiniCCL",
+    )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=30000)
     parser.add_argument(
@@ -728,8 +790,12 @@ def parse_args(argv=None):
         help="Expert routing tile size for Qwen3 MoE (default: model setting or 16).",
     )
     graph = parser.add_mutually_exclusive_group()
+    graph.add_argument("--cuda-graph-backend-decode", choices=("full", "disabled"))
     graph.add_argument(
-        "--disable-cuda-graph", dest="enable_graph", action="store_false"
+        "--disable-cuda-graph",
+        "--disable-decode-cuda-graph",
+        dest="enable_graph",
+        action="store_false",
     )
     graph.add_argument("--enable-graph", dest="enable_graph", action="store_true")
     parser.set_defaults(enable_graph=False)  # V2's validated default path is eager.
@@ -748,7 +814,7 @@ def parse_args(argv=None):
         type=int,
         nargs="+",
         metavar="N",
-        help="Capture only these exact decode batch sizes. Unlisted sizes run eager. Requires --enable-graph.",
+        help="Capture these decode batch sizes. Multi-node EP may pad smaller groups to a shared captured size; otherwise unlisted sizes run eager. Requires --cuda-graph-backend-decode full.",
     )
     parser.add_argument(
         "--piecewise-cuda-graph-tokens",
@@ -757,15 +823,131 @@ def parse_args(argv=None):
         nargs="*",
         metavar="N",
         help="Capture prefill and mixed transformer bodies by packed token count (exact for piecewise; rounded up for full). "
-        "With no sizes, use the configured chunk/token budget. Requires --enable-graph.",
+        "With no sizes, use the configured chunk/token budget. Requires --cuda-graph-backend-decode full.",
     )
-    parser.add_argument(
+    prefill_graph = parser.add_mutually_exclusive_group()
+    prefill_graph.add_argument(
+        "--cuda-graph-backend-prefill",
         "--prefill-cuda-graph-backend",
-        choices=("piecewise", "full"),
+        dest="prefill_cuda_graph_backend",
+        choices=("piecewise", "full", "disabled"),
         default="piecewise",
         help="Full captures attention with padded rows and tokens; piecewise keeps attention eager.",
     )
+    prefill_graph.add_argument(
+        "--disable-prefill-cuda-graph",
+        dest="prefill_cuda_graph_backend",
+        action="store_const",
+        const="disabled",
+    )
+    dp = parser.add_mutually_exclusive_group()
+    dp.add_argument(
+        "--attn-dp-size",
+        "--attention-data-parallel-size",
+        type=int,
+        help="Attention groups within the TP world.",
+    )
+    dp.add_argument(
+        "--dp-size",
+        "--dp",
+        type=int,
+        default=1,
+        help="Legacy attention DP size; requires --enable-dp-attention.",
+    )
+    parser.add_argument(
+        "--expert-parallel-size",
+        "--ep-size",
+        "--ep",
+        dest="ep_size",
+        type=int,
+        default=1,
+    )
+    parser.add_argument(
+        "--dp-comm-strategy",
+        choices=["gather", "sum-len"],
+        default="gather",
+        help="Dense attention-to-MoE exchange: local TP reduction plus gather, or one global packed reduction.",
+    )
+    parser.add_argument(
+        "--moe-a2a-backend",
+        choices=["none", "sparse", "sparse-prefill"],
+        default="none",
+    )
+    parser.add_argument(
+        "--moe-runner-backend",
+        choices=["auto", "native", "deep_gemm"],
+        default="auto",
+        type=lambda name: "deep_gemm" if name == "deepgemm" else name,
+        help="auto preserves the native runner; deep_gemm selects Hygon BF16 grouped experts for sparse exchanges.",
+    )
+    parser.add_argument("--enable-dp-attention", action="store_true")
     args = parser.parse_args(argv)
+    if args.attn_dp_size is not None:
+        if args.enable_dp_attention and args.attn_dp_size == 1:
+            parser.error("--enable-dp-attention requires more than one attention group")
+        args.dp_size = args.attn_dp_size
+        args.enable_dp_attention = args.attn_dp_size > 1
+    if args.cuda_graph_backend_decode is not None:
+        args.enable_graph = args.cuda_graph_backend_decode == "full"
+    if (
+        args.prefill_cuda_graph_backend == "disabled"
+        and args.piecewise_cuda_graph_tokens is not None
+    ):
+        parser.error("disabled prefill graphs cannot have token buckets")
+    if args.dp_size < 1 or args.ep_size < 1 or args.tp < 1 or args.tp % args.dp_size:
+        parser.error(
+            "DP must divide the TP world size; all parallel sizes must be positive"
+        )
+    if (args.dp_size > 1) != args.enable_dp_attention:
+        parser.error("DP > 1 requires --enable-dp-attention and vice versa")
+    if args.dp_comm_strategy == "sum-len" and (
+        args.dp_size < 2 or args.moe_a2a_backend == "sparse"
+    ):
+        parser.error("sum-len requires DP attention and a dense expert exchange")
+    if args.moe_runner_backend == "deep_gemm" and args.moe_a2a_backend == "none":
+        parser.error("DeepGEMM requires sparse or sparse-prefill dispatch")
+    if args.moe_a2a_backend != "none" and (args.dp_size == 1 or args.device != "hygon"):
+        parser.error("sparse EP requires Hygon DP attention")
+    if args.dp_size > 1 or args.ep_size > 1:
+        if args.ep_size != args.tp:
+            parser.error("V2 expert parallelism requires --ep-size equal to --tp-size")
+    if not 0 <= args.node_rank < args.nnodes or args.dp_size % args.nnodes:
+        parser.error(
+            "each node must contain whole attention groups and have a valid --node-rank"
+        )
+    if (
+        args.ep_size > 1
+        and args.enable_graph
+        and (
+            args.device != "hygon"
+            or args.dp_size < 2
+            or args.moe_a2a_backend == "sparse"
+            or args.piecewise_cuda_graph_tokens is not None
+            or args.prefill_cuda_graph_backend == "full"
+            or args.mem_fraction_static is not None
+        )
+    ):
+        parser.error(
+            "EP graphs require Hygon DP attention, fixed KV capacity, dense decode and eager prefill"
+        )
+    if args.watchdog_timeout is not None and (
+        args.nnodes == 1
+        or not math.isfinite(args.watchdog_timeout)
+        or args.watchdog_timeout <= 0
+    ):
+        parser.error(
+            "--watchdog-timeout requires multi-node EP and a finite positive timeout"
+        )
+    if args.nnodes > 1:
+        from infinilm.v2.server.dp_coordinator import parse_address
+
+        try:
+            args.master_address, port = parse_address(args.dist_init_addr)
+        except ValueError as error:
+            parser.error(str(error))
+        args.bootstrap_port = port + 1
+        if args.port in (port, port + 1):
+            parser.error("the HTTP port conflicts with a distributed port")
     if args.block_size is None:
         args.block_size = 64 if args.device == "hygon" else 256
     if (
@@ -794,7 +976,9 @@ def parse_args(argv=None):
         parser.error("--cuda-graph-max-bs-decode must be a positive int32")
     if args.cuda_graph_bs_decode is not None:
         if not args.enable_graph:
-            parser.error("--cuda-graph-bs-decode requires --enable-graph")
+            parser.error(
+                "--cuda-graph-bs-decode requires --cuda-graph-backend-decode full"
+            )
         if "INFINILM_V2_GRAPH_SHAPES" in os.environ:
             parser.error(
                 "--cuda-graph-bs-decode conflicts with INFINILM_V2_GRAPH_SHAPES"
@@ -830,7 +1014,9 @@ def parse_args(argv=None):
     args.chunked_prefill_size = max(0, args.chunked_prefill_size)
     if args.piecewise_cuda_graph_tokens is not None:
         if not args.enable_graph:
-            parser.error("--piecewise-cuda-graph-tokens requires --enable-graph")
+            parser.error(
+                "--piecewise-cuda-graph-tokens requires --cuda-graph-backend-decode full"
+            )
         if not args.piecewise_cuda_graph_tokens:
             ceiling = min(
                 args.chunked_prefill_size or args.max_num_batched_tokens,
@@ -862,7 +1048,13 @@ def main():
         level=logging.INFO,
         format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     )
-    NativeServer(parse_args()).run()
+    args = parse_args()
+    if args.nnodes == 1:
+        NativeServer(args).run()
+    else:
+        from infinilm.v2.server.dp_coordinator import run_cluster
+
+        run_cluster(args, NativeServer)
 
 
 if __name__ == "__main__":

@@ -20,6 +20,15 @@
 
 namespace infinilm::v2::engine {
 
+// Node-major topology. Attention groups never cross the node boundary.
+struct NodeConfig {
+    size_t count{1};
+    size_t rank{};
+    std::string address;
+    int port{};
+    std::vector<int> step_peers;
+};
+
 class InferEngine {
 public:
     using Input = RankWorker::Input;
@@ -37,7 +46,7 @@ public:
         std::optional<infinilm::runtime::DataType> kv_cache_dtype = std::nullopt,
         bool use_mla = false,
         const std::string &weight_load_mode = "async",
-        bool pre_transpose = false, GraphCaptureOptions graphs = {});
+        bool pre_transpose = false, GraphCaptureOptions graphs = {}, size_t dp_size = 1, bool grouped_experts = false, const NodeConfig &nodes = {});
 
     // Load a parameter to all workers (each can extract its shard inside RankWorker)
     void load_param(const std::string &name, const infinilm::runtime::Tensor &param);
@@ -82,6 +91,8 @@ protected:
     std::vector<std::unique_ptr<RankWorker>> workers_;
     std::unique_ptr<RankBarrier> barrier_;
     distributed::CommunicationGroup communication_group_;
+    std::unique_ptr<distributed::CommunicationGroup> graph_expert_group_;
+    std::vector<std::unique_ptr<distributed::CommunicationGroup>> attention_groups_;
     std::unique_ptr<cache::CacheConfig> cache_config_;
     std::shared_ptr<infinilm::config::ModelConfig> model_config_;
     backends::AttentionBackend attention_backend_ = backends::AttentionBackend::Default;

@@ -1,4 +1,5 @@
 #include "rank_worker.hpp"
+#include "v2/models/dp_model.hpp"
 #include "../../engine/distributed/communication_group.hpp"
 #include "../../layers/moe/ep/ep_config.hpp"
 #include "../../models/model_factory.hpp"
@@ -106,10 +107,11 @@ RankWorker::RankWorker(
     RankBarrier *barrier,
     bool enable_graph_compiling,
     backends::AttentionBackend attention_backend,
-    std::uint64_t nsa_pool_epoch, GraphCaptureOptions graphs)
+    std::uint64_t nsa_pool_epoch, GraphCaptureOptions graphs, std::optional<ExpertParallel> experts)
     : infinilm_config_(infinilm_config),
       model_config_(infinilm_config->model_config),
       rank_info_(rank_info),
+      experts_(std::move(experts)),
       attention_backend_(attention_backend),
       enable_graph_compiling_(enable_graph_compiling),
       graphs_(std::move(graphs)),
@@ -124,7 +126,7 @@ RankWorker::RankWorker(
         throw std::invalid_argument("padded full prefill graphs require FlashAttention and CUDA graphs");
     }
     if (cache_config != nullptr) {
-        pending_cache_config_ = physical_cache_config(*cache_config, graphs_.padded_full);
+        pending_cache_config_ = physical_cache_config(*cache_config, reserve_scratch_page());
     }
     nsa_pool_epoch_ = nsa_pool_epoch;
     // start the thread
@@ -145,6 +147,10 @@ void RankWorker::refresh_finite_paged_decode_profile() {
     if (supports_finite_paged_decode_bucket(profile)) {
         finite_paged_decode_profile_ = profile;
     }
+}
+
+size_t RankWorker::decode_bucket(size_t rows) const {
+    return graph_runner_ ? graph_runner_->decode_bucket(rows) : 0;
 }
 
 void RankWorker::wait_for_init() {
@@ -444,7 +450,7 @@ void RankWorker::reset_cache(const cache::CacheConfig *new_config, std::uint64_t
     }
     pending_nsa_pool_epoch_ = nsa_pool_epoch;
     // Store both the position and the new config
-    pending_cache_config_ = physical_cache_config(*new_config, graphs_.padded_full);
+    pending_cache_config_ = physical_cache_config(*new_config, reserve_scratch_page());
     job_cmd_ = Command::RESET_CACHE;
     has_job_ = true;
     job_done_ = false;
@@ -593,13 +599,14 @@ size_t RankWorker::kv_page_budget(double fraction) const {
     const size_t pages = kv_page_bytes_ && loaded_free_bytes_ > reserve ? (loaded_free_bytes_ - reserve) / kv_page_bytes_ : 0;
     spdlog::info("V2 KV budget: rank={} initial_free={} post_load_free={} reserve={} page_bytes={} physical_pages={}",
                  rank_info_.tp_rank, initial_free_bytes_, loaded_free_bytes_, reserve, kv_page_bytes_, pages);
-    return pages > size_t(graphs_.padded_full) ? pages - size_t(graphs_.padded_full) : 0;
+    return pages > size_t(reserve_scratch_page()) ? pages - size_t(reserve_scratch_page()) : 0;
 }
 
 //------------------------------------------------------
 // thread_loop
 //------------------------------------------------------
 void RankWorker::thread_loop() {
+    ExpertScope expert_scope(experts_ ? &*experts_ : nullptr);
     runtime::Tensor previous_v2_ids;
     try {
         {
@@ -622,10 +629,14 @@ void RankWorker::thread_loop() {
             const auto construction_ep = layers::moe::make_ep_config(infinilm_config_->moe_ep_backend,
                                                                      infinilm_config_->moe_ep_size,
                                                                      rank_info_.tp_size, rank_info_.tp_rank);
-            model_ = InfinilmModelFactory::createModel(
-                model_config_, *runtime_, rank_info_, attention_backend_, construction_ep,
-                pending_cache_config_ != nullptr ? pending_cache_config_.get() : nullptr,
-                forward_context_, infinilm_config_->use_mla);
+            if (experts_ && experts_->attention_tp < static_cast<size_t>(experts_->rank.tp_size)) {
+                model_ = create_dp_model(model_config_, *runtime_, rank_info_, attention_backend_, construction_ep,
+                                         pending_cache_config_.get(), forward_context_);
+            } else {
+                model_ = InfinilmModelFactory::createModel(
+                    model_config_, *runtime_, rank_info_, attention_backend_, construction_ep,
+                    pending_cache_config_.get(), forward_context_, infinilm_config_->use_mla);
+            }
             if (model_config_->get<std::string>("model_type") == "kimi_k3") {
                 runtime_->syncStream();
             }
@@ -802,6 +813,23 @@ void RankWorker::thread_loop() {
                         infinilm::runtime::Tensor logits;
                         infinilm::runtime::Tensor hidden_states;
                         std::optional<infinilm::execution::graph::Graph::ExecutionReport> graph_execution;
+                        if (experts_) {
+                            experts_->tokens = local_args.replica_tokens;
+                            experts_->global_has_prefill = local_args.global_has_prefill;
+                            if (experts_->idle()) {
+                                // No attention rows, but still a participant in every expert
+                                // collective. No KV write, sampling or TP token broadcast.
+                                auto &ticket = local_args.v2_ticket->ranks.at(rank_info_.tp_rank);
+                                ticket.prepare_event(*runtime_);
+                                experts_->forward_idle(*runtime_);
+                                ticket.record(*runtime_);
+                                previous_v2_ids = {};
+                                output_ = {};
+                                job_done_ = true;
+                                cv_.notify_all();
+                                continue;
+                            }
+                        }
                         auto effective_args = local_args;
                         std::shared_ptr<const nsa::Proof> nsa_proof;
                         // These retained RUN locals are OUTSIDE the inner try.
@@ -832,7 +860,10 @@ void RankWorker::thread_loop() {
                             size_t logical_kv_upper_bound = 0;
                             // Dispatch before eager table normalization: graph replay
                             // packs its own fixed-width view directly from the ticket.
-                            if (graph_runner_ && local_args.v2_ticket && !local_args.sample_all_positions) {
+                            // A graph includes global EP collectives. A rank must not
+                            // replay when a peer is idle, prefilling or has a different shape.
+                            const bool balanced_decode = !experts_ || (!experts_->global_has_prefill && std::all_of(experts_->tokens.begin(), experts_->tokens.end(), [&](size_t n) { return n == experts_->tokens.front(); }));
+                            if (graph_runner_ && balanced_decode && local_args.v2_ticket && !local_args.sample_all_positions) {
                                 const auto &a = local_args;
                                 const RankTicket::Fields fields{&a.input_ids, &a.position_ids, &a.past_sequence_lengths, &a.total_sequence_lengths, &a.input_offsets, &a.cu_seqlens, &a.block_tables, &a.slot_mapping};
                                 execution::graph::Graph::ExecutionReport report;
@@ -1145,6 +1176,9 @@ void RankWorker::thread_loop() {
                             job_done_ = true;
                         } catch (...) {
                             const auto run_error = std::current_exception(); // active catch, never destructor
+                            if (experts_ && barrier_) {
+                                barrier_->abort(run_error);
+                            }
                             if (local_args.v2_ticket) {
                                 try {
                                     runtime_->syncStream();
