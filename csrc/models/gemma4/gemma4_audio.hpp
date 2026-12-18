@@ -82,6 +82,7 @@ private:
     infinilm::runtime::Tensor q_dim_scale_;
     bool q_dim_scale_ready_{false};
     double k_scale_;
+    infinilm::runtime::Tensor qkv_weight_;
     mutable infinilm::runtime::Tensor rel_keys_cache_;
     mutable bool rel_keys_ready_{false};
 };

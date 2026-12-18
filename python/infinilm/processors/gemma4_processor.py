@@ -1,3 +1,4 @@
+import os
 import base64
 import io
 import json
@@ -144,12 +145,23 @@ class Gemma4Processor(BasicLLMProcessor):
         kwargs.pop("chat_messages", None)
         kwargs.pop("chat_template_kwargs", None)
         mode = return_tensors or "pt"
-        processed = self.hf_processor(
-            text=prompt,
-            images=images or None,
-            audio=audios or None,
-            return_tensors=mode,
-        )
+        import torch
+
+        prev_threads = torch.get_num_threads()
+        passive = (os.environ.get("OMP_WAIT_POLICY", "").upper() == "PASSIVE" or os.environ.get("KMP_BLOCKTIME") == "0")
+        target_threads = min(32 if passive else 4, os.cpu_count() or 1)
+        if images and prev_threads < target_threads:
+            torch.set_num_threads(target_threads)
+        try:
+            processed = self.hf_processor(
+                text=prompt,
+                images=images or None,
+                audio=audios or None,
+                return_tensors=mode,
+            )
+        finally:
+            if images and prev_threads < target_threads:
+                torch.set_num_threads(prev_threads)
         return processed
 
     @override
@@ -207,6 +219,9 @@ class Gemma4Processor(BasicLLMProcessor):
         return model_inputs
 
     def _append_gemma4_media_inputs(self, model_inputs, scheduler_output):
+        if not getattr(scheduler_output, "is_prefill", True):
+            return
+
         import torch
 
         from .. import _core as infinicore
@@ -215,9 +230,6 @@ class Gemma4Processor(BasicLLMProcessor):
         bounds = []
         metadata = []
         req_ids = []
-        is_prefill = getattr(scheduler_output, "is_prefill", True)
-        if not is_prefill:
-            return
         for req_id, req in enumerate(scheduler_output.scheduled_requests):
             processed = req.processed_inputs
             if processed is None:
@@ -260,7 +272,17 @@ class Gemma4Processor(BasicLLMProcessor):
                         raise RuntimeError(
                             f"Gemma4 image token mismatch: span={end - start}, expected={expected}"
                         )
-                    pv_scaled = (2.0 * (pv_valid.to(torch.float32) - 0.5)).to(self.dtype)
+                    prev_t = torch.get_num_threads()
+                    passive_t = (os.environ.get("OMP_WAIT_POLICY", "").upper() == "PASSIVE" or os.environ.get("KMP_BLOCKTIME") == "0")
+                    tgt_t = min(32 if passive_t else 4, os.cpu_count() or 1)
+                    if prev_t < tgt_t:
+                        torch.set_num_threads(tgt_t)
+                    try:
+                        pv_f32 = pv_valid if pv_valid.dtype == torch.float32 else pv_valid.to(torch.float32)
+                        pv_scaled = pv_f32.mul(2.0).sub_(1.0).to(self.dtype)
+                    finally:
+                        if prev_t < tgt_t:
+                            torch.set_num_threads(prev_t)
                     pixel_values.append(infinicore.from_torch(pv_scaled.contiguous()))
                     bounds.append(
                         infinicore.from_torch(

@@ -1,4 +1,5 @@
 #include "gemma4_audio.hpp"
+#include "../../layers/linear/dense.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -195,8 +196,13 @@ infinilm::runtime::Tensor Gemma4AudioFeedForward::forward(
     x = ffw_layer_2_->forward(runtime, x);
     x = gemma4_clamp_scalar(runtime, x, -clip, clip);
     x = post_layer_norm_->forward(runtime, x);
-    x = gemma4_mul_scalar(runtime, x, residual_weight_);
-    return gemma4_add(runtime, residual, x);
+    auto out = infinilm::runtime::Tensor::empty(runtime, residual->shape(), residual->dtype());
+    gemma4_op_checked("AudioAddScaled", [&] {
+        infinilm::execution::submit<infini::ops::Add>(
+            runtime, infini::ops::Add::DefaultConfig(runtime.device().type()),
+            residual, x, residual_weight_, out);
+    });
+    return out;
 }
 
 Gemma4AudioAttention::Gemma4AudioAttention(
@@ -249,16 +255,39 @@ Gemma4AudioAttention::Gemma4AudioAttention(
 }
 
 void Gemma4AudioAttention::process_weights_after_loading(
-    infinilm::runtime::Runtime &runtime, bool /*pre_transpose*/) {
-    if (q_dim_scale_ready_) {
-        return;
+    infinilm::runtime::Runtime &runtime, bool pre_transpose) {
+    if (!q_dim_scale_ready_) {
+        // per_dim_scale is a learned constant; compute softplus + q_scale once at
+        // load instead of re-running two kernels for every audio layer request.
+        const double q_scale = std::pow(static_cast<double>(head_dim_), -0.5) / std::log(2.0);
+        q_dim_scale_ = gemma4_softplus(runtime, per_dim_scale_);
+        q_dim_scale_ = gemma4_mul_scalar(runtime, q_dim_scale_, q_scale);
+        q_dim_scale_ready_ = true;
     }
-    // per_dim_scale is a learned constant; compute softplus + q_scale once at
-    // load instead of re-running two kernels for every audio layer request.
-    const double q_scale = std::pow(static_cast<double>(head_dim_), -0.5) / std::log(2.0);
-    q_dim_scale_ = gemma4_softplus(runtime, per_dim_scale_);
-    q_dim_scale_ = gemma4_mul_scalar(runtime, q_dim_scale_, q_scale);
-    q_dim_scale_ready_ = true;
+    if (!qkv_weight_ && !pre_transpose
+        && q_proj_->has_same_input_bounds(*k_proj_)
+        && q_proj_->has_same_input_bounds(*v_proj_)) {
+        auto qw = q_proj_->weight();
+        auto kw = k_proj_->weight();
+        auto vw = v_proj_->weight();
+        if (qw && kw && vw && qw->ndim() == 2 && kw->ndim() == 2 && vw->ndim() == 2
+            && qw->size(1) == kw->size(1) && qw->size(1) == vw->size(1)
+            && qw->dtype() == kw->dtype() && qw->dtype() == vw->dtype()) {
+            const size_t qd = qw->size(0), kd = kw->size(0), vd = vw->size(0), in_d = qw->size(1);
+            auto merged = infinilm::runtime::Tensor::empty_parameter(
+                runtime, {qd + kd + vd, in_d}, qw->dtype());
+            merged->narrow({{0, 0, qd}})->copy_from(runtime, qw);
+            merged->narrow({{0, qd, kd}})->copy_from(runtime, kw);
+            merged->narrow({{0, qd + kd, vd}})->copy_from(runtime, vw);
+            if (runtime.device().type() != infinilm::runtime::Device::Type::kCpu) {
+                runtime.syncStream();
+            }
+            qkv_weight_ = std::move(merged);
+            q_proj_->release_linear();
+            k_proj_->release_linear();
+            v_proj_->release_linear();
+        }
+    }
 }
 
 infinilm::runtime::Tensor Gemma4AudioAttention::forward(
@@ -268,18 +297,43 @@ infinilm::runtime::Tensor Gemma4AudioAttention::forward(
     const infinilm::runtime::Tensor &rel_index,
     const infinilm::runtime::Tensor &attn_mask) const {
     const size_t time = hidden_states->size(0);
-    auto q = q_proj_->forward(runtime, hidden_states)->view({time, num_heads_, head_dim_});
-    auto k = k_proj_->forward(runtime, hidden_states)->view({time, num_heads_, head_dim_});
-    auto v = v_proj_->forward(runtime, hidden_states)->view({time, num_heads_, head_dim_});
+    infinilm::runtime::Tensor q, k, v;
+    if (qkv_weight_) {
+        auto clamped = q_proj_->clamp_input(runtime, hidden_states);
+        auto qkv = infinilm::layers::linear::dense_projection(
+            runtime, clamped, qkv_weight_,
+            std::optional<infinilm::runtime::Tensor>{}, 1.0f,
+            std::optional<infinilm::runtime::DataType>{}, false,
+            infinilm::runtime::Tensor{});
+        const size_t d = num_heads_ * head_dim_;
+        auto q_s = qkv->narrow({{1, 0, d}});
+        auto k_s = qkv->narrow({{1, d, d}});
+        auto v_s = qkv->narrow({{1, 2 * d, d}});
+        q = (q_proj_->has_output_bounds() ? q_proj_->clamp_output(runtime, q_s) : q_s->contiguous(runtime))
+                ->view({time, num_heads_, head_dim_});
+        k = (k_proj_->has_output_bounds() ? k_proj_->clamp_output(runtime, k_s) : k_s->contiguous(runtime))
+                ->view({time, num_heads_, head_dim_});
+        v = (v_proj_->has_output_bounds() ? v_proj_->clamp_output(runtime, v_s) : v_s->contiguous(runtime))
+                ->view({time, num_heads_, head_dim_});
+    } else if (q_proj_->has_same_input_bounds(*k_proj_) && q_proj_->has_same_input_bounds(*v_proj_)) {
+        auto clamped = q_proj_->clamp_input(runtime, hidden_states);
+        q = q_proj_->forward_preclamped(runtime, clamped)->view({time, num_heads_, head_dim_});
+        k = k_proj_->forward_preclamped(runtime, clamped)->view({time, num_heads_, head_dim_});
+        v = v_proj_->forward_preclamped(runtime, clamped)->view({time, num_heads_, head_dim_});
+    } else {
+        q = q_proj_->forward(runtime, hidden_states)->view({time, num_heads_, head_dim_});
+        k = k_proj_->forward(runtime, hidden_states)->view({time, num_heads_, head_dim_});
+        v = v_proj_->forward(runtime, hidden_states)->view({time, num_heads_, head_dim_});
+    }
 
     q = gemma4_mul_tensor(runtime, q, q_dim_scale_->view({1, 1, head_dim_}));
-    k = gemma4_mul_scalar(runtime, k, k_scale_);
 
     auto q_h = q->permute({1, 0, 2})->contiguous(runtime);
     auto k_h = k->permute({1, 0, 2})->contiguous(runtime);
     auto v_h = v->permute({1, 0, 2})->contiguous(runtime);
     auto k_t = k_h->permute({0, 2, 1});
-    auto scores = gemma4_gemm(runtime, q_h, k_t, 1.0f);
+    const float inv_cap = static_cast<float>(1.0 / attention_logit_cap_);
+    auto scores = gemma4_gemm(runtime, q_h, k_t, static_cast<float>(k_scale_) * inv_cap);
 
     if (!rel_keys_ready_) {
         auto pos_input = pos_embed;
@@ -288,20 +342,14 @@ infinilm::runtime::Tensor Gemma4AudioAttention::forward(
         rel_keys_cache_ = rel_keys->permute({1, 2, 0})->contiguous(runtime);
         rel_keys_ready_ = true;
     }
-    auto rel_scores = gemma4_gemm(runtime, q_h, rel_keys_cache_, 1.0f)->view(
+    auto rel_scores = gemma4_gemm(runtime, q_h, rel_keys_cache_, inv_cap)->view(
         {num_heads_, time, pos_embed->size(0)});
     auto zero_col = gemma4_make_zeros(
         runtime, {num_heads_, time, 1}, scores->dtype());
     auto rel_padded = gemma4_cat(runtime, {rel_scores, zero_col}, 2);
-    auto bias = infinilm::runtime::Tensor::empty(
-        runtime, {num_heads_, time, time}, scores->dtype());
-    for (size_t h = 0; h < num_heads_; ++h) {
-        auto rel_h = rel_padded->narrow({{0, h, 1}})->squeeze(0)->contiguous(runtime);
-        auto gathered = gemma4_gather(runtime, rel_h, rel_index, 1);
-        bias->narrow({{0, h, 1}})->squeeze(0)->copy_from(runtime, gathered);
-    }
+    // Single batched 3D gather across all heads (replaces per-head narrow+copy+gather loop).
+    auto bias = gemma4_gather(runtime, rel_padded, rel_index, 2);
     scores = gemma4_add(runtime, scores, bias);
-    scores = gemma4_mul_scalar(runtime, scores, 1.0 / attention_logit_cap_);
     scores = gemma4_tanh(runtime, scores);
     scores = gemma4_mul_scalar(runtime, scores, attention_logit_cap_);
     scores = gemma4_add(runtime, scores, attn_mask);
@@ -530,7 +578,11 @@ infinilm::runtime::Tensor Gemma4AudioTower::forward(
             }
         }
     }
-    auto rel_index_dev = upload_i64(runtime, rel_idx, {time, time});
+    std::vector<int64_t> rel_idx_3d(spec_.num_heads * time * time);
+    for (size_t h = 0; h < spec_.num_heads; ++h) {
+        std::memcpy(rel_idx_3d.data() + h * time * time, rel_idx.data(), time * time * sizeof(int64_t));
+    }
+    auto rel_index_dev = upload_i64(runtime, rel_idx_3d, {spec_.num_heads, time, time});
     // Broadcast the same [T, T] mask across all heads inside Add.
     auto attn_mask_dev = upload_bf16(runtime, mask_vals, {time, time});
 

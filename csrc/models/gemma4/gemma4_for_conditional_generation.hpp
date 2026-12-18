@@ -24,6 +24,10 @@ public:
                      backends::AttentionBackend attention_backend,
                      const engine::distributed::RankInfo &rank_info) override;
 
+    bool supports_kv_only_prepare() const override {
+        return model_ && !model_->uses_moe();
+    }
+
 private:
     std::shared_ptr<Gemma4TextModel> model_;
     infinilm::runtime::Tensor last_token_shift_;

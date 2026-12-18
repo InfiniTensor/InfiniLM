@@ -21,6 +21,19 @@ public:
 
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
                                       const infinilm::runtime::Tensor &input) const;
+    infinilm::runtime::Tensor forward_preclamped(infinilm::runtime::Runtime &runtime,
+                                                 const infinilm::runtime::Tensor &preclamped_input) const;
+    bool has_same_input_bounds(const Gemma4ClippableLinear &other) const;
+    infinilm::runtime::Tensor clamp_input(infinilm::runtime::Runtime &runtime,
+                                          const infinilm::runtime::Tensor &input) const;
+    infinilm::runtime::Tensor clamp_output(infinilm::runtime::Runtime &runtime,
+                                           const infinilm::runtime::Tensor &output) const;
+    bool has_output_bounds() const;
+    infinilm::runtime::Tensor weight() const { return linear_ ? linear_->weight() : infinilm::runtime::Tensor{}; }
+    void release_linear() {
+        child_weights_.erase("linear");
+        linear_.reset();
+    }
 
     void process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
 
@@ -81,9 +94,12 @@ public:
 
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
                                       const infinilm::runtime::Tensor &hidden_states,
-                                      const infinilm::runtime::Tensor &cos,
-                                      const infinilm::runtime::Tensor &sin,
+                                      const infinilm::runtime::Tensor &cs_x,
+                                      const infinilm::runtime::Tensor &cs_y,
+                                      const infinilm::runtime::Tensor &rope_pos,
                                       const infinilm::runtime::Tensor &cu_seqlens) const;
+
+    void process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
 
 private:
     size_t num_heads_;
@@ -96,6 +112,7 @@ private:
     std::shared_ptr<infinilm::layers::RMSNorm> q_norm_;
     std::shared_ptr<infinilm::layers::RMSNorm> k_norm_;
     infinilm::runtime::Tensor v_norm_weight_;
+    infinilm::runtime::Tensor qkv_weight_;
 };
 
 class Gemma4VisionMLP : public infinilm::weights::ModelWeights {
@@ -107,10 +124,13 @@ public:
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
                                       const infinilm::runtime::Tensor &hidden_states) const;
 
+    void process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
+
 private:
     std::shared_ptr<Gemma4ClippableLinear> gate_proj_;
     std::shared_ptr<Gemma4ClippableLinear> up_proj_;
     std::shared_ptr<Gemma4ClippableLinear> down_proj_;
+    infinilm::runtime::Tensor gate_up_weight_;
 };
 
 class Gemma4VisionEncoderLayer : public infinilm::weights::ModelWeights {
@@ -121,9 +141,22 @@ public:
 
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
                                       const infinilm::runtime::Tensor &hidden_states,
-                                      const infinilm::runtime::Tensor &cos,
-                                      const infinilm::runtime::Tensor &sin,
+                                      const infinilm::runtime::Tensor &cs_x,
+                                      const infinilm::runtime::Tensor &cs_y,
+                                      const infinilm::runtime::Tensor &rope_pos,
                                       const infinilm::runtime::Tensor &cu_seqlens) const;
+
+    // Fused inter-layer path: when prev_residual is set, performs
+    // residual += h; h = input_layernorm(residual) via FusedAddRmsNorm, and
+    // returns post-FFN norm output without the trailing residual Add.
+    std::pair<infinilm::runtime::Tensor, infinilm::runtime::Tensor> forward_fused(
+        infinilm::runtime::Runtime &runtime,
+        const infinilm::runtime::Tensor &hidden_states,
+        const infinilm::runtime::Tensor &prev_residual,
+        const infinilm::runtime::Tensor &cs_x,
+        const infinilm::runtime::Tensor &cs_y,
+        const infinilm::runtime::Tensor &rope_pos,
+        const infinilm::runtime::Tensor &cu_seqlens) const;
 
 private:
     std::shared_ptr<infinilm::layers::RMSNorm> input_layernorm_;
@@ -142,8 +175,9 @@ public:
 
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
                                       const infinilm::runtime::Tensor &hidden_states,
-                                      const infinilm::runtime::Tensor &cos,
-                                      const infinilm::runtime::Tensor &sin,
+                                      const infinilm::runtime::Tensor &cs_x,
+                                      const infinilm::runtime::Tensor &cs_y,
+                                      const infinilm::runtime::Tensor &rope_pos,
                                       const infinilm::runtime::Tensor &cu_seqlens) const;
 
 private:

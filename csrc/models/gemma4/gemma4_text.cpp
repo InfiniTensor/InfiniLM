@@ -12,18 +12,20 @@ namespace infinilm::models::gemma4 {
 Gemma4MLP::Gemma4MLP(infinilm::runtime::Runtime &runtime,
                      size_t hidden_size,
                      size_t intermediate_size,
-                     const infinilm::runtime::DataType &dtype) {
+                     const infinilm::runtime::DataType &dtype,
+                     const engine::distributed::RankInfo &rank_info) {
     runtime.assertOwnerThread();
     if (runtime.isGraphRecording()) {
         throw std::logic_error("Gemma4 MLP construction requires eager Runtime");
     }
     try {
-        gate_proj_ = std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
-            runtime, hidden_size, intermediate_size, false, dtype);
-        this->bind_child("gate_proj", gate_proj_);
-        up_proj_ = std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
-            runtime, hidden_size, intermediate_size, false, dtype);
-        this->bind_child("up_proj", up_proj_);
+        auto register_fn = [this](const std::string &name, infinilm::weights::Weight param) {
+            this->bind_weight(name, std::move(param));
+        };
+        auto no_quant = std::make_shared<infinilm::quantization::NoneQuantization>(nullptr);
+        gate_up_proj_ = std::make_shared<infinilm::layers::linear::GateUpParallelLinear>(
+            runtime, hidden_size, intermediate_size, "gate_proj", "up_proj",
+            register_fn, no_quant, false, dtype, rank_info);
         down_proj_ = std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
             runtime, intermediate_size, hidden_size, false, dtype);
         this->bind_child("down_proj", down_proj_);
@@ -38,11 +40,8 @@ Gemma4MLP::Gemma4MLP(infinilm::runtime::Runtime &runtime,
 infinilm::runtime::Tensor Gemma4MLP::forward(infinilm::runtime::Runtime &runtime,
                                              const infinilm::runtime::Tensor &hidden_states) const {
     auto x = hidden_states;
-    auto gate = gate_proj_->forward(runtime, x);
-    gate = gemma4_gelu_tanh(runtime, gate);
-    auto up_x = hidden_states;
-    auto up = up_proj_->forward(runtime, up_x);
-    auto activated = gemma4_mul_tensor(runtime, gate, up);
+    auto gate_up = gate_up_proj_->forward(runtime, x);
+    auto activated = gemma4_gelu_tanh_and_mul(runtime, gate_up);
     return down_proj_->forward(runtime, activated);
 }
 
@@ -74,7 +73,7 @@ Gemma4DecoderLayer::Gemma4DecoderLayer(
         this->bind_child("pre_feedforward_layernorm", pre_feedforward_layernorm_);
         post_feedforward_layernorm_ = std::make_shared<infinilm::layers::RMSNorm>(runtime, hidden_size, spec.rms_norm_eps, dtype);
         this->bind_child("post_feedforward_layernorm", post_feedforward_layernorm_);
-        mlp_ = std::make_shared<Gemma4MLP>(runtime, hidden_size, layer_spec.intermediate_size, dtype);
+        mlp_ = std::make_shared<Gemma4MLP>(runtime, hidden_size, layer_spec.intermediate_size, dtype, rank_info);
         this->bind_child("mlp", mlp_);
 
         if (use_moe_) {
@@ -134,11 +133,9 @@ infinilm::runtime::Tensor Gemma4DecoderLayer::forward(
     auto normalized = input_layernorm_->forward(runtime, residual);
     auto attn = self_attn_->forward(positions, normalized, forward_context);
     attn = post_attention_layernorm_->forward(runtime, attn);
-    auto hidden = gemma4_add(runtime, residual, attn);
-
-    residual = hidden;
-    normalized = pre_feedforward_layernorm_->forward(runtime, residual);
-    auto ffn = mlp_->forward(runtime, normalized);
+    // Fused: residual += attn; attn = pre_feedforward_layernorm(residual).
+    pre_feedforward_layernorm_->forward_inplace(runtime, attn, residual);
+    auto ffn = mlp_->forward(runtime, attn);
     if (use_moe_) {
         auto dense_branch = post_feedforward_layernorm_1_->forward(runtime, ffn);
         const auto shape = residual->shape();
@@ -156,13 +153,12 @@ infinilm::runtime::Tensor Gemma4DecoderLayer::forward(
     } else {
         ffn = post_feedforward_layernorm_->forward(runtime, ffn);
     }
-    hidden = gemma4_add(runtime, residual, ffn);
+    auto hidden = gemma4_add(runtime, residual, ffn);
 
     if (use_ple_) {
         residual = hidden;
         auto gate = per_layer_input_gate_->forward(runtime, residual);
-        gate = gemma4_gelu_tanh(runtime, gate);
-        auto gated = gemma4_mul_tensor(runtime, gate, per_layer_input);
+        auto gated = gemma4_gelu_tanh_and_mul(runtime, gate, per_layer_input);
         auto projected = per_layer_projection_->forward(runtime, gated);
         projected = post_per_layer_input_norm_->forward(runtime, projected);
         hidden = gemma4_add(runtime, residual, projected);
@@ -248,6 +244,8 @@ Gemma4TextModel::Gemma4TextModel(
             this->bind_child("embed_tokens_per_layer", embed_tokens_per_layer_);
             per_layer_model_projection_ = std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
                 runtime, spec_.hidden_size, ple_total, false, dtype);
+            per_layer_model_projection_->set_alpha(
+                static_cast<float>(1.0 / std::sqrt(static_cast<double>(spec_.hidden_size))));
             this->bind_child("per_layer_model_projection", per_layer_model_projection_);
             per_layer_projection_norm_ = std::make_shared<infinilm::layers::RMSNorm>(
                 runtime, spec_.ple_dim, spec_.rms_norm_eps, dtype);
@@ -260,6 +258,14 @@ Gemma4TextModel::Gemma4TextModel(
                 std::make_shared<Gemma4DecoderLayer>(
                     runtime, model_config, i, spec_, spec_.layers[i], rank_info, attention_backend, ep_config)));
         }
+        for (size_t i = 0; i < layers_.size(); ++i) {
+            const auto &layer_spec = spec_.layers[i];
+            if (layer_spec.kv_shared) {
+                auto *producer = const_cast<Gemma4Attention *>(layers_[layer_spec.kv_producer_layer]->attention_ptr());
+                producer->set_has_kv_consumers(true);
+                layers_[i]->set_kv_producer(producer);
+            }
+        }
         norm_ = std::make_shared<infinilm::layers::RMSNorm>(
             runtime, spec_.hidden_size, spec_.rms_norm_eps, dtype);
         this->bind_child("norm", norm_);
@@ -271,6 +277,14 @@ Gemma4TextModel::Gemma4TextModel(
             runtime.syncStream();
         } catch (...) { std::terminate(); }
         throw;
+    }
+}
+
+void Gemma4TextModel::process_weights_after_loading(
+    infinilm::runtime::Runtime &runtime, bool /*pre_transpose*/) {
+    if (use_ple_ && per_layer_projection_norm_ && !ple_norm_weight_scaled_) {
+        ple_norm_weight_scaled_ = gemma4_mul_scalar(
+            runtime, per_layer_projection_norm_->weight(), std::sqrt(0.5));
     }
 }
 
@@ -376,7 +390,6 @@ infinilm::runtime::Tensor Gemma4TextModel::forward(
         }
         // Release reusable staging blocks created by vision/audio towers before
         // the language layers allocate their prefill buffers.
-        runtime.trimMemory();
     }
 
     infinilm::runtime::Tensor per_layer_inputs;
@@ -391,26 +404,35 @@ infinilm::runtime::Tensor Gemma4TextModel::forward(
 
     if (use_ple_) {
         auto token_ple = embed_tokens_per_layer_->forward(runtime, embedding_ids);
-        token_ple = gemma4_mul_scalar(runtime, token_ple, std::sqrt(static_cast<double>(ple_dim)));
         const auto ple_shape = infinilm::runtime::Shape{batch, seq, layers, ple_dim};
         token_ple = token_ple->view(ple_shape);
 
         auto projection_input = hidden;
+        // alpha = 1 / sqrt(hidden_size) is folded into per_layer_model_projection_.
         auto projection = per_layer_model_projection_->forward(runtime, projection_input);
-        projection = gemma4_mul_scalar(runtime, projection, 1.0 / std::sqrt(static_cast<double>(spec_.hidden_size)));
         projection = projection->view(ple_shape);
-        projection = gemma4_rms_norm_raw(
-            runtime, projection, per_layer_projection_norm_->weight(),
-            static_cast<float>(spec_.rms_norm_eps));
-        per_layer_inputs = gemma4_add(runtime, projection, token_ple);
-        per_layer_inputs = gemma4_mul_scalar(runtime, per_layer_inputs, std::sqrt(0.5));
+        if (ple_norm_weight_scaled_) {
+            // ple_norm_weight_scaled_ = norm_weight * sqrt(0.5); fuse token_ple scale + 0.5^0.5 into Add alpha.
+            projection = gemma4_rms_norm_raw(
+                runtime, projection, ple_norm_weight_scaled_,
+                static_cast<float>(spec_.rms_norm_eps));
+            per_layer_inputs = gemma4_add_alpha(
+                runtime, projection, token_ple,
+                std::sqrt(static_cast<double>(ple_dim) * 0.5));
+        } else {
+            token_ple = gemma4_mul_scalar(runtime, token_ple, std::sqrt(static_cast<double>(ple_dim)));
+            projection = gemma4_rms_norm_raw(
+                runtime, projection, per_layer_projection_norm_->weight(),
+                static_cast<float>(spec_.rms_norm_eps));
+            per_layer_inputs = gemma4_add(runtime, projection, token_ple);
+            per_layer_inputs = gemma4_mul_scalar(runtime, per_layer_inputs, std::sqrt(0.5));
+        }
     }
 
     for (size_t i = 0; i < layers; ++i) {
         infinilm::runtime::Tensor per_layer;
         if (use_ple_) {
-            per_layer = per_layer_inputs->narrow({{2, i, 1}})->contiguous(runtime)
-                            ->view({batch, seq, ple_dim});
+            per_layer = per_layer_inputs->narrow({{2, i, 1}})->squeeze(2);
         }
         hidden = layers_[i]->forward(input.position_ids.value(), hidden, per_layer, forward_context);
     }

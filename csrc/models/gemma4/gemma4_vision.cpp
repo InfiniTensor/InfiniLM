@@ -1,8 +1,11 @@
 #include "gemma4_vision.hpp"
+#include "../../layers/linear/dense.hpp"
 
 #include "../../models/models_registry.hpp"
 
 #include <base/flash_attn_varlen_func.h>
+#include <base/rotary_embedding.h>
+#include <base/sum.h>
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -68,7 +71,14 @@ void Gemma4ClippableLinear::process_weights_after_loading(
     bounds_ready_ = true;
 }
 
-infinilm::runtime::Tensor Gemma4ClippableLinear::forward(
+bool Gemma4ClippableLinear::has_same_input_bounds(const Gemma4ClippableLinear &other) const {
+    if (use_clipped_linears_ != other.use_clipped_linears_) return false;
+    if (!use_clipped_linears_) return true;
+    return bounds_ready_ && other.bounds_ready_
+        && input_min_ == other.input_min_ && input_max_ == other.input_max_;
+}
+
+infinilm::runtime::Tensor Gemma4ClippableLinear::clamp_input(
     infinilm::runtime::Runtime &runtime,
     const infinilm::runtime::Tensor &input) const {
     auto x = input;
@@ -82,15 +92,42 @@ infinilm::runtime::Tensor Gemma4ClippableLinear::forward(
             x = gemma4_clamp_scalar(runtime, x, lo, hi);
         }
     }
-    auto out = linear_->forward(runtime, x);
-    if (use_clipped_linears_) {
-        if (std::isfinite(output_min_) || std::isfinite(output_max_)) {
-            const double lo = std::isfinite(output_min_) ? output_min_ : -std::numeric_limits<double>::max();
-            const double hi = std::isfinite(output_max_) ? output_max_ : std::numeric_limits<double>::max();
-            out = gemma4_clamp_scalar(runtime, out, lo, hi);
-        }
+    return x;
+}
+
+bool Gemma4ClippableLinear::has_output_bounds() const {
+    return use_clipped_linears_ && bounds_ready_
+        && (std::isfinite(output_min_) || std::isfinite(output_max_));
+}
+
+infinilm::runtime::Tensor Gemma4ClippableLinear::clamp_output(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &output) const {
+    if (!use_clipped_linears_) return output;
+    if (!bounds_ready_) {
+        throw std::runtime_error("Gemma4 clippable linear bounds were not initialized");
     }
-    return out;
+    if (std::isfinite(output_min_) || std::isfinite(output_max_)) {
+        const double lo = std::isfinite(output_min_) ? output_min_ : -std::numeric_limits<double>::max();
+        const double hi = std::isfinite(output_max_) ? output_max_ : std::numeric_limits<double>::max();
+        auto src = output->is_contiguous() ? output : output->contiguous(runtime);
+        return gemma4_clamp_scalar(runtime, src, lo, hi);
+    }
+    return output;
+}
+
+infinilm::runtime::Tensor Gemma4ClippableLinear::forward_preclamped(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &preclamped_input) const {
+    auto x = preclamped_input;
+    auto out = linear_->forward(runtime, x);
+    return clamp_output(runtime, out);
+}
+
+infinilm::runtime::Tensor Gemma4ClippableLinear::forward(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &input) const {
+    return forward_preclamped(runtime, clamp_input(runtime, input));
 }
 
 Gemma4Embedder::Gemma4Embedder(
@@ -171,8 +208,10 @@ infinilm::runtime::Tensor Gemma4VisionPatchEmbedder::forward(
     }
     auto x_dev = upload_i64(runtime, xs, {patches});
     auto y_dev = upload_i64(runtime, ys, {patches});
-    auto table0 = position_embedding_table_->narrow({{0, 0, 1}})->squeeze(0)->contiguous(runtime);
-    auto table1 = position_embedding_table_->narrow({{0, 1, 1}})->squeeze(0)->contiguous(runtime);
+    auto table0_v = position_embedding_table_->narrow({{0, 0, 1}})->squeeze(0);
+    auto table1_v = position_embedding_table_->narrow({{0, 1, 1}})->squeeze(0);
+    auto table0 = table0_v->is_contiguous() ? table0_v : table0_v->contiguous(runtime);
+    auto table1 = table1_v->is_contiguous() ? table1_v : table1_v->contiguous(runtime);
     auto x_emb = gemma4_embedding(runtime, x_dev, table0);
     auto y_emb = gemma4_embedding(runtime, y_dev, table1);
     auto pos_emb = gemma4_add(runtime, x_emb, y_emb);
@@ -183,82 +222,34 @@ infinilm::runtime::Tensor Gemma4VisionPatchEmbedder::forward(
 
 namespace {
 
-infinilm::runtime::Tensor apply_vision_rope_segment(
-    infinilm::runtime::Runtime &runtime,
-    const infinilm::runtime::Tensor &x,
-    const infinilm::runtime::Tensor &cos_seg,
-    const infinilm::runtime::Tensor &sin_seg) {
-    const size_t patches = x->size(0);
-    const size_t seg_dim = x->size(2);
-    const size_t half = seg_dim / 2;
-    auto cos3 = cos_seg->view({patches, 1, seg_dim});
-    auto sin3 = sin_seg->view({patches, 1, seg_dim});
-    auto x1 = x->narrow({{2, 0, half}})->contiguous(runtime);
-    auto x2 = x->narrow({{2, half, half}})->contiguous(runtime);
-    auto neg_x2 = gemma4_mul_scalar(runtime, x2, -1.0);
-    auto rotated = gemma4_cat(runtime, {neg_x2, x1}, -1);
-    auto a = gemma4_mul_tensor(runtime, x, cos3);
-    auto b = gemma4_mul_tensor(runtime, rotated, sin3);
-    return gemma4_add(runtime, a, b);
-}
-
-infinilm::runtime::Tensor apply_vision_rope(
-    infinilm::runtime::Runtime &runtime,
-    const infinilm::runtime::Tensor &q,
-    const infinilm::runtime::Tensor &cos,
-    const infinilm::runtime::Tensor &sin) {
-    const size_t dim = q->size(2);
-    if (dim % 2 != 0) {
-        throw std::invalid_argument("Gemma4 vision RoPE requires even head dimension");
-    }
-    // Axial 2D RoPE applies one rotary half to x positions and one to y
-    // positions (H-H-W-W frequency layout), matching HF's
-    // apply_multidimensional_rope(x, cos, sin, position_ids[..., 2]).
-    const size_t seg_dim = dim / 2;
-    auto q_half0 = q->narrow({{2, 0, seg_dim}})->contiguous(runtime);
-    auto q_half1 = q->narrow({{2, seg_dim, seg_dim}})->contiguous(runtime);
-    auto cos_half0 = cos->narrow({{1, 0, seg_dim}})->contiguous(runtime);
-    auto cos_half1 = cos->narrow({{1, seg_dim, seg_dim}})->contiguous(runtime);
-    auto sin_half0 = sin->narrow({{1, 0, seg_dim}})->contiguous(runtime);
-    auto sin_half1 = sin->narrow({{1, seg_dim, seg_dim}})->contiguous(runtime);
-    auto out0 = apply_vision_rope_segment(runtime, q_half0, cos_half0, sin_half0);
-    auto out1 = apply_vision_rope_segment(runtime, q_half1, cos_half1, sin_half1);
-    return gemma4_cat(runtime, {out0, out1}, -1);
-}
-
-void build_vision_rope_cache(
+// Build NeoX cos_sin caches for axial 2D RoPE:
+// cs_x[p, 0..inv_count-1] = cos(x), cs_x[p, inv_count..seg_dim-1] = sin(x)
+// cs_y[p, 0..inv_count-1] = cos(y), cs_y[p, inv_count..seg_dim-1] = sin(y)
+void build_vision_rope_cos_sin(
     const std::vector<int64_t> &positions,
     size_t head_dim,
     double theta,
-    std::vector<float> &cos,
-    std::vector<float> &sin) {
+    std::vector<float> &cs_x,
+    std::vector<float> &cs_y) {
     const size_t patches = positions.size() / 2;
-    const size_t spatial_dim = head_dim / 2;
+    const size_t seg_dim = head_dim / 2;
     const size_t inv_count = head_dim / 4;
-    cos.resize(patches * head_dim);
-    sin.resize(patches * head_dim);
+    cs_x.resize(patches * seg_dim);
+    cs_y.resize(patches * seg_dim);
     std::vector<double> inv_freq(inv_count);
     for (size_t j = 0; j < inv_count; ++j) {
-        const double exponent = 2.0 * static_cast<double>(j) / static_cast<double>(spatial_dim);
+        const double exponent = 2.0 * static_cast<double>(j) / static_cast<double>(seg_dim);
         inv_freq[j] = 1.0 / std::pow(theta, exponent);
     }
     for (size_t p = 0; p < patches; ++p) {
         const double x = static_cast<double>(positions[2 * p]);
         const double y = static_cast<double>(positions[2 * p + 1]);
+        const size_t base = p * seg_dim;
         for (size_t j = 0; j < inv_count; ++j) {
-            const double cx = std::cos(x * inv_freq[j]);
-            const double sx = std::sin(x * inv_freq[j]);
-            const double cy = std::cos(y * inv_freq[j]);
-            const double sy = std::sin(y * inv_freq[j]);
-            const size_t base = p * head_dim;
-            cos[base + j] = static_cast<float>(cx);
-            cos[base + inv_count + j] = static_cast<float>(cx);
-            cos[base + 2 * inv_count + j] = static_cast<float>(cy);
-            cos[base + 3 * inv_count + j] = static_cast<float>(cy);
-            sin[base + j] = static_cast<float>(sx);
-            sin[base + inv_count + j] = static_cast<float>(sx);
-            sin[base + 2 * inv_count + j] = static_cast<float>(sy);
-            sin[base + 3 * inv_count + j] = static_cast<float>(sy);
+            cs_x[base + j] = static_cast<float>(std::cos(x * inv_freq[j]));
+            cs_x[base + inv_count + j] = static_cast<float>(std::sin(x * inv_freq[j]));
+            cs_y[base + j] = static_cast<float>(std::cos(y * inv_freq[j]));
+            cs_y[base + inv_count + j] = static_cast<float>(std::sin(y * inv_freq[j]));
         }
     }
 }
@@ -310,21 +301,99 @@ Gemma4VisionAttention::Gemma4VisionAttention(
     }
 }
 
+void Gemma4VisionAttention::process_weights_after_loading(
+    infinilm::runtime::Runtime &runtime, bool pre_transpose) {
+    if (qkv_weight_ || pre_transpose) return;
+    if (!q_proj_->has_same_input_bounds(*k_proj_) || !q_proj_->has_same_input_bounds(*v_proj_)) return;
+    auto qw = q_proj_->weight();
+    auto kw = k_proj_->weight();
+    auto vw = v_proj_->weight();
+    if (!qw || !kw || !vw || qw->ndim() != 2 || kw->ndim() != 2 || vw->ndim() != 2
+        || qw->size(1) != kw->size(1) || qw->size(1) != vw->size(1)
+        || qw->dtype() != kw->dtype() || qw->dtype() != vw->dtype()) {
+        return;
+    }
+    const size_t qd = qw->size(0), kd = kw->size(0), vd = vw->size(0), in_d = qw->size(1);
+    auto merged = infinilm::runtime::Tensor::empty_parameter(
+        runtime, {qd + kd + vd, in_d}, qw->dtype());
+    merged->narrow({{0, 0, qd}})->copy_from(runtime, qw);
+    merged->narrow({{0, qd, kd}})->copy_from(runtime, kw);
+    merged->narrow({{0, qd + kd, vd}})->copy_from(runtime, vw);
+    if (runtime.device().type() != infinilm::runtime::Device::Type::kCpu) {
+        runtime.syncStream();
+    }
+    qkv_weight_ = std::move(merged);
+    q_proj_->release_linear();
+    k_proj_->release_linear();
+    v_proj_->release_linear();
+}
+
 infinilm::runtime::Tensor Gemma4VisionAttention::forward(
     infinilm::runtime::Runtime &runtime,
     const infinilm::runtime::Tensor &hidden_states,
-    const infinilm::runtime::Tensor &cos,
-    const infinilm::runtime::Tensor &sin,
+    const infinilm::runtime::Tensor &cs_x,
+    const infinilm::runtime::Tensor &cs_y,
+    const infinilm::runtime::Tensor &rope_pos,
     const infinilm::runtime::Tensor &cu_seqlens) const {
     const size_t patches = hidden_states->size(0);
-    auto q = q_proj_->forward(runtime, hidden_states)->view({patches, num_heads_, head_dim_});
-    auto k = k_proj_->forward(runtime, hidden_states)->view({patches, num_heads_, head_dim_});
-    auto v = v_proj_->forward(runtime, hidden_states)->view({patches, num_heads_, head_dim_});
-    q = gemma4_rms_norm_raw(runtime, q, q_norm_->weight(), static_cast<float>(rms_norm_eps_));
-    k = gemma4_rms_norm_raw(runtime, k, k_norm_->weight(), static_cast<float>(rms_norm_eps_));
-    v = gemma4_rms_norm_raw(runtime, v, v_norm_weight_, static_cast<float>(rms_norm_eps_));
-    q = apply_vision_rope(runtime, q, cos, sin);
-    k = apply_vision_rope(runtime, k, cos, sin);
+    infinilm::runtime::Tensor q, k, v;
+    if (qkv_weight_) {
+        auto clamped = q_proj_->clamp_input(runtime, hidden_states);
+        auto qkv = infinilm::layers::linear::dense_projection(
+            runtime, clamped, qkv_weight_,
+            std::optional<infinilm::runtime::Tensor>{}, 1.0f,
+            std::optional<infinilm::runtime::DataType>{}, false,
+            infinilm::runtime::Tensor{});
+        const size_t d = num_heads_ * head_dim_;
+        const auto row_stride = qkv->stride(0);
+        const auto hd_stride = static_cast<ptrdiff_t>(head_dim_);
+        auto q_s = qkv->narrow({{1, 0, d}});
+        auto k_s = qkv->narrow({{1, d, d}});
+        auto v_s = qkv->narrow({{1, 2 * d, d}});
+        if (q_proj_->has_output_bounds()) {
+            q = q_proj_->clamp_output(runtime, q_s)->view({patches, num_heads_, head_dim_});
+        } else {
+            q = q_s->as_strided({patches, num_heads_, head_dim_}, {row_stride, hd_stride, 1});
+        }
+        if (k_proj_->has_output_bounds()) {
+            k = k_proj_->clamp_output(runtime, k_s)->view({patches, num_heads_, head_dim_});
+        } else {
+            k = k_s->as_strided({patches, num_heads_, head_dim_}, {row_stride, hd_stride, 1});
+        }
+        if (v_proj_->has_output_bounds()) {
+            v = v_proj_->clamp_output(runtime, v_s)->view({patches, num_heads_, head_dim_});
+        } else {
+            v = v_s->as_strided({patches, num_heads_, head_dim_}, {row_stride, hd_stride, 1});
+        }
+    } else if (q_proj_->has_same_input_bounds(*k_proj_) && q_proj_->has_same_input_bounds(*v_proj_)) {
+        auto clamped = q_proj_->clamp_input(runtime, hidden_states);
+        q = q_proj_->forward_preclamped(runtime, clamped)->view({patches, num_heads_, head_dim_});
+        k = k_proj_->forward_preclamped(runtime, clamped)->view({patches, num_heads_, head_dim_});
+        v = v_proj_->forward_preclamped(runtime, clamped)->view({patches, num_heads_, head_dim_});
+    } else {
+        q = q_proj_->forward(runtime, hidden_states)->view({patches, num_heads_, head_dim_});
+        k = k_proj_->forward(runtime, hidden_states)->view({patches, num_heads_, head_dim_});
+        v = v_proj_->forward(runtime, hidden_states)->view({patches, num_heads_, head_dim_});
+    }
+    auto [q_normed, k_normed] = gemma4_fused_qk_rms_norm(
+        runtime, q, k, q_norm_->weight(), k_norm_->weight(), static_cast<float>(rms_norm_eps_));
+    q = q_normed;
+    k = k_normed;
+    v = gemma4_rms_norm_3d(runtime, v, v_norm_weight_, static_cast<float>(rms_norm_eps_));
+    // Axial 2D RoPE on Q and K simultaneously in 2 in-place RotaryEmbedding launches.
+    const int64_t seg_dim = static_cast<int64_t>(head_dim_ / 2);
+    gemma4_op_checked("VisionRoPEX", [&] {
+        infinilm::execution::submit<infini::ops::RotaryEmbedding>(
+            runtime, infini::ops::RotaryEmbedding::DefaultConfig(runtime.device().type()),
+            rope_pos, q, std::optional<infinilm::runtime::Tensor>{k}, cs_x,
+            static_cast<int64_t>(head_dim_), true, static_cast<int64_t>(0), false);
+    });
+    gemma4_op_checked("VisionRoPEY", [&] {
+        infinilm::execution::submit<infini::ops::RotaryEmbedding>(
+            runtime, infini::ops::RotaryEmbedding::DefaultConfig(runtime.device().type()),
+            rope_pos, q, std::optional<infinilm::runtime::Tensor>{k}, cs_y,
+            static_cast<int64_t>(head_dim_), true, seg_dim, false);
+    });
     // Bidirectional vision attention: head_dim is 64 (E2B/E4B) or 72
     // (26B/31B), both supported by flash-attn's varlen kernel. Flash attention
     // avoids materializing [heads, patches, patches] score tensors.
@@ -376,12 +445,59 @@ Gemma4VisionMLP::Gemma4VisionMLP(
     }
 }
 
+void Gemma4VisionMLP::process_weights_after_loading(
+    infinilm::runtime::Runtime &runtime, bool pre_transpose) {
+    if (gate_up_weight_ || pre_transpose) return;
+    if (!gate_proj_->has_same_input_bounds(*up_proj_)) return;
+    auto gw = gate_proj_->weight();
+    auto uw = up_proj_->weight();
+    if (!gw || !uw || gw->ndim() != 2 || uw->ndim() != 2
+        || gw->size(0) != uw->size(0) || gw->size(1) != uw->size(1)
+        || gw->dtype() != uw->dtype()) {
+        return;
+    }
+    const size_t inter = gw->size(0), in_d = gw->size(1);
+    auto merged = infinilm::runtime::Tensor::empty_parameter(
+        runtime, {2 * inter, in_d}, gw->dtype());
+    merged->narrow({{0, 0, inter}})->copy_from(runtime, gw);
+    merged->narrow({{0, inter, inter}})->copy_from(runtime, uw);
+    if (runtime.device().type() != infinilm::runtime::Device::Type::kCpu) {
+        runtime.syncStream();
+    }
+    gate_up_weight_ = std::move(merged);
+    gate_proj_->release_linear();
+    up_proj_->release_linear();
+}
+
 infinilm::runtime::Tensor Gemma4VisionMLP::forward(
     infinilm::runtime::Runtime &runtime,
     const infinilm::runtime::Tensor &hidden_states) const {
-    auto gate = gemma4_gelu_tanh(runtime, gate_proj_->forward(runtime, hidden_states));
-    auto up = up_proj_->forward(runtime, hidden_states);
-    auto activated = gemma4_mul_tensor(runtime, gate, up);
+    infinilm::runtime::Tensor activated;
+    if (gate_up_weight_) {
+        auto clamped = gate_proj_->clamp_input(runtime, hidden_states);
+        auto gu = infinilm::layers::linear::dense_projection(
+            runtime, clamped, gate_up_weight_,
+            std::optional<infinilm::runtime::Tensor>{}, 1.0f,
+            std::optional<infinilm::runtime::DataType>{}, false,
+            infinilm::runtime::Tensor{});
+        if (!gate_proj_->has_output_bounds() && !up_proj_->has_output_bounds()) {
+            activated = gemma4_gelu_tanh_and_mul(runtime, gu);
+        } else {
+            const size_t inter = gu->size(1) / 2;
+            auto gate = gate_proj_->clamp_output(runtime, gu->narrow({{1, 0, inter}}));
+            auto up = up_proj_->clamp_output(runtime, gu->narrow({{1, inter, inter}}));
+            activated = gemma4_gelu_tanh_and_mul(runtime, gate, up);
+        }
+    } else if (gate_proj_->has_same_input_bounds(*up_proj_)) {
+        auto clamped = gate_proj_->clamp_input(runtime, hidden_states);
+        auto gate = gate_proj_->forward_preclamped(runtime, clamped);
+        auto up = up_proj_->forward_preclamped(runtime, clamped);
+        activated = gemma4_gelu_tanh_and_mul(runtime, gate, up);
+    } else {
+        auto gate = gate_proj_->forward(runtime, hidden_states);
+        auto up = up_proj_->forward(runtime, hidden_states);
+        activated = gemma4_gelu_tanh_and_mul(runtime, gate, up);
+    }
     return down_proj_->forward(runtime, activated);
 }
 
@@ -422,21 +538,42 @@ Gemma4VisionEncoderLayer::Gemma4VisionEncoderLayer(
     }
 }
 
+std::pair<infinilm::runtime::Tensor, infinilm::runtime::Tensor>
+Gemma4VisionEncoderLayer::forward_fused(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &hidden_states,
+    const infinilm::runtime::Tensor &prev_residual,
+    const infinilm::runtime::Tensor &cs_x,
+    const infinilm::runtime::Tensor &cs_y,
+    const infinilm::runtime::Tensor &rope_pos,
+    const infinilm::runtime::Tensor &cu_seqlens) const {
+    infinilm::runtime::Tensor residual;
+    infinilm::runtime::Tensor h;
+    if (prev_residual) {
+        residual = prev_residual;
+        h = hidden_states;
+        input_layernorm_->forward_inplace(runtime, h, residual);
+    } else {
+        residual = hidden_states;
+        h = input_layernorm_->forward(runtime, residual);
+    }
+    h = self_attn_->forward(runtime, h, cs_x, cs_y, rope_pos, cu_seqlens);
+    h = post_attention_layernorm_->forward(runtime, h);
+    pre_feedforward_layernorm_->forward_inplace(runtime, h, residual);
+    h = mlp_->forward(runtime, h);
+    h = post_feedforward_layernorm_->forward(runtime, h);
+    return {h, residual};
+}
+
 infinilm::runtime::Tensor Gemma4VisionEncoderLayer::forward(
     infinilm::runtime::Runtime &runtime,
     const infinilm::runtime::Tensor &hidden_states,
-    const infinilm::runtime::Tensor &cos,
-    const infinilm::runtime::Tensor &sin,
+    const infinilm::runtime::Tensor &cs_x,
+    const infinilm::runtime::Tensor &cs_y,
+    const infinilm::runtime::Tensor &rope_pos,
     const infinilm::runtime::Tensor &cu_seqlens) const {
-    auto residual = hidden_states;
-    auto h = input_layernorm_->forward(runtime, residual);
-    h = self_attn_->forward(runtime, h, cos, sin, cu_seqlens);
-    h = post_attention_layernorm_->forward(runtime, h);
-    h = gemma4_add(runtime, residual, h);
-    residual = h;
-    h = pre_feedforward_layernorm_->forward(runtime, residual);
-    h = mlp_->forward(runtime, h);
-    h = post_feedforward_layernorm_->forward(runtime, h);
+    auto [h, residual] = forward_fused(
+        runtime, hidden_states, infinilm::runtime::Tensor{}, cs_x, cs_y, rope_pos, cu_seqlens);
     return gemma4_add(runtime, residual, h);
 }
 
@@ -466,14 +603,22 @@ Gemma4VisionEncoder::Gemma4VisionEncoder(
 infinilm::runtime::Tensor Gemma4VisionEncoder::forward(
     infinilm::runtime::Runtime &runtime,
     const infinilm::runtime::Tensor &hidden_states,
-    const infinilm::runtime::Tensor &cos,
-    const infinilm::runtime::Tensor &sin,
+    const infinilm::runtime::Tensor &cs_x,
+    const infinilm::runtime::Tensor &cs_y,
+    const infinilm::runtime::Tensor &rope_pos,
     const infinilm::runtime::Tensor &cu_seqlens) const {
-    auto h = hidden_states;
-    for (const auto &layer : layers_) {
-        h = layer->forward(runtime, h, cos, sin, cu_seqlens);
+    if (layers_.empty()) {
+        return hidden_states;
     }
-    return h;
+    auto h = hidden_states;
+    infinilm::runtime::Tensor residual;
+    for (const auto &layer : layers_) {
+        auto [out_h, out_res] = layer->forward_fused(
+            runtime, h, residual, cs_x, cs_y, rope_pos, cu_seqlens);
+        h = std::move(out_h);
+        residual = std::move(out_res);
+    }
+    return gemma4_add(runtime, residual, h);
 }
 
 Gemma4VisionTower::Gemma4VisionTower(
@@ -521,14 +666,18 @@ infinilm::runtime::Tensor Gemma4VisionTower::forward(
     const size_t patches = positions->size(0);
     std::vector<int64_t> pos_host(patches * 2);
     std::memcpy(pos_host.data(), pos_bytes.data(), pos_bytes.size());
-    std::vector<float> cos_host, sin_host;
-    build_vision_rope_cache(pos_host, spec_.head_dim, spec_.rope_theta, cos_host, sin_host);
-    auto cos = upload_bf16(runtime, cos_host, {patches, spec_.head_dim});
-    auto sin = upload_bf16(runtime, sin_host, {patches, spec_.head_dim});
+    std::vector<float> cs_x_host, cs_y_host;
+    build_vision_rope_cos_sin(pos_host, spec_.head_dim, spec_.rope_theta, cs_x_host, cs_y_host);
+    const size_t seg_dim = spec_.head_dim / 2;
+    auto cs_x = upload_bf16(runtime, cs_x_host, {patches, seg_dim});
+    auto cs_y = upload_bf16(runtime, cs_y_host, {patches, seg_dim});
+    std::vector<int64_t> rope_pos_host(patches);
+    for (size_t i = 0; i < patches; ++i) rope_pos_host[i] = static_cast<int64_t>(i);
+    auto rope_pos = upload_i64(runtime, rope_pos_host, {patches});
     auto hidden = patch_embedder_->forward(runtime, pixels, pos_host);
     auto cu_seqlens = upload_i32(
         runtime, {0, static_cast<int32_t>(patches)}, {2});
-    hidden = encoder_->forward(runtime, hidden, cos, sin, cu_seqlens);
+    hidden = encoder_->forward(runtime, hidden, cs_x, cs_y, rope_pos, cu_seqlens);
 
     const size_t pool_k = spec_.pooling_kernel_size;
     const size_t k_sq = pool_k * pool_k;
@@ -564,20 +713,17 @@ infinilm::runtime::Tensor Gemma4VisionTower::forward(
     auto idx_dev = upload_i64(runtime, gather_idx, {out_tokens, pool_k, pool_k});
     auto gathered_idx = idx_dev->view({out_tokens * k_sq});
     auto gathered = gemma4_embedding(runtime, gathered_idx, hidden)->view({out_tokens, k_sq, spec_.hidden_size});
-    infinilm::runtime::Tensor sum;
-    for (size_t i = 0; i < k_sq; ++i) {
-        auto part = gathered->narrow({{1, i, 1}})->squeeze(1)->contiguous(runtime);
-        if (!sum) {
-            sum = part;
-        } else {
-            sum = gemma4_add(runtime, sum, part);
-        }
-    }
-    auto pooled = gemma4_mul_scalar(runtime, sum, 1.0 / static_cast<double>(k_sq));
-    pooled = gemma4_mul_scalar(runtime, pooled, std::sqrt(static_cast<double>(spec_.hidden_size)));
+    auto sum = infinilm::runtime::Tensor::empty(runtime, {out_tokens, spec_.hidden_size}, gathered->dtype());
+    gemma4_op_checked("VisionPoolSum", [&] {
+        infinilm::execution::submit<infini::ops::Sum>(
+            runtime, infini::ops::Sum::DefaultConfig(runtime.device().type()),
+            gathered, std::optional<std::vector<int64_t>>{std::vector<int64_t>{1}},
+            false, std::optional<infini::ops::DataType>{}, sum);
+    });
+    auto pooled = gemma4_mul_scalar(
+        runtime, sum, std::sqrt(static_cast<double>(spec_.hidden_size)) / static_cast<double>(k_sq));
     if (spec_.standardize) {
-        auto neg_bias = gemma4_mul_scalar(runtime, std_bias_, -1.0);
-        pooled = gemma4_add(runtime, pooled, neg_bias);
+        pooled = gemma4_add_alpha(runtime, pooled, std_bias_, -1.0);
         pooled = gemma4_mul_tensor(runtime, pooled, std_scale_);
     }
     return pooled;
