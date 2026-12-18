@@ -1,16 +1,18 @@
-from infinilm._v4_profile import PROFILE as _v4_profile
-
 import json
 import os
 import time
 from dataclasses import dataclass
+
+from infinilm._v4_profile import PROFILE as _v4_profile
+
 if _v4_profile == "full_int8":
     from importlib import import_module
 
 from infinilm.cache import PagedKVCacheConfig
 from infinilm.distributed import DistConfig
 from infinilm.lib import _infinilm
-if _v4_profile == "channel_int8":
+
+if _v4_profile in ("channel_int8", "packed_int4"):
     from infinilm.profiling import native_forward
 
 from . import _core as infinicore
@@ -222,6 +224,7 @@ def _infer_position_id_axes(hf_config: dict) -> int:
 
 class InferEngine(_infinilm.InferEngine):
     if _v4_profile == "block_fp8":
+
         def __init__(
             self,
             model_path,
@@ -286,6 +289,7 @@ class InferEngine(_infinilm.InferEngine):
             self.enable_paged_attn = isinstance(cache_config, PagedKVCacheConfig)
             self.has_mamba_cache = model_uses_mamba_cache(self.hf_config)
     elif _v4_profile == "full_int8":
+
         def __init__(
             self,
             model_path,
@@ -358,7 +362,8 @@ class InferEngine(_infinilm.InferEngine):
 
             self.enable_paged_attn = isinstance(cache_config, PagedKVCacheConfig)
             self.has_mamba_cache = model_uses_mamba_cache(self.hf_config)
-    elif _v4_profile == "channel_int8":
+    elif _v4_profile in ("channel_int8", "packed_int4"):
+
         def __init__(
             self,
             model_path,
@@ -383,7 +388,9 @@ class InferEngine(_infinilm.InferEngine):
                     or self.hf_config.get("num_nextn_predict_layers", 1) != 1
                     or any(key.startswith("dspark_") for key in self.hf_config)
                 ):
-                    raise ValueError("classic MTP Draft requires a DeepSeek V4 mtp.0 checkpoint")
+                    raise ValueError(
+                        "classic MTP Draft requires a DeepSeek V4 mtp.0 checkpoint"
+                    )
                 self.hf_config = {
                     **self.hf_config,
                     "model_type": "deepseek_v4_mtp",
@@ -392,7 +399,9 @@ class InferEngine(_infinilm.InferEngine):
                     "compress_ratios": [0],
                 }
             if self.hf_config.get("model_type") == "deepseek_v4":
-                self.hf_config["_infinilm_classic_mtp_target"] = bool(classic_mtp_target)
+                self.hf_config["_infinilm_classic_mtp_target"] = bool(
+                    classic_mtp_target
+                )
             self.hf_generation_config = read_hf_generation_config(model_path)
             self.position_id_axes = _infer_position_id_axes(self.hf_config)
             self.hf_config["position_id_axes"] = self.position_id_axes
@@ -438,6 +447,7 @@ class InferEngine(_infinilm.InferEngine):
             self.enable_paged_attn = isinstance(cache_config, PagedKVCacheConfig)
             self.has_mamba_cache = model_uses_mamba_cache(self.hf_config)
     else:
+
         def __init__(
             self,
             model_path,
@@ -546,189 +556,8 @@ class InferEngine(_infinilm.InferEngine):
 
     def __call__(self, *args, **kwargs):
         return self.forward(*args, **kwargs)
-    if _v4_profile == "channel_int8":
 
-        def _build_input(
-            self,
-            input_ids,
-            *,
-            position_ids=None,
-            past_kv_lengths=None,
-            total_kv_lengths=None,
-            input_offsets=None,
-            cu_seqlens=None,
-            block_tables=None,
-            slot_mapping=None,
-            mamba_init_state_indices=None,
-            mamba_final_state_indices=None,
-            pixel_values=None,
-            image_bound=None,
-            tgt_sizes=None,
-            image_grid_thw=None,
-            image_req_ids=None,
-            visual_token_ranges=None,
-            target_hidden_states=None,
-            sample_all_positions=False,
-            temperature=None,
-            top_k=None,
-            top_p=None,
-            random_values=None,
-            sampling_rows=None,
-            nsa_owner_snapshot=None,
-            return_draft_hidden_states=False,
-            rollback_v4_cache=False,
-            target_hidden_states_by_rank=None,
-            target_hidden_segments_by_rank=None,
-            mtp_draft_cache_only=False,
-            mtp_eager_c3_draft_repair_cache_only=False,
-            mtp_cpu_metadata_shadow=False,
-            mtp_shared_compression_plan=False,
-            mtp_scratch_step=False,
-            mtp_last_logits=False,
-            mtp_graph_direct_commit=False,
-            mtp_eager_packed_direct_commit=False,
-            mtp_graph_fresh_prefill=False,
-            mtp_graph_draft_seed=False,
-        ):
-            def unwrap_tensor(tensor):
-                return (
-                    getattr(tensor, "_underlying", tensor) if tensor is not None else None
-                )
-
-            input_ids = unwrap_tensor(input_ids)
-            position_ids = unwrap_tensor(position_ids)
-            past_kv_lengths = unwrap_tensor(past_kv_lengths)
-            total_kv_lengths = unwrap_tensor(total_kv_lengths)
-            input_offsets = unwrap_tensor(input_offsets)
-            block_tables = unwrap_tensor(block_tables)
-            cu_seqlens = unwrap_tensor(cu_seqlens)
-            slot_mapping = unwrap_tensor(slot_mapping)
-            mamba_init_state_indices = unwrap_tensor(mamba_init_state_indices)
-            mamba_final_state_indices = unwrap_tensor(mamba_final_state_indices)
-            target_hidden_states = unwrap_tensor(target_hidden_states)
-
-            def convert_tensor_list(tensor_list_):
-                if tensor_list_ is None:
-                    return None
-                if not isinstance(tensor_list_, list):
-                    tensor_list_ = [tensor_list_]
-                if len(tensor_list_) == 0:
-                    return None
-                return [unwrap_tensor(tensor) for tensor in tensor_list_]
-
-            pixel_values = convert_tensor_list(pixel_values)
-            image_bound = convert_tensor_list(image_bound)
-            tgt_sizes = convert_tensor_list(tgt_sizes)
-            image_grid_thw = convert_tensor_list(image_grid_thw)
-
-            temperature = 1.0 if temperature is None else temperature
-            top_k = 1 if top_k is None else top_k
-            top_p = 1.0 if top_p is None else top_p
-            mtp_arguments = {}
-            if return_draft_hidden_states or rollback_v4_cache or target_hidden_states_by_rank is not None:
-                mtp_arguments = {
-                    "return_draft_hidden_states": return_draft_hidden_states,
-                    "rollback_v4_cache": rollback_v4_cache,
-                    "target_hidden_states_by_rank": (
-                        [unwrap_tensor(tensor) for tensor in target_hidden_states_by_rank]
-                        if target_hidden_states_by_rank is not None
-                        else None
-                    ),
-                }
-            if isinstance(target_hidden_segments_by_rank, _infinilm._MtpHiddenPack):
-                mtp_arguments["target_hidden_segments_by_rank"] = target_hidden_segments_by_rank
-            elif target_hidden_segments_by_rank is not None:
-                mtp_arguments["target_hidden_segments_by_rank"] = tuple(
-                    tuple(unwrap_tensor(tensor) for tensor in rank_segments)
-                    for rank_segments in target_hidden_segments_by_rank
-                )
-            if mtp_draft_cache_only is not False:
-                if mtp_draft_cache_only is not True:
-                    raise ValueError("mtp_draft_cache_only must be a bool")
-                if getattr(self, "mtp_draft_cache_only_version", 0) != 1:
-                    raise RuntimeError("Classic NextN Draft cache-only requires the native output policy")
-                mtp_arguments["mtp_draft_cache_only"] = True
-            if type(mtp_eager_c3_draft_repair_cache_only) is not bool:
-                raise ValueError("mtp_eager_c3_draft_repair_cache_only must be a bool")
-            if mtp_eager_c3_draft_repair_cache_only:
-                if not mtp_draft_cache_only or getattr(self, "mtp_eager_c3_draft_repair_cache_only_version", 0) != 1:
-                    raise RuntimeError("Eager C3 repair requires native output-free Draft cache support")
-                mtp_arguments["mtp_eager_c3_draft_repair_cache_only"] = True
-            if type(mtp_graph_direct_commit) is not bool:
-                raise ValueError("mtp_graph_direct_commit must be a bool")
-            if mtp_graph_direct_commit:
-                if getattr(self, "mtp_graph_packed_direct_commit_version", 0) != 1:
-                    raise RuntimeError("Classic NextN packed direct commit requires native Graph support")
-                mtp_arguments["mtp_graph_direct_commit"] = True
-            if type(mtp_eager_packed_direct_commit) is not bool:
-                raise ValueError("mtp_eager_packed_direct_commit must be a bool")
-            if mtp_eager_packed_direct_commit:
-                if getattr(self, "mtp_eager_packed_direct_commit_version", 0) != 1:
-                    raise RuntimeError("Classic NextN packed eager direct commit requires native eager support")
-                mtp_arguments["mtp_eager_packed_direct_commit"] = True
-            for key, enabled in (
-                ("mtp_cpu_metadata_shadow", mtp_cpu_metadata_shadow),
-                ("mtp_shared_compression_plan", mtp_shared_compression_plan),
-            ):
-                if type(enabled) is not bool:
-                    raise ValueError(f"{key} must be a bool")
-                if enabled:
-                    if getattr(self, f"{key}_version", 0) != 1:
-                        raise RuntimeError(f"{key} requires native Classic NextN host metadata support")
-                    mtp_arguments[key] = True
-            if mtp_scratch_step is not False:
-                if mtp_scratch_step is not True:
-                    raise ValueError("mtp_scratch_step must be a bool")
-                if getattr(self, "mtp_scratch_step_version", 0) != 1:
-                    raise RuntimeError("Classic NextN scratch steps require native q1 support")
-                mtp_arguments["mtp_scratch_step"] = True
-            if mtp_last_logits is not False:
-                if mtp_last_logits is not True:
-                    raise ValueError("mtp_last_logits must be a bool")
-                if getattr(self, "mtp_last_logits_version", 0) != 1:
-                    raise RuntimeError("Classic NextN last logits require native head selection support")
-                mtp_arguments["mtp_last_logits"] = True
-            if mtp_graph_fresh_prefill is not False:
-                if mtp_graph_fresh_prefill is not True:
-                    raise ValueError("mtp_graph_fresh_prefill must be a bool")
-                if getattr(self, "mtp_graph_fresh_prefill_version", 0) != 1:
-                    raise RuntimeError("Classic NextN Graph prefill requires native support")
-                mtp_arguments["mtp_graph_fresh_prefill"] = True
-            if type(mtp_graph_draft_seed) is not bool:
-                raise ValueError("mtp_graph_draft_seed must be a bool")
-            if mtp_graph_draft_seed:
-                if getattr(self, "mtp_graph_draft_seed_version", 0) != 1:
-                    raise RuntimeError("Classic NextN Graph Draft seed requires native owned Draft HC")
-                mtp_arguments["mtp_graph_draft_seed"] = True
-
-            return super().Input(
-                input_ids,
-                position_ids=position_ids,
-                past_sequence_lengths=past_kv_lengths,
-                total_sequence_lengths=total_kv_lengths,
-                input_offsets=input_offsets,
-                cu_seqlens=cu_seqlens,
-                block_tables=block_tables,
-                slot_mapping=slot_mapping,
-                mamba_init_state_indices=mamba_init_state_indices,
-                mamba_final_state_indices=mamba_final_state_indices,
-                pixel_values=pixel_values,
-                image_bound=image_bound,
-                tgt_sizes=tgt_sizes,
-                image_grid_thw=image_grid_thw,
-                image_req_ids=image_req_ids,
-                visual_token_ranges=visual_token_ranges,
-                target_hidden_states=target_hidden_states,
-                sample_all_positions=sample_all_positions,
-                temperature=temperature,
-                top_k=top_k,
-                top_p=top_p,
-                random_values=random_values,
-                sampling_rows=sampling_rows,
-                nsa_owner_snapshot=nsa_owner_snapshot,
-                **mtp_arguments,
-            )
-    else:
+    if _v4_profile == "block_fp8":
 
         def _build_input(
             self,
@@ -760,7 +589,9 @@ class InferEngine(_infinilm.InferEngine):
         ):
             def unwrap_tensor(tensor):
                 return (
-                    getattr(tensor, "_underlying", tensor) if tensor is not None else None
+                    getattr(tensor, "_underlying", tensor)
+                    if tensor is not None
+                    else None
                 )
 
             input_ids = unwrap_tensor(input_ids)
@@ -820,34 +651,33 @@ class InferEngine(_infinilm.InferEngine):
                 nsa_owner_snapshot=nsa_owner_snapshot,
             )
 
-    def forward(
-        self,
-        input_ids,
-        *,
-        position_ids=None,
-        past_kv_lengths=None,
-        total_kv_lengths=None,
-        input_offsets=None,
-        cu_seqlens=None,
-        block_tables=None,
-        slot_mapping=None,
-        mamba_init_state_indices=None,
-        mamba_final_state_indices=None,
-        pixel_values=None,
-        image_bound=None,
-        tgt_sizes=None,
-        image_grid_thw=None,
-        image_req_ids=None,
-        visual_token_ranges=None,
-        target_hidden_states=None,
-        temperature=None,
-        top_k=None,
-        top_p=None,
-        random_values=None,
-        sampling_rows=None,
-        nsa_owner_snapshot=None,
-    ):
-        if _v4_profile == "channel_int8":
+        def forward(
+            self,
+            input_ids,
+            *,
+            position_ids=None,
+            past_kv_lengths=None,
+            total_kv_lengths=None,
+            input_offsets=None,
+            cu_seqlens=None,
+            block_tables=None,
+            slot_mapping=None,
+            mamba_init_state_indices=None,
+            mamba_final_state_indices=None,
+            pixel_values=None,
+            image_bound=None,
+            tgt_sizes=None,
+            image_grid_thw=None,
+            image_req_ids=None,
+            visual_token_ranges=None,
+            target_hidden_states=None,
+            temperature=None,
+            top_k=None,
+            top_p=None,
+            random_values=None,
+            sampling_rows=None,
+            nsa_owner_snapshot=None,
+        ):
             try:
                 # TODO: Remove `_underlying` and simplify the corresponding code.
                 input_ids = input_ids._underlying if input_ids is not None else None
@@ -858,86 +688,9 @@ class InferEngine(_infinilm.InferEngine):
                     past_kv_lengths._underlying if past_kv_lengths is not None else None
                 )
                 total_kv_lengths = (
-                    total_kv_lengths._underlying if total_kv_lengths is not None else None
-                )
-                input_offsets = (
-                    input_offsets._underlying if input_offsets is not None else None
-                )
-                block_tables = (
-                    block_tables._underlying if block_tables is not None else None
-                )
-                cu_seqlens = cu_seqlens._underlying if cu_seqlens is not None else None
-                slot_mapping = (
-                    slot_mapping._underlying if slot_mapping is not None else None
-                )
-                mamba_init_state_indices = (
-                    mamba_init_state_indices._underlying
-                    if mamba_init_state_indices is not None
+                    total_kv_lengths._underlying
+                    if total_kv_lengths is not None
                     else None
-                )
-                mamba_final_state_indices = (
-                    mamba_final_state_indices._underlying
-                    if mamba_final_state_indices is not None
-                    else None
-                )
-
-                def convert_tensor_list(tensor_list_):
-                    if tensor_list_ is None:
-                        return None
-                    if not isinstance(tensor_list_, list):
-                        tensor_list_ = [tensor_list_]
-                    if len(tensor_list_) == 0:
-                        return None
-                    return [tensor._underlying for tensor in tensor_list_]
-
-                pixel_values = convert_tensor_list(pixel_values)
-                image_bound = convert_tensor_list(image_bound)
-                tgt_sizes = convert_tensor_list(tgt_sizes)
-                image_grid_thw = convert_tensor_list(image_grid_thw)
-
-                model_input = self._build_input(
-                    input_ids,
-                    position_ids=position_ids,
-                    past_kv_lengths=past_kv_lengths,
-                    total_kv_lengths=total_kv_lengths,
-                    input_offsets=input_offsets,
-                    cu_seqlens=cu_seqlens,
-                    block_tables=block_tables,
-                    slot_mapping=slot_mapping,
-                    mamba_init_state_indices=mamba_init_state_indices,
-                    mamba_final_state_indices=mamba_final_state_indices,
-                    pixel_values=pixel_values,
-                    image_bound=image_bound,
-                    tgt_sizes=tgt_sizes,
-                    image_grid_thw=image_grid_thw,
-                    image_req_ids=image_req_ids,
-                    visual_token_ranges=visual_token_ranges,
-                    target_hidden_states=target_hidden_states,
-                    temperature=temperature,
-                    top_k=top_k,
-                    top_p=top_p,
-                    random_values=random_values,
-                    sampling_rows=sampling_rows,
-                    nsa_owner_snapshot=nsa_owner_snapshot,
-                )
-                if self.model_type == "deepseek_v4" and hasattr(model_input, "_sampled_logits_only"):
-                    model_input._sampled_logits_only = True
-                return infinicore.Tensor(native_forward(super().forward, model_input).output_ids)
-            except BaseException as e:
-                handle_oom_and_exit(e)
-                raise
-        else:
-            try:
-                # TODO: Remove `_underlying` and simplify the corresponding code.
-                input_ids = input_ids._underlying if input_ids is not None else None
-                position_ids = (
-                    position_ids._underlying if position_ids is not None else None
-                )
-                past_kv_lengths = (
-                    past_kv_lengths._underlying if past_kv_lengths is not None else None
-                )
-                total_kv_lengths = (
-                    total_kv_lengths._underlying if total_kv_lengths is not None else None
                 )
                 input_offsets = (
                     input_offsets._underlying if input_offsets is not None else None
@@ -1008,7 +761,6 @@ class InferEngine(_infinilm.InferEngine):
             except BaseException as e:
                 handle_oom_and_exit(e)
                 raise
-    if _v4_profile == "block_fp8":
 
         def forward_raw(
             self,
@@ -1076,7 +828,333 @@ class InferEngine(_infinilm.InferEngine):
             except BaseException as e:
                 handle_oom_and_exit(e)
                 raise
-    elif _v4_profile == "channel_int8":
+    elif _v4_profile in ("channel_int8", "packed_int4"):
+
+        def _build_input(
+            self,
+            input_ids,
+            *,
+            position_ids=None,
+            past_kv_lengths=None,
+            total_kv_lengths=None,
+            input_offsets=None,
+            cu_seqlens=None,
+            block_tables=None,
+            slot_mapping=None,
+            mamba_init_state_indices=None,
+            mamba_final_state_indices=None,
+            pixel_values=None,
+            image_bound=None,
+            tgt_sizes=None,
+            image_grid_thw=None,
+            image_req_ids=None,
+            visual_token_ranges=None,
+            target_hidden_states=None,
+            sample_all_positions=False,
+            temperature=None,
+            top_k=None,
+            top_p=None,
+            random_values=None,
+            sampling_rows=None,
+            nsa_owner_snapshot=None,
+            return_draft_hidden_states=False,
+            rollback_v4_cache=False,
+            target_hidden_states_by_rank=None,
+            target_hidden_segments_by_rank=None,
+            mtp_draft_cache_only=False,
+            mtp_eager_c3_draft_repair_cache_only=False,
+            mtp_cpu_metadata_shadow=False,
+            mtp_shared_compression_plan=False,
+            mtp_scratch_step=False,
+            mtp_last_logits=False,
+            mtp_graph_direct_commit=False,
+            mtp_eager_packed_direct_commit=False,
+            mtp_graph_fresh_prefill=False,
+            mtp_graph_draft_seed=False,
+        ):
+            def unwrap_tensor(tensor):
+                return (
+                    getattr(tensor, "_underlying", tensor)
+                    if tensor is not None
+                    else None
+                )
+
+            input_ids = unwrap_tensor(input_ids)
+            position_ids = unwrap_tensor(position_ids)
+            past_kv_lengths = unwrap_tensor(past_kv_lengths)
+            total_kv_lengths = unwrap_tensor(total_kv_lengths)
+            input_offsets = unwrap_tensor(input_offsets)
+            block_tables = unwrap_tensor(block_tables)
+            cu_seqlens = unwrap_tensor(cu_seqlens)
+            slot_mapping = unwrap_tensor(slot_mapping)
+            mamba_init_state_indices = unwrap_tensor(mamba_init_state_indices)
+            mamba_final_state_indices = unwrap_tensor(mamba_final_state_indices)
+            target_hidden_states = unwrap_tensor(target_hidden_states)
+
+            def convert_tensor_list(tensor_list_):
+                if tensor_list_ is None:
+                    return None
+                if not isinstance(tensor_list_, list):
+                    tensor_list_ = [tensor_list_]
+                if len(tensor_list_) == 0:
+                    return None
+                return [unwrap_tensor(tensor) for tensor in tensor_list_]
+
+            pixel_values = convert_tensor_list(pixel_values)
+            image_bound = convert_tensor_list(image_bound)
+            tgt_sizes = convert_tensor_list(tgt_sizes)
+            image_grid_thw = convert_tensor_list(image_grid_thw)
+
+            temperature = 1.0 if temperature is None else temperature
+            top_k = 1 if top_k is None else top_k
+            top_p = 1.0 if top_p is None else top_p
+            mtp_arguments = {}
+            if (
+                return_draft_hidden_states
+                or rollback_v4_cache
+                or target_hidden_states_by_rank is not None
+            ):
+                mtp_arguments = {
+                    "return_draft_hidden_states": return_draft_hidden_states,
+                    "rollback_v4_cache": rollback_v4_cache,
+                    "target_hidden_states_by_rank": (
+                        [
+                            unwrap_tensor(tensor)
+                            for tensor in target_hidden_states_by_rank
+                        ]
+                        if target_hidden_states_by_rank is not None
+                        else None
+                    ),
+                }
+            if isinstance(target_hidden_segments_by_rank, _infinilm._MtpHiddenPack):
+                mtp_arguments["target_hidden_segments_by_rank"] = (
+                    target_hidden_segments_by_rank
+                )
+            elif target_hidden_segments_by_rank is not None:
+                mtp_arguments["target_hidden_segments_by_rank"] = tuple(
+                    tuple(unwrap_tensor(tensor) for tensor in rank_segments)
+                    for rank_segments in target_hidden_segments_by_rank
+                )
+            if mtp_draft_cache_only is not False:
+                if mtp_draft_cache_only is not True:
+                    raise ValueError("mtp_draft_cache_only must be a bool")
+                if getattr(self, "mtp_draft_cache_only_version", 0) != 1:
+                    raise RuntimeError(
+                        "Classic NextN Draft cache-only requires the native output policy"
+                    )
+                mtp_arguments["mtp_draft_cache_only"] = True
+            if type(mtp_eager_c3_draft_repair_cache_only) is not bool:
+                raise ValueError("mtp_eager_c3_draft_repair_cache_only must be a bool")
+            if mtp_eager_c3_draft_repair_cache_only:
+                if (
+                    not mtp_draft_cache_only
+                    or getattr(self, "mtp_eager_c3_draft_repair_cache_only_version", 0)
+                    != 1
+                ):
+                    raise RuntimeError(
+                        "Eager C3 repair requires native output-free Draft cache support"
+                    )
+                mtp_arguments["mtp_eager_c3_draft_repair_cache_only"] = True
+            if type(mtp_graph_direct_commit) is not bool:
+                raise ValueError("mtp_graph_direct_commit must be a bool")
+            if mtp_graph_direct_commit:
+                if getattr(self, "mtp_graph_packed_direct_commit_version", 0) != 1:
+                    raise RuntimeError(
+                        "Classic NextN packed direct commit requires native Graph support"
+                    )
+                mtp_arguments["mtp_graph_direct_commit"] = True
+            if type(mtp_eager_packed_direct_commit) is not bool:
+                raise ValueError("mtp_eager_packed_direct_commit must be a bool")
+            if mtp_eager_packed_direct_commit:
+                if getattr(self, "mtp_eager_packed_direct_commit_version", 0) != 1:
+                    raise RuntimeError(
+                        "Classic NextN packed eager direct commit requires native eager support"
+                    )
+                mtp_arguments["mtp_eager_packed_direct_commit"] = True
+            for key, enabled in (
+                ("mtp_cpu_metadata_shadow", mtp_cpu_metadata_shadow),
+                ("mtp_shared_compression_plan", mtp_shared_compression_plan),
+            ):
+                if type(enabled) is not bool:
+                    raise ValueError(f"{key} must be a bool")
+                if enabled:
+                    if getattr(self, f"{key}_version", 0) != 1:
+                        raise RuntimeError(
+                            f"{key} requires native Classic NextN host metadata support"
+                        )
+                    mtp_arguments[key] = True
+            if mtp_scratch_step is not False:
+                if mtp_scratch_step is not True:
+                    raise ValueError("mtp_scratch_step must be a bool")
+                if getattr(self, "mtp_scratch_step_version", 0) != 1:
+                    raise RuntimeError(
+                        "Classic NextN scratch steps require native q1 support"
+                    )
+                mtp_arguments["mtp_scratch_step"] = True
+            if mtp_last_logits is not False:
+                if mtp_last_logits is not True:
+                    raise ValueError("mtp_last_logits must be a bool")
+                if getattr(self, "mtp_last_logits_version", 0) != 1:
+                    raise RuntimeError(
+                        "Classic NextN last logits require native head selection support"
+                    )
+                mtp_arguments["mtp_last_logits"] = True
+            if mtp_graph_fresh_prefill is not False:
+                if mtp_graph_fresh_prefill is not True:
+                    raise ValueError("mtp_graph_fresh_prefill must be a bool")
+                if getattr(self, "mtp_graph_fresh_prefill_version", 0) != 1:
+                    raise RuntimeError(
+                        "Classic NextN Graph prefill requires native support"
+                    )
+                mtp_arguments["mtp_graph_fresh_prefill"] = True
+            if type(mtp_graph_draft_seed) is not bool:
+                raise ValueError("mtp_graph_draft_seed must be a bool")
+            if mtp_graph_draft_seed:
+                if getattr(self, "mtp_graph_draft_seed_version", 0) != 1:
+                    raise RuntimeError(
+                        "Classic NextN Graph Draft seed requires native owned Draft HC"
+                    )
+                mtp_arguments["mtp_graph_draft_seed"] = True
+
+            return super().Input(
+                input_ids,
+                position_ids=position_ids,
+                past_sequence_lengths=past_kv_lengths,
+                total_sequence_lengths=total_kv_lengths,
+                input_offsets=input_offsets,
+                cu_seqlens=cu_seqlens,
+                block_tables=block_tables,
+                slot_mapping=slot_mapping,
+                mamba_init_state_indices=mamba_init_state_indices,
+                mamba_final_state_indices=mamba_final_state_indices,
+                pixel_values=pixel_values,
+                image_bound=image_bound,
+                tgt_sizes=tgt_sizes,
+                image_grid_thw=image_grid_thw,
+                image_req_ids=image_req_ids,
+                visual_token_ranges=visual_token_ranges,
+                target_hidden_states=target_hidden_states,
+                sample_all_positions=sample_all_positions,
+                temperature=temperature,
+                top_k=top_k,
+                top_p=top_p,
+                random_values=random_values,
+                sampling_rows=sampling_rows,
+                nsa_owner_snapshot=nsa_owner_snapshot,
+                **mtp_arguments,
+            )
+
+        def forward(
+            self,
+            input_ids,
+            *,
+            position_ids=None,
+            past_kv_lengths=None,
+            total_kv_lengths=None,
+            input_offsets=None,
+            cu_seqlens=None,
+            block_tables=None,
+            slot_mapping=None,
+            mamba_init_state_indices=None,
+            mamba_final_state_indices=None,
+            pixel_values=None,
+            image_bound=None,
+            tgt_sizes=None,
+            image_grid_thw=None,
+            image_req_ids=None,
+            visual_token_ranges=None,
+            target_hidden_states=None,
+            temperature=None,
+            top_k=None,
+            top_p=None,
+            random_values=None,
+            sampling_rows=None,
+            nsa_owner_snapshot=None,
+        ):
+            try:
+                # TODO: Remove `_underlying` and simplify the corresponding code.
+                input_ids = input_ids._underlying if input_ids is not None else None
+                position_ids = (
+                    position_ids._underlying if position_ids is not None else None
+                )
+                past_kv_lengths = (
+                    past_kv_lengths._underlying if past_kv_lengths is not None else None
+                )
+                total_kv_lengths = (
+                    total_kv_lengths._underlying
+                    if total_kv_lengths is not None
+                    else None
+                )
+                input_offsets = (
+                    input_offsets._underlying if input_offsets is not None else None
+                )
+                block_tables = (
+                    block_tables._underlying if block_tables is not None else None
+                )
+                cu_seqlens = cu_seqlens._underlying if cu_seqlens is not None else None
+                slot_mapping = (
+                    slot_mapping._underlying if slot_mapping is not None else None
+                )
+                mamba_init_state_indices = (
+                    mamba_init_state_indices._underlying
+                    if mamba_init_state_indices is not None
+                    else None
+                )
+                mamba_final_state_indices = (
+                    mamba_final_state_indices._underlying
+                    if mamba_final_state_indices is not None
+                    else None
+                )
+
+                def convert_tensor_list(tensor_list_):
+                    if tensor_list_ is None:
+                        return None
+                    if not isinstance(tensor_list_, list):
+                        tensor_list_ = [tensor_list_]
+                    if len(tensor_list_) == 0:
+                        return None
+                    return [tensor._underlying for tensor in tensor_list_]
+
+                pixel_values = convert_tensor_list(pixel_values)
+                image_bound = convert_tensor_list(image_bound)
+                tgt_sizes = convert_tensor_list(tgt_sizes)
+                image_grid_thw = convert_tensor_list(image_grid_thw)
+
+                model_input = self._build_input(
+                    input_ids,
+                    position_ids=position_ids,
+                    past_kv_lengths=past_kv_lengths,
+                    total_kv_lengths=total_kv_lengths,
+                    input_offsets=input_offsets,
+                    cu_seqlens=cu_seqlens,
+                    block_tables=block_tables,
+                    slot_mapping=slot_mapping,
+                    mamba_init_state_indices=mamba_init_state_indices,
+                    mamba_final_state_indices=mamba_final_state_indices,
+                    pixel_values=pixel_values,
+                    image_bound=image_bound,
+                    tgt_sizes=tgt_sizes,
+                    image_grid_thw=image_grid_thw,
+                    image_req_ids=image_req_ids,
+                    visual_token_ranges=visual_token_ranges,
+                    target_hidden_states=target_hidden_states,
+                    temperature=temperature,
+                    top_k=top_k,
+                    top_p=top_p,
+                    random_values=random_values,
+                    sampling_rows=sampling_rows,
+                    nsa_owner_snapshot=nsa_owner_snapshot,
+                )
+                if self.model_type == "deepseek_v4" and hasattr(
+                    model_input, "_sampled_logits_only"
+                ):
+                    model_input._sampled_logits_only = True
+                return infinicore.Tensor(
+                    native_forward(super().forward, model_input).output_ids
+                )
+            except BaseException as e:
+                handle_oom_and_exit(e)
+                raise
 
         def forward_raw(
             self,
@@ -1114,56 +1192,78 @@ class InferEngine(_infinilm.InferEngine):
             mtp_eager_packed_direct_commit=False,
             mtp_graph_fresh_prefill=False,
             mtp_graph_draft_seed=False,
+            _greedy_tokens_only=False,
+            _draft_tokens_only=False,
         ):
             try:
-                output = native_forward(
-                    super().forward,
-                    self._build_input(
-                        input_ids,
-                        position_ids=position_ids,
-                        past_kv_lengths=past_kv_lengths,
-                        total_kv_lengths=total_kv_lengths,
-                        input_offsets=input_offsets,
-                        cu_seqlens=cu_seqlens,
-                        block_tables=block_tables,
-                        slot_mapping=slot_mapping,
-                        pixel_values=pixel_values,
-                        image_bound=image_bound,
-                        tgt_sizes=tgt_sizes,
-                        image_req_ids=image_req_ids,
-                        visual_token_ranges=visual_token_ranges,
-                        target_hidden_states=target_hidden_states,
-                        sample_all_positions=sample_all_positions,
-                        temperature=temperature,
-                        top_k=top_k,
-                        top_p=top_p,
-                        nsa_owner_snapshot=nsa_owner_snapshot,
-                        return_draft_hidden_states=return_draft_hidden_states,
-                        rollback_v4_cache=rollback_v4_cache,
-                        target_hidden_states_by_rank=target_hidden_states_by_rank,
-                        target_hidden_segments_by_rank=target_hidden_segments_by_rank,
-                        mtp_draft_cache_only=mtp_draft_cache_only,
-                        mtp_eager_c3_draft_repair_cache_only=mtp_eager_c3_draft_repair_cache_only,
-                        mtp_cpu_metadata_shadow=mtp_cpu_metadata_shadow,
-                        mtp_shared_compression_plan=mtp_shared_compression_plan,
-                        mtp_scratch_step=mtp_scratch_step,
-                        mtp_last_logits=mtp_last_logits,
-                        mtp_graph_direct_commit=mtp_graph_direct_commit,
-                        mtp_eager_packed_direct_commit=mtp_eager_packed_direct_commit,
-                        mtp_graph_fresh_prefill=mtp_graph_fresh_prefill,
-                        mtp_graph_draft_seed=mtp_graph_draft_seed,
-                    )
+                model_input = self._build_input(
+                    input_ids,
+                    position_ids=position_ids,
+                    past_kv_lengths=past_kv_lengths,
+                    total_kv_lengths=total_kv_lengths,
+                    input_offsets=input_offsets,
+                    cu_seqlens=cu_seqlens,
+                    block_tables=block_tables,
+                    slot_mapping=slot_mapping,
+                    pixel_values=pixel_values,
+                    image_bound=image_bound,
+                    tgt_sizes=tgt_sizes,
+                    image_req_ids=image_req_ids,
+                    visual_token_ranges=visual_token_ranges,
+                    target_hidden_states=target_hidden_states,
+                    sample_all_positions=sample_all_positions,
+                    temperature=temperature,
+                    top_k=top_k,
+                    top_p=top_p,
+                    nsa_owner_snapshot=nsa_owner_snapshot,
+                    return_draft_hidden_states=return_draft_hidden_states,
+                    rollback_v4_cache=rollback_v4_cache,
+                    target_hidden_states_by_rank=target_hidden_states_by_rank,
+                    target_hidden_segments_by_rank=target_hidden_segments_by_rank,
+                    mtp_draft_cache_only=mtp_draft_cache_only,
+                    mtp_eager_c3_draft_repair_cache_only=mtp_eager_c3_draft_repair_cache_only,
+                    mtp_cpu_metadata_shadow=mtp_cpu_metadata_shadow,
+                    mtp_shared_compression_plan=mtp_shared_compression_plan,
+                    mtp_scratch_step=mtp_scratch_step,
+                    mtp_last_logits=mtp_last_logits,
+                    mtp_graph_direct_commit=mtp_graph_direct_commit,
+                    mtp_eager_packed_direct_commit=mtp_eager_packed_direct_commit,
+                    mtp_graph_fresh_prefill=mtp_graph_fresh_prefill,
+                    mtp_graph_draft_seed=mtp_graph_draft_seed,
                 )
+                if _draft_tokens_only:
+                    if (
+                        top_k != 1 or sample_all_positions or mtp_draft_cache_only
+                        or mtp_graph_direct_commit or mtp_graph_draft_seed
+                        or (target_hidden_segments_by_rank is None and target_hidden_states_by_rank is None)
+                    ):
+                        raise ValueError("Token-only Draft requires greedy packed hidden states")
+                    model_input._sampled_logits_only = True
+                if _greedy_tokens_only:
+                    if not mtp_graph_direct_commit or top_k != 1 or not sample_all_positions:
+                        raise ValueError("Token-only packed Target verification requires greedy direct commit")
+                    model_input._sampled_logits_only = True
+                output = native_forward(super().forward, model_input)
                 metadata_evidence = {}
-                if mtp_cpu_metadata_shadow or mtp_shared_compression_plan or mtp_graph_direct_commit:
-                    metadata_evidence["mtp_cpu_metadata_shadow_used"] = output.mtp_cpu_metadata_shadow_used
+                if (
+                    mtp_cpu_metadata_shadow
+                    or mtp_shared_compression_plan
+                    or mtp_graph_direct_commit
+                ):
+                    metadata_evidence["mtp_cpu_metadata_shadow_used"] = (
+                        output.mtp_cpu_metadata_shadow_used
+                    )
                     if mtp_shared_compression_plan or mtp_graph_direct_commit:
-                        metadata_evidence["mtp_shared_compression_plan_used"] = output.mtp_shared_compression_plan_used
+                        metadata_evidence["mtp_shared_compression_plan_used"] = (
+                            output.mtp_shared_compression_plan_used
+                        )
                 if mtp_draft_cache_only:
                     if not output.mtp_draft_cache_only_used or any(
                         (output.output_ids, output.logits, output.hidden_states)
                     ):
-                        raise RuntimeError("Classic NextN Draft cache-only did not return a completed cache write")
+                        raise RuntimeError(
+                            "Classic NextN Draft cache-only did not return a completed cache write"
+                        )
                     return {
                         "output_ids": None,
                         "logits": None,
@@ -1174,22 +1274,570 @@ class InferEngine(_infinilm.InferEngine):
                     }
                 result = {
                     "output_ids": infinicore.Tensor(output.output_ids),
-                    "logits": infinicore.Tensor(output.logits),
+                    "logits": None if (_greedy_tokens_only or _draft_tokens_only) else infinicore.Tensor(output.logits),
                     "hidden_states": infinicore.Tensor(output.hidden_states),
                     "execution_report": output.execution_report,
                     **metadata_evidence,
                 }
                 if return_draft_hidden_states:
                     result["hidden_states_by_rank"] = tuple(
-                        infinicore.Tensor(tensor) for tensor in output.hidden_states_by_rank
+                        infinicore.Tensor(tensor)
+                        for tensor in output.hidden_states_by_rank
                     )
+                    if mtp_last_logits and output.mtp_prefill_seeds_by_rank:
+                        result["mtp_prefill_seeds_by_rank"] = tuple(
+                            infinicore.Tensor(tensor)
+                            for tensor in output.mtp_prefill_seeds_by_rank
+                        )
                 if mtp_last_logits or mtp_graph_draft_seed:
                     result["mtp_last_logits_used"] = output.mtp_last_logits_used
                 return result
             except BaseException as e:
                 handle_oom_and_exit(e)
                 raise
+    elif _v4_profile == "dynamic_offset":
+
+        def _build_input(
+            self,
+            input_ids,
+            *,
+            position_ids=None,
+            past_kv_lengths=None,
+            total_kv_lengths=None,
+            input_offsets=None,
+            cu_seqlens=None,
+            block_tables=None,
+            ratio4_block_tables=None,
+            ratio128_block_tables=None,
+            state4_block_tables=None,
+            state128_block_tables=None,
+            slot_mapping=None,
+            mamba_init_state_indices=None,
+            mamba_final_state_indices=None,
+            pixel_values=None,
+            image_bound=None,
+            tgt_sizes=None,
+            image_grid_thw=None,
+            image_req_ids=None,
+            visual_token_ranges=None,
+            target_hidden_states=None,
+            sample_all_positions=False,
+            fuse_mtp_draft=False,
+            mtp_prefill_next_tokens=None,
+            fuse_mtp_refresh=False,
+            fuse_packed_mtp_proposal=False,
+            packed_proposal_input=None,
+            temperature=None,
+            top_k=None,
+            top_p=None,
+            random_values=None,
+            sampling_rows=None,
+            nsa_owner_snapshot=None,
+        ):
+            def unwrap_tensor(tensor):
+                return (
+                    getattr(tensor, "_underlying", tensor)
+                    if tensor is not None
+                    else None
+                )
+
+            input_ids = unwrap_tensor(input_ids)
+            position_ids = unwrap_tensor(position_ids)
+            past_kv_lengths = unwrap_tensor(past_kv_lengths)
+            total_kv_lengths = unwrap_tensor(total_kv_lengths)
+            input_offsets = unwrap_tensor(input_offsets)
+            block_tables = unwrap_tensor(block_tables)
+            ratio4_block_tables = unwrap_tensor(ratio4_block_tables)
+            ratio128_block_tables = unwrap_tensor(ratio128_block_tables)
+            state4_block_tables = unwrap_tensor(state4_block_tables)
+            state128_block_tables = unwrap_tensor(state128_block_tables)
+            cu_seqlens = unwrap_tensor(cu_seqlens)
+            slot_mapping = unwrap_tensor(slot_mapping)
+            mamba_init_state_indices = unwrap_tensor(mamba_init_state_indices)
+            mamba_final_state_indices = unwrap_tensor(mamba_final_state_indices)
+            target_hidden_states = unwrap_tensor(target_hidden_states)
+
+            def convert_tensor_list(tensor_list_):
+                if tensor_list_ is None:
+                    return None
+                if not isinstance(tensor_list_, list):
+                    tensor_list_ = [tensor_list_]
+                if len(tensor_list_) == 0:
+                    return None
+                return [unwrap_tensor(tensor) for tensor in tensor_list_]
+
+            pixel_values = convert_tensor_list(pixel_values)
+            image_bound = convert_tensor_list(image_bound)
+            tgt_sizes = convert_tensor_list(tgt_sizes)
+            image_grid_thw = convert_tensor_list(image_grid_thw)
+
+            temperature = 1.0 if temperature is None else temperature
+            top_k = 1 if top_k is None else top_k
+            top_p = 1.0 if top_p is None else top_p
+
+            return super().Input(
+                input_ids,
+                position_ids=position_ids,
+                past_sequence_lengths=past_kv_lengths,
+                total_sequence_lengths=total_kv_lengths,
+                input_offsets=input_offsets,
+                cu_seqlens=cu_seqlens,
+                block_tables=block_tables,
+                ratio4_block_tables=ratio4_block_tables,
+                ratio128_block_tables=ratio128_block_tables,
+                state4_block_tables=state4_block_tables,
+                state128_block_tables=state128_block_tables,
+                slot_mapping=slot_mapping,
+                mamba_init_state_indices=mamba_init_state_indices,
+                mamba_final_state_indices=mamba_final_state_indices,
+                pixel_values=pixel_values,
+                image_bound=image_bound,
+                tgt_sizes=tgt_sizes,
+                image_grid_thw=image_grid_thw,
+                image_req_ids=image_req_ids,
+                visual_token_ranges=visual_token_ranges,
+                target_hidden_states=target_hidden_states,
+                sample_all_positions=sample_all_positions,
+                fuse_mtp_draft=fuse_mtp_draft,
+                mtp_prefill_next_tokens=mtp_prefill_next_tokens,
+                fuse_mtp_refresh=fuse_mtp_refresh,
+                fuse_packed_mtp_proposal=fuse_packed_mtp_proposal,
+                packed_proposal_input=packed_proposal_input,
+                temperature=temperature,
+                top_k=top_k,
+                top_p=top_p,
+                random_values=random_values,
+                sampling_rows=sampling_rows,
+                nsa_owner_snapshot=nsa_owner_snapshot,
+            )
+
+        def forward(
+            self,
+            input_ids,
+            *,
+            position_ids=None,
+            past_kv_lengths=None,
+            total_kv_lengths=None,
+            input_offsets=None,
+            cu_seqlens=None,
+            block_tables=None,
+            ratio4_block_tables=None,
+            ratio128_block_tables=None,
+            state4_block_tables=None,
+            state128_block_tables=None,
+            slot_mapping=None,
+            mamba_init_state_indices=None,
+            mamba_final_state_indices=None,
+            pixel_values=None,
+            image_bound=None,
+            tgt_sizes=None,
+            image_grid_thw=None,
+            image_req_ids=None,
+            visual_token_ranges=None,
+            target_hidden_states=None,
+            temperature=None,
+            top_k=None,
+            top_p=None,
+            random_values=None,
+            sampling_rows=None,
+            nsa_owner_snapshot=None,
+        ):
+            try:
+                # TODO: Remove `_underlying` and simplify the corresponding code.
+                input_ids = input_ids._underlying if input_ids is not None else None
+                position_ids = (
+                    position_ids._underlying if position_ids is not None else None
+                )
+                past_kv_lengths = (
+                    past_kv_lengths._underlying if past_kv_lengths is not None else None
+                )
+                total_kv_lengths = (
+                    total_kv_lengths._underlying
+                    if total_kv_lengths is not None
+                    else None
+                )
+                input_offsets = (
+                    input_offsets._underlying if input_offsets is not None else None
+                )
+                block_tables = (
+                    block_tables._underlying if block_tables is not None else None
+                )
+                ratio4_block_tables = (
+                    ratio4_block_tables._underlying
+                    if ratio4_block_tables is not None
+                    else None
+                )
+                ratio128_block_tables = (
+                    ratio128_block_tables._underlying
+                    if ratio128_block_tables is not None
+                    else None
+                )
+                state4_block_tables = (
+                    state4_block_tables._underlying
+                    if state4_block_tables is not None
+                    else None
+                )
+                state128_block_tables = (
+                    state128_block_tables._underlying
+                    if state128_block_tables is not None
+                    else None
+                )
+                cu_seqlens = cu_seqlens._underlying if cu_seqlens is not None else None
+                slot_mapping = (
+                    slot_mapping._underlying if slot_mapping is not None else None
+                )
+                mamba_init_state_indices = (
+                    mamba_init_state_indices._underlying
+                    if mamba_init_state_indices is not None
+                    else None
+                )
+                mamba_final_state_indices = (
+                    mamba_final_state_indices._underlying
+                    if mamba_final_state_indices is not None
+                    else None
+                )
+
+                def convert_tensor_list(tensor_list_):
+                    if tensor_list_ is None:
+                        return None
+                    if not isinstance(tensor_list_, list):
+                        tensor_list_ = [tensor_list_]
+                    if len(tensor_list_) == 0:
+                        return None
+                    return [tensor._underlying for tensor in tensor_list_]
+
+                pixel_values = convert_tensor_list(pixel_values)
+                image_bound = convert_tensor_list(image_bound)
+                tgt_sizes = convert_tensor_list(tgt_sizes)
+                image_grid_thw = convert_tensor_list(image_grid_thw)
+
+                return infinicore.Tensor(
+                    super()
+                    .forward(
+                        self._build_input(
+                            input_ids,
+                            position_ids=position_ids,
+                            past_kv_lengths=past_kv_lengths,
+                            total_kv_lengths=total_kv_lengths,
+                            input_offsets=input_offsets,
+                            cu_seqlens=cu_seqlens,
+                            block_tables=block_tables,
+                            ratio4_block_tables=ratio4_block_tables,
+                            ratio128_block_tables=ratio128_block_tables,
+                            state4_block_tables=state4_block_tables,
+                            state128_block_tables=state128_block_tables,
+                            slot_mapping=slot_mapping,
+                            mamba_init_state_indices=mamba_init_state_indices,
+                            mamba_final_state_indices=mamba_final_state_indices,
+                            pixel_values=pixel_values,
+                            image_bound=image_bound,
+                            tgt_sizes=tgt_sizes,
+                            image_grid_thw=image_grid_thw,
+                            image_req_ids=image_req_ids,
+                            visual_token_ranges=visual_token_ranges,
+                            target_hidden_states=target_hidden_states,
+                            temperature=temperature,
+                            top_k=top_k,
+                            top_p=top_p,
+                            random_values=random_values,
+                            sampling_rows=sampling_rows,
+                            nsa_owner_snapshot=nsa_owner_snapshot,
+                        )
+                    )
+                    .output_ids
+                )
+            except BaseException as e:
+                handle_oom_and_exit(e)
+                raise
+
+        def forward_raw(
+            self,
+            input_ids,
+            *,
+            position_ids=None,
+            past_kv_lengths=None,
+            total_kv_lengths=None,
+            input_offsets=None,
+            cu_seqlens=None,
+            block_tables=None,
+            ratio4_block_tables=None,
+            ratio128_block_tables=None,
+            state4_block_tables=None,
+            state128_block_tables=None,
+            slot_mapping=None,
+            pixel_values=None,
+            image_bound=None,
+            tgt_sizes=None,
+            image_req_ids=None,
+            visual_token_ranges=None,
+            target_hidden_states=None,
+            sample_all_positions=True,
+            fuse_mtp_draft=False,
+            mtp_prefill_next_tokens=None,
+            fuse_mtp_refresh=False,
+            fuse_packed_mtp_proposal=False,
+            packed_proposal_input=None,
+            temperature=None,
+            top_k=None,
+            top_p=None,
+            nsa_owner_snapshot=None,
+        ):
+            try:
+                output = super().forward(
+                    self._build_input(
+                        input_ids,
+                        position_ids=position_ids,
+                        past_kv_lengths=past_kv_lengths,
+                        total_kv_lengths=total_kv_lengths,
+                        input_offsets=input_offsets,
+                        cu_seqlens=cu_seqlens,
+                        block_tables=block_tables,
+                        ratio4_block_tables=ratio4_block_tables,
+                        ratio128_block_tables=ratio128_block_tables,
+                        state4_block_tables=state4_block_tables,
+                        state128_block_tables=state128_block_tables,
+                        slot_mapping=slot_mapping,
+                        pixel_values=pixel_values,
+                        image_bound=image_bound,
+                        tgt_sizes=tgt_sizes,
+                        image_req_ids=image_req_ids,
+                        visual_token_ranges=visual_token_ranges,
+                        target_hidden_states=target_hidden_states,
+                        sample_all_positions=sample_all_positions,
+                        fuse_mtp_draft=fuse_mtp_draft,
+                        mtp_prefill_next_tokens=mtp_prefill_next_tokens,
+                        fuse_mtp_refresh=fuse_mtp_refresh,
+                        fuse_packed_mtp_proposal=fuse_packed_mtp_proposal,
+                        packed_proposal_input=(
+                            self._build_input(**packed_proposal_input)
+                            if packed_proposal_input is not None
+                            else None
+                        ),
+                        temperature=temperature,
+                        top_k=top_k,
+                        top_p=top_p,
+                        nsa_owner_snapshot=nsa_owner_snapshot,
+                    )
+                )
+                return {
+                    "output_ids": infinicore.Tensor(output.output_ids),
+                    "logits": infinicore.Tensor(output.logits),
+                    "hidden_states": infinicore.Tensor(output.hidden_states),
+                    "mtp_valid_counts": output.mtp_valid_counts,
+                    "draft_ids": (
+                        infinicore.Tensor(output.draft_ids)
+                        if getattr(output, "draft_ids", None) is not None
+                        else None
+                    ),
+                    "execution_report": output.execution_report,
+                }
+            except BaseException as e:
+                handle_oom_and_exit(e)
+                raise
     else:
+
+        def _build_input(
+            self,
+            input_ids,
+            *,
+            position_ids=None,
+            past_kv_lengths=None,
+            total_kv_lengths=None,
+            input_offsets=None,
+            cu_seqlens=None,
+            block_tables=None,
+            slot_mapping=None,
+            mamba_init_state_indices=None,
+            mamba_final_state_indices=None,
+            pixel_values=None,
+            image_bound=None,
+            tgt_sizes=None,
+            image_grid_thw=None,
+            image_req_ids=None,
+            visual_token_ranges=None,
+            target_hidden_states=None,
+            sample_all_positions=False,
+            temperature=None,
+            top_k=None,
+            top_p=None,
+            random_values=None,
+            sampling_rows=None,
+            nsa_owner_snapshot=None,
+        ):
+            def unwrap_tensor(tensor):
+                return (
+                    getattr(tensor, "_underlying", tensor)
+                    if tensor is not None
+                    else None
+                )
+
+            input_ids = unwrap_tensor(input_ids)
+            position_ids = unwrap_tensor(position_ids)
+            past_kv_lengths = unwrap_tensor(past_kv_lengths)
+            total_kv_lengths = unwrap_tensor(total_kv_lengths)
+            input_offsets = unwrap_tensor(input_offsets)
+            block_tables = unwrap_tensor(block_tables)
+            cu_seqlens = unwrap_tensor(cu_seqlens)
+            slot_mapping = unwrap_tensor(slot_mapping)
+            mamba_init_state_indices = unwrap_tensor(mamba_init_state_indices)
+            mamba_final_state_indices = unwrap_tensor(mamba_final_state_indices)
+            target_hidden_states = unwrap_tensor(target_hidden_states)
+
+            def convert_tensor_list(tensor_list_):
+                if tensor_list_ is None:
+                    return None
+                if not isinstance(tensor_list_, list):
+                    tensor_list_ = [tensor_list_]
+                if len(tensor_list_) == 0:
+                    return None
+                return [unwrap_tensor(tensor) for tensor in tensor_list_]
+
+            pixel_values = convert_tensor_list(pixel_values)
+            image_bound = convert_tensor_list(image_bound)
+            tgt_sizes = convert_tensor_list(tgt_sizes)
+            image_grid_thw = convert_tensor_list(image_grid_thw)
+
+            temperature = 1.0 if temperature is None else temperature
+            top_k = 1 if top_k is None else top_k
+            top_p = 1.0 if top_p is None else top_p
+
+            return super().Input(
+                input_ids,
+                position_ids=position_ids,
+                past_sequence_lengths=past_kv_lengths,
+                total_sequence_lengths=total_kv_lengths,
+                input_offsets=input_offsets,
+                cu_seqlens=cu_seqlens,
+                block_tables=block_tables,
+                slot_mapping=slot_mapping,
+                mamba_init_state_indices=mamba_init_state_indices,
+                mamba_final_state_indices=mamba_final_state_indices,
+                pixel_values=pixel_values,
+                image_bound=image_bound,
+                tgt_sizes=tgt_sizes,
+                image_grid_thw=image_grid_thw,
+                image_req_ids=image_req_ids,
+                visual_token_ranges=visual_token_ranges,
+                target_hidden_states=target_hidden_states,
+                sample_all_positions=sample_all_positions,
+                temperature=temperature,
+                top_k=top_k,
+                top_p=top_p,
+                random_values=random_values,
+                sampling_rows=sampling_rows,
+                nsa_owner_snapshot=nsa_owner_snapshot,
+            )
+
+        def forward(
+            self,
+            input_ids,
+            *,
+            position_ids=None,
+            past_kv_lengths=None,
+            total_kv_lengths=None,
+            input_offsets=None,
+            cu_seqlens=None,
+            block_tables=None,
+            slot_mapping=None,
+            mamba_init_state_indices=None,
+            mamba_final_state_indices=None,
+            pixel_values=None,
+            image_bound=None,
+            tgt_sizes=None,
+            image_grid_thw=None,
+            image_req_ids=None,
+            visual_token_ranges=None,
+            target_hidden_states=None,
+            temperature=None,
+            top_k=None,
+            top_p=None,
+            random_values=None,
+            sampling_rows=None,
+            nsa_owner_snapshot=None,
+        ):
+            try:
+                # TODO: Remove `_underlying` and simplify the corresponding code.
+                input_ids = input_ids._underlying if input_ids is not None else None
+                position_ids = (
+                    position_ids._underlying if position_ids is not None else None
+                )
+                past_kv_lengths = (
+                    past_kv_lengths._underlying if past_kv_lengths is not None else None
+                )
+                total_kv_lengths = (
+                    total_kv_lengths._underlying
+                    if total_kv_lengths is not None
+                    else None
+                )
+                input_offsets = (
+                    input_offsets._underlying if input_offsets is not None else None
+                )
+                block_tables = (
+                    block_tables._underlying if block_tables is not None else None
+                )
+                cu_seqlens = cu_seqlens._underlying if cu_seqlens is not None else None
+                slot_mapping = (
+                    slot_mapping._underlying if slot_mapping is not None else None
+                )
+                mamba_init_state_indices = (
+                    mamba_init_state_indices._underlying
+                    if mamba_init_state_indices is not None
+                    else None
+                )
+                mamba_final_state_indices = (
+                    mamba_final_state_indices._underlying
+                    if mamba_final_state_indices is not None
+                    else None
+                )
+
+                def convert_tensor_list(tensor_list_):
+                    if tensor_list_ is None:
+                        return None
+                    if not isinstance(tensor_list_, list):
+                        tensor_list_ = [tensor_list_]
+                    if len(tensor_list_) == 0:
+                        return None
+                    return [tensor._underlying for tensor in tensor_list_]
+
+                pixel_values = convert_tensor_list(pixel_values)
+                image_bound = convert_tensor_list(image_bound)
+                tgt_sizes = convert_tensor_list(tgt_sizes)
+                image_grid_thw = convert_tensor_list(image_grid_thw)
+
+                return infinicore.Tensor(
+                    super()
+                    .forward(
+                        self._build_input(
+                            input_ids,
+                            position_ids=position_ids,
+                            past_kv_lengths=past_kv_lengths,
+                            total_kv_lengths=total_kv_lengths,
+                            input_offsets=input_offsets,
+                            cu_seqlens=cu_seqlens,
+                            block_tables=block_tables,
+                            slot_mapping=slot_mapping,
+                            mamba_init_state_indices=mamba_init_state_indices,
+                            mamba_final_state_indices=mamba_final_state_indices,
+                            pixel_values=pixel_values,
+                            image_bound=image_bound,
+                            tgt_sizes=tgt_sizes,
+                            image_grid_thw=image_grid_thw,
+                            image_req_ids=image_req_ids,
+                            visual_token_ranges=visual_token_ranges,
+                            target_hidden_states=target_hidden_states,
+                            temperature=temperature,
+                            top_k=top_k,
+                            top_p=top_p,
+                            random_values=random_values,
+                            sampling_rows=sampling_rows,
+                            nsa_owner_snapshot=nsa_owner_snapshot,
+                        )
+                    )
+                    .output_ids
+                )
+            except BaseException as e:
+                handle_oom_and_exit(e)
+                raise
 
         def forward_raw(
             self,
@@ -1262,7 +1910,7 @@ class InferEngine(_infinilm.InferEngine):
         position_id_delta=0,
         _measure_and_log_time=False,
     ):
-        if _v4_profile == "channel_int8":
+        if _v4_profile in ("channel_int8", "packed_int4"):
             eos_token_id = (
                 self.eos_token_id
                 if generation_config.eos_token_id is None
@@ -1277,7 +1925,7 @@ class InferEngine(_infinilm.InferEngine):
         initial_batch_size, initial_seqlen = input_ids.shape[:2]
         seq_len = initial_seqlen
         batch_size = initial_batch_size
-        if _v4_profile == "channel_int8":
+        if _v4_profile in ("channel_int8", "packed_int4"):
             finished_tokens = [None] * initial_batch_size
             check_eos = generation_config.stop_on_eos and bool(eos_token_id)
 
@@ -1337,8 +1985,7 @@ class InferEngine(_infinilm.InferEngine):
                 block_tables_list,
                 dtype=infinicore.int32,
             )
-        if _v4_profile == "channel_int8":
-
+        if _v4_profile in ("channel_int8", "packed_int4"):
             # Static caches may reserve more rows than this request batch uses.
             # Pass explicit physical rows for both prefill and subsequent decode.
             if not self.enable_paged_attn and not self.has_mamba_cache:
@@ -1493,8 +2140,7 @@ class InferEngine(_infinilm.InferEngine):
                 top_k=generation_config.top_k,
                 top_p=generation_config.top_p,
             )
-            if _v4_profile == "channel_int8":
-
+            if _v4_profile in ("channel_int8", "packed_int4"):
                 should_stop = False
                 if check_eos:
                     # Keep physical cache rows fixed. Completed requests retain their
@@ -1509,16 +2155,17 @@ class InferEngine(_infinilm.InferEngine):
                         elif token in eos_token_id:
                             finished_tokens[row] = token
                     if changed:
-                        output_id = infinicore.from_list(
-                            tokens, dtype=output_id.dtype
-                        ).to(output_id.device).view(output_id.shape)
+                        output_id = (
+                            infinicore.from_list(tokens, dtype=output_id.dtype)
+                            .to(output_id.device)
+                            .view(output_id.shape)
+                        )
                     should_stop = all(token is not None for token in finished_tokens)
 
             output_ids.append(output_id)
-            if _v4_profile == "channel_int8":
+            if _v4_profile in ("channel_int8", "packed_int4"):
                 pass
             else:
-
                 if (
                     initial_batch_size == 1
                     and generation_config.stop_on_eos
@@ -1536,8 +2183,7 @@ class InferEngine(_infinilm.InferEngine):
                 end_time = time.perf_counter()
 
                 time_measurements.append((end_time - start_time))
-            if _v4_profile == "channel_int8":
-
+            if _v4_profile in ("channel_int8", "packed_int4"):
                 if should_stop:
                     break
 

@@ -1,5 +1,8 @@
 """Greedy decoding with per-request proposals and target verification."""
+
+import os
 from itertools import accumulate
+
 from infinilm import _core as core
 
 
@@ -20,34 +23,6 @@ class _History:
             if token is not None:
                 return token
         return seq[-1]
-
-
-class _Prompt:
-    """Retrieve candidate spans with an optional repeated separator."""
-
-    def __init__(self, prompt):
-        self.prompt = prompt
-        self.source = {tuple(prompt[j - 3 : j]): j for j in range(3, len(prompt))}
-
-    def copy(self, seq, first):
-        # A generated list can repeat a span with a separator between items.
-        recent = seq[-7:] + [first]
-        if len(recent) >= 6:
-            for shift in (0, 1):
-                tail = recent[: len(recent) - shift]
-                if len(tail) < 6 or not tail[-1] == tail[-3] == tail[-5]:
-                    continue
-                j = self.source.get(tuple(tail[-6::2]))
-                if j is None:
-                    continue
-                span = [v for t in self.prompt[j : j + 2] for v in (t, tail[-1])]
-                if not shift or span[0] == first:
-                    return span[shift : shift + 2]
-        if len(recent) >= 3:
-            j = self.source.get(tuple(recent[-3:]))
-            if j is not None:
-                return self.prompt[j : j + 2]
-        return []
 
 
 class _Continuation:
@@ -83,6 +58,8 @@ def generate(
     # for long generations where repeated suffixes have time to accumulate.
     if mode == "auto":
         mode = "lookup" if count >= 2048 else "target"
+    if os.getenv("INFINILM_DSV4_SINGLE_DRAFT") == "1" and mode in ("hybrid", "recurrent"):
+        raise ValueError("Single-draft graphs support at most one proposal per request")
     recurrent = mode == "recurrent"
     if recurrent and (len(prompts) > 16 or page < 2):
         raise ValueError(
@@ -172,7 +149,6 @@ def generate(
     proposals = []
     history = [_History() for _ in prompts] if lookup else None
     extended = [_Continuation() for _ in prompts] if mode == "hybrid" else None
-    sources = [_Prompt(p) for p in prompts] if recurrent else None
     chunk = max(1, 8192 // max(map(len, prompts)))
     for start in range(0, len(prompts), chunk):
         ids, draft, _ = execute(
@@ -208,10 +184,7 @@ def generate(
                 # The expanded C4 ring retains the previous group. C128
                 # still needs the current group until its final row commits.
                 if recurrent and remaining >= 3 and pos % 128 != 126:
-                    span = sources[i].copy(seq, first)
-                    if len(span) == 2:
-                        tokens.append(span[0])
-                    elif second is not None:
+                    if second is not None:
                         tokens.append(second)
                 if (
                     extended

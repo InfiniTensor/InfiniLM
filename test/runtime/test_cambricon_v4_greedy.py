@@ -1,5 +1,6 @@
 import unittest
 from unittest.mock import patch
+
 import numpy as np
 from infinilm.models.deepseek_v4 import greedy
 
@@ -54,12 +55,29 @@ class GreedyTests(unittest.TestCase):
         self.assertIn(6, widths)
         self.assertLess(stats["accepted"], stats["attempts"])
 
-    def test_prompt_span_with_inserted_separator(self):
-        history = greedy._Prompt([8, 9, 10, 11, 12])
-        self.assertEqual(history.copy([8, 9], 10), [11, 12])
-        self.assertEqual(history.copy([8, 5, 9, 5, 10], 5), [11, 5])
-        self.assertEqual(history.copy([8, 5, 9, 5, 10, 5], 11), [5, 12])
-        self.assertEqual(history.copy([7, 8], 9), [])
+    @patch.object(greedy.core, "from_list", side_effect=lambda x, dtype: x)
+    def test_recurrent_uses_model_even_when_prompt_matches(self, _):
+        seen = []
+
+        class Draft:
+            def forward_raw(self, tokens, **kw):
+                seen.append(tokens[0])
+                lengths = kw["total_kv_lengths"]
+                target = [v - 4 for v in lengths]
+                draft = [v + 1 for v in target]
+                if len(lengths) == 3:
+                    draft.append(42)
+                return dict(
+                    output_ids=Values(target),
+                    hidden_states=Values(draft),
+                    execution_report=None,
+                )
+
+        out, _ = greedy.generate(
+            Draft(), [[1, 2, 3, 4, 5]], 7, graph_sizes=(3,), mode="recurrent"
+        )
+        self.assertEqual(seen[2], [3, 4, 42])
+        self.assertEqual(out, [list(range(1, 8))])
 
     @patch.object(greedy.core, "from_list", side_effect=lambda x, dtype: x)
     def test_limit_extra_rows_and_preserve_request_order(self, _):
@@ -220,6 +238,43 @@ class GreedyTests(unittest.TestCase):
             self.assertEqual(
                 result[0], [i % period + 11 * (i % 23 == 0) for i in range(3, 302)]
             )
+
+    @patch.dict("os.environ", {"INFINILM_DSV4_SINGLE_DRAFT": "1"})
+    def test_single_draft_rejects_wider_groups_before_engine_call(self):
+        for mode in ("hybrid", "recurrent"):
+            with self.assertRaisesRegex(ValueError, "at most one proposal"):
+                greedy.generate(None, [[1, 2]], 16, mode=mode)
+
+    @patch.dict("os.environ", {"INFINILM_DSV4_SINGLE_DRAFT": "1"})
+    @patch.object(greedy.core, "from_list", side_effect=lambda x, dtype: x)
+    def test_single_draft_pairs_do_not_straddle_tasks(self, _):
+        engine = Engine()
+        original = engine.forward_raw
+        seen = set()
+
+        def checked(tokens, **kw):
+            if len(tokens[0]) == len(kw["block_tables"]):
+                # Requests own disjoint initial pages. Even after rejection or
+                # padding, a pair sharing one history must remain aligned.
+                groups = {}
+                stride = ((2 + 19 + 3) // 4) * 4
+                for row, slot in enumerate(kw["slot_mapping"]):
+                    request = slot // stride
+                    if request >= 3:  # private padding pages
+                        continue
+                    if request in groups:
+                        self.assertEqual(groups[request] // 2, row // 2)
+                        seen.add(request)
+                    groups[request] = row
+            return original(tokens, **kw)
+
+        engine.forward_raw = checked
+        result, _ = greedy.generate(
+            engine, [[0, 1], [1, 2], [2, 3]], 19, page=4,
+            graph_sizes=(1, 2, 4, 8), mode="mtp",
+        )
+        self.assertEqual(len(seen), 3)
+        self.assertEqual(result, [list(range(i, i + 19)) for i in (2, 3, 4)])
 
     def test_capacity_error_before_engine_call(self):
         with self.assertRaises(ValueError):

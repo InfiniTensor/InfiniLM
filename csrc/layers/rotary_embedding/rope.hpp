@@ -52,7 +52,12 @@ public:
          const Device &device = Device(),
          std::shared_ptr<RopeScalingConfig> scaling = nullptr,
          std::optional<std::vector<int>> mrope_section = std::nullopt,
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+         bool mrope_interleaved = false,
+         bool materialize_interleaved_cache = false);
+#else
          bool mrope_interleaved = false);
+#endif
 
     /**
      * @brief Forward pass: apply standard RoPE to a tensor
@@ -63,6 +68,11 @@ public:
      * @return Rotated tensor with same shape as input
      */
     Tensor forward(Runtime &runtime, const Tensor &x, const Tensor &pos, bool in_place = false) const;
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+
+    // Apply the inverse standard RoPE transform using the same cached tables.
+    Tensor inverse(Runtime &runtime, const Tensor &x, const Tensor &pos, bool in_place = false) const;
+#endif
 
     /**
      * @brief Apply MRoPE to q and k.
@@ -93,7 +103,13 @@ public:
     // Nonpacked/MRoPE tables remain contiguous. Copy the returned Tensor value to
     // retain its shared storage beyond the RoPE lifetime, not this const reference.
     const Tensor &sin_cache() const { return sin_cache_; }
+    const Tensor &packed_cos_sin_cache() const { return cos_sin_cache_; }
     const Tensor &cos_cache() const { return cos_cache_; }
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+    const Tensor &interleaved_sin_cache() const { return interleaved_sin_cache_; }
+    const Tensor &interleaved_inverse_sin_cache() const { return interleaved_inverse_sin_cache_; }
+    const Tensor &interleaved_cos_cache() const { return interleaved_cos_cache_; }
+#endif
 
     // String representation
     std::string extra_repr() const;
@@ -103,6 +119,11 @@ protected:
     infinilm::runtime::Tensor sin_cache_;
     infinilm::runtime::Tensor cos_cache_;
     infinilm::runtime::Tensor cos_sin_cache_;
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+    infinilm::runtime::Tensor interleaved_sin_cache_;
+    infinilm::runtime::Tensor interleaved_inverse_sin_cache_;
+    infinilm::runtime::Tensor interleaved_cos_cache_;
+#endif
 
 private:
     infinilm::runtime::Device device_;
@@ -117,6 +138,9 @@ private:
     std::shared_ptr<RopeScalingConfig> scaling_; // RoPE scaling configuration
     std::optional<std::vector<int>> mrope_section_;
     bool mrope_interleaved_;
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+    bool materialize_interleaved_cache_;
+#endif
 };
 
 } // namespace infinilm::layers

@@ -167,14 +167,40 @@ void submit(infinilm::runtime::Runtime &runtime, RecordingPolicy policy,
     auto instance = std::shared_ptr<infini::ops::Operator<OpsKey>>{
         std::apply([&](const auto &...values) { return OpsKey::Make(config, values...); }, views)};
     const auto bytes = instance->workspace_size_in_bytes();
-#if defined(INFINILM_V4_FULL_INT8)
+#if defined(INFINILM_V4_PACKED_INT4)
+    // These CoreX operators consume scratch on the recording stream only.
+    // Reuse the graph-owned lease across sequential launches.
+    constexpr bool sequential = std::is_same_v<OpsKey, infini::ops::I8Gemm> || std::is_same_v<OpsKey, infini::ops::DeepseekV4W8a8Experts> || std::is_same_v<OpsKey, infini::ops::DeepseekV4C4Index> || std::is_same_v<OpsKey, infini::ops::DeepseekV4SparseMla>;
+    // Only primary work can reuse the graph scratch. An auxiliary branch
+    // can overlap it on replay even when recorded on the same stream.
+    const auto shared_bytes = sequential && !runtime.recordingAuxiliaryBranch()
+                                   && runtime.graphSubmissionStream() == runtime.stream()
+                                ? bytes
+                                : 0;
+    std::shared_ptr<infinilm::runtime::Memory> workspace;
+    if (bytes && !shared_bytes) {
+        const bool ordered_aux = sequential && runtime.recordingAuxiliaryBranch()
+                              && runtime.graphSubmissionStream() == runtime.stream();
+        workspace = ordered_aux ? runtime.leaseGraphAuxScratch(bytes) : runtime.allocateMemory(bytes);
+    }
+#elif defined(INFINILM_V4_FULL_INT8)
     // Prepared CNNL I8Gemm consumes scratch only on the recording stream.
-    const auto shared_bytes = ShareStreamWorkspace ? bytes : 0;
-    auto workspace = bytes && !shared_bytes ? runtime.allocateMemory(bytes) : std::shared_ptr<infinilm::runtime::Memory>{};
+    const auto shared_bytes = ShareStreamWorkspace && runtime.graphSubmissionStream() == runtime.stream() ? bytes : 0;
+    std::shared_ptr<infinilm::runtime::Memory> workspace;
+    if (bytes && !shared_bytes) {
+        workspace = ShareStreamWorkspace ? runtime.auxiliaryWorkspace(bytes) : runtime.allocateMemory(bytes);
+    }
 #else
     auto workspace = bytes ? runtime.allocateMemory(bytes) : std::shared_ptr<infinilm::runtime::Memory>{};
 #endif
     auto recorded = std::make_tuple(detail::snapshot(runtime, args)...);
+#if defined(INFINILM_V4_DYNAMIC_OFFSET) || defined(INFINILM_V4_FULL_INT8) || defined(INFINILM_V4_PACKED_INT4)
+    const auto submission_stream = runtime.graphSubmissionStream();
+    const bool parallel_region = runtime.recordingParallelRegion();
+    if (parallel_region && policy == RecordingPolicy::HostOnly) {
+        throw std::logic_error("parallel graph branches require capture-safe operators");
+    }
+#endif
     const bool capture_safe = policy != RecordingPolicy::HostOnly && instance->capture_safe();
     std::function<bool(const infini::ops::HostInputLookup &)> prepare_capture;
     if (!capture_safe && policy != RecordingPolicy::HostOnly) {
@@ -186,10 +212,18 @@ void submit(infinilm::runtime::Runtime &runtime, RecordingPolicy policy,
     }
     runtime.addGraphOperator(std::make_shared<infinilm::execution::graph::RecordedCall>(
         [recorded = std::move(recorded), instance = std::move(instance),
+#if defined(INFINILM_V4_DYNAMIC_OFFSET) || defined(INFINILM_V4_FULL_INT8) || defined(INFINILM_V4_PACKED_INT4)
+         workspace = std::move(workspace), owner = runtime.shared_from_this(), submission_stream](infini::ops::Handle &handle) mutable {
+#else
          workspace = std::move(workspace), owner = runtime.shared_from_this()](infini::ops::Handle &handle) mutable {
+#endif
             owner->assertOwnerThread();
             infini::rt::DeviceGuard guard{owner->device().type(), owner->device().index(), true};
+#if defined(INFINILM_V4_DYNAMIC_OFFSET) || defined(INFINILM_V4_FULL_INT8) || defined(INFINILM_V4_PACKED_INT4)
+            handle.set_stream(submission_stream);
+#else
             handle.set_stream(owner->stream());
+#endif
             if (workspace) {
                 handle.set_workspace(workspace->data());
                 handle.set_workspace_size_in_bytes(workspace->size());
@@ -200,8 +234,10 @@ void submit(infinilm::runtime::Runtime &runtime, RecordingPolicy policy,
                                            recorded);
             std::apply([&](const auto &...args) { (*instance)(handle, args...); }, values);
         },
-#if defined(INFINILM_V4_FULL_INT8)
-        capture_safe, policy != RecordingPolicy::DeviceOnly, std::move(prepare_capture), shared_bytes));
+#if defined(INFINILM_V4_FULL_INT8) || defined(INFINILM_V4_PACKED_INT4)
+        capture_safe, !parallel_region && policy != RecordingPolicy::DeviceOnly, std::move(prepare_capture), shared_bytes));
+#elif defined(INFINILM_V4_DYNAMIC_OFFSET)
+        capture_safe, !parallel_region && policy != RecordingPolicy::DeviceOnly, std::move(prepare_capture)));
 #else
         capture_safe, policy != RecordingPolicy::DeviceOnly, std::move(prepare_capture)));
 #endif

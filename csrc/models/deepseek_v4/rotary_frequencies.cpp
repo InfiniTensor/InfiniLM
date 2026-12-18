@@ -1,4 +1,4 @@
-#if defined(INFINILM_V4_CHANNEL_INT8)
+#if (defined(INFINILM_V4_CHANNEL_INT8) || defined(INFINILM_V4_PACKED_INT4))
 #include "rotary_frequencies.hpp"
 
 #include "base/deepseek_v4_rotary_frequencies.h"
@@ -27,7 +27,7 @@ runtime::Tensor make_rotary_frequencies(runtime::Runtime &runtime,
         || beta_slow <= 0.0 || beta_fast <= beta_slow) {
         throw std::invalid_argument("Invalid DeepSeek V4 rotary frequency configuration");
     }
-    if (runtime.device().type() == runtime::Device::Type::kHygon) {
+    if (runtime.device().type() == runtime::Device::Type::kHygon || runtime.device().type() == runtime::Device::Type::kIluvatar) {
         double low = 0, high = 0;
         if (original_context) {
             constexpr double two_pi = 6.283185307179586476925286766559;

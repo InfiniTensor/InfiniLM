@@ -1,4 +1,8 @@
-"""Causal verification with rollback space for rejected proposals."""
+"""DeepSeek 0731 DSpark prediction and exact greedy block verification.
+
+The target window and compressor rings have eight additional slots. A draft
+can therefore be overwritten after rejection without evicting live context.
+"""
 
 import torch
 import torch.nn.functional as F
@@ -131,9 +135,14 @@ def _softmax(
     row = tl.program_id(0)
     p = tl.load(Pos + row // 8).to(tl.int32)
     j = tl.arange(0, Block)
-    valid = (j < 136) & (((p + 136 - j) % 136) < tl.minimum(128, p + 1))
-    if R > 0:
-        valid = valid | ((j >= 136) & (j < 136 + (p + 1) // R))
+    if R < 0:
+        # Noncausal draft. The final S slots contain the entire proposal block.
+        start = p - (row // 8) % S
+        valid = (j >= 136) | (((start + 135 - j) % 136) < tl.minimum(128, start))
+    else:
+        valid = (j < 136) & (((p + 136 - j) % 136) < tl.minimum(128, p + 1))
+        if R > 0:
+            valid = valid | ((j >= 136) & (j < 136 + (p + 1) // R))
     score = (
         tl.load(Scores + row * N + j, valid & (j < N), -float("inf")).to(tl.float32)
         * 0.04419417382415922
@@ -154,7 +163,11 @@ def block_attention(c, x, w, table, pos, b, s, cs=None):
     kv = c.kv[:b]
     if cs is None:
         cs = table.index_select(0, pos)
-    qr = project_qkv(x, w, cs, pos, kv, 136, s, False)
+    if c.r < 0:
+        a, k = ops.linear(x, w["qkv"]).split([1024, 512], 1)
+        qr = ops.norm(a, w["qn"])
+    else:
+        qr = project_qkv(x, w, cs, pos, kv, 136, s, False)
     sparse = c.r == 4 and not c.short
     if sparse:
         current = torch.cuda.current_stream()
@@ -163,14 +176,21 @@ def block_attention(c, x, w, table, pos, b, s, cs=None):
             append(c, x, w["index"], table, pos, s, 128)
             chosen = index(c, x, qr, w, cs, pos, b, s)
     q = project_heads(qr, w, cs)
-    if c.r:
-        append(c, x, w["compress"], table, pos, s, 512)
-    if sparse:
-        current.wait_stream(c.index_stream)
-        y = sparse_attention(q, kv, chosen, pos, w["sink"], b, s)
-        out = ops.linear(rotate(y, cs, True).view(-1, 4096), w["oa"])
-        return ops.linear(out, w["ob"])
-    values = kv[:, :648]
+    if c.r < 0:
+        k = rotate(ops.norm(k, w["kn"]), cs)
+        values = torch.cat((kv, k.view(b, s, 512)), dim=1)
+    else:
+        if c.r:
+            append(c, x, w["compress"], table, pos, s, 512)
+        if sparse:
+            current.wait_stream(c.index_stream)
+            # All queries in a block share KV. Scatter probabilities once
+            # instead of copying hundreds of 512-wide vectors per query.
+            y = sparse_attention(q, kv, chosen, pos, w["sink"], b, s)
+            out = F.linear(rotate(y, cs, True).view(-1, 4096), w["oa"])
+            return ops.linear(out, w["ob"])
+        else:
+            values = kv[:, :648]
     n = values.size(1)
     scores = torch.bmm(q.view(len(values), -1, 512), values.transpose(1, 2))
     prob = torch.empty_like(scores)
@@ -178,33 +198,20 @@ def block_attention(c, x, w, table, pos, b, s, cs=None):
         scores, w["sink"], pos, prob, c.r, s, n, triton.next_power_of_2(n)
     )
     y = torch.bmm(prob, values).view(-1, 8, 512)
-    out = ops.linear(rotate(y, cs, True).view(-1, 4096), w["oa"])
+    out = F.linear(rotate(y, cs, True).view(-1, 4096), w["oa"])
     return ops.linear(out, w["ob"])
 
 
-@triton.jit
-def _selected(Scores, Sink, Pos, Picks, Prob, N: tl.constexpr):
-    row = tl.program_id(0)
-    p = tl.load(Pos + row // 8).to(tl.int32)
-    j = tl.arange(0, 1024)
-    key = tl.load(Picks + (row // 8) * 512 + j - 136, (j >= 136) & (j < 648), 0)
-    idx = tl.where((j < 136) | (p < 2047), j, 136 + tl.maximum(key, 0))
-    valid = ((j < 136) & (((p + 136 - j) % 136) < tl.minimum(128, p + 1))) | (
-        (j >= 136) & (j < 648) & (idx < 136 + (p + 1) // 4)
-    )
-    score = (
-        tl.load(Scores + row * N + idx, valid, -float("inf")).to(tl.float32)
-        * 0.04419417382415922
-    )
-    sink = tl.load(Sink + row % 8)
-    high = tl.maximum(sink, tl.max(score, 0))
-    u = tl.exp(score - high)
-    tl.store(Prob + row * N + idx, u / (tl.sum(u, 0) + tl.exp(sink - high)), valid)
+class DraftWindow:
+    r = -1
+
+    def __init__(self, batch):
+        self.kv = torch.zeros((batch, 136, 512), device="cuda", dtype=torch.bfloat16)
+
+    def forward(self, x, w, table, pos, prefill, offset, b, s, cs=None):
+        return block_attention(self, x, w, table, pos, b, s, cs)
 
 
-def sparse_attention(q, kv, picks, pos, sink, b, s):
-    values = kv[:, :2184]
-    scores = torch.bmm(q.view(b, s * 8, 512), values.transpose(1, 2))
-    prob = torch.zeros_like(scores)
-    _selected[(b * s * 8,)](scores, sink, pos, picks, prob, 2184)
-    return torch.bmm(prob, values).view(-1, 8, 512)
+def accepted(draft, verified):
+    # Include the target correction (or the bonus token if every proposal matched).
+    return (draft == verified[:, :-1]).int().cumprod(1).sum(1) + 1

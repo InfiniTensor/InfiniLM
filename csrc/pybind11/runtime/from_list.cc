@@ -1,11 +1,20 @@
 #include "runtime/api.hpp"
 #include "runtime/context.hpp"
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+#include "runtime/runtime.hpp"
+#endif
 #include <cstdint>
 #include <limits>
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+#include <memory>
+#endif
 #include <pybind11/pybind11.h>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+#include <vector>
+#endif
 
 namespace py = pybind11;
 
@@ -348,4 +357,33 @@ Tensor from_list_py(py::handle data, DataType dtype) {
     return tensor;
 }
 
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+Tensor from_list_host_py(py::handle data, DataType dtype) {
+    const ListLayout layout(data);
+    size_t elements = 1;
+    for (const auto dim : layout.shape) {
+        elements *= dim;
+    }
+    auto storage = std::make_shared<std::vector<std::byte>>(elements * dsize(dtype));
+    if (!storage->empty()) {
+        write_with_dtype(layout, dtype, storage->data());
+    }
+    return Tensor::from_blob(
+        storage->data(), layout.shape, dtype,
+        Device(Device::Type::kCpu), storage);
+}
+
+Tensor from_list_on_device_py(py::handle data, DataType dtype, const Device &device) {
+    const ListLayout layout(data);
+    auto runtime = context::resolveRuntime(device);
+    auto tensor = Tensor::empty(*runtime, layout.shape, dtype);
+    std::vector<std::byte> host(tensor->nbytes());
+    if (!host.empty()) {
+        write_with_dtype(layout, dtype, host.data());
+        runtime->memcpyH2D(tensor->data(), host.data(), host.size(), false);
+    }
+    return tensor;
+}
+
+#endif
 } // namespace infinilm::runtime::tensor

@@ -26,7 +26,7 @@ void copyCpuStrided(std::byte *dst,
         return;
     }
 
-#if defined(INFINILM_V4_CHANNEL_INT8)
+#if (defined(INFINILM_V4_CHANNEL_INT8) || defined(INFINILM_V4_PACKED_INT4))
     // TP column slices are strided between rows but contiguous within a row.
     if (dim + 1 == shape.size() && dst_strides[dim] == 1 && src_strides[dim] == 1) {
         if (shape[dim]) {

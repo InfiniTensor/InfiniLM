@@ -1,8 +1,6 @@
 """
 Static Scheduler - row-leased forwards for Static KV Cache.
 """
-from infinilm._v4_profile import PROFILE as _v4_profile
-
 
 import logging
 import queue
@@ -10,6 +8,7 @@ from typing import List, Optional
 
 import janus
 
+from infinilm._v4_profile import PROFILE as _v4_profile
 from infinilm.llm.prefix_cache import BlockHash
 from infinilm.llm.request import (
     FinishReason,
@@ -489,7 +488,9 @@ class StaticScheduler:
                         matched = match_count(row)
                         cached = self._cached_block_hashes_by_row[row]
                         del cached[matched:]
-                        prefix_hit_len = min(matched * _BLOCK_SIZE, max(prompt_len - 1, 0))
+                        prefix_hit_len = min(
+                            matched * _BLOCK_SIZE, max(prompt_len - 1, 0)
+                        )
                         logger.info(
                             "Prefill cache match: %s/%s blocks (%s tokens reused) in row %s",
                             matched,

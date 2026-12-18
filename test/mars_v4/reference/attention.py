@@ -7,8 +7,9 @@ import torch.distributed as dist
 import torch.nn.functional as F
 import triton
 import triton.language as tl
+from flash_mla import flash_mla_sparse_fwd
 
-from .ops import flash_mla_sparse_fwd, linear, norm
+from .ops import linear, norm
 
 
 @triton.jit
@@ -186,14 +187,6 @@ class Cache:
         self.kv = torch.zeros(
             batch, self.stride, 512, device="cuda", dtype=torch.bfloat16
         )
-        # Single-token decode consumes compressor projections only when a
-        # full group closes. Retain inputs until then. Speculative decode
-        # keeps its separate causal rollback state.
-        self.staged = None
-        self.deferred = False
-        self.closing = False
-        if ratio and not slack:
-            self.staged = self.kv.new_empty((batch, ratio, 4096))
         self.state = {}
         if ratio:
             for d in [512, 128] if ratio == 4 else [512]:
@@ -219,18 +212,7 @@ class Cache:
         ]
         span = state.size(1)
         if not prefill:
-            if not self.deferred:
-                store_group(x, weight, state, pos, ape, gamma, table, buf, r, d)
-            elif self.closing:
-                projected = F.linear(self.staged[:b].view(b * r, 4096), weight)
-                width = projected.size(1)
-                _write_group[(b * r,)](projected, state, pos, r, width, span)
-                out = x.new_empty((b, d))
-                block = 16 if r == 128 else 64
-                _pool[(b, d // block)](
-                    state, ape, pos, out, d, r, span, width // 2, block
-                )
-                _store_compact[(b,)](out, gamma, table, pos, buf, buf.stride(0), d, r)
+            store_group(x, weight, state, pos, ape, gamma, table, buf, r, d)
             return None
         raw = F.linear(x, weight).float().view(b, s, -1)
         state.zero_()
@@ -340,15 +322,8 @@ class Cache:
 
     def forward(self, x, w, table, pos, prefill, offset, b, s, cs=None):
         kv = self.kv[offset : offset + b]
-        if self.staged is not None:
-            if prefill:
-                n = s % self.r
-                if n:
-                    self.staged[offset : offset + b, :n].copy_(x.view(b, s, -1)[:, -n:])
-            elif self.deferred:
-                _stage[(b, 8)](x.contiguous(), self.staged, pos, self.r)
         if not prefill and self.slack:
-            from .verify import block_attention
+            from .dspark import block_attention
 
             return block_attention(self, x, w, table, pos, b, s, cs)
         if cs is None:
@@ -358,11 +333,8 @@ class Cache:
             qr = norm(a, w["qn"])
         else:
             qr = project_qkv(x, w, cs, pos, kv, 128, 1, True)
-        # On TP8 the extra stream synchronization dominates small batches.
-        # At 16 requests there is enough work to overlap the index lookup.
         parallel = (
             not prefill
-            and b >= 16
             and self.r == 4
             and not self.short
             and self.index_stream is not None
@@ -387,44 +359,83 @@ class Cache:
             else:
                 values = kv[:, :640]
             y = direct_attention(q, values, pos, w["sink"], self.r)
-            out = linear(rotate(y, cs, True).view(-1, 4096), w["oa"])
+            out = F.linear(rotate(y, cs, True).view(-1, 4096), w["oa"])
             return linear(out, w["ob"])
         q = rotate(norm(linear(qr, w["qb"]).view(-1, 512)).view(-1, 8, 512), cs)
         k = rotate(norm(k, w["kn"]), cs).view(b, s, 512)
         n = min(128, s)
         kv.index_copy_(1, pos[-n:] % self.window, k[:, -n:])
-        picks = None
+        window = pos[:, None] - torch.arange(128, device=x.device)
+        idx = torch.where(window >= 0, window, -1).expand(b, -1, -1)
         memory = k
         if self.r:
             compressed = self.compress(
-                x, w["compress"], table, pos, 512, True, offset, b, s
+                x, w["compress"], table, pos, 512, prefill, offset, b, s
             )
             limit = s // self.r
-            if limit:
+            if compressed is not None:
                 memory = torch.cat((k, compressed), 1)
-            if self.r == 4 and not self.short:
-                self.compress(x, w["index"], table, pos, 128, True, offset, b, s)
+            if self.r == 4 and self.short:
+                limit = min(512, limit)
+            elif self.r == 4:
+                self.compress(x, w["index"], table, pos, 128, prefill, offset, b, s)
+            if limit:
                 if limit > 512:
-                    picks = self.prefill_indices(
-                        x, qr, w, cs, pos, offset, b, s, limit
-                    ).contiguous()
-        width = 128 + 128 * triton.cdiv(min(512, memory.size(1) - s), 128)
-        indices = torch.empty((b * s, 1, width), dtype=torch.int32, device=x.device)
-        lengths = torch.empty(b * s, dtype=torch.int32, device=x.device)
-        _prefill_rows[(b * s,)](
-            picks,
-            indices,
-            lengths,
-            s,
-            memory.size(1),
-            self.r,
-            width,
-            triton.next_power_of_2(width),
+                    picks = self.prefill_indices(x, qr, w, cs, pos, offset, b, s, limit)
+                else:
+                    picks = torch.arange(limit, device=x.device).expand(b, s, -1)
+                extra = torch.where(
+                    (picks >= 0) & (picks < (pos[:, None] + 1) // self.r),
+                    picks + s,
+                    -1,
+                )
+                idx = torch.cat((idx, extra), 2)
+        idx = torch.where(
+            idx >= 0,
+            idx + torch.arange(b, device=x.device)[:, None, None] * memory.size(1),
+            -1,
         )
-        y = flash_mla_sparse_fwd(
-            q, memory.reshape(-1, 1, 512), indices, 512**-0.5, w["sink"], lengths
-        )[0]
-        out = linear(rotate(y, cs, True).view(-1, 4096), w["oa"])
+        indices = idx.view(b * s, 1, -1).int()
+        indices = F.pad(indices, (0, (-indices.size(-1)) % 128), value=-1)
+        if (
+            len(q) >= 1024
+            and len(q) % 8 == 0
+            and dist.is_initialized()
+            and dist.get_world_size() == 8
+        ):
+            # Each rank owns all keys, but just eight query heads. Exchange the
+            # heads for token shards to fill all 64 lanes of sparse FlashMLA.
+            rows = len(q) // 8
+            shard = dist.get_rank() * rows
+            received = torch.empty_like(q)
+            dist.all_to_all_single(received, q)
+            packed = (
+                received.view(8, rows, 8, 512).transpose(0, 1).reshape(rows, 64, 512)
+            )
+            local = flash_mla_sparse_fwd(
+                packed,
+                memory.reshape(-1, 1, 512),
+                indices[shard : shard + rows],
+                512**-0.5,
+                attn_sink=w["all_sink"],
+            )[0]
+            back = (
+                local.view(rows, 8, 8, 512)
+                .transpose(0, 1)
+                .contiguous()
+                .view(-1, 8, 512)
+            )
+            y = torch.empty_like(q)
+            dist.all_to_all_single(y, back)
+        else:
+            y = flash_mla_sparse_fwd(
+                F.pad(q, (0, 0, 0, 56)),
+                memory.reshape(-1, 1, 512),
+                indices,
+                512**-0.5,
+                attn_sink=F.pad(w["sink"], (0, 56), value=-torch.inf),
+            )[0][:, :8].contiguous()
+        out = F.linear(rotate(y, cs, True).view(-1, 4096), w["oa"])
         return linear(out, w["ob"])
 
 
@@ -574,64 +585,9 @@ def index_score(q, keys, weight, s, bk=128, nw=4):
 
 def rank_keys(q, keys, weight, pos, b, s):
     rows = index_score(q, keys, weight, s)
-    from .ops import select_keys
-
-    chosen = select_keys(rows, pos)
-    if chosen is not None:
-        return chosen
     lens = ((pos + 1) // 4).int().clamp_max_(2048)
     if len(lens) == 1:
         lens = lens.expand(b).contiguous()
-    # The vendor row kernel serializes small decode batches. Mask future
-    # compressor slots on device, then select without paying for sorted order.
-    valid = torch.arange(2048, device=rows.device) < lens[:, None]
-    return rows.masked_fill_(~valid, -torch.inf).topk(512, sorted=False).indices.int()
-
-
-@triton.jit
-def _stage(X, Stage, Pos, R: tl.constexpr):
-    b = tl.program_id(0)
-    col = tl.program_id(1) * 512 + tl.arange(0, 512)
-    t = tl.load(Pos).to(tl.int32) % R
-    tl.store(Stage + (b * R + t) * 4096 + col, tl.load(X + b * 4096 + col))
-
-
-@triton.jit
-def _write_group(
-    X, State, Pos, R: tl.constexpr, Width: tl.constexpr, Span: tl.constexpr
-):
-    row = tl.program_id(0)
-    col = tl.arange(0, Width)
-    start = (tl.load(Pos).to(tl.int32) + 1 - R) % Span
-    dest = (row // R) * Span + start + row % R
-    tl.store(State + dest * Width + col, tl.load(X + row * Width + col))
-
-
-@triton.jit
-def _prefill_rows(
-    Picks,
-    Indices,
-    Lengths,
-    S,
-    Stride,
-    R: tl.constexpr,
-    Width: tl.constexpr,
-    Block: tl.constexpr,
-):
-    # Pack the causal compressed prefix and local window in one write.
-    # Entries outside the valid range are never consumed by FlashMLA.
-    row = tl.program_id(0)
-    p = row % S
-    j = tl.arange(0, Block)
-    base = (row // S) * Stride
-    n = 0
-    if R > 0:
-        n = tl.minimum((p + 1) // R, 512)
-    group = n - 1 - j
-    if Picks is not None:
-        top = tl.load(Picks + row * 512 + j, (j < n) & (p >= 2048), 0)
-        group = tl.where(p >= 2048, top, group)
-    length = n + tl.minimum(128, p + 1)
-    key = tl.where(j < n, S + group, p + n - j)
-    tl.store(Indices + row * Width + j, tl.where(j < length, base + key, -1), j < Width)
-    tl.store(Lengths + row, length)
+    chosen = rows.new_empty((b * s, 512), dtype=torch.int32)
+    torch.ops._C.top_k_per_row_decode(rows, 1, lens, chosen, b * s, 2048, 1, 512)
+    return chosen

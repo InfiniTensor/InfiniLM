@@ -10,26 +10,29 @@
 #include "../layers/quantization/w4_model_plan.hpp"
 #include "../weights/weights.hpp"
 #include "runtime/tensor.hpp"
-#if defined(INFINILM_V4_CHANNEL_INT8)
+#if (defined(INFINILM_V4_CHANNEL_INT8) || defined(INFINILM_V4_PACKED_INT4))
 #include "execution/graph/graph.hpp"
 #endif
 
 #include <optional>
-#if defined(INFINILM_V4_CHANNEL_INT8)
+#if (defined(INFINILM_V4_CHANNEL_INT8) || defined(INFINILM_V4_PACKED_INT4))
 #include <utility>
 #endif
 #include <vector>
 
+#if defined(INFINILM_V4_DSPARK)
+#include "models/deepseek_v4/deepseek_v4_dspark.hpp"
+#endif
 namespace infinilm {
 namespace engine::distributed {
 struct RankInfo;
-#if defined(INFINILM_V4_CHANNEL_INT8)
+#if (defined(INFINILM_V4_CHANNEL_INT8) || defined(INFINILM_V4_PACKED_INT4))
 }
 namespace engine {
 class RankBarrier;
 class DeepSeekV4HostBatch;
 #endif
-}
+} // namespace engine::distributed
 namespace global_state {
 struct ForwardContext;
 }
@@ -55,7 +58,7 @@ public:
     struct SpeculativeCounts {
         size_t accepted{0};
         size_t proposed{0};
-#elif defined(INFINILM_V4_CHANNEL_INT8)
+#elif (defined(INFINILM_V4_CHANNEL_INT8) || defined(INFINILM_V4_PACKED_INT4))
     };
 
     struct EagerPackedTargetModes {
@@ -85,6 +88,12 @@ public:
         std::optional<infinilm::runtime::Tensor> cu_seqlens;
         /// Block ids for each request `[batch, max_block_table_length]`. Used for paged cache.
         std::optional<infinilm::runtime::Tensor> block_tables;
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+        std::optional<infinilm::runtime::Tensor> ratio4_block_tables;
+        std::optional<infinilm::runtime::Tensor> ratio128_block_tables;
+        std::optional<infinilm::runtime::Tensor> state4_block_tables;
+        std::optional<infinilm::runtime::Tensor> state128_block_tables;
+#endif
         /// Slot ids for each token `[seq]`. Used for paged cache.
         std::optional<infinilm::runtime::Tensor> slot_mapping;
         /// Mamba state cache indices read at the start of each request forward, of shape `[num_requests]`.
@@ -115,7 +124,7 @@ public:
         /// Optional round executed by a model that manages its own speculative state.
         std::optional<SpeculativeRound> speculative_round;
         bool greedy_tokens_only{false};
-#elif defined(INFINILM_V4_CHANNEL_INT8)
+#elif (defined(INFINILM_V4_CHANNEL_INT8) || defined(INFINILM_V4_PACKED_INT4))
         bool return_draft_hidden_states{false};
         bool rollback_v4_cache{false};
         bool mtp_draft_cache_only{false};
@@ -130,26 +139,41 @@ public:
         bool mtp_graph_draft_seed{false};
         bool mtp_eager_packed_direct_commit{false};
         EagerPackedTargetModes mtp_eager_target_modes{};
+#elif defined(INFINILM_V4_DYNAMIC_OFFSET)
+        /// Optional device indices of draft tokens that need vocabulary logits.
+        std::optional<infinilm::runtime::Tensor> draft_logits_indices;
+        bool return_all_hidden_states{false};
+#endif
+#if defined(INFINILM_V4_DSPARK)
+        DSparkRequest dspark;
 #endif
     };
 
     struct Output {
         /// Logits.
         infinilm::runtime::Tensor logits;
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+        /// Optional final hidden states, used for MTP/Eagle draft models.
+#else
         /// Optional final hidden states, used by MTP/Eagle draft models.
+#endif
         infinilm::runtime::Tensor hidden_states;
 #if defined(INFINILM_V4_BLOCK_FP8)
         /// Completed tokens for models that execute their own speculative round.
         infinilm::runtime::Tensor output_ids;
         SpeculativeCounts speculative_counts;
         std::optional<execution::graph::Graph::ExecutionReport> graph_execution;
-#elif defined(INFINILM_V4_CHANNEL_INT8)
+#elif (defined(INFINILM_V4_CHANNEL_INT8) || defined(INFINILM_V4_PACKED_INT4))
         std::optional<execution::graph::Graph::ExecutionReport> model_graph_execution;
         // Rank 0 may produce greedy token IDs in its model-owned decode graph.
         infinilm::runtime::Tensor model_sampled_ids{};
         bool mtp_draft_cache_only_used{false};
         bool mtp_last_logits_used{false};
+        infinilm::runtime::Tensor mtp_prefill_seeds{};
         std::optional<EagerPackedTargetModes> mtp_eager_target_receipt{};
+#endif
+#if defined(INFINILM_V4_DSPARK)
+        DSparkRows dspark_rows;
 #endif
     };
 
@@ -161,7 +185,7 @@ public:
                              global_state::ForwardContext &forward_context,
                              backends::AttentionBackend attention_backend,
                              const engine::distributed::RankInfo &rank);
-#if defined(INFINILM_V4_CHANNEL_INT8)
+#if (defined(INFINILM_V4_CHANNEL_INT8) || defined(INFINILM_V4_PACKED_INT4))
     virtual void clone_v4_cache_pages(
         const std::vector<std::pair<size_t, size_t>> &copies,
         global_state::ForwardContext &forward_context,
@@ -183,7 +207,7 @@ public:
     // Model-managed preparation runs on all rank owners after weights/cache
     // are ready. Return true when it owns graph preparation and dispatch.
     virtual bool prepare_graphs(global_state::ForwardContext &) { return false; }
-#elif defined(INFINILM_V4_CHANNEL_INT8)
+#elif (defined(INFINILM_V4_CHANNEL_INT8) || defined(INFINILM_V4_PACKED_INT4))
     // Stateful models can own their decode plans and retain their full write set.
     virtual bool owns_paged_decode_graph() const { return false; }
 #endif

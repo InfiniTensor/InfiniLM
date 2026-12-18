@@ -12,6 +12,9 @@ constexpr std::array<Device::Type, static_cast<size_t>(Device::Type::kCount)> kD
     Device::Type::kNvidia,
     Device::Type::kCambricon,
     Device::Type::kAscend,
+#if defined(INFINILM_V4_DSPARK)
+    Device::Type::kMars,
+#endif
     Device::Type::kMetax,
     Device::Type::kMoore,
     Device::Type::kIluvatar,
@@ -85,6 +88,11 @@ void ContextImpl::initializeDeviceTypeLocked(Device::Type type) {
         break;
     case Device::Type::kMetax:
         initializeDeviceType<Device::Type::kMetax>();
+#if defined(INFINILM_V4_DSPARK)
+        break;
+    case Device::Type::kMars:
+        initializeDeviceType<Device::Type::kMars>();
+#endif
         break;
     case Device::Type::kMoore:
         initializeDeviceType<Device::Type::kMoore>();
