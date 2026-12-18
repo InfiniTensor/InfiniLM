@@ -6,8 +6,8 @@ import logging
 
 from infinilm._v4_profile import PROFILE as _v4_profile
 
-if _v4_profile in ("channel_int8", "packed_int4") or _v4_profile == "dynamic_offset":
-    import os
+import os
+import time
 import queue
 import threading
 
@@ -948,6 +948,7 @@ class Scheduler:
             nsa_owner_pool_epoch: int | None = None,
             chunked_prefill_size: int = 0,
             enable_mixed_batching: bool = False,
+            max_model_len: int | None = None,
         ):
             if nsa_owner_pool_epoch is not None and (
                 connector is not None or has_mamba_cache
@@ -958,6 +959,12 @@ class Scheduler:
             self.waiting_queue = janus.Queue()
             self.running_queue = janus.Queue()
             self.max_batch_size = max_batch_size
+            self.prefill_coalesce_ms = int(os.getenv("INFINILM_PREFILL_COALESCE_MS", "0"))
+            if not 0 <= self.prefill_coalesce_ms <= 1000:
+                raise ValueError("INFINILM_PREFILL_COALESCE_MS must be between 0 and 1000")
+            if max_model_len is not None and max_model_len <= 0:
+                raise ValueError("max_model_len must be positive")
+            self.max_model_len = max_model_len
 
             self.finished_receiving_kv_req_ids: set[str] = set()
             self.failed_receiving_kv_req_ids: set[str] = set()
@@ -1083,6 +1090,12 @@ class Scheduler:
 
     def add_request(self, request: InferenceRequest):
         if request is not None:
+            if (
+                getattr(self, "max_model_len", None) is not None
+                and request.get_prompt_length() + request.sampling_params.max_tokens
+                > self.max_model_len
+            ):
+                raise ValueError("prompt and requested generation exceed max_model_len")
             if self._completion_failed:
                 raise RuntimeError(
                     "paged scheduler cannot accept after a failed completion"
@@ -1392,6 +1405,17 @@ class Scheduler:
                 and self._last_batch_was_prefill
                 and self.running_queue.sync_q.qsize() > 0
             )
+
+            # Coalesce a burst only on an idle engine.
+            if (
+                self.prefill_coalesce_ms
+                and not scheduled_requests
+                and not retry_whole
+                and self.running_queue.sync_q.empty()
+                and not self._paused_running_requests
+                and 0 < self.waiting_queue.sync_q.qsize() < self.max_batch_size
+            ):
+                time.sleep(self.prefill_coalesce_ms / 1000)
 
             # Process Waiting queue (prefill phase)
             waiting_to_inspect = (

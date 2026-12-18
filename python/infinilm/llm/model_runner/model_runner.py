@@ -2,8 +2,8 @@ import logging
 
 from infinilm._v4_profile import PROFILE as _v4_profile
 
-if _v4_profile == "dynamic_offset":
-    import os
+import os
+
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Generator
@@ -225,6 +225,17 @@ class ModelRunner:
             # InferEngine creates the per-node TP communicator first. For PP it then
             # uses the short-lived C++ TCP rendezvous to bootstrap one global
             # InfiniCCL communicator spanning every (PP stage, TP rank) pair.
+            rope_cache_max_len = None
+            if config.device.lower() in {"ascend", "npu"} and (
+                read_hf_config(config.model_path).get("model_type") == "qwen3_moe"
+            ):
+                rope_cache_max_len = (
+                    config.num_blocks * config.block_size
+                    if config.cache_type == "paged"
+                    else config.max_cache_len
+                )
+                if limit := os.getenv("INFINILM_MAX_MODEL_LEN"):
+                    rope_cache_max_len = min(rope_cache_max_len, int(limit))
             self.model_engine = InferEngine(
                 model_path=config.model_path,
                 device=self.device,
@@ -243,6 +254,7 @@ class ModelRunner:
                 use_mla=config.use_mla,
                 weight_load_mode=config.weight_load_mode,
                 pre_transpose=config.pre_transpose,
+                rope_cache_max_len=rope_cache_max_len,
             )
 
         if self.model_engine.model_type == "minicpm_eagle":

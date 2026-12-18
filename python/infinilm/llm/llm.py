@@ -577,6 +577,9 @@ class LLMEngine:
                     )
                 self.scheduler = Scheduler(
                     max_batch_size=config.max_batch_size,
+                    max_model_len=(
+                        int(value) if (value := os.getenv("INFINILM_MAX_MODEL_LEN")) else None
+                    ),
                     num_blocks=config.num_blocks,
                     block_size=config.block_size,
                     max_num_batched_tokens=max_num_batched_tokens,
