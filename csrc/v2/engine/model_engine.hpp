@@ -6,6 +6,7 @@
 #include "../../models/infinilm_model.hpp"
 #include "engine/distributed/distributed.hpp"
 #include "engine/rank_barrier.hpp"
+#include "execution_ring.hpp"
 #include "rank_worker.hpp"
 #include "runtime/tensor.hpp"
 
@@ -20,23 +21,14 @@
 
 namespace infinilm::v2::engine {
 
-// Node-major topology. Attention groups never cross the node boundary.
-struct NodeConfig {
-    size_t count{1};
-    size_t rank{};
-    std::string address;
-    int port{};
-    std::vector<int> step_peers;
-};
-
-class InferEngine {
+// Owns all local worker lifetimes, device groups and model state.
+class ThreadRankGroup final : public RankGroup {
 public:
     using Input = RankWorker::Input;
 
     using Output = RankWorker::Output;
 
-    // Updated constructor: accept CacheConfig instead of CacheType
-    InferEngine(
+    ThreadRankGroup(
         std::shared_ptr<config::ModelConfig> model_config,
         const distributed::DistConfig &distributed_config,
         infinilm::runtime::Device::Type device_type,
@@ -62,8 +54,8 @@ public:
 
     std::vector<std::string> state_dict_keys();
 
-    // Run a single forward pass on all workers and return sampled token IDs.
-    Output forward(const Input &input);
+    Submission submit(StepPlan plan) override;
+    std::vector<int64_t> collect(ExecutionHandle handle) override;
 
     void compile();
 
@@ -73,15 +65,41 @@ public:
     // Readonly real VideoNSA raw-pool lifetime; never a tensor pointer.
     std::uint64_t get_nsa_pool_epoch();
 
-    virtual ~InferEngine();
+    ~ThreadRankGroup();
 
     const distributed::DistConfig &get_dist_config() const;
 
     // Get current KV configuration
     std::unique_ptr<cache::CacheConfig> get_cache_config() const;
 
-protected:
-    virtual void finalize_cache_before_compile() {}
+    void configure_kv_budget(double fraction, size_t max_pages);
+    void check_start() const;
+
+    size_t replica_count() const { return attention_groups_.size(); }
+    size_t decode_bucket(size_t rows) const { return workers_.front()->decode_bucket(rows); }
+    struct ReplicaResults {
+        std::vector<std::vector<int64_t>> ids;
+        bool full_graph{};
+    };
+    ReplicaResults run_replicas(std::vector<StepPlan> plans);
+    size_t replica_width() const { return workers_.size() / replica_count(); }
+
+private:
+    struct Slot {
+        std::shared_ptr<ExecutionTicket> ticket;
+        runtime::Tensor ids;
+        size_t rows{};
+    };
+    ExecutionRing<Slot> ring_;
+    std::vector<std::shared_ptr<ExecutionTicket>> replica_tickets_;
+    runtime::Tensor cached_table_;
+    uint64_t table_version_{};
+    Input materialize(StepPlan plan);
+    Output forward(const Input &input);
+    void finalize_cache_before_compile();
+    double static_fraction_{};
+    size_t max_pages_{};
+
     enum class WeightState { Loading,
                              Finalizing,
                              Ready,

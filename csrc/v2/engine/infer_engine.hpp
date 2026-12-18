@@ -21,7 +21,7 @@
 
 namespace infinilm::v2 {
 
-class NativeServingEngine final : public engine::InferEngine {
+class NativeServingEngine final {
 public:
     using Event = Scheduler::Event;
     NativeServingEngine(
@@ -40,6 +40,10 @@ public:
 
     ~NativeServingEngine();
 
+    void load_params(const std::unordered_map<std::string, runtime::Tensor> &params, bool strict = true) { group_.load_params(params, strict); }
+    auto state_dict_keys() { return group_.state_dict_keys(); }
+    auto state_dict() { return group_.state_dict(); }
+    void process_weights_after_loading();
     void start();
     void close();
     uint64_t active_cluster_step() { return loop_.steps() ? loop_.steps()->active_step() : 0; }
@@ -63,11 +67,10 @@ public:
     std::unordered_map<std::string, double> stats() const;
 
 private:
-    void finalize_cache_before_compile() override;
-    double static_fraction_{};
-    size_t max_pages_{};
+    std::shared_ptr<config::ModelConfig> model_config_;
+    engine::ThreadRankGroup group_;
+    std::mutex startup_mutex_;
     std::vector<int64_t> forward_replicas(const ScheduleBatch &batch);
-    std::vector<std::shared_ptr<ExecutionTicket>> replica_tickets_;
     Scheduler scheduler_;
     EventLoop loop_;
 };

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "../scheduler/schedule_batch.hpp"
-#include "model_engine.hpp"
+#include "rank_group.hpp"
 
 #include <cstddef>
 #include <tuple>
@@ -13,9 +13,9 @@ public:
     struct PageSnapshot {
         using Row = std::tuple<std::uint64_t, std::uint64_t, std::size_t>;
         std::vector<Row> rows;
-        runtime::Tensor table;
+        std::uint64_t version{};
     };
-    static engine::InferEngine::Input build(const ScheduleBatch &batch, std::size_t block_size, PageSnapshot *snapshot = nullptr);
+    static engine::StepPlan build(const ScheduleBatch &batch, std::size_t block_size, PageSnapshot *snapshot = nullptr);
 };
 
 } // namespace infinilm::v2
