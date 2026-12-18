@@ -1,3 +1,4 @@
+#include "v2/scheduler/replica_batch.hpp"
 #include "v2/scheduler/scheduler.hpp"
 
 #include <stdexcept>
@@ -24,6 +25,7 @@ struct SchedulerTestPeer {
         }
     }
 
+    static void set_replicas(Scheduler &s, size_t n) { s.dp_size_ = n; }
     static ScheduleBatch next(Scheduler &s) { return s.get_next_batch_to_run(); }
     static void complete(Scheduler &s, const ScheduleBatch &b) {
         std::vector<int64_t> tokens(b.requests.size(), 1);
@@ -45,7 +47,54 @@ static void submit(Scheduler &s, const char *id, size_t length) {
     s.submit(id, std::vector<int64_t>(length, 1), 1, {}, true, 0, 1, 1);
 }
 
+static void test_replica_batches() {
+    Scheduler s(32, 4, 8, 64, true, "fcfs", 0);
+    SchedulerTestPeer::start(s, 0);
+    SchedulerTestPeer::set_replicas(s, 2);
+    for (int i = 0; i < 3; ++i) {
+        submit(s, std::to_string(i).c_str(), 9);
+        auto b = SchedulerTestPeer::next(s);
+        auto parts = split_replicas(b, 2);
+        const auto active = i % 2;
+        const auto &idle = parts[1 - active];
+        require(parts[active].original_rows == std::vector<size_t>{0}, "round-robin request owner");
+        require(parts[active].batch.input_token_count == (i == 2 ? 1 : 9), "only the original replica can reuse this prefix");
+        require(idle.original_rows.empty() && !idle.batch.input_token_count, "idle row must not enter MoE");
+        require(idle.batch.empty() && idle.batch.ends.empty(), "idle replicas must not reserve a KV row");
+        SchedulerTestPeer::complete(s, b);
+    }
+
+    ReplicaBatch idle;
+    pad_replica_decode(idle, 4, 32);
+    require(idle.original_rows.empty() && idle.batch.ends == std::vector<size_t>{1, 2, 3, 4}, "idle decode must use disjoint scratch slots");
+    require(!idle.batch.has_prefill() && idle.batch.input_token_count == 4 && idle.batch.requests.back()->block_table.at(0) == 32, "private decode padding page");
+    ReplicaBatch active;
+    auto real = std::make_shared<RequestState>();
+    real->block_table = {7};
+    active.batch.requests = {real};
+    active.batch.num_decode_requests = active.batch.input_token_count = 1;
+    active.batch.ends = {3};
+    active.original_rows = {2};
+    pad_replica_decode(active, 2, 32);
+    require(active.original_rows == std::vector<size_t>{2} && active.batch.ends == std::vector<size_t>{3, 1} && active.batch.requests.front() == real && real->block_table.at(0) == 7, "padding must preserve real rows and result mapping");
+
+    ScheduleBatch mixed;
+    mixed.num_decode_requests = 2;
+    mixed.ends = {5, 9, 12, 7};
+    for (size_t owner : {1, 0, 0, 1}) {
+        auto r = std::make_shared<RequestState>();
+        r->replica = owner;
+        r->num_computed_tokens = 4;
+        mixed.requests.push_back(r);
+    }
+    const auto parts = split_replicas(mixed, 2);
+    require(parts[0].original_rows == std::vector<size_t>{1, 2} && parts[1].original_rows == std::vector<size_t>{0, 3}, "row restoration");
+    require(parts[0].batch.input_token_count == 9 && parts[1].batch.input_token_count == 4, "unequal token counts");
+    require(parts[0].batch.num_decode_requests == 1 && parts[1].batch.num_decode_requests == 1, "decode-first order");
+}
+
 int main() {
+    test_replica_batches();
     for (const size_t output : {32, 2048}) {
         Scheduler s(828, 64, 32, 65536, false, "fcfs", 0);
         SchedulerTestPeer::start(s, 0);

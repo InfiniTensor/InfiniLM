@@ -1,16 +1,18 @@
 #include "models/qwen3_moe/qwen3_moe_sparse_moe_block.hpp"
+#include "v2/engine/sparse/dispatch.hpp"
 
 #include "execution/submit.hpp"
 #include "layers/linear/dense.hpp"
 #include "layers/moe/ep/ep_config.hpp"
 #include "models/models_registry.hpp"
 #include "runtime/runtime.hpp"
+#include "v2/engine/expert_parallel.hpp"
 #include <base/topk_softmax.h>
 #include <exception>
 #include <stdexcept>
 
 // V2 links these definitions instead of the eager-only legacy router and block.
-// The expert packing, dispatch, collective and weight names remain shared.
+// TP and EP share the same router, fused runner and checkpoint keys.
 namespace infinilm::models::qwen3_moe {
 
 Qwen3MoeTopKRouter::Qwen3MoeTopKRouter(infinilm::runtime::Runtime &runtime, std::shared_ptr<config::ModelConfig> model_config,
@@ -78,8 +80,13 @@ Qwen3MoeSparseMoeBlock::Qwen3MoeSparseMoeBlock(infinilm::runtime::Runtime &runti
     models::validate_runtime_construction(model_config, runtime, rank_info);
     try {
         gate_ = this->bind_child("gate", std::make_shared<Qwen3MoeTopKRouter>(runtime, model_config, rank_info, ep_config));
-        experts_ = this->bind_child("experts", std::make_shared<Qwen3MoeExperts>(runtime, model_config, rank_info, ep_config));
-        fused_moe_ = this->bind_child("fused_moe", std::make_shared<layers::moe::FusedMoE>(runtime, model_config, rank_info, ep_config, layer_idx));
+        auto *ep = v2::active_experts;
+        const auto &expert_rank = ep ? ep->rank : rank_info;
+        const auto &placement = ep ? ep->placement : ep_config;
+        experts_ = this->bind_child("experts", std::make_shared<Qwen3MoeExperts>(runtime, model_config, expert_rank, placement));
+        if (!ep || !ep->sparse || ep->sparse_prefill_only) {
+            fused_moe_ = this->bind_child("fused_moe", std::make_shared<layers::moe::FusedMoE>(runtime, model_config, expert_rank, placement, layer_idx));
+        }
         if (runtime.device().type() != infinilm::runtime::Device::Type::kCpu) {
             runtime.syncStream();
         }
@@ -94,16 +101,24 @@ Qwen3MoeSparseMoeBlock::Qwen3MoeSparseMoeBlock(infinilm::runtime::Runtime &runti
 }
 
 runtime::Tensor Qwen3MoeSparseMoeBlock::forward(runtime::Runtime &runtime, const runtime::Tensor &hidden_states) const {
-    gate_->validate_runtime(runtime, hidden_states);
-    ASSERT(hidden_states->ndim() == 3);
-    const auto shape = hidden_states->shape();
-    auto flattened = hidden_states->view({shape[0] * shape[1], shape[2]});
+    const auto *ep = v2::active_experts;
+    runtime::Tensor flattened;
+    if (hidden_states) {
+        gate_->validate_runtime(runtime, hidden_states);
+        ASSERT(hidden_states->ndim() == 3);
+        flattened = hidden_states->view({hidden_states->size(0) * hidden_states->size(1), hidden_states->size(2)});
+    }
+    if (ep && ep->use_sparse()) {
+        auto output = ep->sparse->forward(
+            runtime, *ep, flattened, [&](const runtime::Tensor &rows) { return gate_->forward(runtime, rows); }, experts_->moe_weights(runtime));
+        return output ? output->view(hidden_states->shape()) : runtime::Tensor{};
+    }
     auto [scores, ids] = gate_->forward(runtime, flattened);
     const layers::moe::TopKOutput topk{scores, ids, runtime::Tensor{}};
-    // Each layer owns its runner. The next norm consumes its output on the same
-    // rank stream before that runner can reuse it; the tensor never leaves V2.
-    auto output = fused_moe_->forward(runtime, flattened, topk, experts_->moe_weights(runtime));
-    return output->view(shape);
+    // The next norm consumes this output before the capture runner reuses it.
+    auto *runner = ep && ep->capture_runner ? ep->capture_runner : fused_moe_.get();
+    auto output = runner->forward(runtime, flattened, topk, experts_->moe_weights(runtime));
+    return output->view(hidden_states->shape());
 }
 
 } // namespace infinilm::models::qwen3_moe

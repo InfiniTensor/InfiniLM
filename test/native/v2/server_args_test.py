@@ -9,6 +9,146 @@ from infinilm.v2.server.inference_server import NativeServer, parse_args
 
 
 class ServerArgsTest(unittest.TestCase):
+    def test_multi_node(self):
+        flags = (
+            "--model x --nnodes 2 --node-rank 1 --tp-size 16 "
+            "--ep-size 16 --attn-dp-size 2 --dist-init-addr 10.0.0.1:20000"
+        ).split()
+        args = parse_args(flags)
+        self.assertEqual(
+            (args.nnodes, args.node_rank, args.bootstrap_port), (2, 1, 20001)
+        )
+        for extra in (
+            "--watchdog-timeout 0",
+            "--watchdog-timeout nan",
+            "--node-rank 2",
+            "--nnodes 3",
+            "--dist-init-addr invalid",
+            "--dist-init-addr 10.0.0.1:65535",
+            "--port 20001",
+            "--enable-graph",
+        ):
+            with (
+                self.subTest(extra=extra),
+                redirect_stderr(StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                parse_args(flags + extra.split())
+
+    def test_dp_watchdog(self):
+        from unittest.mock import Mock
+
+        from infinilm.v2.server.dp_coordinator import _watch_steps
+
+        engine, done = Mock(), Mock()
+        engine.active_cluster_step = 0
+        done.wait.side_effect = [False, False, True]
+        with patch("infinilm.v2.server.dp_coordinator.os._exit") as exit_process:
+            _watch_steps(engine, done, 0.001, 0)
+            exit_process.assert_not_called()
+            done.wait.side_effect = [False, False, True]
+            engine.active_cluster_step = 4
+            with patch("time.monotonic", side_effect=[0, 1, 302]):
+                _watch_steps(engine, done, 300, 0)
+            exit_process.assert_called_once_with(86)
+
+    def test_placement_credits(self):
+        from infinilm.v2.server.dp_coordinator import Placement
+
+        placement = Placement(["a", "b"], 2)
+        self.assertEqual([placement.reserve() for _ in range(5)], [0, 1, 0, 1, None])
+        placement.running[1] -= 1
+        self.assertEqual(placement.reserve(), 1)
+
+    def test_dp_attention(self):
+        base = ["--model", "x", "--tp-size", "8"]
+        flags = ["--dp-size", "2", "--enable-dp-attention", "--ep-size", "8"]
+        args = parse_args(base + flags)
+        self.assertEqual((args.tp, args.dp_size, args.ep_size), (8, 2, 8))
+        sparse = ["--moe-a2a-backend", "sparse"]
+        self.assertEqual(args.dp_comm_strategy, "gather")
+        packed = ["--dp-comm-strategy", "sum-len"]
+        self.assertEqual(parse_args(base + flags + packed).dp_comm_strategy, "sum-len")
+        self.assertEqual(
+            parse_args(base + flags + sparse + ["--device", "hygon"]).moe_a2a_backend,
+            "sparse",
+        )
+        split = ["--moe-a2a-backend", "sparse-prefill", "--device", "hygon"]
+        self.assertEqual(
+            parse_args(base + flags + split).moe_a2a_backend, "sparse-prefill"
+        )
+        runner = ["--moe-runner-backend", "deep_gemm"]
+        self.assertEqual(
+            parse_args(base + flags + split + runner).moe_runner_backend, "deep_gemm"
+        )
+        for extra in ([], split, split + runner):
+            args = parse_args(
+                base + flags + ["--device", "hygon", "--enable-graph"] + extra
+            )
+            self.assertTrue(args.enable_graph)
+        for bad in (
+            packed,
+            flags + packed + sparse + ["--device", "hygon"],
+            flags + runner,
+            flags
+            + split
+            + runner
+            + ["--enable-graph", "--prefill-cuda-graph-backend", "full"],
+            sparse,
+            split,
+            flags + sparse + ["--device", "hygon", "--enable-graph"],
+            flags + sparse + ["--device", "nvidia"],
+            ["--dp-size", "2"],
+            ["--enable-dp-attention"],
+            ["--dp", "3", "--ep", "8", "--enable-dp-attention"],
+            ["--ep", "4"],
+            flags + ["--enable-graph"],
+        ):
+            with (
+                self.subTest(bad=bad),
+                redirect_stderr(StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                parse_args(base + bad)
+
+    def test_upstream_backend_names(self):
+        base = "--model x --device hygon --tp-size 8".split()
+        flags = "--attn-dp-size 2 --expert-parallel-size 8 --moe-a2a-backend sparse-prefill".split()
+        long_form = parse_args(base + ["--attention-data-parallel-size"] + flags[1:])
+        self.assertEqual(long_form.dp_size, 2)
+        self.assertTrue(long_form.enable_dp_attention)
+        for name in ("deep_gemm", "deepgemm"):
+            args = parse_args(base + flags + ["--moe-runner-backend", name])
+            self.assertEqual(
+                (args.dp_size, args.ep_size, args.moe_runner_backend),
+                (2, 8, "deep_gemm"),
+            )
+        self.assertEqual(parse_args(base).moe_runner_backend, "auto")
+        full = parse_args(
+            base
+            + "--cuda-graph-backend-decode full --cuda-graph-backend-prefill full".split()
+        )
+        self.assertTrue(full.enable_graph)
+        self.assertTrue(full.piecewise_cuda_graph_tokens)
+        eager = parse_args(
+            base
+            + flags
+            + "--cuda-graph-backend-decode disabled --disable-prefill-cuda-graph".split()
+        )
+        self.assertFalse(eager.enable_graph)
+        self.assertIsNone(eager.piecewise_cuda_graph_tokens)
+        for bad in (
+            "--attn-dp-size 2 --dp-size 2",
+            "--disable-prefill-cuda-graph --piecewise-cuda-graph-tokens 16",
+            "--cuda-graph-backend-decode full --disable-cuda-graph",
+        ):
+            with (
+                self.subTest(bad=bad),
+                redirect_stderr(StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                parse_args(base + bad.split())
+
     def test_static_memory_budget(self):
         base = ["--model", "x", "--mem-fraction-static"]
         self.assertEqual(parse_args(base + ["0.96"]).mem_fraction_static, 0.96)
