@@ -228,6 +228,7 @@ class NativeServer:
         self.args = args
         self.model_id = os.path.basename(os.path.normpath(args.model))
         logger.info("Initializing native V2 model engine from %s", args.model)
+        started = time.perf_counter()
         self.engine = NativeModelEngine(args)
         config = self.engine.hf_config
         self.vocab_size = config.get("text_config", config)["vocab_size"]
@@ -258,8 +259,8 @@ class NativeServer:
                 args.device,
             )
         if not args.skip_load:
-            started = time.perf_counter()
             if not self.engine._processes:
+                started = time.perf_counter()
                 load_model_state_dict_by_file(
                     self.engine, args.model, dtype=self.engine.dtype
                 )
@@ -694,7 +695,7 @@ def parse_args(argv=None):
         "--rank-executor",
         choices=("thread", "process"),
         default="thread",
-        help="One thread or one process per device (process mode: Linux, single node)",
+        help="One thread or one process per device (process mode: Linux, dense TP or collective EP)",
     )
     parser.add_argument(
         "--tp-size", "--tensor-parallel-size", "--tp", dest="tp", type=int, default=1
@@ -906,6 +907,8 @@ def parse_args(argv=None):
     )
     parser.add_argument("--enable-dp-attention", action="store_true")
     args = parser.parse_args(argv)
+    if args.rank_executor == "process" and args.moe_a2a_backend != "none":
+        parser.error("--rank-executor process does not support sparse EP dispatch")
     if args.attn_dp_size is not None:
         if args.enable_dp_attention and args.attn_dp_size == 1:
             parser.error("--enable-dp-attention requires more than one attention group")

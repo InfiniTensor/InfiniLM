@@ -105,10 +105,10 @@ NativeServingEngine::NativeServingEngine(
     : model_config_(checked_config(config_str, distributed_config, device_type, enable_graph_compiling, attention_backend, cache_config, dp_size, grouped_experts, nodes)),
       group_([&]() -> std::unique_ptr<engine::RankGroup> {
           if (!process.sockets.empty()) {
-              if (!use_tickets() || nodes.count != 1 || grouped_experts || (distributed_config.moe_ep_size > 1 && distributed_config.moe_ep_backend != "local_allreduce") || kv_cache_dtype || use_mla || pre_transpose || weight_load_mode != "async") {
-                  throw std::invalid_argument("process ranks require single-node, ticketed V2 without sparse dispatch or weight overrides");
+              if (!use_tickets() || grouped_experts || (distributed_config.moe_ep_size > 1 && distributed_config.moe_ep_backend != "local_allreduce") || kv_cache_dtype || use_mla || pre_transpose || weight_load_mode != "async") {
+                  throw std::invalid_argument("process ranks require ticketed V2 without sparse dispatch or weight overrides");
               }
-              return std::make_unique<engine::ProcessRankGroup>(process, config_str, distributed_config, device_type, *cache_config, enable_graph_compiling, attention_backend, graphs, dp_size);
+              return std::make_unique<engine::ProcessRankGroup>(process, config_str, distributed_config, device_type, *cache_config, enable_graph_compiling, attention_backend, graphs, dp_size, nodes);
           }
           return std::make_unique<engine::ThreadRankGroup>(model_config_,
                                                            distributed_config,

@@ -1,9 +1,11 @@
 #include "process_rank_group.hpp"
 #include "../../config/config_factory.hpp"
+#include "../../engine/distributed/tcp_rendezvous.hpp"
 #include "completion_worker.hpp"
 #include "execution_ticket.hpp"
 #include "rank_inputs.hpp"
 #include "rank_protocol.hpp"
+#include <algorithm>
 #include <cerrno>
 #include <spdlog/spdlog.h>
 #include <system_error>
@@ -86,6 +88,8 @@ struct Bootstrap {
     size_t decode_limit;
     infinicclUniqueId attention_id;
     size_t ep;
+    bool graph_world;
+    infinicclUniqueId graph_id;
 };
 struct Communicator {
     infinicclComm_t comm{};
@@ -126,15 +130,31 @@ ipc::Packet ipc::Packet::receive(int fd) {
 
 ProcessRankGroup::ProcessRankGroup(const ProcessOptions &process, const std::string &config,
                                    const distributed::DistConfig &dist, runtime::Device::Type type, const cache::PagedKVCacheConfig &cache,
-                                   bool capture, backends::AttentionBackend attention, const GraphCaptureOptions &graphs, size_t dp)
+                                   bool capture, backends::AttentionBackend attention, const GraphCaptureOptions &graphs, size_t dp, const NodeConfig &nodes)
     : peers_(process.sockets), dp_(dp), tp_(dp ? peers_.size() / dp : 0), pages_(cache.num_blocks()) {
     if (!tp_ || peers_.size() != dist.tp_device_ids.size() || peers_.size() % dp) {
         throw std::invalid_argument("invalid process rank count");
     }
     infini::rt::set_runtime_device_type(type);
-    const auto id = unique_id();
+    // Only the node coordinators rendezvous. A worker receives both group
+    // IDs over its private socket and creates communicators on its own device.
+    const auto world = peers_.size() * nodes.count;
+    const auto replicas = dp_ * nodes.count;
+    const bool graph_world = nodes.count > 1 && capture;
+    struct {
+        infinicclUniqueId eager, graph;
+    } ids{};
+    if (nodes.rank == 0) {
+        ids.eager = unique_id();
+        if (graph_world) {
+            ids.graph = unique_id();
+        }
+    }
+    if (nodes.count > 1) {
+        distributed::broadcast_rendezvous_payload({nodes.address, nodes.port, static_cast<int>(nodes.count), static_cast<int>(nodes.rank)}, &ids, sizeof(ids));
+    }
     std::vector<infinicclUniqueId> attention_ids(dp_);
-    if (dp_ > 1 && tp_ > 1) {
+    if (replicas > 1 && tp_ > 1) {
         for (auto &group : attention_ids) {
             group = unique_id();
         }
@@ -145,8 +165,8 @@ ProcessRankGroup::ProcessRankGroup(const ProcessOptions &process, const std::str
     config_message.put(graphs.prefill_tokens);
     for (size_t i = 0; i < peers_.size(); ++i) {
         int fd = peers_[i].first;
-        write_value(fd, Bootstrap{i, peers_.size(), dp, pages_, cache.block_size(), cache.max_batch_size(),
-                                  dist.tp_device_ids[i], type, attention, process.fraction, id, capture, graphs.padded_full, graphs.max_decode_bs.value_or(0), attention_ids[i / tp_], static_cast<size_t>(dist.moe_ep_size)});
+        write_value(fd, Bootstrap{nodes.rank * peers_.size() + i, world, replicas, pages_, cache.block_size(), cache.max_batch_size(),
+                                  dist.tp_device_ids[i], type, attention, process.fraction, ids.eager, capture, graphs.padded_full, graphs.max_decode_bs.value_or(0), attention_ids[i / tp_], static_cast<size_t>(dist.moe_ep_size), graph_world, ids.graph});
         config_message.send(fd);
     }
     pages_ = process.fraction ? process.max_pages : cache.num_blocks();
@@ -166,8 +186,25 @@ ProcessRankGroup::ProcessRankGroup(const ProcessOptions &process, const std::str
     }
     if (capture) {
         coordinate_capture(peers_);
+        // Use actual capture results, not the requested shapes, when padding
+        // the cross-node decode wave (including otherwise idle replicas).
+        for (auto [fd, _] : peers_) {
+            auto packet = Packet::receive(fd);
+            auto sizes = packet.vector<size_t>();
+            packet.finish();
+            if (fd == peers_.front().first) {
+                buckets_ = std::move(sizes);
+            } else if (buckets_ != sizes) {
+                throw std::runtime_error("inconsistent V2 process graph buckets");
+            }
+        }
     }
     spdlog::info("V2 process ranks ready: ranks={} attention_tp={} dp={} KV pages={}", peers_.size(), tp_, dp_, pages_);
+}
+
+size_t ProcessRankGroup::decode_bucket(size_t rows) const {
+    auto it = std::lower_bound(buckets_.begin(), buckets_.end(), rows);
+    return it == buckets_.end() ? 0 : *it;
 }
 
 // Fan out a complete step before waiting for a single acknowledgement:
@@ -333,10 +370,15 @@ void serve_rank(int command, int completion, const LoadRank &load) {
     // Preserve the global communicator for routed experts before narrowing
     // the model's rank and collective domain to one attention replica.
     const size_t tp = b.world / b.replicas;
+    Communicator graph_world;
     std::optional<ExpertParallel> experts;
     if (b.ep > 1) {
         auto placement = layers::moe::make_ep_config("local_allreduce", b.ep, rank.tp_size, rank.tp_rank);
         experts.emplace(ExpertParallel{rank, placement, b.rank / tp, tp, model->get<size_t>("hidden_size"), model->get_dtype(), {}, {}, {}});
+        if (b.graph_world) {
+            graph_world.init(b.graph_id, b.world, b.rank);
+            experts->graph_comm = graph_world.comm;
+        }
         if (model->get_or<std::string>("v2_dp_comm_strategy", "gather") == "sum-len") {
             experts->exchange = ExpertParallel::Exchange::SumLen;
         }
@@ -368,6 +410,13 @@ void serve_rank(int command, int completion, const LoadRank &load) {
                 return read_value<bool>(command);
             });
             write_value(command, Capture::Ready);
+            std::vector<size_t> sizes;
+            while (auto bucket = executor.decode_bucket(sizes.empty() ? 1 : sizes.back() + 1)) {
+                sizes.push_back(bucket);
+            }
+            Packet report;
+            report.put(sizes);
+            report.send(command);
         }
         serve_steps(executor, command, completion);
     } catch (...) {

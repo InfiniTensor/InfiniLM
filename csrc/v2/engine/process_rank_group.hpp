@@ -16,10 +16,10 @@ struct ProcessOptions {
 
 class ProcessRankGroup final : public RankGroup {
 public:
-    ProcessRankGroup(const ProcessOptions &, const std::string &, const distributed::DistConfig &, runtime::Device::Type, const cache::PagedKVCacheConfig &, bool, backends::AttentionBackend, const GraphCaptureOptions &, size_t);
+    ProcessRankGroup(const ProcessOptions &, const std::string &, const distributed::DistConfig &, runtime::Device::Type, const cache::PagedKVCacheConfig &, bool, backends::AttentionBackend, const GraphCaptureOptions &, size_t, const NodeConfig &);
     size_t pages() const { return pages_; }
     size_t replica_count() const override { return dp_; }
-    size_t decode_bucket(size_t) const override { return 0; } // No cross-node padding for local replicas.
+    size_t decode_bucket(size_t rows) const override;
     Submission submit(StepPlan plan) override;
     std::vector<int64_t> collect(ExecutionHandle handle) override;
     ReplicaResults run_replicas(std::vector<StepPlan> plans) override;
@@ -28,6 +28,7 @@ private:
     Submission dispatch(const StepPlan *plans);
     ReplicaResults retire(uint64_t sequence, const std::vector<size_t> &rows);
     std::vector<std::pair<int, int>> peers_;
+    std::vector<size_t> buckets_;
     size_t dp_, tp_, pages_;
     uint64_t sequence_{};
     ExecutionRing<size_t> ring_;
