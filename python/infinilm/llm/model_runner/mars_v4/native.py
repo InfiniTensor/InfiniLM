@@ -59,6 +59,8 @@ class NativeRunner:
         streaming = any((r.request_data or {}).get("stream", False) for r in batch)
         slots = list(range(len(ids)))
         keep = []
+        stable = 0
+        previous = []
         while True:
             request = InferEngine.Input()
             request.set_dspark(ids, limit, graph, self.shards, keep, streaming)
@@ -67,9 +69,13 @@ class NativeRunner:
             ids = []
             yield zip(slots, result.dspark_rows, strict=True)
             keep = []
-            if self.mtp and len(slots) > 4:
+            if self.mtp and len(slots) > 1:
                 live = [j for j, i in enumerate(slots) if not batch[i].is_finished()]
-                if live and len(live) <= len(slots) // 4:
+                # Let near-simultaneous completions drain before committing
+                # to a new graph. A single remaining row is already stable.
+                stable = stable + 1 if live == previous else 1
+                previous = live
+                if len(live) == 1 or (live and len(live) <= len(slots) // 4 and stable >= 8):
                     left = max(
                         batch[slots[j]].get_max_tokens() - generated[slots[j]]
                         for j in live
