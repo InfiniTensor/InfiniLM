@@ -96,23 +96,18 @@ Gemma4Attention::Gemma4Attention(infinilm::runtime::Runtime &runtime,
             runtime.syncStream();
         }
 
-        // RoPE: sliding = default theta 1e4 full rotation;
-        //       full = proportional theta 1e6 with partial_rotary_factor 0.25.
-        // The framework RoPE supports partial rotation via rotary_dim; the
-        // "proportional" interpolation is applied by scaling position ids,
-        // which the framework config's rope scaling hook handles when present.
-        const size_t rotary_dim = static_cast<size_t>(
-            std::ceil(static_cast<double>(head_dim_) * cfg.partial_rotary_factor(layer_idx)));
-        // HF "proportional" RoPE (full layers) computes inv_freq with the
-        // full head_dim in the exponent denominator while rotating only the
-        // first rotary_dim dims.  The framework RoPE uses rotary_dim in the
-        // denominator, so pass theta^(rotary_dim/head_dim) to obtain the
-        // identical frequencies: (theta^(rd/hd))^(2i/rd) == theta^(2i/hd).
-        double rope_theta = cfg.rope_theta(layer_idx);
-        if (!sliding_ && rotary_dim < head_dim_) {
-            rope_theta = std::pow(
-                rope_theta, static_cast<double>(rotary_dim) / static_cast<double>(head_dim_));
-        }
+        // RoPE: both layer types rotate the FULL head dimension.  Measured from
+        // HF (transformers 5.24.1) on the real checkpoint:
+        //   sliding: inv_freq len 128 -> rotary_dim 256 == head_dim, theta 1e4
+        //   full:    inv_freq len 256 -> rotary_dim 512 == head_dim, theta 1e6
+        // "proportional" only changes the exponent denominator (head_dim is
+        // used directly, i.e. inv_freq = theta^(-2i/head_dim)); it does NOT
+        // shrink the rotated slice.  partial_rotary_factor=0.25 is what makes
+        // 2i/head_dim == 2i/(head_dim*0.25) * 0.25 and is already baked into
+        // the frequency table, so no partial rotation and no theta rescaling
+        // are applied here.
+        const size_t rotary_dim = head_dim_;
+        const double rope_theta = cfg.rope_theta(layer_idx);
         rotary_emb_ = std::make_shared<infinilm::layers::RoPE>(
             runtime, head_dim_, rotary_dim,
             model_config->get<size_t>("max_position_embeddings"),

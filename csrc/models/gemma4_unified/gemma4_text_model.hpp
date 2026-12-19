@@ -31,6 +31,16 @@ public:
         const infinilm::runtime::Tensor &input_ids,
         infinilm::global_state::ForwardContext &forward_context) const;
 
+    // Test/diagnostic hook: when set, forward_hidden() reports per-layer
+    // last-token hidden statistics through this callback (layer index, mean,
+    // std, first four values).  Null by default, so production paths are
+    // unchanged.  Used by the C550 alignment harness to diff against HF.
+    using LayerProbe = void (*)(size_t layer_idx, const float *stats, void *user);
+    void set_layer_probe(LayerProbe probe, void *user) {
+        layer_probe_ = probe;
+        layer_probe_user_ = user;
+    }
+
 protected:
     std::shared_ptr<infinilm::layers::Embedding> embed_tokens_;
     std::vector<std::shared_ptr<Gemma4DecoderLayer>> layers_;
@@ -43,6 +53,8 @@ private:
         infinilm::global_state::ForwardContext &forward_context) const;
 
     size_t hidden_size_{0};
+    LayerProbe layer_probe_{nullptr};
+    void *layer_probe_user_{nullptr};
 };
 
 } // namespace infinilm::models::gemma4_unified

@@ -2,7 +2,10 @@
 
 #include "../../models/models_registry.hpp"
 #include "gemma4_config.hpp"
+#include <algorithm>
+#include <cmath>
 #include <stdexcept>
+#include <vector>
 
 namespace infinilm::models::gemma4_unified {
 
@@ -75,10 +78,42 @@ infinilm::runtime::Tensor Gemma4TextModel::forward_hidden(
     const infinilm::runtime::Tensor &positions,
     infinilm::runtime::Tensor hidden_states,
     infinilm::global_state::ForwardContext &forward_context) const {
+    auto &runtime = *forward_context.runtime;
+    auto probe = [&](size_t idx, const infinilm::runtime::Tensor &t) {
+        if (layer_probe_ == nullptr) {
+            return;
+        }
+        runtime.syncStream();
+        const size_t H = hidden_size_;
+        const size_t tokens = t->numel() / H;
+        if (tokens == 0) {
+            return;
+        }
+        std::vector<uint16_t> bits(H);
+        const size_t last_off = (tokens - 1) * H * 2;
+        runtime.memcpyD2H(bits.data(), (const char *)t->data() + last_off, H * 2);
+        float sum = 0.0f, sq = 0.0f;
+        std::vector<float> vals(H);
+        for (size_t i = 0; i < H; ++i) {
+            vals[i] = infini::rt::BFloat16{bits[i]}.ToFloat();
+            sum += vals[i];
+            sq += vals[i] * vals[i];
+        }
+        const float mean = sum / static_cast<float>(H);
+        const float var = std::max(0.0f, sq / static_cast<float>(H) - mean * mean);
+        float stats[6] = {mean, std::sqrt(var), vals[0], vals[1], vals[2], vals[3]};
+        layer_probe_(idx, stats, layer_probe_user_);
+    };
+    probe(0, hidden_states); // L0 == HF hidden_states[0] (embedding output)
+    size_t idx = 0;
     for (const auto &layer : layers_) {
         hidden_states = layer->forward(positions, hidden_states, forward_context);
+        ++idx;
+        probe(idx, hidden_states); // L1..L48 == HF hidden_states[1..48]
     }
-    return norm_->forward(*forward_context.runtime, hidden_states);
+    auto out = norm_->forward(runtime, hidden_states);
+    probe(layers_.size() + 1, out); // L49 == final norm (HF reports as last_hidden_state)
+    return out;
 }
 
 } // namespace infinilm::models::gemma4_unified
