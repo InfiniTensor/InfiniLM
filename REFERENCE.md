@@ -15,14 +15,14 @@
    - `modeling_gemma4_unified.py`：`Gemma4UnifiedConfig` 字段解析、`Gemma4UnifiedRMSNorm`、`Gemma4UnifiedTextDecoderLayer`、`Gemma4UnifiedAttention`（q/k/v norm、`attention_k_eq_v`、sliding/full 混合层、`padded`/`bidirectional` mask 构造、`apply_rotary_pos_emb` 的 staged BF16 舍入）、`Gemma4UnifiedVisionEmbedder`（LN1→Dense→LN2→pos embedding→LN3→RMSNorm→Linear）、`Gemma4UnifiedMultimodalEmbedder`（audio 无 scale RMSNorm→Linear）、`Gemma4UnifiedForConditionalGeneration.forward`（embedding 替换、tied `lm_head`、`final_logit_softcapping` 的 `tanh(x / cap) * cap`）；
    - `configuration_gemma4_unified.py`：48 层、hidden 3840、16 Q / 8 KV、sliding 256 / full 512 head_dim、1024 sliding window、p-RoPE 参数；
    - `processing_gemma4_unified.py`：image/audio placeholder 展开、patch/audio frame 裁剪、`pixel_values`/`input_features` 形状与 processor 输出格式；
-   - 作为 greedy 输出正确性参考的 HF 原生实现与固定 20 条文本题组（`hf_ref.py`、`acceptance_text_20.py`、`test/bench/bench_gemma4_unified_cuda_bonus.py`）。
+   - 作为 greedy 输出正确性参考的 HF 原生实现与本地自建 20 条文本题组（非官方固定集）（`hf_ref.py`、`acceptance_text_20.py`、`test/bench/bench_gemma4_unified_cuda_bonus.py`）。
 4. **本人对参考内容的修改与优化说明**：
    - 按 InfiniLM / InfiniOps 既有组件重写为 C++ 模型实现，拆分 `gemma4_unified_config`、`_text`、`_attention`、`_image_projection`、`_audio_projection`、`_for_conditional_generation` 等模块；
    - 新增 `Gemma4UnifiedProcessor` 复用 HF processor 生成的 token/媒体输入，但把 padding 裁剪与元数据准备落到 InfiniLM 的 processor 接口；
    - 新增 checkpoint remap（`_remap_gemma4_unified`）把 677 个 HF 权重键映射到 InfiniLM 命名；
    - MetaX 适配额外引入 `libmcFlashAttn` 预填充路径（见参考 5）与 InfiniOps 数值舍入对齐（见参考 4），这些不是直接复制 HF 代码。
 5. **开源协议**：Apache-2.0。
-6. **其他说明**：C500 上仅实测 18/20 固定文本 greedy 精确一致，图像/音频合成样例 0/1（差异已记录在 `交付检查记录.md` 与 `验收记录-20261206/`）；A100 CUDA 11.8/12.8 构建栈上固定 22 题（20 文本 + 1 图像 + 1 音频）为 18/22（文本 17/20、图像 1/1、音频 0/1），Ascend 910B2 上为 19/22（文本 17/20、图像 1/1、音频 1/1），Mars C550（HPCC 3.8.2.5 / Mars X203）上为 **19/22**（文本 18/20、图像 1/1、音频 0/1 且音频公共前缀达 139 字符，剩余 3 处均为 HF 0–1 BF16 ULP 级 near-tie）；未达到 22/22 全题逐 token 一致，均如实记录在 `交付检查记录.md` 与 `验收记录-20261215/`、`验收记录-20261216/`，未声称全部通过。
+6. **其他说明**：正确性验证使用的是本人本地自建的 22 题（20 条文本 + 1 条图像 + 1 条音频，`max_new_tokens=128`）及自建的 20 条文本题组，参考输出由同机 HF Transformers 生成；**这些题目不是主办方发布的官方固定评测集**。最新本地结果：Mars C550（HPCC 3.8.2.5 / Mars X203）为 **22/22**（文本 20/20、图像 1/1、音频 1/1），A100 CUDA Eager 与 CUDA Graph 均为 **22/22**，Ascend 910B2 为 **19/22**（文本 17/20、图像 1/1、音频 1/1）；C500 历史记录为 18/20 文本。官方 correctness 与 benchmark 以主办方复测为准；详细日志见 `交付检查记录.md`、`验收记录-20261219/`、`验收记录-20261216/` 与 `验收记录-20261206/`。
 
 ## 参考资源 2：vLLM（Gemma 4 / Gemma 4 Unified 实现与 MetaX 后端）
 
