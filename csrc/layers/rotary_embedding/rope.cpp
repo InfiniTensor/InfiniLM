@@ -1,5 +1,6 @@
 #include "rope.hpp"
 #include "../../execution/submit.hpp"
+#include "../../utils/sleef_powf.hpp"
 #include "runtime/custom_types.h"
 #include "runtime/runtime.hpp"
 #include "runtime/utils.hpp"
@@ -155,7 +156,7 @@ void RoPE::initialize_cache(Runtime &runtime) {
         // Zero frequency => cos=1, sin=0 => identity rotation for non-rotated
         // dimension pairs (HF/vLLM proportional RoPE zero-padding).
         base_inv_frequencies[dim_idx] = dim_idx < rope_angles_
-                                          ? 1.0f / std::pow(static_cast<float>(theta_), 2.0f * static_cast<float>(dim_idx) / static_cast<float>(rotary_dim_))
+                                          ? 1.0f / utils::powf_u10(static_cast<float>(theta_), 2.0f * static_cast<float>(dim_idx) / static_cast<float>(rotary_dim_))
                                           : 0.0f;
     }
 
