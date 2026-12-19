@@ -235,40 +235,6 @@ infinilm::runtime::Tensor StaticAttentionImpl::forward(const AttentionLayer &lay
                 attn_total_seq_len = window_span;
             }
         }
-        if (fast_decode_mask && device_type == infinilm::runtime::Device::Type::kMars) {
-            // Native GQA single-token decode on Mars: every remaining cached
-            // key in [0, attn_total_seq_len) is unmasked, so compute
-            // Gemm(Q, K^T) -> Softmax -> Gemm(P, V) directly on the strided
-            // KV cache without mask fill, KV-head expansion, or ATen dispatch.
-            const size_t ngroup = num_heads_ / num_kv_heads_;
-            auto Q = (q_rope->is_contiguous() ? q_rope : q_rope->contiguous(runtime))
-                         ->view({num_kv_heads_, ngroup, head_dim_});
-            auto K_T = k_total->squeeze(0)->permute({0, 2, 1});
-            auto V = v_total->squeeze(0);
-            auto scores = infinilm::runtime::Tensor::empty(
-                runtime, {num_kv_heads_, ngroup, attn_total_seq_len}, q_rope->dtype());
-            const auto selected = infini::ops::Gemm::DefaultConfig(device_type);
-            infini::ops::GemmConfig gemm_config{infini::ops::GemmConfig::Fp32Precision::DefaultFast};
-            gemm_config.set_implementation_index(selected.implementation_index());
-            constexpr auto policy = infinilm::execution::RecordingPolicy::DeviceOnly;
-            infinilm::execution::submit<infini::ops::Gemm>(
-                runtime, policy, gemm_config, Q, K_T,
-                std::optional<infinilm::runtime::Tensor>{}, std::optional<float>{scale_},
-                std::optional<float>{0.0F}, std::optional<int>{}, std::optional<int>{}, scores);
-            INFINILM_TRACE_OP(Gemm, scores);
-            infinilm::execution::submit<infini::ops::Softmax>(
-                runtime, policy, infini::ops::Softmax::DefaultConfig(device_type),
-                scores, int64_t{-1}, std::optional<infini::ops::DataType>{}, scores);
-            INFINILM_TRACE_OP(CausalSoftmax, scores);
-            auto out = infinilm::runtime::Tensor::empty(
-                runtime, {num_kv_heads_, ngroup, value_head_dim}, q_rope->dtype());
-            infinilm::execution::submit<infini::ops::Gemm>(
-                runtime, policy, gemm_config, scores, V,
-                std::optional<infinilm::runtime::Tensor>{}, std::optional<float>{1.0F},
-                std::optional<float>{0.0F}, std::optional<int>{}, std::optional<int>{}, out);
-            INFINILM_TRACE_OP(Gemm, out);
-            return out->view({batch_size, seq_len, num_heads_ * value_head_dim});
-        }
         if (fast_decode_mask) {
             // Same values as the general Fill/Triu/(Fill/Tril/Add) sequence,
             // but with at most two kernels for single-token decode.
@@ -420,8 +386,9 @@ infinilm::runtime::Tensor StaticAttentionImpl::forward(const AttentionLayer &lay
             return expanded->contiguous(runtime)->view(
                 {batch_size, num_heads_, attn_total_seq_len, tensor->size(3)});
         };
-        auto key = expand_kv(k_total);
-        auto value = expand_kv(v_total);
+        const bool gqa_decode_no_expand = device_type == infinilm::runtime::Device::Type::kMars && seq_len == 1 && batch_size == 1 && num_heads_ != num_kv_heads_;
+        auto key = gqa_decode_no_expand ? k_total : expand_kv(k_total);
+        auto value = gqa_decode_no_expand ? v_total : expand_kv(v_total);
         auto out_shape = q_reshaped->shape();
         out_shape.back() = value_head_dim;
         auto output = infinilm::runtime::Tensor::empty(runtime, out_shape, q_reshaped->dtype());
@@ -432,7 +399,7 @@ infinilm::runtime::Tensor StaticAttentionImpl::forward(const AttentionLayer &lay
         }
         infinilm::execution::submit<infini::ops::ScaledDotProductAttention>(
             runtime, infini::ops::Config::Automatic(), q_reshaped, key, value,
-            mask, 0.0, false, std::optional<double>{scale_}, false, output);
+            mask, 0.0, false, std::optional<double>{scale_}, gqa_decode_no_expand, output);
         INFINILM_TRACE_OP(ScaledDotProductAttention, output);
         if (seq_len == 1) {
             // [bs, heads, 1, dim] and [bs, 1, heads, dim] share the same

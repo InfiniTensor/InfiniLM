@@ -1,3 +1,7 @@
+# Import torch before the extension so linked torch/FlashAttention DSOs see an
+# initialized torch installation.
+import torch
+
 from . import _core as _core
 from . import base_config, cache, distributed, llm
 from .llm import (
