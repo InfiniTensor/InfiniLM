@@ -22,7 +22,7 @@
    - 新增 checkpoint remap（`_remap_gemma4_unified`）把 677 个 HF 权重键映射到 InfiniLM 命名；
    - MetaX 适配额外引入 `libmcFlashAttn` 预填充路径（见参考 5）与 InfiniOps 数值舍入对齐（见参考 4），这些不是直接复制 HF 代码。
 5. **开源协议**：Apache-2.0。
-6. **其他说明**：正确性验证使用的是本人本地自建的 22 题（20 条文本 + 1 条图像 + 1 条音频，`max_new_tokens=128`）及自建的 20 条文本题组，参考输出由同机 HF Transformers 生成；**这些题目不是主办方发布的官方固定评测集**。最新本地结果：Mars C550（HPCC 3.8.2.5 / Mars X203）为 **22/22**（文本 20/20、图像 1/1、音频 1/1），A100 CUDA Eager 与 CUDA Graph 均为 **22/22**，Ascend 910B2 为 **19/22**（文本 17/20、图像 1/1、音频 1/1）；C500 历史记录为 18/20 文本。官方 correctness 与 benchmark 以主办方复测为准；详细日志见 `交付检查记录.md`、`验收记录-20261219/`、`验收记录-20261216/` 与 `验收记录-20261206/`。
+6. **其他说明**：正确性验证使用的是本人本地自建的 22 题（20 条文本 + 1 条图像 + 1 条音频，`max_new_tokens=128`）及自建的 20 条文本题组，参考输出由同机 HF Transformers 生成；**这些题目不是主办方发布的官方固定评测集**。最新本地结果：Mars C550（HPCC 3.8.2.5 / Mars X203）为 **22/22**（文本 20/20、图像 1/1、音频 1/1），A100 CUDA Eager 与 CUDA Graph 均为 **22/22**，Ascend 910B2 新容器为 **22/22**（文本 20/20、图像 1/1、音频 1/1；参考为同平台 NPU HF Transformers 5.14.1 `sdpa` 输出）；旧 Ascend 容器相对 A100 reference 为 19/22（文本 17/20、图像 1/1、音频 1/1），两次参考环境不同。C500 历史记录为 18/20 文本。官方 correctness 与 benchmark 以主办方复测为准；详细日志见 `交付检查记录.md`、`验收记录-20261219/`、`验收记录-20261216/` 与 `验收记录-20261206/`。
 
 ## 参考资源 2：vLLM（Gemma 4 / Gemma 4 Unified 实现与 MetaX 后端）
 
@@ -68,6 +68,7 @@
    - 在 InfiniLM 中新增 `csrc/models/gemma4_unified/`、`python/infinilm/processors/gemma4_unified_processor.py`、checkpoint remap、模型测试与 benchmark，并按仓库组织方式接入模型注册与 processor 分发；参照上游 InfiniLM PR #659（`feat/mars-llama-flash-attn`）的设备注册方式补充 `Device::Type::kMars` / `"mars"` 支持，同时保持 `kMetax`/`kNvidia`/`kAscend` 不受影响；
    - 在 InfiniOps 中修改 `src/native/cuda/ops/rms_norm/kernel.cuh`（`pow(mean,-0.5)` 与 `(x*rms)*weight` 顺序）、`src/native/cuda/ops/rotary_embedding/*`（staged 舍入并迁移至 slot 2 避免与 Torch slot 1 ODR 冲突）、`src/native/cuda/ops/softmax_infinilm/kernel.cuh` 与 `src/native/cuda/ops/softmax/kernel.h`（FP32 寄存器缓存消除 BF16 双重舍入 + 连续末维免 H2D 元数据拷贝）、`src/base/mul.h`（保留 shape/stride 元数据）、`src/base/div.h`（为已弃用 2 参重载提供默认转发体以支持 Torch slot 8）、Mars/MetaX 原生 wrapper（`argmax`/`layer_norm`/`tril`/`triu`/标量 `mul`/staged `rotary_embedding`）与 `scripts/generate_wrappers.py`，并补充 `tests/test_mul.py`、`tests/test_rotary_embedding.py`；
    - InfiniOps 新增 Ascend ACLNN provider（`Div`、`Gelu`、`LayerNorm`、`Tanh` 与按输入/输出别名分流的 staging copy），修正 `Add`/`Mul`/`Softmax` 原地语义、`Gemm` 3D batch=1 的 `aclnnBaddbmm` 分派，以及 `RotaryEmbedding` 按源 cache 去重共享展开表，避免多请求下重复分配完整 cos/sin 表耗尽 HBM；同时给 NVIDIA `mul` provider 补充 `caster.cuh` include 以支持 CUDA 12.8 构建；
+   - 在新 Ascend 容器上新增 Torch slot-1 provider（`WITH_TORCH=ON`）：`ScaledDotProductAttention` 将 additive `0`/`-inf` mask 转为 HF `sdpa_mask` 的 4D 布尔 attend mask 并分派到 NPU ATen SDPA（`npu_fusion_attention_v3` / `aclnnFlashAttentionScore`），`RmsNorm` 按 HF 手写 FP32 公式逐阶段实现，`RotaryEmbedding` 按 HF 模型 dtype 分阶段舍入；并为缺少 `getStreamFromExternal` 的 torch_npu 2.10.0 增加 ACL/Torch 同步 stream guard。该组改动使 Ascend 三模态本地自建 22 题由 19/22（对比 A100 参考）提升至 22/22（对比同平台 NPU HF SDPA 参考）；
    - 在 InfiniCore 中 bump `submodules/InfiniOps` 指针并遵循其子模块提交规范。
 5. **开源协议**：InfiniCore 为 MIT；InfiniOps 为 Apache-2.0；其余按各仓库 LICENSE/声明保留。
 6. **其他说明**：未改动 InfiniRT/InfiniCCL；本次提交包含子模块指针改动，需配合 InfiniOps/InfiniCore 对应提交评审。
@@ -84,7 +85,7 @@
    - 在 `csrc/layers/attention/backends/metax_flash_attn.{hpp,cpp}` 中通过 `dlopen` 动态加载设备环境自带的 `libmcFlashAttn`，按 HF SDPA 在 MetaX 栈上的分派仅在 256 维 sliding 层 prefill 使用 `mha_fwd`，decode 与 512 维 full 层保留 math SDPA；
    - 未修改或再分发厂商库；音频解码在 Python 控制面完成。
 5. **开源协议**：PyTorch BSD-3-Clause；torchaudio BSD-2-Clause；librosa ISC；MetaX 组件按设备环境许可使用。
-6. **其他说明**：FlashAttention 路径依赖比赛 MetaX 环境中的 `libmcFlashAttn`，其他平台需回退/另行适配。Ascend 路径使用设备环境预装的 CANN ACLNN 接口（`aclnn*` 头文件/运行时，未随仓库分发），其适配说明与实测记录见 `docs/gemma4_unified_operator_alignment.md` 与本地 `交付检查记录.md`、`验收记录-20261215/`。
+6. **其他说明**：FlashAttention 路径依赖比赛 MetaX 环境中的 `libmcFlashAttn`，其他平台需回退/另行适配。Ascend 路径使用设备环境预装的 CANN ACLNN 接口（`aclnn*` 头文件/运行时，未随仓库分发）与 `WITH_TORCH=ON` 构建的 Torch ATen provider，其适配说明与实测记录见 `docs/gemma4_unified_operator_alignment.md` 与本地 `交付检查记录.md`、`验收记录-20261219/`（旧 Ascend 19/22 记录保留在 `验收记录-20261215/`）。
 
 ## 参考资源 6：Google Gemma 4 12B 模型配置与赛题材料
 

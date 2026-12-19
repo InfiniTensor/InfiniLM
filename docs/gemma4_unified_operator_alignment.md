@@ -73,19 +73,24 @@ and copying small `[start,end)` metadata tensors to host for bounds validation
 
 ## Ascend 910B2 support
 
-`gemma4_unified` runs on Ascend through the native InfiniOps ACLNN providers
-(no CPU fallback). The operator profile is
-`docs/infiniops_ops_ascend_gemma4.json`.
+`gemma4_unified` runs on Ascend through a mix of native InfiniOps ACLNN
+providers and Torch ATen slot-1 providers compiled with `WITH_TORCH=ON` (no
+CPU fallback). The runtime operator profile is
+`docs/infiniops_ops_ascend_gemma4.json`, which selects slot 1 for
+`rms_norm`, `rotary_embedding`, and `scaled_dot_product_attention`.
 
 | Area | Ascend behavior |
 | --- | --- |
-| Attention | `gemma4_unified_attention.cpp` sets `fuse_static_prefill=false` and `use_reference_sdpa=false` on Ascend, so prefill/decode use the manual static-attention path (explicit causal/sliding/visual additive masks) with ACLNN `Gemm`, `Softmax`, `Add`, `Mul`; no reference SDPA provider is required. |
+| Attention | `gemma4_unified_attention.cpp` sets `fuse_static_prefill=false` and `use_reference_sdpa=true` on Ascend, so prefill/decode use the common reference-SDPA path with explicit causal/sliding/visual additive masks. InfiniOps slot-1 `ScaledDotProductAttention` converts the additive `0`/`-inf` mask to the 4D boolean attend mask used by HF Transformers 5.x `sdpa_mask`, then calls ATen SDPA on NPU (`npu_fusion_attention_v3` / `aclnnFlashAttentionScore`) with the same KV-head expansion and `enable_gqa` semantics as HF. |
+| Reference Torch providers | `RmsNorm` slot 1 reproduces HF `Gemma4UnifiedRMSNorm` stage-by-stage in FP32 (`float()` cast, `pow(2)`, `mean(-1)`, `+eps`, `pow(-0.5)`, `*weight.float()`, cast back) and copies into the output tensor. `RotaryEmbedding` slot 1 applies HF's staged model-dtype rounding (`cos`/`sin` cast to model dtype, each product rounded before add/sub). `scaled_dot_product_attention`, `rms_norm`, and `rotary_embedding` slot 1 are all built with Torch support. |
+| Stream synchronization | Unpatched torch_npu 2.10.0 lacks `c10_npu::getStreamFromExternal`; CMake falls back to a compile-time synchronized stream guard that waits on InfiniRT's ACL stream before an ATen provider call and drains Torch's current NPU stream after it, keeping InfiniRT and ATen tensors coherent. |
 | Missing native ops | Added Ascend ACLNN providers for `Div` (tensor + scalar, with rounding mode), `Gelu` (`tanh` approximation), `LayerNorm`, and `Tanh`; scalar `Mul`/`Div` are used by the staged logit softcap `Div -> Tanh -> Mul`. |
 | In-place / aliasing safety | `Add`, `Mul`, `Softmax`, `Tanh`, `Gelu`, `Div` and `LayerNorm` stage inputs into the workspace pool via ACLNN `aclnnInplaceCopy` when input/output storage aliases, avoiding CANN aliasing corruption. |
 | Batched GEMM | 3D `Gemm` with batch=1 (full-attention layers use `num_kv_heads=1`) dispatches to `aclnnBaddbmm`; only 2D GEMMs use `aclnnAddmm`. |
 | RoPE tables | The expanded `[max_seq_len, head_dim]` cos/sin device tables are cached per source `cos_sin_cache` pointer/shape/dtype and shared across operator cache entries (q/k, sliding/full, every sequence length), preventing HBM exhaustion under multi-request runs. Allocation/copy failures raise instead of silently continuing. |
 | CUDA 12.8 build | NVIDIA `Mul` provider includes `caster.cuh` directly; this fixes the standalone header build used by the A100 CUDA 12.8 toolchain and does not change CUDA behavior. |
-| Evidence | Ascend 910B2 self-built local 22-case run: 19/22 exact (text 17/20, image 1/1, audio 1/1); three text near-ties (cases 13/15/16). Trace audit over text/image/audio (2 generated tokens each): 10077 traced op calls, all `ascend`, 0 `cpu`. A100 CUDA self-built local 22-case run: 22/22 (text 20/20, image 1/1, audio 1/1) in both Eager and CUDA Graph; trace audit: 7779 calls Eager / 5765 calls Graph, all `nvidia`, 0 `cpu`. |
+| Environment & media | New Ascend 910B2 container: openEuler 24.03 aarch64, CANN 9.0.0, Python 3.11.15, `torch 2.10.0+cpu` + `torch_npu 2.10.0`, Transformers 5.14.1. Model `model.safetensors` sha256 `5a84cb313260ac447237b890387116dfa8682e49a6b44bc585ae8353abbff18d`; config sha256 `478c46e8d2c52d5c2d85bf67e3b3e8c90e7c9d91086cee27e3c267907e936bd9`; image sha256 `54c02a526f46f1548775a770dac59ec19e0ede487ca738bcb23cd2b45b6b31fa`; audio `edge_cornucopia.wav` sha256 `4c345ed1d24cee386f8442e92258164a8bab4db3e4440cd4bf823549ee004e97`. Reference: same-platform NPU HF Transformers 5.14.1 default SDPA (`resolved_attn_implementation: top=sdpa, text=sdpa`). |
+| Evidence | Ascend 910B2 self-built local 22-case run vs same-platform NPU HF SDPA reference: **22/22 exact** (text **20/20**, image **1/1**, audio **1/1**; `max_new_tokens=128`, greedy; **not the organizer's official fixed set**). The earlier 19/22 run compared against the A100 reference and had three text near-ties (cases 13/15/16). Trace audit over text/image/audio (2 generated tokens each): **9,099 traced op calls, all `ascend`, 0 `cpu`** (forward calls 2,882 / 2,944 / 2,885 plus 388 initialization calls). A100 CUDA self-built local 22-case run: 22/22 (text 20/20, image 1/1, audio 1/1) in both Eager and CUDA Graph; trace audit: 7779 calls Eager / 5765 calls Graph, all `nvidia`, 0 `cpu`. |
 
 ## Mars C550 (HPCC 3.8.2.5 / Mars X203) support and performance
 
