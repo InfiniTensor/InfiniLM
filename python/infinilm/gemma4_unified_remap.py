@@ -4,10 +4,11 @@ Kept dependency-free (tensor math is injected) so the mapping can be unit
 tested on a machine without infinicore/torch.  ``modeling_utils`` supplies the
 real infinicore-backed ``add_one`` / ``scale`` callables at load time.
 
-Four rules specific to the Gemma family / encoder-free layout:
-  1. RMSNorm weights stored as ``w-1`` are restored with ``+1`` -- but only for
-     norms that carry a scale; ``v_norm`` and the multimodal
-     ``embedding_pre_projection_norm`` are scale-free and have no weight.
+Rules specific to the Gemma 4 Unified family / encoder-free layout:
+  1. ``Gemma4UnifiedRMSNorm`` multiplies directly by ``weight`` (initialised
+     to ones in HF), so checkpoint RMSNorm tensors are used as-is -- there is
+     no Gemma-3-style ``+1`` offset.  ``v_norm`` is scale-free
+     (``with_scale=False``) and has no checkpoint weight.
   2. Token embeddings are scaled by ``sqrt(hidden_size)``; the tied lm_head
      must use the *unscaled* copy.
   3. KV-shared layers have no k/v projections; ``attention_k_eq_v`` layers
@@ -17,18 +18,6 @@ Four rules specific to the Gemma family / encoder-free layout:
 """
 
 import math
-
-# Norm suffixes whose weights are stored as (w - 1) and must be restored.
-_W1_NORM_SUFFIXES = (
-    ".input_layernorm.weight",
-    ".post_attention_layernorm.weight",
-    ".pre_feedforward_layernorm.weight",
-    ".post_feedforward_layernorm.weight",
-    ".self_attn.q_norm.weight",
-    ".self_attn.k_norm.weight",
-    ".model.norm.weight",
-    "model.norm.weight",
-)
 
 # Scale-free norms: their weights (if present) must NOT be shifted.
 _SCALE_FREE_SUFFIXES = (
@@ -44,16 +33,16 @@ _EMBED_KEYS = (
 
 
 def classify_key(key, config=None):
-    """Return one of: 'w1', 'scale_emb', 'scale_free', 'keep'.
+    """Return one of: 'scale_emb', 'scale_free', 'keep'.
 
-    ``scale_free`` keys are kept but explicitly excluded from the ``+1`` rule.
+    Gemma4UnifiedRMSNorm applies ``weight`` directly (no +1 offset), so all
+    RMSNorm tensors pass through unchanged.  ``scale_free`` names are reported
+    for diagnostics/back-compat only.
     KV-shared / k_eq_v *missing* weights are handled by key-set validation,
     not by producing placeholder keys here.
     """
     if any(key.endswith(suffix) for suffix in _SCALE_FREE_SUFFIXES):
         return "scale_free"
-    if any(key.endswith(suffix) for suffix in _W1_NORM_SUFFIXES):
-        return "w1"
     if key in _EMBED_KEYS:
         return "scale_emb"
     return "keep"
@@ -88,9 +77,7 @@ def remap(state_dict, config=None, *, add_one=None, scale=None):
     result = {}
     for key, tensor in state_dict.items():
         kind = classify_key(key, config)
-        if kind == "w1":
-            result[key] = add_one(tensor)
-        elif kind == "scale_emb":
+        if kind == "scale_emb":
             if factor is None:
                 raise ValueError(
                     f"Cannot scale `{key}` without a hidden_size in config"

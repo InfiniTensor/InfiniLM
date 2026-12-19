@@ -54,6 +54,7 @@ protected:
     std::shared_ptr<infinilm::layers::linear::RowParallelLinear> o_proj_;
     std::shared_ptr<infinilm::layers::RMSNorm> q_norm_;
     std::shared_ptr<infinilm::layers::RMSNorm> k_norm_;
+    std::shared_ptr<infinilm::layers::RMSNorm> v_norm_;
     std::shared_ptr<infinilm::layers::RoPE> rotary_emb_;
     std::shared_ptr<infinilm::layers::attention::AttentionLayer> attn_;
 

@@ -7,9 +7,12 @@
 #include "../../utils.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <exception>
+#include <infini/rt.h>
 #include <limits>
 #include <tuple>
+#include <vector>
 
 namespace infinilm::models::gemma4_unified {
 
@@ -73,6 +76,26 @@ Gemma4Attention::Gemma4Attention(infinilm::runtime::Runtime &runtime,
             "k_norm",
             std::make_shared<infinilm::layers::RMSNorm>(runtime, head_dim_, eps, dtype));
 
+        // HF Gemma4UnifiedTextAttention applies v_norm, an RMSNorm with
+        // with_scale=False (no checkpoint weight, no +1 offset), to the value
+        // states.  A plain RMSNorm whose weight is initialised to all ones is
+        // numerically identical.  It is intentionally NOT registered as a
+        // child: the checkpoint has no v_norm tensor.
+        v_norm_ = std::make_shared<infinilm::layers::RMSNorm>(runtime, head_dim_, eps, dtype);
+        {
+            auto vw = v_norm_->weight();
+            if (dtype == infinilm::runtime::DataType::kFloat32) {
+                std::vector<float> ones(head_dim_, 1.0f);
+                runtime.memcpyH2D(vw->data(), ones.data(), head_dim_ * sizeof(float), true);
+            } else {
+                std::vector<uint16_t> ones(head_dim_);
+                const uint16_t one_bits = infini::rt::BFloat16::FromFloat(1.0f).bits;
+                for (auto &b : ones) { b = one_bits; }
+                runtime.memcpyH2D(vw->data(), ones.data(), head_dim_ * sizeof(uint16_t), true);
+            }
+            runtime.syncStream();
+        }
+
         // RoPE: sliding = default theta 1e4 full rotation;
         //       full = proportional theta 1e6 with partial_rotary_factor 0.25.
         // The framework RoPE supports partial rotation via rotary_dim; the
@@ -80,10 +103,20 @@ Gemma4Attention::Gemma4Attention(infinilm::runtime::Runtime &runtime,
         // which the framework config's rope scaling hook handles when present.
         const size_t rotary_dim = static_cast<size_t>(
             std::ceil(static_cast<double>(head_dim_) * cfg.partial_rotary_factor(layer_idx)));
+        // HF "proportional" RoPE (full layers) computes inv_freq with the
+        // full head_dim in the exponent denominator while rotating only the
+        // first rotary_dim dims.  The framework RoPE uses rotary_dim in the
+        // denominator, so pass theta^(rotary_dim/head_dim) to obtain the
+        // identical frequencies: (theta^(rd/hd))^(2i/rd) == theta^(2i/hd).
+        double rope_theta = cfg.rope_theta(layer_idx);
+        if (!sliding_ && rotary_dim < head_dim_) {
+            rope_theta = std::pow(
+                rope_theta, static_cast<double>(rotary_dim) / static_cast<double>(head_dim_));
+        }
         rotary_emb_ = std::make_shared<infinilm::layers::RoPE>(
             runtime, head_dim_, rotary_dim,
             model_config->get<size_t>("max_position_embeddings"),
-            cfg.rope_theta(layer_idx),
+            rope_theta,
             infinilm::layers::RoPE::Algo::GPT_NEOX,
             dtype, device_);
 
@@ -135,6 +168,9 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
 
     q = q_norm_->forward(runtime, q->view({tokens, num_attention_heads_, head_dim_}));
     k = k_norm_->forward(runtime, k->view({tokens, num_key_value_heads_, head_dim_}));
+    // HF applies v_norm to value states after k_norm; for k_eq_v layers v is
+    // the raw k_proj output (before k_norm and before RoPE).
+    v = v_norm_->forward(runtime, v->view({tokens, num_key_value_heads_, head_dim_}));
 
     auto q_reshaped = q->view({batch, seq, num_attention_heads_, head_dim_});
     auto k_reshaped = k->view({batch, seq, num_key_value_heads_, head_dim_});
@@ -156,12 +192,11 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
     rotary_emb_->forward(runtime, k_reshaped, pos_ids, true);
 
 #if defined(GEMMA4_CUSTOM_ATTN)
-    infinilm::runtime::Tensor attn_out;
-    if (sliding_) {
-        attn_out = forward_custom_attention(runtime, q_reshaped, k_reshaped, v_reshaped, forward_context);
-    } else {
-        attn_out = attn_->forward(q_reshaped, k_reshaped, v_reshaped, forward_context);
-    }
+    // Use the explicit Gemm/Softmax attention for every layer (sliding gets
+    // the extra window mask). This avoids relying on the framework static
+    // attention / FlashAttnVarlenFunc path being numerically consistent on
+    // every backend (kMetax had no native provider; kMars is verified here).
+    auto attn_out = forward_custom_attention(runtime, q_reshaped, k_reshaped, v_reshaped, forward_context);
 #else
     auto attn_out = attn_->forward(q_reshaped, k_reshaped, v_reshaped, forward_context);
 #endif
@@ -247,7 +282,7 @@ infinilm::runtime::Tensor Gemma4Attention::forward_custom_attention(
     runtime.syncStream();
 
     return out->view({batch, nkv, ng, seq, hd})
-        ->permute({0, 1, 3, 2, 4})
+        ->permute({0, 3, 1, 2, 4}) // [b, seq, nkv, ng, hd] so the flattened heads are in q-head order
         ->contiguous(runtime)
         ->view({batch, seq, nq * hd});
 }

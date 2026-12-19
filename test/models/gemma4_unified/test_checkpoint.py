@@ -31,13 +31,14 @@ class _T:
 
 
 class ClassifyKeyTest(unittest.TestCase):
-    def test_w1_norms_are_classified_w1(self):
+    def test_rmsnorm_weights_are_kept_unchanged(self):
+        # Gemma4UnifiedRMSNorm applies `weight` directly (no +1 offset).
         for key in (
             "model.language_model.layers.0.input_layernorm.weight",
             "model.language_model.layers.3.self_attn.q_norm.weight",
             "model.norm.weight",
         ):
-            self.assertEqual(remap.classify_key(key), "w1", key)
+            self.assertEqual(remap.classify_key(key), "keep", key)
 
     def test_embeddings_are_classified_scale_emb(self):
         self.assertEqual(remap.classify_key("model.embed_tokens.weight"), "scale_emb")
@@ -61,14 +62,16 @@ class ClassifyKeyTest(unittest.TestCase):
 
 
 class RemapTest(unittest.TestCase):
-    def test_w1_rule_adds_one_and_scale_free_skips_it(self):
+    def test_norm_weights_pass_through_without_add_one(self):
         state = {
             "model.norm.weight": _T("n"),
             "model.layers.0.self_attn.v_norm.weight": _T("v"),
         }
-        out = remap.remap(state, add_one=lambda t: t + 1)
-        self.assertEqual(repr(out["model.norm.weight"]), "(n+1)")
+        called = []
+        out = remap.remap(state, add_one=lambda t: called.append(t) or t)
+        self.assertEqual(repr(out["model.norm.weight"]), "n")
         self.assertEqual(repr(out["model.layers.0.self_attn.v_norm.weight"]), "v")
+        self.assertEqual(called, [])
 
     def test_embed_scaled_by_sqrt_hidden(self):
         import math
