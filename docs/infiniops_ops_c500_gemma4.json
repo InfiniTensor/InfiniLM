@@ -1,0 +1,220 @@
+{
+  "add": {
+    "implementations": [
+      0
+    ]
+  },
+  "argmax": {
+    "implementations": [
+      0
+    ]
+  },
+  "cast": {
+    "public_api_only": true
+  },
+  "cat": {
+    "public_api_only": true
+  },
+  "causal_conv1d": {
+    "public_api_only": true
+  },
+  "chunk_gated_delta_rule": {
+    "public_api_only": true
+  },
+  "convolution": {
+    "public_api_only": true
+  },
+  "copy": {
+    "implementations": [
+      0
+    ]
+  },
+  "deepseek_moe": {
+    "public_api_only": true
+  },
+  "embedding": {
+    "implementations": [
+      0
+    ]
+  },
+  "fill": {
+    "implementations": [
+      0
+    ]
+  },
+  "flash_attn_varlen_func": {
+    "public_api_only": true
+  },
+  "flash_attn_with_kvcache": {
+    "public_api_only": true
+  },
+  "fused_add_rms_norm": {
+    "public_api_only": true
+  },
+  "fused_gated_delta_net_gating": {
+    "public_api_only": true
+  },
+  "fused_qk_norm": {
+    "public_api_only": true
+  },
+  "fused_qk_rms_norm": {
+    "public_api_only": true
+  },
+  "gelu": {
+    "implementations": [
+      0
+    ]
+  },
+  "gemm": {
+    "implementations": [
+      0
+    ]
+  },
+  "i8_gemm": {
+    "public_api_only": true
+  },
+  "layer_norm": {
+    "implementations": [
+      0
+    ]
+  },
+  "mamba_selective_scan": {
+    "public_api_only": true
+  },
+  "matmul_weight_nz": {
+    "public_api_only": true
+  },
+  "moe_align_block_size": {
+    "public_api_only": true
+  },
+  "moe_fused_dense": {
+    "public_api_only": true
+  },
+  "moe_fused_gate": {
+    "public_api_only": true
+  },
+  "mrope": {
+    "public_api_only": true
+  },
+  "mul": {
+    "implementations": [
+      0,
+      8
+    ]
+  },
+  "pad": {
+    "public_api_only": true
+  },
+  "per_channel_quant_i8": {
+    "public_api_only": true
+  },
+  "per_tensor_dequant_i8": {
+    "public_api_only": true
+  },
+  "per_tensor_quant_i8": {
+    "public_api_only": true
+  },
+  "quick_gelu": {
+    "public_api_only": true
+  },
+  "recurrent_gated_delta_rule": {
+    "public_api_only": true
+  },
+  "relu": {
+    "public_api_only": true
+  },
+  "reshape_and_cache_flash": {
+    "public_api_only": true
+  },
+  "rms_norm": {
+    "implementations": [
+      0
+    ]
+  },
+  "rotary_embedding": {
+    "implementations": [
+      0,
+      2
+    ]
+  },
+  "row_l2_normalize": {
+    "public_api_only": true
+  },
+  "separate_table_rope": {
+    "public_api_only": true
+  },
+  "sigmoid": {
+    "implementations": [
+      0
+    ]
+  },
+  "silu": {
+    "public_api_only": true
+  },
+  "silu_and_mul": {
+    "public_api_only": true
+  },
+  "softmax": {
+    "implementations": [
+      0
+    ]
+  },
+  "sum": {
+    "public_api_only": true
+  },
+  "take": {
+    "public_api_only": true
+  },
+  "top_k_top_p_sampling_from_logits": {
+    "public_api_only": true
+  },
+  "topk_sigmoid": {
+    "public_api_only": true
+  },
+  "topk_softmax": {
+    "public_api_only": true
+  },
+  "trans_matmul_weight_nz": {
+    "public_api_only": true
+  },
+  "tril": {
+    "implementations": [
+      0
+    ]
+  },
+  "triu": {
+    "implementations": [
+      0
+    ]
+  },
+  "upsample_bicubic2d": {
+    "public_api_only": true
+  },
+  "upsample_bilinear2d": {
+    "public_api_only": true
+  },
+  "w4_marlin_gemm": {
+    "public_api_only": true
+  },
+  "w4_marlin_parameters": {
+    "public_api_only": true
+  },
+  "w4_marlin_repack": {
+    "public_api_only": true
+  },
+  "div": {
+    "implementations": [
+      8
+    ]
+  },
+  "tanh": {
+    "implementations": [
+      8
+    ]
+  },
+  "scaled_dot_product_attention": {
+    "implementations": [
+      1
+    ]
+  }
+}
