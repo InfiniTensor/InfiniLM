@@ -85,9 +85,10 @@ Gemma4UnifiedAttention::Gemma4UnifiedAttention(
         const bool is_ascend = device_type == infinilm::runtime::Device::Type::kAscend;
         const bool fuse_prefill = model_config->get_or<bool>(
             "fuse_static_prefill", !is_nvidia && !is_ascend);
-        // Ascend has no reference SDPA provider; its manual static-attention
-        // path uses the same explicit causal/sliding/visual mask semantics.
-        const bool use_reference_sdpa = !is_ascend;
+        // All backends use the reference SDPA path so the Tensor/Additive
+        // mask semantics match HF; on Ascend the Torch SDPA provider converts
+        // the mask to boolean and dispatches to aclnnFlashAttentionScore.
+        const bool use_reference_sdpa = true;
         attn_ = std::make_shared<infinilm::layers::attention::AttentionLayer>(
             num_heads_, head_dim_, 1.0f, num_kv_heads_, layer_idx_,
             infinilm::runtime::Tensor(), infinilm::runtime::Tensor(),
