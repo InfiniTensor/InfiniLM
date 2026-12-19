@@ -9,6 +9,9 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+#include <utility>
+#endif
 #include <vector>
 
 namespace infinilm::quantization {
@@ -67,6 +70,35 @@ public:
         bool has_bias,
         float alpha = 1.0f) const
         = 0;
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+
+    virtual infinilm::runtime::Tensor forward_quantized(
+        infinilm::runtime::Runtime &runtime,
+        const ParamsMap &params,
+        const infinilm::runtime::Tensor &packed,
+        const infinilm::runtime::Tensor &scale,
+        bool has_bias,
+        float alpha,
+        const infinilm::runtime::DataType &output_dtype) const {
+        throw std::logic_error("quantization has no prequantized forward path");
+    }
+
+    virtual std::pair<infinilm::runtime::Tensor, infinilm::runtime::Tensor>
+    forward_gate_up(
+        infinilm::runtime::Runtime &runtime,
+        const ParamsMap &gate_params,
+        const ParamsMap &up_params,
+        const infinilm::runtime::Tensor &input,
+        bool gate_has_bias,
+        bool up_has_bias,
+        float gate_alpha = 1.0f,
+        float up_alpha = 1.0f) const {
+        return {
+            forward(runtime, gate_params, input, gate_has_bias, gate_alpha),
+            forward(runtime, up_params, input, up_has_bias, up_alpha),
+        };
+    }
+#endif
 
     virtual infinilm::runtime::Tensor forward_allreduce(
         infinilm::runtime::Runtime &runtime,

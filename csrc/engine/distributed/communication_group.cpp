@@ -1,3 +1,7 @@
+#if defined(INFINILM_V4_BLOCK_FP8)
+#include <atomic>
+#include <infini/rt/peer_access.h>
+#endif
 #include "communication_group.hpp"
 #include "execution/graph/graph.hpp"
 #include "runtime/runtime.hpp"
@@ -21,7 +25,6 @@
 
 namespace infinilm::engine::distributed {
 namespace {
-
 using infinilm::runtime::Runtime;
 using infinilm::runtime::Tensor;
 
@@ -147,7 +150,12 @@ void submitNow(Runtime &runtime, Tensor output, const Tensor &input,
 // key, dispatcher, instance/cache, derived operator or computation policy.
 template <typename NativeCall>
 void submitCollective(Runtime &runtime, Tensor output, const Tensor &input,
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+                      bool capture_safe,
+                      NativeCall native_call) {
+#else
                       bool capture_safe, NativeCall native_call) {
+#endif
     requireSubmissionPolicy(runtime);
     if (!runtime.isGraphRecording()) {
         submitNow(runtime, output, input, native_call);
@@ -292,7 +300,6 @@ void initializeCommunicators(infinilm::runtime::Device::Type device_type,
 }
 
 } // namespace
-
 void allreduce_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor output,
                 const infinilm::runtime::Tensor &input, infinicclRedOp_t op,
                 infinicclComm_t communicator) {
@@ -304,7 +311,16 @@ void allreduce_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor o
     requireSubmissionPolicy(runtime);
     const auto dtype = cclDataType(input->dtype());
     const auto count = input->numel();
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+    const auto *hccl_expansion_mode = std::getenv("HCCL_OP_EXPANSION_MODE");
+    const bool ascend_graph_safe = hccl_expansion_mode != nullptr
+                                && std::string(hccl_expansion_mode) == "AIV";
+    const bool capture_safe = runtime.device().type() != infini::rt::Device::Type::kAscend
+                           || ascend_graph_safe;
+    submitCollective(runtime, output, input, capture_safe,
+#else
     submitCollective(runtime, output, input, true,
+#endif
                      [count, dtype, op, communicator](const void *src, void *dst, void *stream) {
                          return infinicclAllReduce(src, dst, count, dtype, op, communicator, stream);
                      });
@@ -321,7 +337,18 @@ void allgather_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor o
     requireCommunicator(communicator);
     const auto dtype = cclDataType(input->dtype());
     const auto count = input->numel();
+#if defined(INFINILM_V4_FULL_INT8)
+    const bool capture_safe = runtime.device().type() == infinilm::runtime::Device::Type::kCambricon;
+    submitCollective(runtime, output, input, capture_safe,
+#elif defined(INFINILM_V4_PACKED_INT4)
+    submitCollective(runtime, output, input,
+                     runtime.device().type() == infinilm::runtime::Device::Type::kIluvatar,
+#elif defined(INFINILM_V4_CHANNEL_INT8)
+    submitCollective(runtime, output, input,
+                     runtime.device().type() == infinilm::runtime::Device::Type::kHygon,
+#else
     submitCollective(runtime, output, input, false,
+#endif
                      [count, dtype, communicator](const void *src, void *dst, void *stream) {
                          return infinicclAllGather(src, dst, count, dtype, communicator, stream);
                      });
@@ -468,6 +495,44 @@ CommunicationGroup::CommunicationGroup(const DistConfig &dist_config,
 
     try {
         if (tp_size > 1) {
+#if defined(INFINILM_V4_FULL_INT8)
+            infinicclUniqueId unique_id{};
+            checkInfiniccl("infinicclGetUniqueId", infinicclGetUniqueId(&unique_id));
+            initializeCommunicators(
+                device_type_,
+                dist_config_.tp_device_ids,
+                static_cast<int>(tp_size),
+                unique_id,
+                0,
+                communicators_);
+#elif defined(INFINILM_V4_DYNAMIC_OFFSET)
+            const bool use_single_node_init_all = device_type_ == infinilm::runtime::Device::Type::kCambricon;
+            // Upstream InfiniCCL implements HCCL communicator creation through
+            // GetUniqueId + CommInitRank only; CommInitAll is not available.
+            if (use_single_node_init_all) {
+                try {
+                    if (infinicclCommInitAll(
+                            communicators_.data(),
+                            static_cast<int>(tp_size),
+                            dist_config_.tp_device_ids.data())
+                        != infinicclSuccess) {
+                        std::_Exit(86);
+                    }
+                } catch (...) {
+                    std::_Exit(86);
+                }
+            } else {
+                infinicclUniqueId unique_id{};
+                checkInfiniccl("infinicclGetUniqueId", infinicclGetUniqueId(&unique_id));
+                initializeCommunicators(
+                    device_type_,
+                    dist_config_.tp_device_ids,
+                    static_cast<int>(tp_size),
+                    unique_id,
+                    0,
+                    communicators_);
+            }
+#else
             const bool use_single_node_init_all = device_type_ == infinilm::runtime::Device::Type::kCambricon;
             if (use_single_node_init_all) {
                 try {
@@ -492,6 +557,13 @@ CommunicationGroup::CommunicationGroup(const DistConfig &dist_config,
                     0,
                     communicators_);
             }
+#endif
+#if defined(INFINILM_V4_BLOCK_FP8)
+            if (tp_size == 8 && topology_.pp_size() == 1 && infini::rt::EnableAtomicPeerAccess(device_type_, dist_config_.tp_device_ids)) {
+                static std::atomic<int64_t> next_group{1};
+                atomic_peer_group_ = next_group.fetch_add(1, std::memory_order_relaxed);
+            }
+#endif
             spdlog::info(
                 "Intra-node TP communicator established: node_rank={}, local_ranks={}",
                 dist_config_.pp_stage,
@@ -550,6 +622,9 @@ RankInfo CommunicationGroup::get_rank_info(int rank) const {
     info.tp_size = topology_.tp_size();
     info.tp_rank = rank;
     info.comm = communicators_[rank];
+#if defined(INFINILM_V4_BLOCK_FP8)
+    info.atomic_peer_group = atomic_peer_group_;
+#endif
     info.pp_size = topology_.pp_size();
     info.pp_stage = topology_.pp_stage();
     info.world_size = topology_.world_size();
@@ -561,6 +636,14 @@ RankInfo CommunicationGroup::get_rank_info(int rank) const {
 int CommunicationGroup::tp_size() const {
     return topology_.tp_size();
 }
+
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+void CommunicationGroup::retire_ascend_communicators() noexcept {
+    // destroyCommunicators clears each handle, so normal destruction is safe.
+    destroyCommunicators(device_type_, dist_config_.tp_device_ids, world_communicators_);
+    destroyCommunicators(device_type_, dist_config_.tp_device_ids, communicators_);
+}
+#endif
 
 CommunicationGroup::~CommunicationGroup() {
     destroyCommunicators(device_type_, dist_config_.tp_device_ids, world_communicators_);

@@ -16,7 +16,11 @@ namespace infinilm::engine {
 
 class GraphRecordingGuard {
 public:
+#if defined(INFINILM_V4_BLOCK_FP8)
+    explicit GraphRecordingGuard(infinilm::runtime::Runtime &runtime, bool require_device_graph = false)
+#else
     explicit GraphRecordingGuard(infinilm::runtime::Runtime &runtime)
+#endif
         : runtime_(runtime) {
         runtime_.assertOwnerThread();
         if (runtime_.isGraphRecording()) {
@@ -24,7 +28,11 @@ public:
         }
         const char *strict = std::getenv("INFINILM_REQUIRE_DEVICE_GRAPH");
         runtime_.startGraphRecording(
+#if defined(INFINILM_V4_BLOCK_FP8)
+            require_device_graph || (strict != nullptr && std::string_view(strict) == "1"));
+#else
             strict != nullptr && std::string_view(strict) == "1");
+#endif
         active_ = true;
     }
 
@@ -39,9 +47,17 @@ public:
     GraphRecordingGuard(GraphRecordingGuard &&) = delete;
     GraphRecordingGuard &operator=(GraphRecordingGuard &&) = delete;
 
+#if defined(INFINILM_V4_BLOCK_FP8)
+    std::shared_ptr<infinilm::execution::graph::Graph> finish(const infini::ops::HostInputLookup &host_input = {}, bool retain_intermediates = false) {
+#else
     std::shared_ptr<infinilm::execution::graph::Graph> finish(const infini::ops::HostInputLookup &host_input = {}) {
+#endif
         try {
+#if defined(INFINILM_V4_BLOCK_FP8)
+            auto graph = runtime_.stopGraphRecording(host_input, retain_intermediates);
+#else
             auto graph = runtime_.stopGraphRecording(host_input);
+#endif
             active_ = false;
             return graph;
         } catch (...) {
@@ -74,7 +90,18 @@ public:
     virtual ~GraphCompiler() = default;
 
     virtual void compile() = 0;
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+    // Optionally return the live input buffers owned by the selected graph.
+    // A caller that uses inputs after replay must read those buffers, since
+    // staging allocations can overlap the graph's recorded temporaries.
+    virtual Compiled get_compiled(
+        const InfinilmModel::Input &input,
+        const infinilm::runtime::Tensor &host_input_offsets = {},
+        InfinilmModel::Input *captured_inputs = nullptr)
+        = 0;
+#else
     virtual Compiled get_compiled(const InfinilmModel::Input &input) = 0;
+#endif
 
 protected:
     void skip_unavailable_prepare(const char *reason) const {

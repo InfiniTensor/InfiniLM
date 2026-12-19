@@ -15,7 +15,14 @@ public:
 
     void compile() override;
 
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+    Compiled get_compiled(
+        const InfinilmModel::Input &input,
+        const infinilm::runtime::Tensor &host_input_offsets = {},
+        InfinilmModel::Input *captured_inputs = nullptr) override;
+#else
     Compiled get_compiled(const InfinilmModel::Input &input) override;
+#endif
 
 private:
     struct TupleHash {

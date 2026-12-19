@@ -164,10 +164,18 @@ std::vector<std::string> ModelWeights::state_required_keys() const {
     }
     return result;
 }
+#if (defined(INFINILM_V4_CHANNEL_INT8) || defined(INFINILM_V4_PACKED_INT4))
+Weight *ModelWeights::find_weight(const std::string &name) {
+#else
 Weight &ModelWeights::resolve(const std::string &name) {
+#endif
     auto local = local_weights_.find(name);
     if (local != local_weights_.end()) {
+#if (defined(INFINILM_V4_CHANNEL_INT8) || defined(INFINILM_V4_PACKED_INT4))
+        return &local->second;
+#else
         return local->second;
+#endif
     }
     std::shared_ptr<ModelWeights> selected;
     size_t prefix = 0;
@@ -179,7 +187,17 @@ Weight &ModelWeights::resolve(const std::string &name) {
         }
     }
     if (selected) {
+#if (defined(INFINILM_V4_CHANNEL_INT8) || defined(INFINILM_V4_PACKED_INT4))
+        return selected->find_weight(name.substr(prefix + 1));
+    }
+    return nullptr;
+}
+Weight &ModelWeights::resolve(const std::string &name) {
+    if (auto *weight = find_weight(name)) {
+        return *weight;
+#else
         return selected->resolve(name.substr(prefix + 1));
+#endif
     }
     throw std::runtime_error("Weight '" + name + "' not found in model");
 }
@@ -192,19 +210,31 @@ void ModelWeights::load_parameter(Runtime &runtime, const std::string &name, con
 void ModelWeights::load_parameters_no_sync(Runtime &runtime,
                                            const std::unordered_map<std::string, Tensor> &sources, bool strict) {
     loading_allowed(runtime);
+#if (defined(INFINILM_V4_CHANNEL_INT8) || defined(INFINILM_V4_PACKED_INT4))
+#else
     auto bindings = state_dict();
+#endif
     LoadBatch batch(runtime);
     try {
         for (const auto &[name, source] : sources) {
+#if (defined(INFINILM_V4_CHANNEL_INT8) || defined(INFINILM_V4_PACKED_INT4))
+            auto *binding = find_weight(name);
+            if (binding == nullptr) {
+#else
             auto binding = bindings.find(name);
             if (binding == bindings.end()) {
+#endif
                 if (strict) {
                     throw std::runtime_error("Weight '" + name + "' not found in model");
                 }
                 continue;
             }
             try {
+#if (defined(INFINILM_V4_CHANNEL_INT8) || defined(INFINILM_V4_PACKED_INT4))
+                binding->load_into(runtime, source, &batch);
+#else
                 binding->second.load_into(runtime, source, &batch);
+#endif
             } catch (const std::exception &e) { throw std::runtime_error("Error loading parameter '" + name + "': " + e.what()); }
         }
         batch.drain();

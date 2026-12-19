@@ -1,3 +1,15 @@
+local v4_profile = os.getenv("INFINILM_V4_PROFILE") or ""
+local v4_profiles = {
+    block_fp8 = true, full_int8 = true, channel_int8 = true,
+    dynamic_offset = true, dspark = true, packed_int4 = true,
+}
+if v4_profile ~= "" then
+    if not v4_profiles[v4_profile] then
+        raise("Invalid DeepSeek V4 profile")
+    end
+    add_defines("INFINILM_V4_" .. v4_profile:upper() .. "=1", "INFINI_INTERNAL_V4=1")
+end
+
 -- Explicit include inputs let a provisioned environment supply system or pip
 -- installed pybind11 headers without re-downloading the pinned xrepo package.
 -- Leaving PYBIND11_INCLUDE unset preserves the default managed-package path.
@@ -28,6 +40,7 @@ local MUSA_ROOT =
     or os.getenv("MUSA_HOME")
     or os.getenv("MUSA_PATH")
     or "/usr/local/musa"
+local HPCC_ROOT = os.getenv("HPCC_PATH")
 local TORCH_LIB = os.getenv("TORCH_LIB")
 set_toolchains("gcc")
 
@@ -78,7 +91,11 @@ if os.isdir(ASCEND_ROOT .. "/include") then
 end
 if os.isdir(MUSA_ROOT .. "/include") then
     add_includedirs(MUSA_ROOT .. "/include")
-    add_linkdirs(MUSA_ROOT .. "/lib", MUSA_ROOT .. "/lib64")
+end
+if HPCC_ROOT and os.isdir(HPCC_ROOT .. "/include") then
+    add_defines("WITH_MARS=1")
+    add_includedirs(HPCC_ROOT .. "/include", HPCC_ROOT .. "/tools/cu-bridge/include")
+    add_linkdirs(HPCC_ROOT .. "/lib", HPCC_ROOT .. "/htgpu_llvm/lib")
 end
 
 target("infinilm_runtime")
@@ -145,6 +162,9 @@ target("_infinilm")
     add_includedirs(INFINI_ROOT .. "/include/infiniccl")
 
     add_files("csrc/**.cpp|runtime/**.cpp")
+    if v4_profile == "block_fp8" then
+        add_defines("INFINILM_ENABLE_BLOCK_FP8")
+    end
     add_files("csrc/**.cc|runtime/**.cc|execution/graph/graph.cc|execution/trace/op_trace.cc")
 
     set_installdir("python")
@@ -167,7 +187,7 @@ target("test_rank_barrier")
     end
 target_end()
 
-for _, name in ipairs({"operator_tuning", "tensor_empty_view"}) do
+for _, name in ipairs({"operator_tuning", "tensor_empty_view", "ascend_parameter_blocks"}) do
     target("test_" .. name)
         set_default(false)
         set_kind("binary")
