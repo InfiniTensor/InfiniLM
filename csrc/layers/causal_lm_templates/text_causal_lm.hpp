@@ -9,6 +9,8 @@
 #include "../linear/linear.hpp"
 #include "runtime/device.hpp"
 #include <cstdint>
+#include <cstdlib>
+#include "../../engine/distributed/communication_group.hpp"
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -76,7 +78,20 @@ public:
 
             model_ = this->bind_child("model", std::make_shared<Model>(runtime, model_config, rank_info, attention_backend, ep_config));
             if (is_last_pp_stage()) {
-                lm_head_ = this->bind_child("lm_head", std::make_shared<infinilm::layers::linear::ReplicatedLinear>(runtime, hidden_size, vocab_size, false, dtype, head_output_dtype));
+                const auto *tp_head = std::getenv("INFINILM_MOORE_TP_HEAD");
+                if (runtime.device().type() == infinilm::runtime::Device::Type::kMoore
+                    && tp_head && std::string(tp_head) == "1"
+                    && model_config->get_config_json().value("model_type", std::string{}) == "qwen3_moe"
+                    && dtype == infinilm::runtime::DataType::kBFloat16 && !head_output_dtype
+                    && rank_info.tp_size == 8 && rank_info.comm && vocab_size % 8 == 0
+                    && !model_config->get_config_json().value("tie_word_embeddings", false)) {
+                    vocab_comm_ = rank_info.comm;
+                    vocab_parts_ = rank_info.tp_size;
+                    lm_head_ = this->bind_child("lm_head", std::make_shared<linear::ColumnParallelLinear>(
+                        runtime, hidden_size, vocab_size, false, dtype, rank_info.tp_rank, rank_info.tp_size));
+                } else {
+                    lm_head_ = this->bind_child("lm_head", std::make_shared<infinilm::layers::linear::ReplicatedLinear>(runtime, hidden_size, vocab_size, false, dtype, head_output_dtype));
+                }
                 shift_host = infinilm::runtime::Tensor::from_blob(&shift_value, {1}, infinilm::runtime::DataType::kInt32,
                                                                   infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
                 last_token_shift_ = infinilm::runtime::Tensor::empty(runtime, {1}, infinilm::runtime::DataType::kInt32);
@@ -134,7 +149,7 @@ public:
             }
         }
 
-        auto logits = lm_head_->forward(*forward_context.runtime, lm_head_input);
+        auto logits = project_logits(*forward_context.runtime, lm_head_input);
         return {logits, hidden_states};
     }
 
@@ -148,16 +163,36 @@ public:
             throw std::runtime_error("TextCausalLM::logits_from_hidden called on a non-last pipeline stage");
         }
         auto lm_head_input = hidden_states;
-        return lm_head_->forward(runtime, lm_head_input);
+        return project_logits(runtime, lm_head_input);
     }
 
     Model &model() { return *model_; }
 
 protected:
     std::shared_ptr<Model> model_;
-    std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> lm_head_;
+    std::shared_ptr<infinilm::nn::BaseLinear> lm_head_;
 
 private:
+    infinicclComm_t vocab_comm_{nullptr};
+    size_t vocab_parts_{1};
+
+    infinilm::runtime::Tensor project_logits(infinilm::runtime::Runtime &runtime,
+                                             infinilm::runtime::Tensor &input) const {
+        auto local = lm_head_->forward(runtime, input);
+        if (vocab_parts_ == 1) {
+            return local;
+        }
+        // AllGather produces rank-major shards. Restore row-major full vocabulary
+        // logits before any sampler or logits consumer sees the result.
+        auto shape = local->shape();
+        const size_t width = shape.back();
+        const size_t rows = local->numel() / width;
+        auto gathered = infinilm::runtime::Tensor::empty(runtime, {vocab_parts_, rows, width}, local->dtype());
+        infinilm::engine::distributed::allgather_(runtime, gathered, local, vocab_comm_, true);
+        shape.back() *= vocab_parts_;
+        return gathered->permute({1, 0, 2})->contiguous(runtime)->view(shape);
+    }
+
     bool is_last_pp_stage() const { return pp_stage_ + 1 == pp_size_; }
 
     size_t pp_size_{1};

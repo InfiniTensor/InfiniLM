@@ -369,7 +369,7 @@ void allreduce_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor o
 }
 
 void allgather_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor output,
-                const infinilm::runtime::Tensor &input, infinicclComm_t communicator) {
+                const infinilm::runtime::Tensor &input, infinicclComm_t communicator, bool capture_moore) {
     validatePair(runtime, output, input, "AllGather");
     if (input->numel() == 0 || output->numel() == 0
         || output->numel() % input->numel() != 0) {
@@ -385,7 +385,8 @@ void allgather_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor o
     submitCollective(runtime, output, input,
                      runtime.device().type() == infinilm::runtime::Device::Type::kHygon,
 #else
-    submitCollective(runtime, output, input, false,
+    submitCollective(runtime, output, input,
+                     capture_moore && runtime.device().type() == infinilm::runtime::Device::Type::kMoore,
 #endif
                      [count, dtype, communicator](const void *src, void *dst, void *stream) {
                          return infinicclAllGather(src, dst, count, dtype, communicator, stream);

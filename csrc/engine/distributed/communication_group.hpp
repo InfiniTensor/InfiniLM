@@ -21,7 +21,7 @@ void allreduce_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor o
                 const infinilm::runtime::Tensor &input, infinicclRedOp_t op,
                 infinicclComm_t communicator);
 void allgather_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor output,
-                const infinilm::runtime::Tensor &input, infinicclComm_t communicator);
+                const infinilm::runtime::Tensor &input, infinicclComm_t communicator, bool capture_moore = false);
 void reduce_scatter_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor output,
                      const infinilm::runtime::Tensor &input, infinicclRedOp_t op,
                      infinicclComm_t communicator);
