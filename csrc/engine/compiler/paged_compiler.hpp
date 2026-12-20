@@ -11,6 +11,8 @@
 
 namespace infinilm::engine {
 
+struct MooreDecodeUpload;
+
 // Preparation policy belongs to the worker, not to the calling thread's TLS.
 // It is fixed for a compiler's lifetime; topology/cache changes rebuild it.
 struct PagedGraphConfig {
@@ -95,6 +97,8 @@ private:
 #if defined(INFINILM_V4_DYNAMIC_OFFSET)
         std::shared_ptr<global_state::DeepseekV4QliMetadataState> packed_qli;
         infinilm::runtime::Tensor exhaustive_indices;
+#else
+        std::shared_ptr<MooreDecodeUpload> moore_upload;
 #endif
     };
 

@@ -16,8 +16,9 @@
 
 #endif
 #include <algorithm>
-#if defined(INFINILM_V4_DYNAMIC_OFFSET)
 #include <array>
+#include <cstring>
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
 #include <cstddef>
 #endif
 #include <cstdint>
@@ -26,7 +27,6 @@
 #endif
 #include <cstdlib>
 #if defined(INFINILM_V4_DYNAMIC_OFFSET)
-#include <cstring>
 #include <exception>
 #endif
 #include <initializer_list>
@@ -93,6 +93,69 @@ struct VerifyStaging {
 };
 
 #endif
+#if !defined(INFINILM_V4_DYNAMIC_OFFSET)
+// A graph owns the storage for its seven small inputs. Packing on the worker
+// avoids a stream synchronization for every host tensor on each decode step.
+struct MooreDecodeUpload {
+    using Input = InfinilmModel::Input;
+    using Tensor = infinilm::runtime::Tensor;
+    using Runtime = infinilm::runtime::Runtime;
+    static constexpr std::array fields = {
+        &Input::input_ids, &Input::position_ids, &Input::total_sequence_lengths,
+        &Input::input_offsets, &Input::cu_seqlens, &Input::slot_mapping,
+        &Input::block_tables};
+    std::array<size_t, fields.size()> offsets{};
+    std::vector<std::byte> host;
+    std::shared_ptr<Tensor> storage;
+    size_t columns;
+
+    MooreDecodeUpload(Runtime &runtime, Input &input)
+        : columns(input.block_tables.value()->size(1)) {
+        size_t bytes = 0;
+        for (size_t i = 0; i < fields.size(); ++i) {
+            offsets[i] = bytes;
+            bytes += ((input.*fields[i]).value()->nbytes() + 255) & ~size_t{255};
+        }
+        host.resize(bytes);
+        storage = std::make_shared<Tensor>(Tensor::empty(
+            runtime, {bytes / sizeof(int64_t)}, infinilm::runtime::DataType::kInt64));
+        for (size_t i = 0; i < fields.size(); ++i) {
+            auto &view = (input.*fields[i]).value();
+            auto *ptr = (*storage)->data() + offsets[i];
+            // Preserve the prepared values before capture. The views also
+            // hold the arena alive independently of the compiler cache entry.
+            runtime.memcpyD2D(ptr, view->data(), view->nbytes(), false);
+            view = Tensor::from_blob(ptr, view->shape(), view->dtype(), view->device(), storage);
+        }
+    }
+
+    bool upload(Runtime &runtime, const Input &input) {
+        for (size_t i = 0; i < fields.size(); ++i) {
+            const auto &src = (input.*fields[i]).value();
+            if (src->device().type() != infinilm::runtime::Device::Type::kCpu ||
+                !src->is_contiguous()) {
+                return false;
+            }
+            auto *dst = host.data() + offsets[i];
+            if (fields[i] == &Input::block_tables && src->size(1) != columns) {
+                // Runtime tables can be narrower than the captured table.
+                const size_t stride = columns * sizeof(int32_t);
+                const size_t width = src->size(1) * sizeof(int32_t);
+                if (width > stride) return false;
+                std::memset(dst, 0xff, src->size(0) * stride);
+                for (size_t row = 0; row < src->size(0); ++row) {
+                    std::memcpy(dst + row * stride, src->data() + row * width, width);
+                }
+            } else {
+                std::memcpy(dst, src->data(), src->nbytes());
+            }
+        }
+        runtime.memcpyH2D((*storage)->data(), host.data(), host.size(), false);
+        return true;
+    }
+};
+#endif
+
 namespace {
 
 #if defined(INFINILM_V4_DYNAMIC_OFFSET)
@@ -626,7 +689,7 @@ void PagedCompiler::compile() {
 #if defined(INFINILM_V4_DYNAMIC_OFFSET)
                                      size_t logical_bound, size_t query_length) {
 #else
-                                     size_t logical_bound) {
+                                     size_t logical_bound, std::shared_ptr<MooreDecodeUpload> &moore_upload) {
 #endif
             const size_t b = total_sequence_lengths_vec.size();
 #if defined(INFINILM_V4_DYNAMIC_OFFSET)
@@ -704,6 +767,14 @@ void PagedCompiler::compile() {
                 nblocks, paged_config->block_size());
 #endif
 
+#if !defined(INFINILM_V4_DYNAMIC_OFFSET)
+            if (runtime_.device().type() == infinilm::runtime::Device::Type::kMoore &&
+                model_config && model_config->get_or<std::string>("model_type", "") == "qwen3_moe" &&
+                b <= 16 && block_per_req <= 32 &&
+                std::getenv("INFINILM_MOORE_SEPARATE_UPLOADS") == nullptr) {
+                moore_upload = std::make_shared<MooreDecodeUpload>(runtime_, input);
+            }
+#endif
             // Only ordinary KV state is qualified by this prepare contract.
             forward_context.attn_metadata = {
                 input.past_sequence_lengths,
@@ -752,6 +823,9 @@ void PagedCompiler::compile() {
                                   size_t logical_bound) {
             auto lengths = std::make_shared<std::vector<int32_t>>(b, 1);
 #endif
+#if !defined(INFINILM_V4_DYNAMIC_OFFSET)
+            std::shared_ptr<MooreDecodeUpload> moore_upload;
+#endif
             auto input = make_decode_input(*lengths, block_per_req,
 #if defined(INFINILM_V4_DYNAMIC_OFFSET)
                                            block_tables_holder, logical_bound, query_length);
@@ -788,7 +862,7 @@ void PagedCompiler::compile() {
                 }
             }
 #else
-                                           block_tables_holder, logical_bound);
+                                           block_tables_holder, logical_bound, moore_upload);
 #endif
 
             try {
@@ -819,7 +893,7 @@ void PagedCompiler::compile() {
 #if defined(INFINILM_V4_DYNAMIC_OFFSET)
                                       std::move(bound_lengths), std::move(packed_qli), indices};
 #else
-                                      std::move(bound_lengths)};
+                                      std::move(bound_lengths), std::move(moore_upload)};
 #endif
             } catch (...) {
                 try {
@@ -1350,11 +1424,13 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
         graph_input.input_offsets.value()->copy_from(runtime_, input.input_offsets.value());
         graph_input.cu_seqlens.value()->copy_from(runtime_, input.cu_seqlens.value());
 #else
-    graph_input.input_ids.value()->copy_from(runtime_, input.input_ids.value());
-    graph_input.position_ids.value()->copy_from(runtime_, input.position_ids.value());
-    graph_input.total_sequence_lengths.value()->copy_from(runtime_, input.total_sequence_lengths.value());
-    graph_input.input_offsets.value()->copy_from(runtime_, input.input_offsets.value());
-    graph_input.cu_seqlens.value()->copy_from(runtime_, input.cu_seqlens.value());
+    if (!selected_result->moore_upload || use_short_decode_graph ||
+        !selected_result->moore_upload->upload(runtime_, input)) {
+        graph_input.input_ids.value()->copy_from(runtime_, input.input_ids.value());
+        graph_input.position_ids.value()->copy_from(runtime_, input.position_ids.value());
+        graph_input.total_sequence_lengths.value()->copy_from(runtime_, input.total_sequence_lengths.value());
+        graph_input.input_offsets.value()->copy_from(runtime_, input.input_offsets.value());
+        graph_input.cu_seqlens.value()->copy_from(runtime_, input.cu_seqlens.value());
 #endif
 
 #if defined(INFINILM_V4_DYNAMIC_OFFSET)
@@ -1410,29 +1486,27 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
         // All captured tables have been refreshed.
         graph_input.slot_mapping.value()->copy_from(runtime_, input.slot_mapping.value());
 #else
-    auto &graph_block_tables = graph_input.block_tables.value();
-    if (use_short_decode_graph) {
-        runtime_.setDeviceMemoryAsync(graph_block_tables->data(), 0xFF,
-                                      graph_block_tables->nbytes(), runtime_.stream());
-        runtime_.memcpyH2D(
-            graph_block_tables->data(),
-            runtime_block_tables->data(),
-            required_pages * sizeof(int32_t),
-            false);
-    } else {
-        // Initialize only the active graph rows to -1, then overwrite the
-        // runtime logical region. Avoid clearing the full preallocated holder
-        // on every decode token.
-        runtime_.setDeviceMemoryAsync(graph_block_tables->data(), 0xFF,
-                                      graph_block_tables->nbytes(), runtime_.stream());
-        graph_block_tables->narrow({{1, 0, block_per_req}})
-            ->copy_from(runtime_, runtime_block_tables);
+        auto &graph_block_tables = graph_input.block_tables.value();
+        if (use_short_decode_graph) {
+            runtime_.setDeviceMemoryAsync(graph_block_tables->data(), 0xFF,
+                                          graph_block_tables->nbytes(), runtime_.stream());
+            runtime_.memcpyH2D(
+                graph_block_tables->data(),
+                runtime_block_tables->data(),
+                required_pages * sizeof(int32_t),
+                false);
+        } else {
+            // Initialize only the active graph rows to -1, then overwrite the
+            // runtime logical region. Avoid clearing the full preallocated holder
+            // on every decode token.
+            runtime_.setDeviceMemoryAsync(graph_block_tables->data(), 0xFF,
+                                          graph_block_tables->nbytes(), runtime_.stream());
+            graph_block_tables->narrow({{1, 0, block_per_req}})
+                ->copy_from(runtime_, runtime_block_tables);
+        }
+        graph_input.slot_mapping.value()->copy_from(runtime_, input.slot_mapping.value());
 #endif
     }
-#if defined(INFINILM_V4_DYNAMIC_OFFSET)
-#else
-    graph_input.slot_mapping.value()->copy_from(runtime_, input.slot_mapping.value());
-#endif
 
 #if defined(INFINILM_V4_DYNAMIC_OFFSET)
     {
