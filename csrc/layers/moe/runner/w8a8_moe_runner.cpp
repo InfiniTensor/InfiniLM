@@ -17,7 +17,7 @@ using runtime::Tensor;
 namespace ops = infini::ops;
 
 Tensor project(Runtime &runtime, const Tensor &input, const Tensor &weight, const Tensor &weight_scale,
-               const std::vector<int64_t> &offsets) {
+               const std::vector<int64_t> &offsets, const std::optional<Tensor> &device_offsets = std::nullopt) {
     const auto device = runtime.device().type();
     const size_t rows = input->size(0);
     auto packed = Tensor::empty(runtime, input->shape(), DataType::kInt8);
@@ -25,6 +25,12 @@ Tensor project(Runtime &runtime, const Tensor &input, const Tensor &weight, cons
     execution::submit<ops::PerChannelQuantI8>(runtime, ops::PerChannelQuantI8::DefaultConfig(device), input, packed, scales);
     INFINILM_TRACE_OP(PerChannelQuantI8, input);
     auto result = Tensor::empty(runtime, {rows, weight->size(1)}, input->dtype());
+    if (device_offsets) {
+        execution::submit<ops::GroupedInt8ScaledMm>(runtime, ops::GroupedInt8ScaledMm::DefaultConfig(device),
+                                                    packed, weight, scales, weight_scale, device_offsets, result);
+        INFINILM_TRACE_OP(GroupedInt8ScaledMm, result);
+        return result;
+    }
     execution::submit<ops::I8GroupedGemm>(runtime, ops::I8GroupedGemm::DefaultConfig(device),
                                           packed, weight, scales, weight_scale, offsets, result);
     INFINILM_TRACE_OP(I8GroupedGemm, result);
@@ -37,9 +43,9 @@ CombineInput CudaFusedMoeRunner::run_w8a8(Runtime &runtime, const DispatchOutput
     const auto &ids = input.topk_output.topk_ids;
     const auto &scores = input.topk_output.topk_weights;
     const auto device = runtime.device().type();
-    if (runtime.isGraphRecording() || device != runtime::Device::Type::kMoore || input.format != DispatchOutputFormat::Standard
+    if (device != runtime::Device::Type::kMoore || input.format != DispatchOutputFormat::Standard
         || input.expert_map || weights.packed_b13 || weights.packed_b2) {
-        throw std::invalid_argument("Routed W8A8 experts require eager Moore execution with standard dispatch and bias-free weights.");
+        throw std::invalid_argument("Routed W8A8 experts require Moore execution with standard dispatch and bias-free weights.");
     }
     if (!scores || scores->device() != runtime.device() || !scores->is_contiguous()
         || ids->dtype() != DataType::kInt32 || scores->dtype() != DataType::kFloat32
@@ -52,6 +58,26 @@ CombineInput CudaFusedMoeRunner::run_w8a8(Runtime &runtime, const DispatchOutput
     auto output = Tensor::empty(runtime, hidden->shape(), hidden->dtype());
     if (routes == 0) {
         return {CombineInputFormat::Standard, output, input.topk_output, {}};
+    }
+
+    if (device == runtime::Device::Type::kMoore && width <= 16384 && intermediate_size_per_partition_ <= 8192
+        && routes <= 256 && num_local_experts_ <= 256 && hidden->dtype() == DataType::kBFloat16 && width % 16 == 0 && intermediate_size_per_partition_ % 16 == 0) {
+        const std::optional<Tensor> none;
+        auto packed = Tensor::empty(runtime, {routes, width}, hidden->dtype());
+        auto offsets = Tensor::empty(runtime, {num_local_experts_ + 1}, DataType::kInt32);
+        auto inverse = Tensor::empty(runtime, ids->shape(), DataType::kInt32);
+        execution::submit<ops::MoePermute>(runtime, ops::MoePermute::DefaultConfig(device),
+                                           hidden, ids, none, int64_t{0}, none, packed, offsets, inverse, none, none);
+        auto gate_up = project(runtime, packed, weights.packed_w13, weights.packed_w13_scale, {}, offsets);
+        auto activated = Tensor::empty(runtime, {routes, intermediate_size_per_partition_}, hidden->dtype());
+        execution::submit<ops::SiluAndMul>(runtime, ops::SiluAndMul::DefaultConfig(device), gate_up, activated);
+        auto down = project(runtime, activated, weights.packed_w2, weights.packed_w2_scale, {}, offsets);
+        execution::submit<ops::MoeUnpermute>(runtime, ops::MoeUnpermute::DefaultConfig(device),
+                                             down, std::optional<Tensor>{scores}, inverse, none, output);
+        return {CombineInputFormat::Standard, output, input.topk_output, {}};
+    }
+    if (runtime.isGraphRecording()) {
+        throw std::invalid_argument("W8A8 graph replay requires device-resident expert routing.");
     }
 
     // Compact active routes by expert. The inverse restores the router's top-k order.
@@ -82,6 +108,13 @@ CombineInput CudaFusedMoeRunner::run_w8a8(Runtime &runtime, const DispatchOutput
     execution::submit<ops::SiluAndMul>(runtime, ops::SiluAndMul::DefaultConfig(device), gate_up, activated);
     auto down = project(runtime, activated, weights.packed_w2, weights.packed_w2_scale, offsets);
 
+    // Reduce directly from expert order without two FP32 [tokens, topk, width] buffers.
+    if (device == runtime::Device::Type::kMoore && routes <= 65535 && width <= 16384 && hidden->dtype() == DataType::kBFloat16) {
+        auto inverse = permutation->narrow({{0, routes, routes}})->view({tokens, topk});
+        execution::submit<ops::MoeUnpermute>(runtime, ops::MoeUnpermute::DefaultConfig(device),
+                                             down, std::optional<Tensor>{scores}, inverse, std::optional<Tensor>{}, output);
+        return {CombineInputFormat::Standard, output, input.topk_output, {}};
+    }
     auto ordered = packed->view({tokens, topk, width});
     execution::submit<ops::Embedding>(runtime, ops::Embedding::DefaultConfig(device),
                                       permutation->narrow({{0, routes, routes}})->view({tokens, topk}), down, ordered);

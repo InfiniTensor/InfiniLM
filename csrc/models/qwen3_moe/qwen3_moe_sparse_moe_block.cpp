@@ -48,7 +48,9 @@ infinilm::runtime::Tensor Qwen3MoeSparseMoeBlock::forward(
         independent = infinilm::runtime::Tensor::empty(runtime, borrowed->shape(), borrowed->dtype());
         independent->copy_from(runtime, borrowed);
         result = independent->view({shape[0], shape[1], shape[2]});
-        runtime.syncStream();
+        if (runtime.device().type() != infinilm::runtime::Device::Type::kMoore) {
+            runtime.syncStream();
+        }
         return result;
     } catch (...) {
         if (runtime.isGraphRecording()) {

@@ -72,18 +72,29 @@ infinilm::runtime::Tensor FlashAttentionImpl::forward(const AttentionLayer &laye
         runtime, {seq_len, num_heads_, head_dim_}, query->dtype());
     if (is_prefill) {
         const auto prefill_query = pre_transpose && !query->is_contiguous()
-                                       ? query->contiguous(runtime)
-                                       : query;
-        const auto prefill_block_tables =
-            pre_transpose && !block_tables.value()->is_contiguous()
-                ? block_tables.value()->contiguous(runtime)
-                : block_tables.value();
+                                     ? query->contiguous(runtime)
+                                     : query;
+        // Each query length is bounded by its total length and by the batch maximum.
+        // Equality for every row proves no cached prefix is needed. The cache update
+        // above remains necessary for subsequent decode.
+        const auto batch = total_sequence_lengths.value()->size(0);
+        const bool direct_prefill = runtime.device().type() == infinilm::runtime::Device::Type::kMoore
+                                 && query->dtype() == infinilm::runtime::DataType::kBFloat16
+                                 && num_heads_ == 8 && head_dim_ == 128
+                                 && key->ndim() == 3 && key->size(1) == 1
+                                 && key->size(0) == seq_len && key->shape() == value->shape()
+                                 && seq_len % batch == 0 && seq_len / batch == attn_metadata.max_sequence_length
+                                 && attn_metadata.max_query_length == attn_metadata.max_sequence_length;
+        const auto prefill_block_tables = pre_transpose && !block_tables.value()->is_contiguous()
+                                            ? block_tables.value()->contiguous(runtime)
+                                            : block_tables.value();
         infinilm::execution::submit<infini::ops::FlashAttnVarlenFunc>(
             runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
             infini::ops::Config::Automatic(),
-            prefill_query, k_total, v_total, input_offsets.value(), cu_seqlens.value(),
+            prefill_query, direct_prefill ? key : k_total, direct_prefill ? value : v_total,
+            input_offsets.value(), cu_seqlens.value(),
             std::optional<infinilm::runtime::Tensor>{},
-            std::optional<infinilm::runtime::Tensor>{prefill_block_tables},
+            direct_prefill ? std::optional<infinilm::runtime::Tensor>{} : prefill_block_tables,
             static_cast<int64_t>(attn_metadata.max_query_length), static_cast<int64_t>(attn_metadata.max_sequence_length),
             0.0, std::optional<double>{scale_}, true, layer.window_size(), 0.0, false, false,
             attn_output, std::optional<infinilm::runtime::Tensor>{},
