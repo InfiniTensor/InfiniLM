@@ -190,6 +190,13 @@ class LLMEngine:
         # Initialize processor
         self.processor = self.model_runner.processor
         self.tokenizer = self.processor.get_tokenizer()
+        # Reuse only the text mapping for a single vocabulary ID. Incomplete
+        # byte sequences still go through the full pending-token decoder.
+        self._cache_token_text = _v4_profile == "block_fp8" or (
+            config.device == "musa"
+            and hf_config.get("model_type") == "qwen3_moe"
+            and getattr(self.tokenizer, "is_fast", False)
+        )
         if _v4_profile == "block_fp8":
             # Initialize KV cache based on cache type
             if config.cache_type == "static":
@@ -1527,7 +1534,7 @@ class LLMEngine:
                         ) + [token_id]
                     # Cache only decoding of already emitted single vocabulary
                     # pieces. Incomplete UTF-8 spans still need the full sequence.
-                    if _v4_profile == "block_fp8" and len(pending_tokens) == 1:
+                    if len(pending_tokens) == 1 and getattr(self, "_cache_token_text", False):
                         decoder = self.tokenizer.decode
                         cache = getattr(self, "_v4_decoded_tokens", None)
                         if cache is None or cache[0] != decoder:
