@@ -29,7 +29,7 @@ Qwen3MoeSparseMoeBlock::Qwen3MoeSparseMoeBlock(infinilm::runtime::Runtime &runti
     models::validate_runtime_construction(model_config, runtime, rank_info);
     try {
         gate_ = this->bind_child("gate", std::make_shared<Qwen3MoeTopKRouter>(runtime, model_config, rank_info, ep_config));
-        experts_ = this->bind_child("experts", std::make_shared<Qwen3MoeExperts>(runtime, model_config, rank_info, ep_config));
+        experts_ = this->bind_child("experts", std::make_shared<Qwen3MoeExperts>(runtime, model_config, rank_info, ep_config, layer_idx));
         if (runtime.device().type() == infinilm::runtime::Device::Type::kAscend
             && ep_config.backend != layers::moe::EPBackend::Disabled) {
 #ifndef INFINILM_QWEN3_MOE_EP_OPS
@@ -138,7 +138,7 @@ infinilm::runtime::Tensor Qwen3MoeSparseMoeBlock::forward_ascend(
     const auto &layout = experts_->ascend_layout();
     const auto *setting = std::getenv("INFINILM_ASCEND_LOCAL_MOE");
     const std::string_view local = setting ? setting : "";
-    if (dtype == DataType::kBFloat16 && (layout.shards > 1 || local == "all" || (tokens <= 16 && local == "1"))) {
+    if (dtype == DataType::kBFloat16 && (experts_->quantized() || layout.shards > 1 || local == "all" || (tokens <= 16 && local == "1"))) {
         auto [scores, ids] = gate_->forward_ascend(runtime, flat);
         const size_t assignments = tokens * top_k_;
         auto expanded = Tensor::empty(runtime, {assignments, hidden}, dtype);
@@ -221,10 +221,31 @@ infinilm::runtime::Tensor Qwen3MoeSparseMoeBlock::compute_experts(
     const infinilm::runtime::Tensor &counts, const layers::moe::MoeWeights &weights) const {
     using namespace infinilm::runtime;
     const size_t rows = tokens->size(0);
-    const size_t intermediate = weights.packed_w2->size(2);
+    const size_t intermediate = experts_->intermediate_size();
     auto gate_up = Tensor::empty(runtime, {rows, 2 * intermediate}, tokens->dtype());
     auto activated = Tensor::empty(runtime, {rows, intermediate}, tokens->dtype());
     auto projected = Tensor::empty(runtime, tokens->shape(), tokens->dtype());
+#ifdef INFINILM_QWEN3_MOE_W8A8
+    if (experts_->quantized()) {
+        const auto dev = runtime.device().type();
+        const auto project = [&](const Tensor &input, const Tensor &weight,
+                                 const Tensor &scale, Tensor &output) {
+            auto packed = Tensor::empty(runtime, input->shape(), DataType::kInt8);
+            auto row_scale = Tensor::empty(runtime, {rows}, DataType::kFloat32);
+            execution::submit<infini::ops::DynamicQuantI8>(
+                runtime, infini::ops::DynamicQuantI8::DefaultConfig(dev),
+                input, packed, row_scale);
+            execution::submit<infini::ops::MoeGroupedMatmul>(
+                runtime, infini::ops::MoeGroupedMatmul::DefaultConfig(dev),
+                packed, weight, std::optional<Tensor>{scale},
+                std::optional<Tensor>{row_scale}, counts, int64_t{1}, output);
+        };
+        project(tokens, weights.packed_w13, experts_->gate_up_scale(), gate_up);
+        layers::mlp::packed_activation_into(runtime, activated, gate_up);
+        project(activated, weights.packed_w2, experts_->down_scale(), projected);
+        return projected;
+    }
+#endif
     const auto config = infini::ops::NpuGroupedMatmul::DefaultConfig(runtime.device().type());
     execution::submit<infini::ops::NpuGroupedMatmul>(
         runtime, config, tokens, weights.packed_w13, counts, gate_up);

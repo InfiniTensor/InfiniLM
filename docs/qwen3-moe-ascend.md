@@ -77,3 +77,56 @@ tokenized prompts, returned lengths and wall time through the last stream
 event. Keep model loading, warmup and natural-stop quality probes outside
 timed rounds. The 8192-token service limit above is a deployment setting.
 The checkpoint retains its original positional configuration.
+
+## Dynamic W8A8 on Ascend
+
+Use a sharded, unquantized Qwen3 MoE BF16 checkpoint as input. The
+converter creates a separate directory and requires torch and safetensors.
+Each worker keeps its current output shard in memory. Reduce the worker
+count on machines with less host memory.
+
+```sh
+python scripts/quantize_qwen3_moe_w8a8.py "$BF16_MODEL" "$W8A8_MODEL" --workers 8 --keep-last-layers 4
+```
+
+For Qwen3-235B-A22B-Instruct-2507 this converts the attention Q/K/V/O
+and the 128 experts' gate/up/down projections in layers 0–89 to signed
+INT8. Layers 90–93 retain BF16 because quantizing the final layers
+introduced unrelated words in English generation tests. The converter
+writes one exact whole-layer pattern per excluded layer in the
+compressed-tensors ignore list. The loader recognizes this format only
+for layer exclusions. Omitting the option converts all 94 layers.
+Check the generated language before deploying a different split.
+
+Weights use symmetric per-output-channel scaling. Each scale is rounded
+to BF16 before quantization and stored in an FP32 column. Activations use
+dynamic per-token INT8. The router, embeddings, output head, normalization
+and KV cache retain BF16. The converter does not require calibration data.
+
+Build with InfiniOps profile
+`scripts/configs/ops_ascend_qwen3_moe_w8a8.json` for both checkpoints.
+Use the same TP8 and EP8 settings as above and change the model path.
+The quantization configuration selects compressed-tensors W8A8.
+The expert input and local intermediate widths must be multiples of 32.
+Q/K/V scales follow head partitioning, including replicated KV heads.
+Gate/up scales split with their output rows, and each channel shard gets
+the complete down-projection scale vector. The checkpoint stores ordinary 2D
+tensors. After sharding, the default expert matmul uses contiguous ND
+weights in [expert, K, N] order without a packing copy.
+
+Pass `--pre-transpose` to opt in to packing. Like the common linear layers
+used by FM9G, the expert layer receives this flag during recursive weight
+finalization. It repacks INT8 expert banks once in place into FRACTAL_NZ
+tiles before graph capture. The flag also reaches the common linear layers,
+which use their own packing rules. The expert packing choice is independent
+of device type. Running this W8A8 model currently requires the Ascend EP
+operators. The option does not enable those operators on other backends.
+
+The activation scale for the down projection is computed after SwiGLU.
+The BF16 path keeps its original weight layout and grouped matmul.
+
+With the public C++ test bridge built as in the InfiniOps Ascend guide,
+run `python tests/ascend/check_w8a8.py` from InfiniOps. This checks both
+default and explicit slot 0 dispatch, including empty expert groups and
+graph replay with changed activations. Measure both models with the same
+workload and inspect natural-stop outputs separately from throughput.

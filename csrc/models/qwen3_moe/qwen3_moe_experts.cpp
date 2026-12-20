@@ -1,6 +1,10 @@
 #include "qwen3_moe_experts.hpp"
+#include "../../layers/moe/common/prepare_i8_experts.hpp"
+#include "../qwen3/layer_quantization.hpp"
 #include "../../weights/weights.hpp"
 #include "../models_registry.hpp"
+#include "../../execution/submit.hpp"
+#include "ascend_ops.hpp"
 #include <cstdlib>
 #include <exception>
 
@@ -16,7 +20,7 @@
 namespace infinilm::models::qwen3_moe {
 
 Qwen3MoeExperts::Qwen3MoeExperts(infinilm::runtime::Runtime &runtime, std::shared_ptr<config::ModelConfig> model_config,
-                                 const engine::distributed::RankInfo &rank_info, const layers::moe::EPConfig &ep_config) {
+                                 const engine::distributed::RankInfo &rank_info, const layers::moe::EPConfig &ep_config, size_t layer_idx) {
     models::validate_runtime_construction(model_config, runtime, rank_info);
     try {
 
@@ -45,13 +49,39 @@ Qwen3MoeExperts::Qwen3MoeExperts(infinilm::runtime::Runtime &runtime, std::share
         ASSERT(intermediate_size % static_cast<size_t>(shard_count) == 0);
         intermediate_size_per_partition_ = intermediate_size / static_cast<size_t>(shard_count);
 
-        w1_ = infinilm::weights::Weight(runtime, {placement.local_num_experts, 2 * intermediate_size_per_partition_, hidden_size_}, dtype);
+        using namespace infinilm::runtime;
+        const bool w8a8 = model_config->get_quant_scheme() == quantization::QuantScheme::COMPRESSED_TENSOR_W8A8I8
+                          && !qwen3::keeps_bf16_layer(*model_config, layer_idx);
+        const size_t local = placement.local_num_experts;
+        const size_t mid = intermediate_size_per_partition_;
+        if (w8a8) {
+            if (!ascend_ep || dtype != DataType::kBFloat16 || mid % 32 || hidden_size_ % 32) {
+                throw std::invalid_argument("Qwen3 MoE W8A8 requires Ascend EP, BF16 and aligned channels");
+            }
+#ifdef INFINILM_QWEN3_MOE_W8A8
+            const auto dev = runtime.device().type();
+            if (infini::ops::MoeGroupedMatmul::active_implementation_indices(dev).empty()
+                || infini::ops::DynamicQuantI8::active_implementation_indices(dev).empty()
+                || infini::ops::I8Gemm::active_implementation_indices(dev).empty()
+                || infini::ops::PerChannelQuantI8::active_implementation_indices(dev).empty()) {
+                throw std::invalid_argument("Missing Ascend W8A8 kernels");
+            }
+#else
+            throw std::invalid_argument("Build InfiniOps with the Qwen3 MoE W8A8 profile");
+#endif
+            gate_up_scale_ = Tensor::empty_parameter(runtime, {local, 2 * mid}, DataType::kFloat32);
+            down_scale_ = Tensor::empty_parameter(runtime, {local, hidden_size_}, DataType::kFloat32);
+            auto packed = Tensor::empty_parameter(runtime, {local, hidden_size_, 2 * mid}, DataType::kInt8);
+            w1_ = infinilm::weights::Weight(packed->permute({0, 2, 1}));
+        } else {
+            w1_ = infinilm::weights::Weight(runtime, {local, 2 * mid, hidden_size_}, dtype);
+        }
         this->bind_derived_weight("w1", w1_);
-        if (ascend_layout_.shards >= 4) {
+        if (w8a8 || ascend_layout_.shards >= 4) {
             // Keep output channels contiguous for the narrow down projection.
             // The logical checkpoint view and its sharding axis stay unchanged.
             auto packed = infinilm::runtime::Tensor::empty_parameter(
-                runtime, {placement.local_num_experts, intermediate_size_per_partition_, hidden_size_}, dtype);
+                runtime, {local, mid, hidden_size_}, w8a8 ? DataType::kInt8 : dtype);
             w2_ = infinilm::weights::Weight(packed->permute({0, 2, 1}));
         } else {
             w2_ = infinilm::weights::Weight(runtime, {placement.local_num_experts, hidden_size_, intermediate_size_per_partition_}, dtype);
@@ -70,6 +100,15 @@ Qwen3MoeExperts::Qwen3MoeExperts(infinilm::runtime::Runtime &runtime, std::share
                                    ->squeeze(0);
 
             const std::string prefix = std::to_string(placement.local_expert_start + expert) + ".";
+            if (w8a8) {
+                auto scales = gate_up_scale_->narrow({{0, expert, 1}})->view({2 * mid, 1});
+                this->bind_weight(prefix + "gate_proj.weight_scale",
+                                  weights::Weight(scales->narrow({{0, 0, mid}}), 0, shard_rank, shard_count));
+                this->bind_weight(prefix + "up_proj.weight_scale",
+                                  weights::Weight(scales->narrow({{0, mid, mid}}), 0, shard_rank, shard_count));
+                this->bind_weight(prefix + "down_proj.weight_scale",
+                                  weights::Weight(down_scale_->narrow({{0, expert, 1}})->view({hidden_size_, 1})));
+            }
             this->bind_weight(
                 prefix + "gate_proj.weight",
                 infinilm::weights::Weight(gate_weight, 0, shard_rank, shard_count));
@@ -91,6 +130,24 @@ Qwen3MoeExperts::Qwen3MoeExperts(infinilm::runtime::Runtime &runtime, std::share
         }
         throw;
     }
+}
+
+void Qwen3MoeExperts::process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) {
+    if (!quantized()) {
+        return;
+    }
+    using namespace infinilm::runtime;
+    const auto convert = [&](const Tensor &src) {
+        auto out = Tensor::empty_parameter(runtime, src->shape(), DataType::kBFloat16);
+        execution::submit<infini::ops::Cast>(
+            runtime, infini::ops::Cast::DefaultConfig(runtime.device().type()), src, out);
+        return out;
+    };
+    gate_up_bf16_ = convert(gate_up_scale_);
+    down_bf16_ = convert(down_scale_);
+
+    layers::moe::prepare_i8_experts(runtime, w1_, pre_transpose);
+    layers::moe::prepare_i8_experts(runtime, w2_, pre_transpose);
 }
 
 infinilm::layers::moe::MoeWeights Qwen3MoeExperts::moe_weights(infinilm::runtime::Runtime &runtime) const {

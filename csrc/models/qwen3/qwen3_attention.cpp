@@ -1,4 +1,5 @@
 #include "qwen3_attention.hpp"
+#include "layer_quantization.hpp"
 #include "../../execution/submit.hpp"
 #include "../../global_state/global_state.hpp"
 #include "../../layers/attention/attention.hpp"
@@ -36,6 +37,9 @@ Qwen3Attention::Qwen3Attention(infinilm::runtime::Runtime &runtime, std::shared_
                                  : total_num_kv_heads / tp_size;
 
         auto quantization_method = model_config->get_quantization_method();
+        if (keeps_bf16_layer(*model_config, layer_idx)) {
+            quantization_method = std::make_shared<quantization::NoneQuantization>(nullptr);
+        }
         auto register_fn = [this](const std::string &n, infinilm::weights::Weight p) { this->bind_weight(n, std::move(p)); };
         qkv_proj_ = std::make_shared<layers::linear::QKVParallelLinear>(
             runtime, hidden_size_, head_dim_, total_num_heads, total_num_kv_heads,
