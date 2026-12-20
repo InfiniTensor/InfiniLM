@@ -1,4 +1,5 @@
 #include "fused_moe.hpp"
+#include <algorithm>
 #include <exception>
 
 #include "dispatcher/dispatcher_factory.hpp"
@@ -43,7 +44,8 @@ FusedMoE::FusedMoE(infinilm::runtime::Runtime &runtime, std::shared_ptr<config::
     }
     try {
 
-        (void)layer_id;
+        const auto corrected_layers = model_config->get_or<std::vector<size_t>>("moore_w8a8_residual_layers", {});
+        const bool correct_gate_up = std::find(corrected_layers.begin(), corrected_layers.end(), layer_id) != corrected_layers.end();
 
         const size_t num_experts = model_config->get<size_t>("num_experts");
         const ExpertPlacement expert_placement = make_expert_placement(ep_config, num_experts);
@@ -63,7 +65,7 @@ FusedMoE::FusedMoE(infinilm::runtime::Runtime &runtime, std::shared_ptr<config::
             expert_placement.local_num_experts,
             hidden_size,
             intermediate_size_per_partition,
-            model_config->get_or<size_t>("moe_align_block_size", 16));
+            model_config->get_or<size_t>("moe_align_block_size", 16), correct_gate_up);
         runtime_borrowed_ = &runtime;
         dispatcher_->initialize(runtime, workspace_);
         if (runtime.device().type() != infinilm::runtime::Device::Type::kCpu) {

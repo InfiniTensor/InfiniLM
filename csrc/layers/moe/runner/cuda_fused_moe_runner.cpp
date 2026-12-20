@@ -21,11 +21,13 @@ namespace infinilm::layers::moe {
 CudaFusedMoeRunner::CudaFusedMoeRunner(size_t num_local_experts,
                                        size_t hidden_size,
                                        size_t intermediate_size_per_partition,
-                                       size_t align_block_size)
+                                       size_t align_block_size,
+                                       bool correct_gate_up)
     : num_local_experts_(num_local_experts),
       hidden_size_(hidden_size),
       intermediate_size_per_partition_(intermediate_size_per_partition),
-      align_block_size_(align_block_size) {}
+      align_block_size_(align_block_size),
+      correct_gate_up_(correct_gate_up) {}
 
 namespace {
 

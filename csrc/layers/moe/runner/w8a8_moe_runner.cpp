@@ -17,7 +17,8 @@ using runtime::Tensor;
 namespace ops = infini::ops;
 
 Tensor project(Runtime &runtime, const Tensor &input, const Tensor &weight, const Tensor &weight_scale,
-               const std::vector<int64_t> &offsets, const std::optional<Tensor> &device_offsets = std::nullopt) {
+               const std::vector<int64_t> &offsets, const std::optional<Tensor> &device_offsets = std::nullopt,
+               bool correct_residual = false) {
     const auto device = runtime.device().type();
     const size_t rows = input->size(0);
     auto packed = Tensor::empty(runtime, input->shape(), DataType::kInt8);
@@ -29,11 +30,29 @@ Tensor project(Runtime &runtime, const Tensor &input, const Tensor &weight, cons
         execution::submit<ops::GroupedInt8ScaledMm>(runtime, ops::GroupedInt8ScaledMm::DefaultConfig(device),
                                                     packed, weight, scales, weight_scale, device_offsets, result);
         INFINILM_TRACE_OP(GroupedInt8ScaledMm, result);
-        return result;
+    } else {
+        execution::submit<ops::I8GroupedGemm>(runtime, ops::I8GroupedGemm::DefaultConfig(device),
+                                              packed, weight, scales, weight_scale, offsets, result);
+        INFINILM_TRACE_OP(I8GroupedGemm, result);
     }
-    execution::submit<ops::I8GroupedGemm>(runtime, ops::I8GroupedGemm::DefaultConfig(device),
-                                          packed, weight, scales, weight_scale, offsets, result);
-    INFINILM_TRACE_OP(I8GroupedGemm, result);
+    if (correct_residual) {
+        // Outliers can consume almost all of a row's dynamic range. Project the
+        // remainder with its own INT8 scale and the same quantized weights.
+        auto codes = Tensor::empty(runtime, input->shape(), DataType::kFloat32);
+        auto approx = Tensor::empty(runtime, input->shape(), DataType::kFloat32);
+        auto original = Tensor::empty(runtime, input->shape(), DataType::kFloat32);
+        auto delta = Tensor::empty(runtime, input->shape(), DataType::kFloat32);
+        auto residual = Tensor::empty(runtime, input->shape(), input->dtype());
+        execution::submit<ops::Cast>(runtime, ops::Cast::DefaultConfig(device), packed, codes);
+        execution::submit<ops::Mul>(runtime, ops::Mul::DefaultConfig(device), codes, scales, approx);
+        execution::submit<ops::Cast>(runtime, ops::Cast::DefaultConfig(device), input, original);
+        execution::submit<ops::Add>(runtime, ops::Add::DefaultConfig(device), original, approx, -1.0, delta);
+        execution::submit<ops::Cast>(runtime, ops::Cast::DefaultConfig(device), delta, residual);
+        auto correction = project(runtime, residual, weight, weight_scale, offsets, device_offsets);
+        auto corrected = Tensor::empty(runtime, result->shape(), result->dtype());
+        execution::submit<ops::Add>(runtime, ops::Add::DefaultConfig(device), result, correction, corrected);
+        return corrected;
+    }
     return result;
 }
 } // namespace
@@ -68,7 +87,7 @@ CombineInput CudaFusedMoeRunner::run_w8a8(Runtime &runtime, const DispatchOutput
         auto inverse = Tensor::empty(runtime, ids->shape(), DataType::kInt32);
         execution::submit<ops::MoePermute>(runtime, ops::MoePermute::DefaultConfig(device),
                                            hidden, ids, none, int64_t{0}, none, packed, offsets, inverse, none, none);
-        auto gate_up = project(runtime, packed, weights.packed_w13, weights.packed_w13_scale, {}, offsets);
+        auto gate_up = project(runtime, packed, weights.packed_w13, weights.packed_w13_scale, {}, offsets, correct_gate_up_);
         auto activated = Tensor::empty(runtime, {routes, intermediate_size_per_partition_}, hidden->dtype());
         execution::submit<ops::SiluAndMul>(runtime, ops::SiluAndMul::DefaultConfig(device), gate_up, activated);
         auto down = project(runtime, activated, weights.packed_w2, weights.packed_w2_scale, {}, offsets);
@@ -103,7 +122,7 @@ CombineInput CudaFusedMoeRunner::run_w8a8(Runtime &runtime, const DispatchOutput
     auto packed = Tensor::empty(runtime, {routes, width}, hidden->dtype());
     execution::submit<ops::Embedding>(runtime, ops::Embedding::DefaultConfig(device),
                                       permutation->narrow({{0, 0, routes}}), hidden, packed);
-    auto gate_up = project(runtime, packed, weights.packed_w13, weights.packed_w13_scale, offsets);
+    auto gate_up = project(runtime, packed, weights.packed_w13, weights.packed_w13_scale, offsets, std::nullopt, correct_gate_up_);
     auto activated = Tensor::empty(runtime, {routes, intermediate_size_per_partition_}, hidden->dtype());
     execution::submit<ops::SiluAndMul>(runtime, ops::SiluAndMul::DefaultConfig(device), gate_up, activated);
     auto down = project(runtime, activated, weights.packed_w2, weights.packed_w2_scale, offsets);

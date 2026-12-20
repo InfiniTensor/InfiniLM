@@ -19,7 +19,8 @@ public:
     CudaFusedMoeRunner(size_t num_local_experts,
                        size_t hidden_size,
                        size_t intermediate_size_per_partition,
-                       size_t align_block_size);
+                       size_t align_block_size,
+                       bool correct_gate_up = false);
 
     CombineInput run(infinilm::runtime::Runtime &runtime,
                      const DispatchOutput &dispatch_output,
@@ -42,6 +43,7 @@ private:
     size_t hidden_size_ = 0;
     size_t intermediate_size_per_partition_ = 0;
     size_t align_block_size_ = 16;
+    bool correct_gate_up_ = false;
 };
 
 } // namespace infinilm::layers::moe
