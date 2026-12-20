@@ -41,23 +41,21 @@ void sample_request_token(
     if (greedy) {
         INFINILM_ASSERT((logits->ndim() == 1 || batched) && logits->numel() > 0);
         INFINILM_ASSERT(indices->numel() == num_rows);
-#if defined(INFINILM_V4_BLOCK_FP8)
-        // Prefer a batched reduction when the provider supports it.
-        // Scalar-only providers keep the per-row reduction.
-#elif defined(INFINILM_V4_FULL_INT8) || defined(INFINILM_V4_DYNAMIC_OFFSET)
-#else
-        // Provider Argmax supports the common one-dimensional reduction. Keep
-        // each result scalar (including B=1), matching a full-row reduction.
-#endif
         auto flat_indices = indices->view({num_rows});
-#if defined(INFINILM_V4_BLOCK_FP8)
-        const auto config = infini::ops::Argmax::DefaultConfig(device_type);
-        if (batched && infini::ops::Argmax::CanMake(config, execution::detail::view(logits), std::optional<int64_t>{1}, false, execution::detail::view(flat_indices))) {
-            execution::submit<infini::ops::Argmax>(runtime, config, logits,
-                                                   std::optional<int64_t>{1}, false, flat_indices);
-            return;
+        // The Moore provider reduces every vocabulary row in one launch pair.
+        // Keep the scalar fallback for unsupported layouts and other providers.
+#if !defined(INFINILM_V4_BLOCK_FP8)
+        if (device_type == Device::Type::kMoore)
+#endif
+        {
+            const auto config = infini::ops::Argmax::DefaultConfig(device_type);
+            if (batched && infini::ops::Argmax::CanMake(config, execution::detail::view(logits), std::optional<int64_t>{1}, false, execution::detail::view(flat_indices))) {
+                execution::submit<infini::ops::Argmax>(runtime, config, logits,
+                                                       std::optional<int64_t>{1}, false, flat_indices);
+                return;
+            }
         }
-#elif defined(INFINILM_V4_FULL_INT8)
+#if defined(INFINILM_V4_FULL_INT8)
         if (batched && device_type == Device::Type::kCambricon) {
             execution::submit<infini::ops::Argmax>(
                 runtime, execution::RecordingPolicy::AllowHostReplay,
