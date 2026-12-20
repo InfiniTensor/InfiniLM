@@ -7,11 +7,20 @@ devices, TP size 8 and EP group size 8. Set these variables before loading
 the checkpoint and capturing graphs.
 
 ```sh
+export INFINILM_QWEN3_MOE_PARALLEL_IO=1
+export INFINILM_EXACT_KV_CACHE=1
+export INFINILM_MAX_MODEL_LEN=8192
 export INFINILM_ASCEND_EXPERT_SHARDS=4
 export INFINILM_ASCEND_LOCAL_MOE=all
 export INFINILM_ASCEND_QK_DECODE=1
 export HCCL_OP_EXPANSION_MODE=AIV
 ```
+
+Set `parallel_io` in the model configuration or use the environment
+override above to shard the vocabulary projection and input embeddings.
+The default without either setting is replicated I/O. Enable parallel I/O
+for the eight-rank 235B deployment to fit the memory budget. A matching
+grouped EP provider selects the routing path at construction time.
 
 With four shards, ranks 0–3 own experts 0–63 and ranks 4–7 own experts
 64–127. Each rank owns 384 of the 1536 intermediate channels. The gate
@@ -107,7 +116,8 @@ Build with InfiniOps profile
 `scripts/configs/ops_ascend_qwen3_moe_w8a8.json` for both checkpoints.
 Use the same TP8 and EP8 settings as above and change the model path.
 The quantization configuration selects compressed-tensors W8A8.
-The expert input and local intermediate widths must be multiples of 32.
+For packed expert weights, this backend requires widths aligned to 32.
+If tile alignment fails, the loader keeps ND subject to provider support.
 Q/K/V scales follow head partitioning, including replicated KV heads.
 Gate/up scales split with their output rows, and each channel shard gets
 the complete down-projection scale vector. The checkpoint stores ordinary 2D
@@ -116,8 +126,9 @@ weights in [expert, K, N] order without a packing copy.
 
 Pass `--pre-transpose` to opt in to packing. Like the common linear layers
 used by FM9G, the expert layer receives this flag during recursive weight
-finalization. It repacks INT8 expert banks once in place into FRACTAL_NZ
-tiles before graph capture. The flag also reaches the common linear layers,
+finalization. InfiniOps supplies the storage shape and packs each INT8
+expert bank before graph capture. Unsupported layouts keep ND. The
+Ascend provider uses FRACTAL_NZ and scratch space for one bank. The flag also reaches the common linear layers,
 which use their own packing rules. The expert packing choice is independent
 of device type. Running this W8A8 model currently requires the Ascend EP
 operators. The option does not enable those operators on other backends.
@@ -130,3 +141,14 @@ run `python tests/ascend/check_w8a8.py` from InfiniOps. This checks both
 default and explicit slot 0 dispatch, including empty expert groups and
 graph replay with changed activations. Measure both models with the same
 workload and inspect natural-stop outputs separately from throughput.
+
+## Deployment controls
+
+`INFINILM_EXACT_KV_CACHE=1` keeps the persistent KV allocation out of
+rounded scratch size classes. `INFINILM_MAX_MODEL_LEN` bounds the Qwen3
+MoE rotary cache within the configured serving capacity. Set both before
+constructing the engine. The masked decode plan additionally requires the
+registered incremental attention operator. Providers determine whether
+cache writes prefer dense rows. Captured HCCL all-gather still requires
+the HCCL device and AIV expansion mode. Other communication paths retain
+their previous graph safety checks.

@@ -142,17 +142,14 @@ std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> FlashAttentionI
         const auto paged_tokens = paged_mapping->size(0);
         const infini::ops::Tensor paged_scale{nullptr, {1}, infinilm::runtime::DataType::kFloat32, runtime.device()};
         const std::string paged_mode{"auto"};
-        const bool pack_ascend_kv =
-            runtime.device().type() == infinilm::runtime::Device::Type::kAscend
-            && (key->dtype() == infinilm::runtime::DataType::kBFloat16
-                || key->dtype() == infinilm::runtime::DataType::kFloat16)
+        const bool pack_kv =
+            infini::ops::ReshapeAndCacheFlash::PrefersContiguousRows(runtime.device(), key->dtype())
             && k_cache_layer->is_contiguous() && v_cache_layer->is_contiguous();
         for (infinilm::runtime::Size paged_start = 0; paged_start < paged_tokens;) {
             const auto paged_count = std::min<infinilm::runtime::Size>(32768, paged_tokens - paged_start);
             auto paged_key = key->narrow({{0, paged_start, paged_count}});
             auto paged_value = value->narrow({{0, paged_start, paged_count}});
-            if (pack_ascend_kv) {
-                // Contiguous inputs use the asynchronous ScatterPaKvCache kernel.
+            if (pack_kv) {
                 paged_key = paged_key->contiguous(runtime);
                 paged_value = paged_value->contiguous(runtime);
             }

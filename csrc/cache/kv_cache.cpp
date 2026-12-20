@@ -4,7 +4,9 @@
 #include "../engine/distributed/communication_group.hpp"
 #include "../utils.hpp"
 #include "runtime/runtime.hpp"
+#include <cstdlib>
 #include <exception>
+#include <string_view>
 #include <stdexcept>
 
 namespace infinilm::cache {
@@ -201,9 +203,9 @@ infinilm::runtime::Tensor create_layer_kv_cache(
     infinilm::runtime::Shape kv_shape = {
         2, num_blocks_per_layer, block_size, num_rank_k_heads, k_dim};
 
-    // Keep the Ascend KV pool in exact, persistent allocations. Rounding
-    // each layer to the next scratch size class wastes HBM across large MoEs.
-    auto kv_cache = runtime.device().type() == infinilm::runtime::Device::Type::kAscend
+    // Large persistent pools may waste memory in rounded scratch classes.
+    const auto *exact = std::getenv("INFINILM_EXACT_KV_CACHE");
+    auto kv_cache = exact && std::string_view(exact) == "1"
         ? infinilm::runtime::Tensor::empty_parameter(runtime, kv_shape, dtype)
         : infinilm::runtime::Tensor::empty(runtime, kv_shape, dtype);
     try {

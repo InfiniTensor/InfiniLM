@@ -30,16 +30,8 @@ Qwen3MoeSparseMoeBlock::Qwen3MoeSparseMoeBlock(infinilm::runtime::Runtime &runti
     try {
         gate_ = this->bind_child("gate", std::make_shared<Qwen3MoeTopKRouter>(runtime, model_config, rank_info, ep_config));
         experts_ = this->bind_child("experts", std::make_shared<Qwen3MoeExperts>(runtime, model_config, rank_info, ep_config, layer_idx));
-        if (runtime.device().type() == infinilm::runtime::Device::Type::kAscend
-            && ep_config.backend != layers::moe::EPBackend::Disabled) {
-#ifndef INFINILM_QWEN3_MOE_EP_OPS
-            throw std::runtime_error("Ascend expert parallelism requires the Qwen3 MoE InfiniOps profile");
-#else
-            const auto backend = runtime.device().type();
-            if (infini::ops::NpuGroupedMatmul::active_implementation_indices(backend).empty()
-                || infini::ops::NpuMoeGatingTopK::active_implementation_indices(backend).empty()) {
-                throw std::runtime_error("Missing Ascend grouped matmul or router provider");
-            }
+        if (experts_->uses_grouped_ep()) {
+#ifdef INFINILM_QWEN3_MOE_EP_OPS
             ep_size_ = ep_config.ep_size;
             ep_rank_ = ep_config.ep_rank;
             expert_count_ = model_config->get<int64_t>("num_experts");

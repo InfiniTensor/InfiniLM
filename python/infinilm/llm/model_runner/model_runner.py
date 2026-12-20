@@ -226,7 +226,7 @@ class ModelRunner:
             # uses the short-lived C++ TCP rendezvous to bootstrap one global
             # InfiniCCL communicator spanning every (PP stage, TP rank) pair.
             rope_cache_max_len = None
-            if config.device.lower() in {"ascend", "npu"} and (
+            if os.getenv("INFINILM_MAX_MODEL_LEN") and (
                 read_hf_config(config.model_path).get("model_type") == "qwen3_moe"
             ):
                 rope_cache_max_len = (

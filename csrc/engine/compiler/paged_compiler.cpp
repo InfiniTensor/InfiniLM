@@ -743,7 +743,6 @@ void PagedCompiler::compile() {
 #if defined(INFINI_OPS_API_NPU_INCRE_FLASH_ATTENTION)
         const bool supports_masked_decode = model_config
             && model_config->get_or<std::string>("model_type", "") == "qwen3_moe"
-            && runtime_.device().type() == infinilm::runtime::Device::Type::kAscend
             && graph_config_.attention_backend == backends::AttentionBackend::FLASH_ATTN
             && paged_config->block_size() == 128
             && model_config->get_kv_quant_scheme() == quantization::KVQuantAlgo::NONE

@@ -27,6 +27,7 @@ public:
 
     void process_weights_after_loading(infinilm::runtime::Runtime &, bool pre_transpose) override;
     size_t intermediate_size() const { return intermediate_size_per_partition_; }
+    bool uses_grouped_ep() const { return grouped_ep_; }
     bool quantized() const { return static_cast<bool>(gate_up_scale_); }
     const auto &gate_up_scale() const { return gate_up_bf16_; }
     const auto &down_scale() const { return down_bf16_; }
@@ -34,6 +35,7 @@ public:
 protected:
     infinilm::runtime::Tensor gate_up_scale_, down_scale_;
     infinilm::runtime::Tensor gate_up_bf16_, down_bf16_;
+    bool grouped_ep_{false};
     AscendExpertLayout ascend_layout_{};
     infinilm::weights::Weight w1_;
     infinilm::weights::Weight w2_;

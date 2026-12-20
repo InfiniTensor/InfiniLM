@@ -3,15 +3,19 @@
 #include "../../config/model_config.hpp"
 #include "../../engine/distributed/communication_group.hpp"
 #include "runtime/runtime.hpp"
+#include <cstdlib>
+#include <string_view>
 
 namespace infinilm::layers::causal_lm_templates::detail {
 
 inline bool use_qwen3_moe_parallel_io(const config::ModelConfig &config,
-                                     const infinilm::runtime::Runtime &runtime,
+                                     const infinilm::runtime::Runtime &,
                                      const engine::distributed::RankInfo &rank) {
-    return runtime.device().type() == infinilm::runtime::Device::Type::kAscend
-        && rank.tp_size > 1 && rank.comm
-        && config.get<std::string>("model_type") == "qwen3_moe";
+    if (rank.tp_size <= 1 || !rank.comm || config.get<std::string>("model_type") != "qwen3_moe") {
+        return false;
+    }
+    const auto *option = std::getenv("INFINILM_QWEN3_MOE_PARALLEL_IO");
+    return option ? std::string_view(option) == "1" : config.get_or<bool>("parallel_io", false);
 }
 
 inline infinilm::runtime::Tensor gather_last_dimension(

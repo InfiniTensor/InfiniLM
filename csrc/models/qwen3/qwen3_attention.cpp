@@ -29,6 +29,9 @@ Qwen3Attention::Qwen3Attention(infinilm::runtime::Runtime &runtime, std::shared_
 
         attention_backend_ = attention_backend;
         device_ = runtime.device();
+#ifdef INFINI_OPS_API_SPLIT_QKV_RMSNORM_ROPE_IMPL
+        use_packed_qk_ = !infini::ops::SplitQkvRmsnormRopeImpl::active_implementation_indices(device_.type()).empty();
+#endif
         int tp_rank = rank_info.tp_rank;
         int tp_size = rank_info.tp_size;
         num_attention_heads_ = total_num_heads / tp_size;
@@ -172,7 +175,7 @@ infinilm::runtime::Tensor Qwen3Attention::forward_paged_(const infinilm::runtime
     auto &runtime = *forward_context.runtime;
 #ifdef INFINI_OPS_API_SPLIT_QKV_RMSNORM_ROPE_IMPL
     const auto *fuse = std::getenv("INFINILM_ASCEND_QK_DECODE");
-    if (device_.type() == infinilm::runtime::Device::Type::kAscend &&
+    if (use_packed_qk_ &&
         fuse && std::string(fuse) == "1" && seq_len > 0 && seq_len <= 16 &&
         num_attention_heads_ == 8 && num_key_value_heads_ == 1 && head_dim_ == 128 &&
         hidden_states->dtype() == infinilm::runtime::DataType::kBFloat16 &&
@@ -237,7 +240,7 @@ infinilm::runtime::Tensor Qwen3Attention::forward_paged_(const infinilm::runtime
     }
 
     // 4. Apply RoPE to QK
-    if (device_.type() == infinilm::runtime::Device::Type::kAscend) {
+    if (use_packed_qk_ && rotary_emb_->packed_cache()) {
         rotary_emb_->forward(*forward_context.runtime, q_reshaped, k_reshaped,
                              q_reshaped, k_reshaped, pos_ids_for_rope);
     } else {

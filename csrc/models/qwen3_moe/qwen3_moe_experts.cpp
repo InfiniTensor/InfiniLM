@@ -33,18 +33,18 @@ Qwen3MoeExperts::Qwen3MoeExperts(infinilm::runtime::Runtime &runtime, std::share
         hidden_size_ = model_config->get<size_t>("hidden_size");
         const size_t intermediate_size = model_config->get<size_t>("moe_intermediate_size");
 
-        const bool ascend_ep = runtime.device().type() == infinilm::runtime::Device::Type::kAscend
-                               && ep_config.backend != layers::moe::EPBackend::Disabled;
-        if (ascend_ep) {
+        grouped_ep_ = ep_config.backend != layers::moe::EPBackend::Disabled
+                   && has_grouped_ep(runtime.device().type());
+        if (grouped_ep_) {
             const auto *setting = std::getenv("INFINILM_ASCEND_EXPERT_SHARDS");
             ascend_layout_ = ascend_expert_layout(ep_config, num_experts_, intermediate_size, setting ? setting : "1");
             if (ascend_layout_.shards > 1 && dtype != infinilm::runtime::DataType::kBFloat16) {
                 throw std::invalid_argument("Sharded Ascend experts require BF16");
             }
         }
-        const auto placement = ascend_ep ? ascend_layout_.placement : layers::moe::make_expert_placement({}, num_experts_);
-        const int shard_rank = ascend_ep ? static_cast<int>(ascend_layout_.shard_rank) : tp_rank;
-        const int shard_count = ascend_ep ? static_cast<int>(ascend_layout_.shards) : tp_size_;
+        const auto placement = grouped_ep_ ? ascend_layout_.placement : layers::moe::make_expert_placement({}, num_experts_);
+        const int shard_rank = grouped_ep_ ? static_cast<int>(ascend_layout_.shard_rank) : tp_rank;
+        const int shard_count = grouped_ep_ ? static_cast<int>(ascend_layout_.shards) : tp_size_;
         ASSERT((num_experts_ > 0) && (num_experts_per_tok_ > 0) && (num_experts_per_tok_ <= num_experts_));
         ASSERT(intermediate_size % static_cast<size_t>(shard_count) == 0);
         intermediate_size_per_partition_ = intermediate_size / static_cast<size_t>(shard_count);
@@ -55,8 +55,8 @@ Qwen3MoeExperts::Qwen3MoeExperts(infinilm::runtime::Runtime &runtime, std::share
         const size_t local = placement.local_num_experts;
         const size_t mid = intermediate_size_per_partition_;
         if (w8a8) {
-            if (!ascend_ep || dtype != DataType::kBFloat16 || mid % 32 || hidden_size_ % 32) {
-                throw std::invalid_argument("Qwen3 MoE W8A8 requires Ascend EP, BF16 and aligned channels");
+            if (!grouped_ep_ || dtype != DataType::kBFloat16) {
+                throw std::invalid_argument("Qwen3 MoE W8A8 requires grouped EP and BF16");
             }
 #ifdef INFINILM_QWEN3_MOE_W8A8
             const auto dev = runtime.device().type();
@@ -64,7 +64,7 @@ Qwen3MoeExperts::Qwen3MoeExperts(infinilm::runtime::Runtime &runtime, std::share
                 || infini::ops::DynamicQuantI8::active_implementation_indices(dev).empty()
                 || infini::ops::I8Gemm::active_implementation_indices(dev).empty()
                 || infini::ops::PerChannelQuantI8::active_implementation_indices(dev).empty()) {
-                throw std::invalid_argument("Missing Ascend W8A8 kernels");
+                throw std::invalid_argument("Missing W8A8 kernels");
             }
 #else
             throw std::invalid_argument("Build InfiniOps with the Qwen3 MoE W8A8 profile");

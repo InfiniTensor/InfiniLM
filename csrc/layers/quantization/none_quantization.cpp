@@ -159,7 +159,9 @@ std::shared_ptr<BaseQuantization> NoneQuantization::process_weights_after_loadin
             const size_t packed_n = pending->size(1);
             const bool pad_eligible = packed_n % 16 != 0 && split_dim < 0
                                    && params.find("bias") == params.end();
-            if (runtime.device().type() == infinilm::runtime::Device::Type::kAscend
+            const auto device = runtime.device().type();
+            if (!infini::ops::TransMatmulWeightNz::active_implementation_indices(device).empty()
+                && !infini::ops::MatmulWeightNz::active_implementation_indices(device).empty()
                 && dtype_eligible && output_eligible && pending->ndim() == 2
                 && packed_k % 16 == 0 && (packed_n % 16 == 0 || pad_eligible)) {
                 const infinilm::runtime::Tensor *conversion_source = &pending;

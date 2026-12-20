@@ -2,7 +2,9 @@
 #include "execution/submit.hpp"
 #include "runtime/runtime.hpp"
 #if defined(INFINILM_V4_DYNAMIC_OFFSET)
+#include <infini/ops.h>
 #include <cstdint>
+#include <string_view>
 #include <cstdlib>
 #endif
 
@@ -414,8 +416,11 @@ infinilm::runtime::Tensor CompressedTensors::forward_quantized(
 std::shared_ptr<BaseQuantization> CompressedTensors::process_weights_after_loading(
     infinilm::runtime::Runtime &runtime, ParamsMap &params,
     bool pre_transpose, int) const {
-    const bool request_nz = runtime.device().type() == infinilm::runtime::Device::Type::kAscend
-                         && std::getenv("INFINILM_DSV4_I8_WEIGHT_NZ") != nullptr;
+    const auto *option = std::getenv("INFINILM_DSV4_I8_WEIGHT_NZ");
+    const auto device = runtime.device().type();
+    const bool request_nz = option && std::string_view(option) == "1"
+                         && !infini::ops::I8Gemm::active_implementation_indices(device).empty()
+                         && !infini::ops::TransMatmulWeightNz::active_implementation_indices(device).empty();
     if (!pre_transpose && !request_nz) {
         return nullptr;
     }

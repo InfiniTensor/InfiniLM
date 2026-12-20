@@ -65,6 +65,7 @@ protected:
     size_t hidden_size_;
     size_t head_dim_;
     infinilm::runtime::Device device_;
+    bool use_packed_qk_{false};
     bool use_fused_qk_norm_{false};
     bool use_fused_qk_rms_norm_{false};
 
