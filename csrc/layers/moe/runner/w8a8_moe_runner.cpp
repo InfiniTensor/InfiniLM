@@ -97,31 +97,57 @@ CombineInput CudaFusedMoeRunner::run_w8a8(Runtime &runtime, const DispatchOutput
         auto offsets = Tensor::empty(runtime, {num_local_experts_ + 1}, DataType::kInt32);
         auto inverse = Tensor::empty(runtime, ids->shape(), DataType::kInt32);
         Tensor gate_up;
-        if (qwen_device_routing && topk == 8 && !correct_gate_up_) {
-            // Cumulative routing returns the end of each expert interval. Prefix
-            // these with zero for GroupedInt8ScaledMm's exclusive offsets.
+        const bool route_quant = qwen_device_routing && topk == 8 && !correct_gate_up_;
+        const bool cumulative = route_quant && routes > 8 && routes <= 256;
+        auto ends = offsets->narrow({{0, 1, num_local_experts_}});
+        auto project_codes = [&](const Tensor &codes, const Tensor &scales,
+                                 const Tensor &weight, const Tensor &weight_scale) {
+            auto result = Tensor::empty(runtime, {routes, weight->size(1)}, hidden->dtype());
+            if (cumulative) {
+                // Consume the routing kernel's inclusive ends without a separate
+                // graph node for the leading zero of an exclusive offset table.
+                using Matmul = ops::MoeGroupedMatmul;
+                execution::submit<Matmul>(runtime, Matmul::DefaultConfig(device), codes, weight,
+                                          std::optional<Tensor>{weight_scale}, std::optional<Tensor>{scales},
+                                          ends, int64_t{0}, result);
+            } else {
+                execution::submit<ops::GroupedInt8ScaledMm>(runtime, ops::GroupedInt8ScaledMm::DefaultConfig(device),
+                                                            codes, weight, scales, weight_scale,
+                                                            std::optional<Tensor>{offsets}, result);
+                INFINILM_TRACE_OP(GroupedInt8ScaledMm, result);
+            }
+            return result;
+        };
+        if (route_quant) {
             using Routing = ops::MoeInitRoutingQuantV2Cumulative;
-            auto first = offsets->narrow({{0, 0, 1}});
-            auto ends = offsets->narrow({{0, 1, num_local_experts_}});
             auto codes = Tensor::empty(runtime, {routes, width}, DataType::kInt8);
             auto scales = Tensor::empty(runtime, {routes}, DataType::kFloat32);
-            execution::submit<ops::Fill>(runtime, ops::Fill::DefaultConfig(device), first, 0.0, first);
+            if (!cumulative) {
+                auto first = offsets->narrow({{0, 0, 1}});
+                execution::submit<ops::Fill>(runtime, ops::Fill::DefaultConfig(device), first, 0.0, first);
+            }
             execution::submit<Routing>(runtime, Routing::DefaultConfig(device), hidden, ids, codes,
                                        inverse->view({routes}), ends, scales);
-            gate_up = Tensor::empty(runtime, {routes, weights.packed_w13->size(1)}, hidden->dtype());
-            execution::submit<ops::GroupedInt8ScaledMm>(runtime, ops::GroupedInt8ScaledMm::DefaultConfig(device),
-                                                        codes, weights.packed_w13, scales, weights.packed_w13_scale,
-                                                        std::optional<Tensor>{offsets}, gate_up);
-            INFINILM_TRACE_OP(GroupedInt8ScaledMm, gate_up);
+            gate_up = project_codes(codes, scales, weights.packed_w13, weights.packed_w13_scale);
         } else {
             auto packed = Tensor::empty(runtime, {routes, width}, hidden->dtype());
             execution::submit<ops::MoePermute>(runtime, ops::MoePermute::DefaultConfig(device),
                                                hidden, ids, none, int64_t{0}, none, packed, offsets, inverse, none, none);
             gate_up = project(runtime, packed, weights.packed_w13, weights.packed_w13_scale, {}, offsets, correct_gate_up_);
         }
-        auto activated = Tensor::empty(runtime, {routes, intermediate_size_per_partition_}, hidden->dtype());
-        execution::submit<ops::SiluAndMul>(runtime, ops::SiluAndMul::DefaultConfig(device), gate_up, activated);
-        auto down = project(runtime, activated, weights.packed_w2, weights.packed_w2_scale, {}, offsets);
+        Tensor down;
+        if (qwen_device_routing) {
+            using Activate = ops::SiluAndMulPerBlockQuant;
+            auto codes = Tensor::empty(runtime, {routes, intermediate_size_per_partition_}, DataType::kInt8);
+            auto scales = Tensor::empty(runtime, {routes, 1}, DataType::kFloat32);
+            execution::submit<Activate>(runtime, Activate::DefaultConfig(device), gate_up, none,
+                                        int64_t{192}, DataType::kInt8, false, codes, scales);
+            down = project_codes(codes, scales, weights.packed_w2, weights.packed_w2_scale);
+        } else {
+            auto activated = Tensor::empty(runtime, {routes, intermediate_size_per_partition_}, hidden->dtype());
+            execution::submit<ops::SiluAndMul>(runtime, ops::SiluAndMul::DefaultConfig(device), gate_up, activated);
+            down = project(runtime, activated, weights.packed_w2, weights.packed_w2_scale, {}, offsets);
+        }
         execution::submit<ops::MoeUnpermute>(runtime, ops::MoeUnpermute::DefaultConfig(device),
                                              down, std::optional<Tensor>{scores}, inverse, none, output);
         return {CombineInputFormat::Standard, output, input.topk_output, {}};
