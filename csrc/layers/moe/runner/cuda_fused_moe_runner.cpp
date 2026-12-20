@@ -237,6 +237,12 @@ CudaFusedMoeRunnerOutput CudaFusedMoeRunner::run_fused_core(infinilm::runtime::R
         runner_input.hidden_states->dtype(),
         runner_input.hidden_states->device());
     workspace.fused_moe_output_tokens_capacity = runner_input.hidden_states->shape()[0];
+    // The Moore graph keeps its output alive for the consuming decoder.
+    // Keep it independent of the next eager call's reusable workspace.
+    auto output = workspace.fused_moe_output;
+    if (runtime.isGraphRecording() && runtime.device().type() == infinilm::runtime::Device::Type::kMoore) {
+        output = infinilm::runtime::Tensor::empty(runtime, output->shape(), output->dtype());
+    }
     const auto bias1 = weights.packed_b13
                          ? std::optional<infinilm::runtime::Tensor>{weights.packed_b13}
                          : std::nullopt;
@@ -245,8 +251,8 @@ CudaFusedMoeRunnerOutput CudaFusedMoeRunner::run_fused_core(infinilm::runtime::R
                          : std::nullopt;
     infinilm::execution::submit<infini::ops::MoeFusedDense>(
         runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
-        infini::ops::MoeFusedDense::DefaultConfig(workspace.fused_moe_output->device().type()),
-        workspace.fused_moe_output,
+        infini::ops::MoeFusedDense::DefaultConfig(output->device().type()),
+        output,
         runner_input.hidden_states,
         weights.packed_w13,
         weights.packed_w2,
@@ -258,9 +264,9 @@ CudaFusedMoeRunnerOutput CudaFusedMoeRunner::run_fused_core(infinilm::runtime::R
         align_block_size_,
         bias1,
         bias2);
-    INFINILM_TRACE_OP(MoeFusedDense, workspace.fused_moe_output);
+    INFINILM_TRACE_OP(MoeFusedDense, output);
     return CudaFusedMoeRunnerOutput{
-        workspace.fused_moe_output,
+        output,
     };
 }
 

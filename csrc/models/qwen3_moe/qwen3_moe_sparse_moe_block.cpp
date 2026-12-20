@@ -14,6 +14,7 @@ Qwen3MoeSparseMoeBlock::Qwen3MoeSparseMoeBlock(infinilm::runtime::Runtime &runti
                                                const engine::distributed::RankInfo &rank_info, backends::AttentionBackend attention_backend,
                                                const layers::moe::EPConfig &ep_config) {
     (void)attention_backend;
+    standard_dispatch_ = ep_config.backend == layers::moe::EPBackend::Disabled;
     models::validate_runtime_construction(model_config, runtime, rank_info);
     try {
         gate_ = this->bind_child("gate", std::make_shared<Qwen3MoeTopKRouter>(runtime, model_config, rank_info, ep_config));
@@ -45,6 +46,12 @@ infinilm::runtime::Tensor Qwen3MoeSparseMoeBlock::forward(
         std::tie(routing_weights, selected_experts) = gate_->forward(runtime, flattened);
         topk = {routing_weights, selected_experts, infinilm::runtime::Tensor()};
         borrowed = fused_moe_->forward(runtime, flattened, topk, weights);
+        // Standard TP combines in place. On Moore the graph runner owns
+        // its BF16 output, and the INT8 runner already returns a new tensor.
+        if (standard_dispatch_ && runtime.isGraphRecording()
+            && runtime.device().type() == infinilm::runtime::Device::Type::kMoore) {
+            return borrowed->view({shape[0], shape[1], shape[2]});
+        }
         independent = infinilm::runtime::Tensor::empty(runtime, borrowed->shape(), borrowed->dtype());
         independent->copy_from(runtime, borrowed);
         result = independent->view({shape[0], shape[1], shape[2]});
