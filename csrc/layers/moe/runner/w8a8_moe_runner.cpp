@@ -1,3 +1,11 @@
+// InfiniOps groups the cumulative routing factory with the V4 declarations.
+// Limit access to that generated interface to this translation unit.
+#ifndef INFINI_INTERNAL_V4
+#define INFINI_INTERNAL_V4 1
+#include <infini/ops.h>
+#undef INFINI_INTERNAL_V4
+#endif
+
 #include "cuda_fused_moe_runner.hpp"
 
 #include "execution/submit.hpp"
@@ -81,17 +89,36 @@ CombineInput CudaFusedMoeRunner::run_w8a8(Runtime &runtime, const DispatchOutput
 
     // Both TP8 projections support compact device offsets throughout a
     // 4096-token prefill chunk. Keep other geometries on the original path.
-    const bool device_prefill = num_local_experts_ == 128 && width == 4096
+    const bool qwen_device_routing = num_local_experts_ == 128 && width == 4096
                                 && intermediate_size_per_partition_ == 192 && routes <= 32768;
     if (device == runtime::Device::Type::kMoore && width <= 16384 && intermediate_size_per_partition_ <= 8192
-        && (routes <= 256 || device_prefill) && num_local_experts_ <= 256 && hidden->dtype() == DataType::kBFloat16 && width % 16 == 0 && intermediate_size_per_partition_ % 16 == 0) {
+        && (routes <= 256 || qwen_device_routing) && num_local_experts_ <= 256 && hidden->dtype() == DataType::kBFloat16 && width % 16 == 0 && intermediate_size_per_partition_ % 16 == 0) {
         const std::optional<Tensor> none;
-        auto packed = Tensor::empty(runtime, {routes, width}, hidden->dtype());
         auto offsets = Tensor::empty(runtime, {num_local_experts_ + 1}, DataType::kInt32);
         auto inverse = Tensor::empty(runtime, ids->shape(), DataType::kInt32);
-        execution::submit<ops::MoePermute>(runtime, ops::MoePermute::DefaultConfig(device),
-                                           hidden, ids, none, int64_t{0}, none, packed, offsets, inverse, none, none);
-        auto gate_up = project(runtime, packed, weights.packed_w13, weights.packed_w13_scale, {}, offsets, correct_gate_up_);
+        Tensor gate_up;
+        if (qwen_device_routing && topk == 8 && !correct_gate_up_) {
+            // Cumulative routing returns the end of each expert interval. Prefix
+            // these with zero for GroupedInt8ScaledMm's exclusive offsets.
+            using Routing = ops::MoeInitRoutingQuantV2Cumulative;
+            auto first = offsets->narrow({{0, 0, 1}});
+            auto ends = offsets->narrow({{0, 1, num_local_experts_}});
+            auto codes = Tensor::empty(runtime, {routes, width}, DataType::kInt8);
+            auto scales = Tensor::empty(runtime, {routes}, DataType::kFloat32);
+            execution::submit<ops::Fill>(runtime, ops::Fill::DefaultConfig(device), first, 0.0, first);
+            execution::submit<Routing>(runtime, Routing::DefaultConfig(device), hidden, ids, codes,
+                                       inverse->view({routes}), ends, scales);
+            gate_up = Tensor::empty(runtime, {routes, weights.packed_w13->size(1)}, hidden->dtype());
+            execution::submit<ops::GroupedInt8ScaledMm>(runtime, ops::GroupedInt8ScaledMm::DefaultConfig(device),
+                                                        codes, weights.packed_w13, scales, weights.packed_w13_scale,
+                                                        std::optional<Tensor>{offsets}, gate_up);
+            INFINILM_TRACE_OP(GroupedInt8ScaledMm, gate_up);
+        } else {
+            auto packed = Tensor::empty(runtime, {routes, width}, hidden->dtype());
+            execution::submit<ops::MoePermute>(runtime, ops::MoePermute::DefaultConfig(device),
+                                               hidden, ids, none, int64_t{0}, none, packed, offsets, inverse, none, none);
+            gate_up = project(runtime, packed, weights.packed_w13, weights.packed_w13_scale, {}, offsets, correct_gate_up_);
+        }
         auto activated = Tensor::empty(runtime, {routes, intermediate_size_per_partition_}, hidden->dtype());
         execution::submit<ops::SiluAndMul>(runtime, ops::SiluAndMul::DefaultConfig(device), gate_up, activated);
         auto down = project(runtime, activated, weights.packed_w2, weights.packed_w2_scale, {}, offsets);
