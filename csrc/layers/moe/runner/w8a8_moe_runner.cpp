@@ -79,8 +79,12 @@ CombineInput CudaFusedMoeRunner::run_w8a8(Runtime &runtime, const DispatchOutput
         return {CombineInputFormat::Standard, output, input.topk_output, {}};
     }
 
+    // Both TP8 projections support compact device offsets throughout a
+    // 4096-token prefill chunk. Keep other geometries on the original path.
+    const bool device_prefill = num_local_experts_ == 128 && width == 4096
+                                && intermediate_size_per_partition_ == 192 && routes <= 32768;
     if (device == runtime::Device::Type::kMoore && width <= 16384 && intermediate_size_per_partition_ <= 8192
-        && routes <= 256 && num_local_experts_ <= 256 && hidden->dtype() == DataType::kBFloat16 && width % 16 == 0 && intermediate_size_per_partition_ % 16 == 0) {
+        && (routes <= 256 || device_prefill) && num_local_experts_ <= 256 && hidden->dtype() == DataType::kBFloat16 && width % 16 == 0 && intermediate_size_per_partition_ % 16 == 0) {
         const std::optional<Tensor> none;
         auto packed = Tensor::empty(runtime, {routes, width}, hidden->dtype());
         auto offsets = Tensor::empty(runtime, {num_local_experts_ + 1}, DataType::kInt32);
