@@ -236,3 +236,11 @@ target("test_parallel_topology")
     add_files("test/native/parallel_topology_test.cpp",
               "csrc/engine/distributed/dist_config.cpp")
 target_end()
+
+target("test_qwen3_moe_ascend_layout")
+    set_default(false)
+    set_kind("binary")
+    set_languages("cxx17")
+    add_files("test/native/qwen3_moe_ascend_layout_test.cpp",
+              "csrc/layers/moe/ep/ep_config.cpp")
+target_end()

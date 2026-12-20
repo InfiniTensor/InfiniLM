@@ -1,0 +1,9 @@
+#pragma once
+
+#include <infini/ops.h>
+
+// A pruned installation may omit the entire EP path. API presence alone
+// does not imply that the currently selected device has a provider.
+#if defined(INFINI_OPS_API_NPU_GROUPED_MATMUL) && defined(INFINI_OPS_API_NPU_MOE_GATING_TOP_K) && defined(INFINI_OPS_API_NPU_MOE_INIT_ROUTING_V2) && defined(INFINI_OPS_API_NPU_MOE_FINALIZE_ROUTING) && defined(INFINI_OPS_API_NPU_MOE_DISTRIBUTE_DISPATCH_V2) && defined(INFINI_OPS_API_NPU_MOE_DISTRIBUTE_COMBINE_V2) && defined(INFINI_OPS_API_NPU_MOE_TOKEN_PERMUTE) && defined(INFINI_OPS_API_NPU_MOE_TOKEN_UNPERMUTE)
+#define INFINILM_QWEN3_MOE_EP_OPS 1
+#endif

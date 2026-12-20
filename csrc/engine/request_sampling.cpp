@@ -66,7 +66,7 @@ void sample_request_token(
             return;
         }
         // Other providers may only support reduction of a single row.
-#elif defined(INFINILM_V4_DYNAMIC_OFFSET)
+#else
         if (batched && num_rows <= 32 && device_type == Device::Type::kAscend && logits->is_contiguous() && flat_indices->is_contiguous() && indices->dtype() == DataType::kInt64) {
             execution::submit<infini::ops::Argmax>(
                 runtime, execution::RecordingPolicy::AllowHostReplay,

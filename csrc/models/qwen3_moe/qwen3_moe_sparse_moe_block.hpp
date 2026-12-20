@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <string>
 
 namespace infinilm::models::qwen3_moe {
 
@@ -19,7 +20,29 @@ public:
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
                                       const infinilm::runtime::Tensor &hidden_states) const;
 
-protected:
+private:
+    infinilm::runtime::Tensor forward_ascend(
+        infinilm::runtime::Runtime &runtime,
+        const infinilm::runtime::Tensor &hidden_states) const;
+
+    infinilm::runtime::Tensor forward_prefill(
+        infinilm::runtime::Runtime &runtime,
+        const infinilm::runtime::Tensor &tokens,
+        const infinilm::runtime::Tensor &scores,
+        const infinilm::runtime::Tensor &ids,
+        const infinilm::layers::moe::MoeWeights &weights) const;
+    infinilm::runtime::Tensor compute_experts(
+        infinilm::runtime::Runtime &runtime,
+        const infinilm::runtime::Tensor &tokens,
+        const infinilm::runtime::Tensor &counts,
+        const infinilm::layers::moe::MoeWeights &weights) const;
+
+    std::string ascend_group_;
+    infinicclComm_t ascend_comm_ = nullptr;
+    int64_t ep_size_ = 1;
+    int64_t ep_rank_ = 0;
+    int64_t expert_count_ = 0;
+    size_t top_k_ = 0;
     std::shared_ptr<Qwen3MoeTopKRouter> gate_;
     std::shared_ptr<Qwen3MoeExperts> experts_;
     std::shared_ptr<infinilm::layers::moe::FusedMoE> fused_moe_;
