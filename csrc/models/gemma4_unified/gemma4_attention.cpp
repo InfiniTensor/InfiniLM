@@ -240,29 +240,40 @@ infinilm::runtime::Tensor Gemma4Attention::forward_custom_attention(
     // Reinterpret as [batch*nq, seq, seq] for the 2-D mask add and softmax.
     auto sc = score->view({batch * nq, seq, seq});
 
-    // causal mask: -inf where j > i. Triu(fill(-inf), 1) keeps -inf on j-i>=1.
+    // Mask construction.  One -inf template feeds both the causal mask and (when
+    // the sequence exceeds the window) the sliding-window mask, and the two masks
+    // are folded into a single add before touching the scores.  Previously each
+    // mask allocated its own -inf template and its own seq x seq result, i.e. six
+    // seq x seq passes per sliding layer; this does five.
+    //
+    // The arithmetic is unchanged: both masks only ever write -inf, so adding
+    // them together equals adding them one at a time (-inf + -inf = -inf,
+    // -inf + 0 = -inf, 0 + 0 = 0).
+    const bool use_window =
+        sliding_ && seq > 1 &&
+        static_cast<int64_t>(seq) > static_cast<int64_t>(cfg_sliding_window_);
+
     auto mask = Tensor::empty(runtime, {seq, seq}, dtype);
     submit<infini::ops::Fill>(runtime, pol, infini::ops::Fill::DefaultConfig(dev),
                               mask, -std::numeric_limits<double>::infinity(), mask);
-    auto causal = Tensor::empty(runtime, {seq, seq}, dtype);
-    submit<infini::ops::Triu>(runtime, pol, infini::ops::Triu::DefaultConfig(dev),
-                              mask, int64_t{1}, causal);
-    submit<infini::ops::Add>(runtime, pol, infini::ops::Add::DefaultConfig(dev),
-                             sc, causal, sc);
 
-    // sliding window: -inf where j < i-(W-1), i.e. j-i <= -W.
-    // Tril(fill(-inf), -W) keeps -inf where j-i <= -W.
-    if (sliding_ && seq > 1 && static_cast<int64_t>(seq) > static_cast<int64_t>(cfg_sliding_window_)) {
-        int64_t W = static_cast<int64_t>(cfg_sliding_window_);
-        auto wmask = Tensor::empty(runtime, {seq, seq}, dtype);
-        submit<infini::ops::Fill>(runtime, pol, infini::ops::Fill::DefaultConfig(dev),
-                                  wmask, -std::numeric_limits<double>::infinity(), wmask);
+    // causal: -inf where j > i  ->  Triu(mask, 1)
+    auto combined = Tensor::empty(runtime, {seq, seq}, dtype);
+    submit<infini::ops::Triu>(runtime, pol, infini::ops::Triu::DefaultConfig(dev),
+                              mask, int64_t{1}, combined);
+
+    if (use_window) {
+        // sliding window: -inf where j <= i - W  ->  Tril(mask, -W)
+        const int64_t W = static_cast<int64_t>(cfg_sliding_window_);
         auto wtril = Tensor::empty(runtime, {seq, seq}, dtype);
         submit<infini::ops::Tril>(runtime, pol, infini::ops::Tril::DefaultConfig(dev),
-                                  wmask, static_cast<int64_t>(-W), wtril);
+                                  mask, -W, wtril);
         submit<infini::ops::Add>(runtime, pol, infini::ops::Add::DefaultConfig(dev),
-                                 sc, wtril, sc);
+                                 combined, wtril, combined);
     }
+
+    submit<infini::ops::Add>(runtime, pol, infini::ops::Add::DefaultConfig(dev),
+                             sc, combined, sc);
     runtime.syncStream();
 
     submit<infini::ops::Softmax>(runtime, pol, infini::ops::Softmax::DefaultConfig(dev),
