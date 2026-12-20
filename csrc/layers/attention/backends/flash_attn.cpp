@@ -33,7 +33,8 @@ infinilm::runtime::Tensor FlashAttentionImpl::forward(const AttentionLayer &laye
                                                       infinilm::runtime::Tensor &kv_cache,
                                                       const infinilm::global_state::AttentionMetadata &attn_metadata,
                                                       infinilm::runtime::Runtime &runtime,
-                                                      bool pre_transpose) const {
+                                                      bool pre_transpose,
+                                                      const QkNormRopeUpdate *transform) const {
     runtime.assertOwnerThread();
     if (!query || !key || !value || !kv_cache) {
         throw std::invalid_argument("Flash Attention requires non-null Q/K/V and KV cache tensors");
@@ -65,7 +66,7 @@ infinilm::runtime::Tensor FlashAttentionImpl::forward(const AttentionLayer &laye
     }
 
     // 1. update paged kv cache
-    auto [k_total, v_total] = do_kv_cache_update(layer, key, value, kv_cache, slot_mapping.value(), runtime);
+    auto [k_total, v_total] = do_kv_cache_update(layer, key, value, kv_cache, slot_mapping.value(), runtime, transform);
 
     // 2. Compute attention
     auto attn_output = infinilm::runtime::Tensor::empty(
@@ -132,12 +133,35 @@ std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> FlashAttentionI
                                                                                                         const infinilm::runtime::Tensor value,
                                                                                                         infinilm::runtime::Tensor &kv_cache,
                                                                                                         const infinilm::runtime::Tensor slot_mapping,
-                                                                                                        infinilm::runtime::Runtime &runtime) const {
+                                                                                                        infinilm::runtime::Runtime &runtime,
+                                                                                                        const QkNormRopeUpdate *transform) const {
     auto k_cache_layer = kv_cache->narrow({{0, 0, 1}})->squeeze(0);
     auto v_cache_layer = kv_cache->narrow({{0, 1, 1}})->squeeze(0);
     const auto &paged_mapping = slot_mapping;
     const auto paged_config = infinilm::execution::paged_cache_checks::validate(
         runtime, k_cache_layer, v_cache_layer, key, value, paged_mapping);
+    if (transform) {
+#if defined(INFINI_OPS_HAS_FUSED_QK_RMS_NORM_ROPE_CACHE) && defined(INFINI_OPS_HAS_FUSED_QK_RMS_NORM_ROPE)
+        using Store = infini::ops::FusedQkRmsNormRopeCache;
+        using Normalize = infini::ops::FusedQkRmsNormRope;
+        const auto &t = *transform;
+        if (paged_config && k_cache_layer->ndim() == 4 && k_cache_layer->size(1) == 256
+            && k_cache_layer->is_contiguous() && v_cache_layer->is_contiguous()
+            && paged_mapping->is_contiguous() && paged_mapping->dtype() == infinilm::runtime::DataType::kInt64
+            && k_cache_layer->dtype() == key->dtype() && v_cache_layer->dtype() == key->dtype()
+            && !Store::active_implementation_indices(runtime.device().type()).empty()) {
+            infinilm::execution::submit<Store>(runtime, Store::DefaultConfig(runtime.device().type()),
+                t.query, key, t.qw, t.kw, t.epsilon, t.positions, t.cosine, t.sine,
+                value, paged_mapping, k_cache_layer, v_cache_layer);
+            INFINILM_TRACE_OP(PagedCaching, k_cache_layer);
+            return {k_cache_layer, v_cache_layer};
+        }
+        infinilm::execution::submit<Normalize>(runtime, Normalize::DefaultConfig(runtime.device().type()),
+            t.query, key, t.qw, t.kw, t.epsilon, t.positions, t.cosine, t.sine);
+#else
+        throw std::logic_error("Requested QK cache transform is unavailable");
+#endif
+    }
     if (paged_config) {
         const auto paged_tokens = paged_mapping->size(0);
         const infini::ops::Tensor paged_scale{nullptr, {1}, infinilm::runtime::DataType::kFloat32, runtime.device()};

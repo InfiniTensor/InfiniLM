@@ -53,7 +53,8 @@ infinilm::runtime::Tensor AttentionLayer::forward(
     infinilm::runtime::Tensor &query,
     infinilm::runtime::Tensor &key,
     infinilm::runtime::Tensor &value,
-    infinilm::global_state::ForwardContext &forward_context) const {
+    infinilm::global_state::ForwardContext &forward_context,
+    const backends::QkNormRopeUpdate *transform) const {
     if (layer_idx_ >= forward_context.kv_cache_vec.size()) {
         throw std::runtime_error("AttentionLayer: KV cache is missing for this layer");
     }
@@ -69,9 +70,12 @@ infinilm::runtime::Tensor AttentionLayer::forward(
                 &attn_backend_impl_)) {
         return (*flash_impl)->forward(*this, query, key, value, kv_cache,
                                       attn_metadata, runtime,
-                                      forward_context.pre_transpose);
+                                      forward_context.pre_transpose, transform);
     }
 
+    if (transform) {
+        throw std::logic_error("Paged QK cache transforms require the Flash backend");
+    }
     return std::visit(
         [&](auto &impl_ptr) -> infinilm::runtime::Tensor {
             return impl_ptr->forward(*this, query, key, value, kv_cache,

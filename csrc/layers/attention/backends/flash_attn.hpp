@@ -13,6 +13,13 @@ class Runtime;
 
 namespace infinilm::layers::attention::backends {
 
+// Per-call projection metadata. Graph submission records the tensor
+// owners individually and never retains a pointer to this descriptor.
+struct QkNormRopeUpdate {
+    infinilm::runtime::Tensor query, qw, kw, positions, cosine, sine;
+    float epsilon;
+};
+
 class FlashAttentionImpl {
 public:
     FlashAttentionImpl(size_t num_heads,
@@ -39,14 +46,16 @@ public:
                                       infinilm::runtime::Tensor &kv_cache,
                                       const infinilm::global_state::AttentionMetadata &attn_metadata,
                                       infinilm::runtime::Runtime &runtime,
-                                      bool pre_transpose = false) const;
+                                      bool pre_transpose = false,
+                                      const QkNormRopeUpdate *transform = nullptr) const;
 
     std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> do_kv_cache_update(const AttentionLayer &layer,
                                                                                         const infinilm::runtime::Tensor key,
                                                                                         const infinilm::runtime::Tensor value,
                                                                                         infinilm::runtime::Tensor &kv_cache,
                                                                                         const infinilm::runtime::Tensor slot_mapping,
-                                                                                        infinilm::runtime::Runtime &runtime) const;
+                                                                                        infinilm::runtime::Runtime &runtime,
+                                                                                        const QkNormRopeUpdate *transform = nullptr) const;
 
 private:
     size_t num_heads_;
