@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <cstdio>
 #include "base_linear.hpp"
 #include "../../weights/weights.hpp"
 #include "../quantization/w4_marlin_adapter.hpp"
@@ -35,11 +37,13 @@ infinilm::runtime::DataType dense_output_dtype(
 BaseLinear::BaseLinear(infinilm::runtime::Runtime &runtime, size_t in_features, size_t out_features,
                        std::shared_ptr<infinilm::quantization::BaseQuantization> quantization,
                        bool bias, const infinilm::runtime::DataType &dtype,
-                       int split_dim, int tp_rank, int tp_size, int tp_num_heads)
-    : in_features_(in_features), out_features_(out_features), has_bias_(bias), dtype_(dtype),
+                       int split_dim, int tp_rank, int tp_size, int tp_num_heads,
+                       bool skip_weight)
+    : skip_weight_(skip_weight || skip_next_weight()), in_features_(in_features), out_features_(out_features), has_bias_(bias), dtype_(dtype),
       output_dtype_(dense_output_dtype(quantization, runtime.device(), dtype, bias)),
       split_dim_(split_dim), loading_tp_rank_(tp_rank), loading_tp_size_(tp_size),
       quantization_(std::move(quantization)) {
+    skip_next_weight() = false;  // one-shot
     runtime.assertOwnerThread();
     if (runtime.isGraphRecording()) {
         throw std::logic_error("Linear construction requires eager Runtime");
@@ -49,8 +53,16 @@ BaseLinear::BaseLinear(infinilm::runtime::Runtime &runtime, size_t in_features, 
         throw std::invalid_argument("Invalid explicit Linear construction geometry");
     }
     device_ = runtime.device();
-    const auto layout = quantization_->get_param_layout(
+    auto layout = quantization_->get_param_layout(
         in_features, out_features, split_dim, tp_rank, tp_size, tp_num_heads, dtype, bias);
+    // Tied heads skip the weight allocation entirely: the caller re-binds the
+    // name to another module's storage right after construction, and a private
+    // copy of a vocab-sized matrix does not fit beside the real weights.
+    if (skip_weight_) {
+        layout.erase(std::remove_if(layout.begin(), layout.end(),
+                                    [](const auto &d) { return d.name == "weight"; }),
+                     layout.end());
+    }
     // Validate the entire layout before its first Parameter allocation.
     for (const auto &desc : layout) {
         if (desc.tp_size <= 0 || desc.tp_rank < 0 || desc.tp_rank >= desc.tp_size || desc.tp_num_heads < -1

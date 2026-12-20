@@ -31,6 +31,12 @@ public:
         const infinilm::runtime::Tensor &input_ids,
         infinilm::global_state::ForwardContext &forward_context) const;
 
+    // Tied-head support: lm_head shares this storage instead of allocating a
+    // second vocab-sized matrix.  See gemma4_for_conditional_generation.cpp.
+    infinilm::runtime::Tensor embed_tokens_weight() const {
+        return embed_tokens_->weight();
+    }
+
     // Test/diagnostic hook: when set, forward_hidden() reports per-layer
     // last-token hidden statistics through this callback (layer index, mean,
     // std, first four values).  Null by default, so production paths are
