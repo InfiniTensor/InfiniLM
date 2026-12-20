@@ -187,11 +187,6 @@ infinilm::runtime::Tensor Qwen3Attention::forward_paged_(const infinilm::runtime
     auto q_reshaped = q->view({seq_len, num_attention_heads_, head_dim_});
     auto k_reshaped = k->view({seq_len, num_key_value_heads_, head_dim_});
     auto v_reshaped = v->view({seq_len, num_key_value_heads_, head_dim_});
-    if (!use_fused_qk_rms_norm_ && !use_fused_qk_norm_) {
-        q_reshaped = q_norm_->forward(*forward_context.runtime, q_reshaped);
-        k_reshaped = k_norm_->forward(*forward_context.runtime, k_reshaped);
-    }
-
     // 3. Prepare position_ids for RoPE
     auto pos_shape = position_ids->shape();
     infinilm::runtime::Tensor pos_ids_for_rope = position_ids;
@@ -204,9 +199,29 @@ infinilm::runtime::Tensor Qwen3Attention::forward_paged_(const infinilm::runtime
         throw std::runtime_error("Unexpected position_ids shape");
     }
 
-    // 4. Apply RoPE to QK
-    rotary_emb_->forward(*forward_context.runtime, q_reshaped, pos_ids_for_rope, true);
-    rotary_emb_->forward(*forward_context.runtime, k_reshaped, pos_ids_for_rope, true);
+#if defined(INFINI_OPS_HAS_FUSED_QK_RMS_NORM_ROPE)
+    using Fused = infini::ops::FusedQkRmsNormRope;
+    const auto &cosine = rotary_emb_->cos_cache();
+    const auto &sine = rotary_emb_->sin_cache();
+    if (!use_fused_qk_rms_norm_ && !use_fused_qk_norm_ && head_dim_ == 128 && seq_len <= 16
+        && q_reshaped->dtype() == infinilm::runtime::DataType::kBFloat16
+        && cosine && sine && cosine->ndim() == 2 && cosine->size(1) == 64
+        && cosine->dtype() == q_reshaped->dtype() && pos_ids_for_rope->dtype() == infinilm::runtime::DataType::kInt64
+        && pos_ids_for_rope->is_contiguous() && !Fused::active_implementation_indices(device_.type()).empty()) {
+        infinilm::execution::submit<Fused>(*forward_context.runtime, Fused::DefaultConfig(device_.type()),
+                                          q_reshaped, k_reshaped, q_norm_->weight(), k_norm_->weight(),
+                                          static_cast<float>(q_norm_->eps()), pos_ids_for_rope, cosine, sine);
+    } else
+#endif
+    {
+        if (!use_fused_qk_rms_norm_ && !use_fused_qk_norm_) {
+            q_reshaped = q_norm_->forward(*forward_context.runtime, q_reshaped);
+            k_reshaped = k_norm_->forward(*forward_context.runtime, k_reshaped);
+        }
+        // 4. Apply RoPE to QK
+        rotary_emb_->forward(*forward_context.runtime, q_reshaped, pos_ids_for_rope, true);
+        rotary_emb_->forward(*forward_context.runtime, k_reshaped, pos_ids_for_rope, true);
+    }
 
     // 5. Attn Backend calculate
     auto attn_output = attn_->forward(q_reshaped, k_reshaped, v_reshaped, forward_context);
