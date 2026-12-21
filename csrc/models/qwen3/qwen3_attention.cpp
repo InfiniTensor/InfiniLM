@@ -208,13 +208,13 @@ infinilm::runtime::Tensor Qwen3Attention::forward_paged_(const infinilm::runtime
         && cosine && sine && cosine->ndim() == 2 && cosine->size(1) == 64
         && cosine->dtype() == q_reshaped->dtype() && pos_ids_for_rope->dtype() == infinilm::runtime::DataType::kInt64
         && pos_ids_for_rope->is_contiguous() && !Fused::active_implementation_indices(device_.type()).empty()) {
-#if defined(INFINI_OPS_HAS_FUSED_QK_RMS_NORM_ROPE_CACHE)
+#if defined(INFINI_OPS_HAS_FUSED_QK_RMSNORM_MROPE_CACHE_OUT)
         if (device_.type() == infinilm::runtime::Device::Type::kMoore
             && attention_backend_ == ::infinilm::backends::AttentionBackend::FLASH_ATTN
-            && num_key_value_heads_ == 1 && v_reshaped->stride(2) == 1) {
+            && num_key_value_heads_ == 1 && v_reshaped->stride(2) == 1 && rotary_emb_->cos_sin_cache()) {
             const layers::attention::backends::QkNormRopeUpdate update{
                 q_reshaped, q_norm_->weight(), k_norm_->weight(), pos_ids_for_rope, cosine, sine,
-                static_cast<float>(q_norm_->eps())};
+                rotary_emb_->cos_sin_cache(), static_cast<float>(q_norm_->eps())};
             auto output = attn_->forward(q_reshaped, k_reshaped, v_reshaped, forward_context, &update);
             return o_proj_->forward(*forward_context.runtime, output);
         }

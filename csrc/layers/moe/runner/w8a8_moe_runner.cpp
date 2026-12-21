@@ -1,11 +1,3 @@
-// InfiniOps groups the cumulative routing factory with the V4 declarations.
-// Limit access to that generated interface to this translation unit.
-#ifndef INFINI_INTERNAL_V4
-#define INFINI_INTERNAL_V4 1
-#include <infini/ops.h>
-#undef INFINI_INTERNAL_V4
-#endif
-
 #include "cuda_fused_moe_runner.hpp"
 
 #include "execution/submit.hpp"
@@ -23,6 +15,11 @@ using runtime::DataType;
 using runtime::Runtime;
 using runtime::Tensor;
 namespace ops = infini::ops;
+
+#if defined(INFINI_OPS_HAS_MOE_GROUPED_MATMUL) && defined(INFINI_OPS_HAS_MOE_INIT_ROUTING_QUANT_V2_CUMULATIVE) \
+    && defined(INFINI_OPS_HAS_SILU_AND_MUL_PER_BLOCK_QUANT)
+#define INFINILM_HAS_QWEN_ROUTED_QUANT 1
+#endif
 
 Tensor project(Runtime &runtime, const Tensor &input, const Tensor &weight, const Tensor &weight_scale,
                const std::vector<int64_t> &offsets, const std::optional<Tensor> &device_offsets = std::nullopt,
@@ -97,7 +94,12 @@ CombineInput CudaFusedMoeRunner::run_w8a8(Runtime &runtime, const DispatchOutput
         auto offsets = Tensor::empty(runtime, {num_local_experts_ + 1}, DataType::kInt32);
         auto inverse = Tensor::empty(runtime, ids->shape(), DataType::kInt32);
         Tensor gate_up;
-        const bool route_quant = qwen_device_routing && topk == 8 && !correct_gate_up_;
+        Tensor down;
+#if defined(INFINILM_HAS_QWEN_ROUTED_QUANT)
+        const bool route_quant = qwen_device_routing && topk == 8 && !correct_gate_up_
+                              && !ops::MoeInitRoutingQuantV2Cumulative::active_implementation_indices(device).empty()
+                              && !ops::MoeGroupedMatmul::active_implementation_indices(device).empty()
+                              && !ops::SiluAndMulPerBlockQuant::active_implementation_indices(device).empty();
         const bool cumulative = route_quant && routes > 8 && routes <= 256;
         auto ends = offsets->narrow({{0, 1, num_local_experts_}});
         auto project_codes = [&](const Tensor &codes, const Tensor &scales,
@@ -129,21 +131,25 @@ CombineInput CudaFusedMoeRunner::run_w8a8(Runtime &runtime, const DispatchOutput
             execution::submit<Routing>(runtime, Routing::DefaultConfig(device), hidden, ids, codes,
                                        inverse->view({routes}), ends, scales);
             gate_up = project_codes(codes, scales, weights.packed_w13, weights.packed_w13_scale);
-        } else {
+        } else
+#endif
+        {
             auto packed = Tensor::empty(runtime, {routes, width}, hidden->dtype());
             execution::submit<ops::MoePermute>(runtime, ops::MoePermute::DefaultConfig(device),
                                                hidden, ids, none, int64_t{0}, none, packed, offsets, inverse, none, none);
             gate_up = project(runtime, packed, weights.packed_w13, weights.packed_w13_scale, {}, offsets, correct_gate_up_);
         }
-        Tensor down;
-        if (qwen_device_routing) {
+#if defined(INFINILM_HAS_QWEN_ROUTED_QUANT)
+        if (qwen_device_routing && !ops::SiluAndMulPerBlockQuant::active_implementation_indices(device).empty()) {
             using Activate = ops::SiluAndMulPerBlockQuant;
             auto codes = Tensor::empty(runtime, {routes, intermediate_size_per_partition_}, DataType::kInt8);
             auto scales = Tensor::empty(runtime, {routes, 1}, DataType::kFloat32);
             execution::submit<Activate>(runtime, Activate::DefaultConfig(device), gate_up, none,
                                         int64_t{192}, DataType::kInt8, false, codes, scales);
             down = project_codes(codes, scales, weights.packed_w2, weights.packed_w2_scale);
-        } else {
+        } else
+#endif
+        {
             auto activated = Tensor::empty(runtime, {routes, intermediate_size_per_partition_}, hidden->dtype());
             execution::submit<ops::SiluAndMul>(runtime, ops::SiluAndMul::DefaultConfig(device), gate_up, activated);
             down = project(runtime, activated, weights.packed_w2, weights.packed_w2_scale, {}, offsets);

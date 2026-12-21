@@ -1,5 +1,4 @@
 #include "flash_attn.hpp"
-#include "../../../execution/submit.hpp"
 #include "attention_layer.hpp"
 
 #include "../../../execution/paged_cache_checks.hpp"
@@ -141,8 +140,8 @@ std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> FlashAttentionI
     const auto paged_config = infinilm::execution::paged_cache_checks::validate(
         runtime, k_cache_layer, v_cache_layer, key, value, paged_mapping);
     if (transform) {
-#if defined(INFINI_OPS_HAS_FUSED_QK_RMS_NORM_ROPE_CACHE) && defined(INFINI_OPS_HAS_FUSED_QK_RMS_NORM_ROPE)
-        using Store = infini::ops::FusedQkRmsNormRopeCache;
+#if defined(INFINI_OPS_HAS_FUSED_QK_RMSNORM_MROPE_CACHE_OUT) && defined(INFINI_OPS_HAS_FUSED_QK_RMS_NORM_ROPE)
+        using Store = infini::ops::FusedQkRmsnormMropeCacheOut;
         using Normalize = infini::ops::FusedQkRmsNormRope;
         const auto &t = *transform;
         if (paged_config && k_cache_layer->ndim() == 4 && k_cache_layer->size(1) == 256
@@ -150,11 +149,23 @@ std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> FlashAttentionI
             && paged_mapping->is_contiguous() && paged_mapping->dtype() == infinilm::runtime::DataType::kInt64
             && k_cache_layer->dtype() == key->dtype() && v_cache_layer->dtype() == key->dtype()
             && !Store::active_implementation_indices(runtime.device().type()).empty()) {
-            infinilm::execution::submit<Store>(runtime, Store::DefaultConfig(runtime.device().type()),
-                t.query, key, t.qw, t.kw, t.epsilon, t.positions, t.cosine, t.sine,
-                value, paged_mapping, k_cache_layer, v_cache_layer);
-            INFINILM_TRACE_OP(PagedCaching, k_cache_layer);
-            return {k_cache_layer, v_cache_layer};
+            // Text-only RoPE uses the temporal row. Broadcast the positions
+            // and flatten the NHD pages without any copies or graph nodes.
+            const auto positions = t.positions->as_strided({3, t.positions->size(0)}, {0, 1});
+            const auto kc = k_cache_layer->view({k_cache_layer->numel() / 128, 128});
+            const auto vc = v_cache_layer->view({v_cache_layer->numel() / 128, 128});
+            const auto config = Store::DefaultConfig(runtime.device().type());
+            using infinilm::execution::detail::view;
+            if (Store::CanMake(config, view(t.query), view(key), view(value), view(t.qw), view(t.kw),
+                               view(positions), view(t.cos_sin), view(paged_mapping), true,
+                               int64_t{64}, int64_t{0}, int64_t{0}, false, t.epsilon, false,
+                               view(t.query), view(key), view(kc), view(vc))) {
+                infinilm::execution::submit<Store>(
+                    runtime, config, t.query, key, value, t.qw, t.kw, positions, t.cos_sin, paged_mapping,
+                    true, int64_t{64}, int64_t{0}, int64_t{0}, false, t.epsilon, false, t.query, key, kc, vc);
+                INFINILM_TRACE_OP(FusedQkRmsnormMropeCacheOut, k_cache_layer);
+                return {k_cache_layer, v_cache_layer};
+            }
         }
         infinilm::execution::submit<Normalize>(runtime, Normalize::DefaultConfig(runtime.device().type()),
             t.query, key, t.qw, t.kw, t.epsilon, t.positions, t.cosine, t.sine);

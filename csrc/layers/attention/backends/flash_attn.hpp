@@ -16,7 +16,7 @@ namespace infinilm::layers::attention::backends {
 // Per-call projection metadata. Graph submission records the tensor
 // owners individually and never retains a pointer to this descriptor.
 struct QkNormRopeUpdate {
-    infinilm::runtime::Tensor query, qw, kw, positions, cosine, sine;
+    infinilm::runtime::Tensor query, qw, kw, positions, cosine, sine, cos_sin;
     float epsilon;
 };
 

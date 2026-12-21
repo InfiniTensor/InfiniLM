@@ -103,6 +103,7 @@ public:
     // Nonpacked/MRoPE tables remain contiguous. Copy the returned Tensor value to
     // retain its shared storage beyond the RoPE lifetime, not this const reference.
     const Tensor &sin_cache() const { return sin_cache_; }
+    const Tensor &cos_sin_cache() const { return cos_sin_cache_; }
     const Tensor &cos_cache() const { return cos_cache_; }
 #if defined(INFINILM_V4_DYNAMIC_OFFSET)
     const Tensor &interleaved_sin_cache() const { return interleaved_sin_cache_; }
