@@ -908,6 +908,22 @@ void PagedCompiler::compile() {
             candidate_decode.emplace(
                 std::make_pair(b, size_t{0}),
                 capture_decode(b, graph_blocks_per_request, candidate_holder, 0));
+#if !defined(INFINILM_V4_DYNAMIC_OFFSET) && !defined(INFINILM_V4_FULL_INT8)
+            // A one-page table avoids dispatching empty MHA splits on short
+            // sequences. Keep the full-width graph for all other layouts.
+            if (b >= 8 && b <= 16 && graph_blocks_per_request > 1 && graph_blocks_per_request <= 32
+                && paged_config->block_size() == kBoundedDecodePageSize
+                && runtime_.device().type() == infinilm::runtime::Device::Type::kMoore
+                && graph_config_.pp_size == 1 && graph_config_.attention_backend == backends::AttentionBackend::FLASH_ATTN
+                && model_config && model_->supports_kv_only_prepare()
+                && model_config->get_or<size_t>("num_attention_heads", 0) == 8 * static_cast<size_t>(graph_config_.tp_size)
+                && model_config->get_or<size_t>("num_key_value_heads", 0) == 8 * static_cast<size_t>(graph_config_.tp_size)
+                && model_config->get_or<size_t>("head_dim", 0) == 128
+                && model_config->get_kv_quant_scheme() == quantization::KVQuantAlgo::NONE) {
+                candidate_decode.emplace(std::make_pair(b, kBoundedDecodePageSize),
+                                         capture_decode(b, 1, candidate_holder, 0));
+            }
+#endif
 #if defined(INFINILM_V4_FULL_INT8)
         }
 
@@ -1206,6 +1222,20 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
             return {nullptr, nullptr};
         }
         selected_result = &general_result->second;
+#if !defined(INFINILM_V4_DYNAMIC_OFFSET) && !defined(INFINILM_V4_FULL_INT8)
+        if (logical_bound == 0 && block_per_req == 1 && batch_size >= 8) {
+            const auto single = compiled_map_decode_.find(std::make_pair(batch_size, kBoundedDecodePageSize));
+            if (single != compiled_map_decode_.end()
+                && is_cpu_contiguous_tensor(input.total_sequence_lengths, infinilm::runtime::DataType::kInt32, {batch_size})) {
+                const auto *lengths = reinterpret_cast<const int32_t *>(input.total_sequence_lengths.value()->data());
+                if (std::all_of(lengths, lengths + batch_size, [](int32_t length) {
+                        return length > 0 && static_cast<size_t>(length) <= kBoundedDecodePageSize;
+                    })) {
+                    selected_result = &single->second;
+                }
+            }
+        }
+#endif
 #if defined(INFINILM_V4_DYNAMIC_OFFSET)
         if (!input.target_hidden_states && logical_bound == 0
             && input.input_ids.value()->device().type() == cpu_kind
