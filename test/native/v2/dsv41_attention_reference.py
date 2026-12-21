@@ -1,4 +1,7 @@
-"""Offline Hygon differential. Only run with trusted source and checkpoint directories (executes selected Python functions)."""
+"""Offline Hygon differential. Run emit, paged_latent_test CONFIG, then check
+in the same scratch directory. Only use trusted source and checkpoint
+directories: this executes selected Python functions from both.
+"""
 
 import argparse
 import ast
@@ -326,6 +329,29 @@ def probe(layer, tp, rank):
         max_err=float((att.float() - target).abs().max()),
     )
     assert data["stored_key_misses"] == 0
+    assert max(data["output_only"], data["index_query"], data["head_weights"]) < 0.01
+    if layer == 2:
+        # One row stream is identical to the solo case. GEMM dimensions
+        # change with packing, so compare floats by error and IDs exactly.
+        for name, solo in [
+            ("packed", contribution),
+            ("packed-out", att),
+            ("packed-kv", kv),
+            ("packed-keys", k),
+            ("packed-iq", native_iq),
+            ("packed-ids", ids),
+        ]:
+            value = get(name, solo.dtype).view_as(solo)
+            replay = get("graph-" + name, solo.dtype).view_as(solo)
+            assert torch.equal(value, replay), name
+            if name == "packed-ids":
+                assert torch.equal(value, solo)
+            else:
+                data[name] = rel(value, solo)
+                assert data[name] < 0.01, (name, data[name])
+        assert torch.equal(
+            get("packed-q", torch.bfloat16), get("graph-packed-q", torch.bfloat16)
+        )
     assert (
         data["kv_rel"] < 0.005 and data["key_rel"] < 0.005 and data["projection"] < 0.02
     )
