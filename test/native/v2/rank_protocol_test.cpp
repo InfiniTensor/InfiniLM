@@ -9,6 +9,8 @@ int main() {
     plan.input_ids = {111, 222, 333};
     plan.position_ids = {3, 0, 1};
     plan.slot_mapping = {3, 64, 65};
+    plan.initial_states = {2, 0};
+    plan.final_states = {2, 1};
     plan.past_lengths = {3, 0};
     plan.total_lengths = {4, 2};
     plan.input_offsets = {0, 1, 3};
@@ -27,6 +29,7 @@ int main() {
     assert(copy.previous.sequence == 9 && copy.source_rows == plan.source_rows);
     assert(copy.table_version == 17 && copy.pages == plan.pages);
     assert(copy.input_ids == plan.input_ids && copy.sampling_rows == plan.sampling_rows);
+    assert(copy.initial_states == plan.initial_states && copy.final_states == plan.final_states);
     assert(copy.replica_tokens == plan.replica_tokens && copy.global_has_prefill);
 
     auto stale = ipc::encode(11, plan);
