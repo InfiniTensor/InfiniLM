@@ -60,9 +60,9 @@ struct RankTicket {
     }
 
     Views stage(runtime::Runtime &rt, const Fields &fields, const Tensor &previous,
-                                const std::vector<size_t> &source_rows, const Tensor &source_table,
-                                const std::shared_ptr<runtime::Memory> &fixed_gpu = {}, size_t fixed_width = 0,
-                                size_t piecewise_rows = 0) {
+                const std::vector<size_t> &source_rows, const Tensor &source_table,
+                const std::shared_ptr<runtime::Memory> &fixed_gpu = {}, size_t fixed_width = 0,
+                size_t piecewise_rows = 0) {
         prepare_event(rt);
         padded_prefill_graph = false;
         piecewise_graph = fixed_gpu && piecewise_rows;
