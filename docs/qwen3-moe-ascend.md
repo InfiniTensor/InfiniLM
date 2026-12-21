@@ -37,7 +37,7 @@ can be enabled for up to 16 tokens with INFINILM_ASCEND_LOCAL_MOE=1 or for
 all batch sizes with INFINILM_ASCEND_LOCAL_MOE=all. Prefill activation
 buffers scale with the token budget times the number of selected experts.
 
-## Measuring throughput
+## Measuring 235B throughput
 
 Launch the server with paged flash attention, graph capture, 128-token blocks,
 a context limit of 8192, greedy sampling and prefix caching disabled.
@@ -57,6 +57,39 @@ token separately. Verify exact prompt and completion lengths from streamed
 usage. Divide total generated tokens by the interval between the first
 client submission and the last completed response. Use the same warmup,
 requests and device set for each engine.
+
+## Qwen3-30B-A3B-Instruct-2507 BF16
+
+On four logical devices, use TP4 and EP4. Keep the parallel I/O, exact KV
+allocation, local routing, fused QK decode, model length and HCCL settings
+above. Override the expert shard count before loading. Each pair of ranks
+then shares 64 experts, with 384 intermediate channels per rank.
+
+```sh
+export INFINILM_ASCEND_EXPERT_SHARDS=2
+export INFINILM_GRAPH_BATCH_SIZES=1,2,3,4,6,8,10,12,14,15,16
+export INFINILM_MAX_NUM_BATCHED_TOKENS=4096
+export INFINILM_PREFILL_COALESCE_MS=25
+export INFINILM_GRAPH_MAX_BLOCKS_PER_REQUEST=64
+```
+
+Use `--tp=4 --ep=4 --enable-paged-attn --attn=flash-attn --enable-graph
+--pre-transpose --block-size=128 --max-batch-size=16 --num-blocks=1088
+--chunked-prefill-size=1024 --max-cache-len=8192 --max-new-tokens=4096`.
+Use greedy sampling and disable prefix caching for fixed-length comparisons.
+
+Size the captured graph for the largest combined prompt and generation
+length served by that deployment. For up to 2048 total tokens, set
+`INFINILM_GRAPH_MAX_BLOCKS_PER_REQUEST=16` and `--num-blocks=320`.
+This reduces masked attention work over unused pages. Keep the 64-block
+profile when requests may exceed 2048 tokens. Both profiles allow 16
+active requests. Restart the service when changing the profile.
+
+For contiguous BF16 expert banks, `--pre-transpose` requests packing only
+when the backend registers both the layout conversion and the grouped
+matrix multiplication provider and returns a compatible storage shape.
+Without this flag, the original expert layout is retained. The 235B
+four-shard configuration keeps its existing transposed down projection.
 
 ## Build and verification
 

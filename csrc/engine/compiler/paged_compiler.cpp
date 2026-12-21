@@ -811,10 +811,11 @@ void PagedCompiler::compile() {
                 // Inactive columns can reference any allocated physical block.
                 // The fixed-width kernel excludes their tokens using the mask.
                 auto &table = input.block_tables.value();
-                std::vector<int32_t> pages(b * block_per_req, 0);
+                std::vector<int32_t> pages(b * block_per_req);
                 std::vector<uint8_t> mask(b * bound, 1);
                 for (size_t row = 0; row < b; ++row) {
-                    pages[row * block_per_req] = static_cast<int32_t>(row);
+                    std::fill_n(pages.begin() + row * block_per_req, block_per_req,
+                                static_cast<int32_t>(row));
                     mask[row * bound] = 0;
                 }
                 runtime_.memcpyH2D(table->data(), pages.data(), table->nbytes(), false);
@@ -1358,7 +1359,13 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
                 })) {
                 return {nullptr, nullptr};
             }
-            std::copy_n(row_ids, pages, blocks.begin() + row * compiled_block_per_req);
+            auto dst = blocks.begin() + row * compiled_block_per_req;
+            std::copy_n(row_ids, pages, dst);
+            // The attention backend can fetch masked pages before applying
+            // the mask. Keep padding local to this sequence to avoid sending
+            // every row to the same physical page. The tail page remains
+            // valid when earlier pages are shared by multiple sequences.
+            std::fill_n(dst + pages, compiled_block_per_req - pages, row_ids[pages - 1]);
             std::fill_n(mask.begin() + row * bound, length, uint8_t{0});
         }
 
