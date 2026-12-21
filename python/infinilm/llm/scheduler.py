@@ -21,6 +21,8 @@ if _v4_profile == "channel_int8":
 else:
     import janus
 
+    from infinilm.llm.priority_request_queue import RunningRequestQueue
+
 from infinilm.llm.cache_manager import BlockManager
 from infinilm.llm.mamba_snapshot_pool import build_mamba_caches
 
@@ -948,7 +950,7 @@ class Scheduler:
                     "NSA owner slice excludes connectors and recurrent cache"
                 )
             self.waiting_queue = janus.Queue()
-            self.running_queue = janus.Queue()
+            self.running_queue = RunningRequestQueue()
             self.max_batch_size = max_batch_size
 
             self.finished_receiving_kv_req_ids: set[str] = set()
@@ -2609,20 +2611,9 @@ class Scheduler:
     else:
 
         def _schedule_running(self, scheduled_requests, seen_request_objects, limit):
-            # Process Running queue (decode phase)
-            running_requests = []
-            while True:
-                try:
-                    running_requests.append(self.running_queue.sync_q.get_nowait())
-                except queue.Empty:
-                    break
-            running_requests.sort(
-                key=lambda req: self._decode_priority.get(req.request_id, float("inf"))
+            running_to_inspect = self.running_queue.order_for_decode(
+                self._decode_priority
             )
-            for running_request in running_requests:
-                self.running_queue.sync_q.put_nowait(running_request)
-
-            running_to_inspect = self.running_queue.sync_q.qsize()
             while running_to_inspect > 0 and len(scheduled_requests) < limit:
                 running_to_inspect -= 1
                 try:

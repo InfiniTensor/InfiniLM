@@ -35,3 +35,22 @@ class PriorityRequestQueue(janus.Queue):
         """Inspect the next enqueue-time priority without changing queue state."""
         with self._sync_mutex:
             return self._queue[0][0] if self._queue else None
+
+
+class RunningRequestQueue(janus.Queue):
+    """FIFO between steps, with stable admission order for the next decode."""
+
+    def order_for_decode(self, priorities: dict[str, int]) -> int:
+        # Reorder under the Janus lock so observers cannot see a drained
+        # queue. Only actual dequeues should change the queue's accounting.
+        with self._sync_mutex:
+            size = len(self._queue)
+            if size > 1:
+                missing = float("inf")
+                ordered = sorted(
+                    self._queue,
+                    key=lambda req: priorities.get(req.request_id, missing),
+                )
+                self._queue.clear()
+                self._queue.extend(ordered)
+            return size
