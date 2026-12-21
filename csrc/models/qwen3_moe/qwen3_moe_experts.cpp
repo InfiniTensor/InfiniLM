@@ -1,5 +1,5 @@
 #include "qwen3_moe_experts.hpp"
-#include "../../layers/moe/common/prepare_i8_experts.hpp"
+#include "../../layers/moe/common/prepare_expert_weights.hpp"
 #include "../qwen3/layer_quantization.hpp"
 #include "../../weights/weights.hpp"
 #include "../models_registry.hpp"
@@ -134,6 +134,11 @@ Qwen3MoeExperts::Qwen3MoeExperts(infinilm::runtime::Runtime &runtime, std::share
 
 void Qwen3MoeExperts::process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) {
     if (!quantized()) {
+        // Keep the existing channel-sharded transposed down projection intact.
+        if (grouped_ep_ && w2_->is_contiguous()) {
+            layers::moe::prepare_bf16_experts(runtime, w1_, pre_transpose);
+            layers::moe::prepare_bf16_experts(runtime, w2_, pre_transpose);
+        }
         return;
     }
     using namespace infinilm::runtime;
