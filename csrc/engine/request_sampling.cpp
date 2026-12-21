@@ -50,6 +50,20 @@ void sample_request_token(
         // each result scalar (including B=1), matching a full-row reduction.
 #endif
         auto flat_indices = indices->view({num_rows});
+#if defined(WITH_MARS)
+        // Mars uses the ATen reduction. Reduce the contiguous vocabulary
+        // axis in one submission instead of launching once per request.
+        if (device_type == Device::Type::kMars && batched && num_rows > 1
+            && logits->is_contiguous() && flat_indices->is_contiguous()
+            && indices->dtype() == DataType::kInt64) {
+            const auto config = infini::ops::Argmax::DefaultConfig(device_type);
+            if (infini::ops::Argmax::CanMake(config, execution::detail::view(logits), std::optional<int64_t>{1}, false, execution::detail::view(flat_indices))) {
+                execution::submit<infini::ops::Argmax>(runtime, config, logits,
+                                                       std::optional<int64_t>{1}, false, flat_indices);
+                return;
+            }
+        }
+#endif
 #if defined(INFINILM_V4_BLOCK_FP8)
         const auto config = infini::ops::Argmax::DefaultConfig(device_type);
         if (batched && infini::ops::Argmax::CanMake(config, execution::detail::view(logits), std::optional<int64_t>{1}, false, execution::detail::view(flat_indices))) {
