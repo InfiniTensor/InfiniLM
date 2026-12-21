@@ -1,6 +1,7 @@
 """Rank-local attention weights for DeepSeek-V4.1-Flash-1214."""
 
 import json
+import math
 from pathlib import Path
 
 import torch
@@ -105,11 +106,116 @@ class AttentionCheckpoint:
                 tensors["gw"] = weight("compressor.wgate")
         return tensors
 
+    def engram_state(self, slots):
+        """Create once per rank, not per layer or captured bucket (text only)."""
+        import numpy as np
+        from tokenizers import Regex, Tokenizer, normalizers
+
+        c = self.config
+        layers = c["engram_layer_ids"]
+        n, heads = c["engram_max_ngram_size"], c["engram_n_heads"]
+        if not layers or slots <= 0 or n < 2 or heads <= 0:
+            raise ValueError("Invalid Engram configuration or history capacity")
+        tokenizer = Tokenizer.from_file(str(self.root / "tokenizer.json"))
+        normalizer = normalizers.Sequence(
+            [
+                normalizers.NFKC(),
+                normalizers.NFD(),
+                normalizers.StripAccents(),
+                normalizers.Lowercase(),
+                normalizers.Replace(Regex(r"[ \t\r\n]+"), " "),
+            ]
+        )
+        keys = {}
+        vocab = []
+        for token in range(tokenizer.get_vocab_size()):
+            text = tokenizer.decode([token], skip_special_tokens=False)
+            if "\ufffd" in text:
+                key = tokenizer.id_to_token(token)
+            else:
+                clean = normalizer.normalize_str(text)
+                key = " " if clean == " " else (clean.strip() or text)
+            vocab.append(keys.setdefault(key, len(keys)))
+        if len(keys) != c["engram_compressed_vocab_size"]:
+            raise ValueError("Tokenizer normalization differs from Engram checkpoint")
+        # The RNG bound depends on the exact size of the compressed vocabulary.
+        bound = np.iinfo(np.int64).max // len(keys) // 2
+        multipliers = np.stack(
+            [
+                np.random.default_rng(10007 * layer).integers(
+                    0, bound, size=n, dtype=np.int64
+                )
+                * 2
+                + 1
+                for layer in layers
+            ]
+        )
+        candidate = c["engram_vocab_size"]
+        primes = []
+        for _ in range(len(layers) * (n - 1) * heads):
+            while candidate < 2 or any(
+                candidate % d == 0 for d in range(2, math.isqrt(candidate) + 1)
+            ):
+                candidate += 1
+            primes.append(candidate)
+            candidate += 1
+        primes = torch.tensor(primes).view(len(layers), n - 1, heads)
+        ends = primes.flatten(1).cumsum(1)
+        if ends[:, -1].tolist() != c["engram_num_embeddings"]:
+            raise ValueError("Engram column layout does not cover checkpoint tables")
+        return dict(
+            vocab=torch.tensor(vocab, device=self.device, dtype=torch.int32),
+            multipliers=torch.from_numpy(multipliers).to(self.device),
+            primes=primes.to(self.device),
+            offsets=(ends.view_as(primes) - primes).to(self.device),
+            history=torch.zeros((slots, n - 1), dtype=torch.int32, device=self.device),
+        )
+
+    def _engram_shard(self, key, first, end, shape):
+        with safe_open(self.root / self.index[key], framework="pt", device="cpu") as f:
+            data = f.get_slice(key)
+            if tuple(data.get_shape()) != shape or data.get_dtype() != (
+                "F8_E4M3" if key.endswith(".weight") else "F8_E8M0"
+            ):
+                raise ValueError(f"Unexpected Engram table or scales: {key}")
+            # Avoid a full-table temporary even when a shard exceeds 32-bit indexing.
+            out = torch.empty(
+                (end - first, shape[1]), dtype=torch.uint8, device=self.device
+            )
+            chunk = 1 << 20
+            for start in range(first, end, chunk):
+                stop = min(end, start + chunk)
+                out[start - first : stop - first].copy_(
+                    data[start:stop].view(torch.uint8)
+                )
+            return out
+
+    def load_engram(self, layer):
+        c = self.config
+        key = f"layers.{layer}.engram."
+        rows = c["engram_num_embeddings"][c["engram_layer_ids"].index(layer)]
+        d = c["engram_head_dim"]
+        chunk = (rows + self.tp - 1) // self.tp
+        first = self.rank * chunk
+        end = min(first + chunk, rows)
+        q, k = [
+            self._slice(key + name + "_weight").to(self.device, torch.float32)
+            for name in ("q", "k")
+        ]
+        return dict(
+            engram_gate=q * k,
+            engram_wkv=self._matrix(key + "wkv"),
+            engram_table=self._engram_shard(
+                key + "embed.weight", first, end, (rows, d)
+            ),
+            engram_scales=self._engram_shard(
+                key + "embed.scale", first, end, (rows, d // 32)
+            ),
+        )
+
     def load_block(self, layer):
         """Load one text block. Expert shards follow the attention TP group."""
         c = self.config
-        if layer in c["engram_layer_ids"]:
-            raise NotImplementedError("Engram input injection is not wired yet")
         if c["n_routed_experts"] % self.tp or c["n_shared_experts"] != 1:
             raise ValueError(
                 "Expected evenly sharded routed experts and one shared expert"
@@ -163,4 +269,6 @@ class AttentionCheckpoint:
                     if value.element_size() != 1 or value.shape != shape:
                         raise ValueError(f"Invalid MXFP4 matrix or scale layout: {key}")
                     target.copy_(value.view(torch.uint8).flatten())
+        if layer in c.get("engram_layer_ids", ()):
+            tensors.update(self.load_engram(layer))
         return tensors

@@ -21,7 +21,17 @@ h = c["hidden_size"]
 s = c["hc_mult"]
 
 
-def seed():
+def seed(tokens=None):
+    if tokens is not None:
+        from safetensors import safe_open
+
+        key = "embed.weight"
+        with safe_open(ref.root / ref.idx[key], framework="pt", device="cpu") as f:
+            t = f.get_slice(key)
+            rows = torch.cat([t[i : i + 1] for i in tokens.tolist()]).cuda()
+        mixes = torch.zeros((n, s * (s + 2)), device="cuda")
+        mixes[:, 0] = 1
+        return rows[:, None, :].repeat(1, s, 1), mixes
     # Nonidentical streams exercise the residual mixing orientation.
     streams = ref.cpu("embed.weight", n * s).cuda().reshape(n, s, h)
     mixes = torch.zeros((n, s * (s + 2)), device="cuda")
@@ -29,41 +39,53 @@ def seed():
     return streams, mixes
 
 
-def frequencies():
+def frequencies(layer=2):
     rs = c["rope_scaling"]
+    compressed = c["compress_ratios"][layer]
     return ref.rot["precompute_freqs_cis"](
         c["qk_rope_head_dim"],
         n,
-        rs["original_max_position_embeddings"],
-        c["compress_rope_theta"],
+        rs["original_max_position_embeddings"] if compressed else 0,
+        c["compress_rope_theta"] if compressed else c["rope_theta"],
         rs["factor"],
         rs["beta_fast"],
         rs["beta_slow"],
     ).cuda()
 
 
-def native():
+def native(layers=layers, name="block", engram=None, runner=None, resume=None):
     import decoder_test
     import torch.distributed as dist
 
     rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(rank)
-    dist.init_process_group("gloo")
+    if runner is None:
+        runner = decoder_test.Rank(rank)
+    owns_group = not dist.is_initialized()
+    if owns_group:
+        dist.init_process_group("gloo")
     world = dist.get_world_size()
     if world != 2:
         raise ValueError("Expected one node with two ranks")
-    loader = runpy.run_path(
+    checkpoint = runpy.run_path(
         str(
             Path(__file__).resolve().parents[3]
             / "python/infinilm/v2/models/deepseek_v41.py"
         )
-    )["AttentionCheckpoint"](ref.root, world, rank, "cuda")
+    )["AttentionCheckpoint"]
+    if engram:
+        checkpoint = engram.fixture(checkpoint)
+    loader = checkpoint(ref.root, world, rank, "cuda")
     blocks = []
     outputs = {}
+    extra = engram.inputs(loader, outputs) if engram else {}
     for j in layers:
         b = loader.load_block(j)
+        if "engram_table" in b:
+            b["injected"] = torch.empty((n, s, h), device="cuda", dtype=torch.bfloat16)
+            outputs[f"{j}.injected"] = b["injected"]
         print("loaded", rank, j, flush=True)
-        for name, dtype, shape in [
+        for key, dtype, shape in [
             ("ids", torch.int32, (n, c["num_experts_per_tok"])),
             ("attention", torch.bfloat16, (n, h)),
             ("expert_input", torch.bfloat16, (n, h)),
@@ -71,22 +93,28 @@ def native():
             ("output", torch.bfloat16, (n, s, h)),
             ("coeff", torch.float32, (n, s * (s + 2))),
         ]:
-            b[name] = torch.empty(shape, device="cuda", dtype=dtype)
-            outputs[f"{j}.{name}"] = b[name]
+            b[key] = torch.empty(shape, device="cuda", dtype=dtype)
+            outputs[f"{j}.{key}"] = b[key]
         blocks.append(b)
-    freq = frequencies()
+    freq = frequencies(layers.start)
     for mode in ("eager", "graph"):
-        streams, mixes = seed()
+        previous = {}
+        if resume:
+            previous = load_file(f"{resume}-{rank}-{mode}.safetensors")
+            streams = previous[f"{layers.start - 1}.output"].cuda()
+            mixes = previous[f"{layers.start - 1}.coeff"].cuda()
+        else:
+            streams, mixes = seed(engram.tokens if layers.start == 0 else None)
         data = dict(
             streams=streams,
             mixes=mixes,
             rope=torch.cat([freq.real, freq.imag], 1).float(),
+            **extra,
         )
         torch.cuda.synchronize()
         ids = [decoder_test.unique_id() if rank == 0 else None]
         dist.broadcast_object_list(ids, src=0)
-        decoder_test.run(
-            rank,
+        runner.run(
             world,
             ids[0],
             json.dumps(c),
@@ -96,15 +124,17 @@ def native():
             mode == "graph",
         )
         save_file(
-            {k: v.cpu() for k, v in outputs.items()}, f"block-{rank}-{mode}.safetensors"
+            previous | {k: v.cpu() for k, v in outputs.items()},
+            f"{name}-{rank}-{mode}.safetensors",
         )
         print(mode, rank, "done", flush=True)
-    dist.destroy_process_group()
+    if owns_group:
+        dist.destroy_process_group()
 
 
 def attention(x, j, global_kv):
     base = f"layers.{j}.attn."
-    freq = frequencies()
+    freq = frequencies(j)
 
     def w(name):
         return ref.cpu(base + name + ".weight").cuda()
@@ -134,7 +164,9 @@ def attention(x, j, global_kv):
     wi = pos[:, None] - torch.arange(c["sliding_window"], device="cuda")
     gi = torch.arange(n // 2, device="cuda").expand(n, -1)
     gi = gi.masked_fill(gi >= (pos[:, None] + 1) // 2, -1)
-    sources = [ref.csr(local, wi[:, None].int()), ref.csr(global_kv, gi[:, None].int())]
+    sources = [ref.csr(local, wi[:, None].int())]
+    if c["compress_ratios"][j]:
+        sources.append(ref.csr(global_kv, gi[:, None].int()))
     out = ref.reference(q, sources, ref.cpu(base + "attn_sink").cuda())
     heads = ref.qdq(rope(out.bfloat16(), True)).bfloat16().view(n, c["o_groups"], -1)
     a = ref.dense(base + "wo_a").bfloat16().view(c["o_groups"], c["o_lora_rank"], -1)
@@ -217,7 +249,7 @@ def experts(x, base):
     return output.bfloat16(), ids
 
 
-def check():
+def check(layers=layers, name="block", engram=None):
     from typing import Tuple
 
     mhc = ref.read_functions(
@@ -225,21 +257,22 @@ def check():
         ["_mhc_pre_torch", "_mhc_post_torch"],
         {"Tuple": Tuple},
     )
-    native = load_file("block-0-eager.safetensors", device="cuda:0")
+    native = load_file(f"{name}-0-eager.safetensors", device="cuda:0")
     for rank in range(2):
         for mode in ("eager", "graph"):
-            other = load_file(f"block-{rank}-{mode}.safetensors", device="cuda:0")
-            for name, value in native.items():
-                assert torch.equal(value, other[name]), (
+            other = load_file(f"{name}-{rank}-{mode}.safetensors", device="cuda:0")
+            for key, value in native.items():
+                assert torch.equal(value, other[key]), (
                     rank,
                     mode,
-                    name,
-                    ref.rel(other[name], value),
+                    key,
+                    ref.rel(other[key], value),
                 )
     print("rank and graph parity passed", flush=True)
-    streams, mixes = seed()
+    streams, mixes = seed(engram.tokens if layers.start == 0 else None)
     previous = mixes[:, :s]
     global_kv = None
+    restart_kv = None
     report = []
     for j in layers:
         prefix = f"layers.{j}."
@@ -258,6 +291,9 @@ def check():
             if j == layers.start
             else (native[f"{j - 1}.output"], native[f"{j - 1}.coeff"][:, :s])
         )
+        if j in c["engram_layer_ids"]:
+            streams = engram.verify(native, streams, restart, record)
+            restart = stage("injected")
         for side in ("attn", "ffn"):
             w, bias, scale = [
                 ref.cpu(prefix + "hc_" + side + "_" + k).cuda()
@@ -292,9 +328,9 @@ def check():
             if side == "attn":
                 branch, global_kv = attention(x, j, global_kv)
                 err("attention", branch)
-                isolated = (
-                    branch if j == layers.start else attention(probe, j, global_kv)[0]
-                )
+                # A later layer can read the source layer's compressed KV.
+                # Do not leak the independent chain's KV into this restart.
+                isolated, restart_kv = attention(probe, j, restart_kv)
                 record["same_state_attention"] = ref.rel(stage("attention"), isolated)
             else:
                 record["same_state_ffn_input"] = ref.rel(stage("expert_input"), probe)
@@ -328,7 +364,7 @@ def check():
         )
         print(record, flush=True)
         report.append(record)
-    Path("blocks.json").write_text(json.dumps(report, indent=2))
+    Path(f"{name}s.json").write_text(json.dumps(report, indent=2))
     for entry in report:
         assert entry["same_input_route_changes"] == 0
         assert entry["same_state_attention"] < 0.01

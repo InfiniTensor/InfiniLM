@@ -1,5 +1,6 @@
 #pragma once
 #include "../../../engine/distributed/communication_group.hpp"
+#include "engram.hpp"
 #include "hyper_connections.hpp"
 #include "rank_attention.hpp"
 #include "text_router.hpp"
@@ -13,6 +14,7 @@ struct DecoderLayer {
     HyperConnections attn_hc, ffn_hc;
     runtime::Tensor attn_norm, ffn_norm, gate, bias, packed, scales;
     std::optional<runtime::Tensor> shared;
+    std::optional<EngramLayer> engram;
 };
 
 // Residual streams and delayed coefficients outlive the per-layer scratch.
@@ -30,7 +32,6 @@ class DecoderBucket {
     TextRouter router_;
     size_t local_;
     float limit_;
-    std::vector<int> engram_;
     DecoderState intermediate_;
     T collapsed_, norm_, heads_, attention_, logits_, ids_, weights_, scratch_, sum_, ffn_, fp32_;
 
@@ -54,11 +55,12 @@ class DecoderBucket {
 
 public:
     RankAttention attention;
+    EngramWorkspace engram;
 
     DecoderBucket(runtime::Runtime &rt, const nlohmann::json &c, const Rank &rank, WindowLayout layout,
                   size_t tile, size_t max_context)
-        : rank_(rank), router_(c), limit_(c.at("swiglu_limit")), engram_(c.value("engram_layer_ids", std::vector<int>{})),
-          attention(rt, c, layout, rank.tp_size, tile, max_context) {
+        : rank_(rank), router_(c), limit_(c.at("swiglu_limit")),
+          attention(rt, c, layout, rank.tp_size, tile, max_context), engram(rt, c, layout) {
         const size_t rows = layout.rows, h = c.at("hidden_size"), i = c.at("moe_intermediate_size"),
                      k = c.at("num_experts_per_tok"), e = c.at("n_routed_experts"), s = c.at("hc_mult");
         if (rank.tp_size <= 0 || rank.tp_rank < 0 || rank.tp_rank >= rank.tp_size || (rank.tp_size > 1 && !rank.comm)
@@ -81,17 +83,23 @@ public:
         ffn_ = alloc({rows, h});
     }
 
-    void begin_batch(runtime::Runtime &rt) { attention.begin_batch(rt); }
+    void begin_batch(runtime::Runtime &rt) {
+        engram.reset();
+        attention.begin_batch(rt);
+    }
+
+    void begin_batch(runtime::Runtime &rt, const T &tokens, EngramState &state) {
+        begin_batch(rt);
+        engram.prepare(rt, tokens, state, attention.window);
+    }
 
     void forward(runtime::Runtime &rt, DecoderLayer &layer, GlobalCache &cache,
                  const AttentionBatch &batch, const DecoderState &in, DecoderState &out) {
-        if (std::find(engram_.begin(), engram_.end(), layer.index) != engram_.end()) {
-            throw std::invalid_argument("DeepSeek Engram injection is not implemented");
-        }
         if (layer.packed->size(0) != local_ || layer.shared.has_value() != (rank_.tp_rank == 0)) {
             throw std::invalid_argument("Incorrect DeepSeek expert ownership");
         }
-        prepare(rt, layer.attn_hc, in, intermediate_, layer.attn_norm);
+        DecoderState effective{engram.inject(rt, rank_, layer.index, layer.engram, in.streams), in.mixes};
+        prepare(rt, layer.attn_hc, effective, intermediate_, layer.attn_norm);
         attention.attend(rt, layer.index, layer.attention, cache, batch, norm_, heads_);
         attention.finish(rt, layer.attention, batch, heads_, attention_);
         if (rank_.tp_size > 1) {
@@ -99,7 +107,7 @@ public:
             reduce(rt, fp32_);
             run<infini::ops::Cast>(rt, fp32_, attention_);
         }
-        HyperConnections::finish(rt, in.streams, intermediate_.mixes, attention_, intermediate_.streams);
+        HyperConnections::finish(rt, effective.streams, intermediate_.mixes, attention_, intermediate_.streams);
 
         prepare(rt, layer.ffn_hc, intermediate_, out, layer.ffn_norm);
         run<infini::ops::Cast>(rt, norm_, fp32_);

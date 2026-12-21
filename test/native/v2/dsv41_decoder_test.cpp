@@ -23,11 +23,11 @@ static py::bytes unique_id() {
     return py::bytes(reinterpret_cast<char *>(&id), sizeof(id));
 }
 
-static void run(int rank, int world, const std::string &raw, const std::string &config,
+static void run(runtime::Runtime &rt, int world, const std::string &raw, const std::string &config,
                 int first, py::list blocks, py::dict tensors, bool graph) {
     const auto c = nlohmann::json::parse(config);
-    auto r = runtime::Runtime::create({runtime::Device::Type::kHygon, rank});
-    auto &rt = *r->activate();
+    int rank = rt.device().index();
+    rt.activate();
     rt.enableOwnerDrainFailStop();
     engine::distributed::RankInfo group(rt.device());
     group.tp_size = world;
@@ -86,8 +86,8 @@ static void run(int rank, int world, const std::string &raw, const std::string &
         auto t = [&](std::string k) { return b.contains(k.c_str()) ? borrow(b[k.c_str()]) : T{}; };
         auto hc = [&](std::string k) { return HyperConnections{t(k + "_fn"), t(k + "_scale"), t(k + "_base"), c.at("rms_norm_eps"), c.at("hc_eps"), c.at("hc_sinkhorn_iters")}; };
         const int layer = first + int(layers.size());
-        if (plan.layers.at(layer).ratio != 2) {
-            throw std::runtime_error("probe expects 2:1 layers");
+        if (plan.layers.at(layer).ratio == 1) {
+            throw std::runtime_error("probe expects local or 2:1 layers");
         }
         AttentionLayer a;
         a.weights = {t("wq_a"), t("q_norm"), t("wq_b"), t("wkv"), t("kv_norm"), t("wo_a"), t("wo_b"), t("sink"), t("index_q"), t("index_weights")};
@@ -96,9 +96,25 @@ static void run(int rank, int world, const std::string &raw, const std::string &
         a.carry = T::empty(rt, {1, 2, c.at("head_dim")}, D::kFloat32);
         layers.push_back({layer, a, hc("hc_attn"), hc("hc_ffn"), t("attn_norm"), t("ffn_norm"), t("gate_weight"), t("gate_bias"), t("expert_weight"), t("expert_scale"), rank == 0 ? std::make_optional(t("shared")) : std::nullopt});
         snapshots.push_back({t("attention"), t("expert_input"), t("ids"), t("moe"), t("output"), t("coeff")});
+        if (b.contains("engram_table")) {
+            layers.back().engram = EngramLayer{t("engram_table"), t("engram_scales"), t("engram_wkv"), t("engram_gate")};
+            snapshots.back().push_back(t("injected"));
+        }
+    }
+    std::optional<EngramState> engram;
+    T tokens, hashes;
+    if (tensors.contains("tokens")) {
+        tokens = borrow(tensors["tokens"]);
+        hashes = borrow(tensors["hashes"]);
+        engram = EngramState{borrow(tensors["vocab"]), borrow(tensors["multipliers"]), borrow(tensors["primes"]), borrow(tensors["offsets"]), borrow(tensors["history"])};
     }
     auto step = [&]() {
-        decoder.begin_batch(rt);
+        if (engram) {
+            decoder.begin_batch(rt, tokens, *engram);
+            hashes->copy_from(rt, decoder.engram.ids());
+        } else {
+            decoder.begin_batch(rt);
+        }
         for (size_t j = 0; j < layers.size(); j++) {
             decoder.forward(rt, layers[j], cache, inputs, state, state);
             auto &s = snapshots[j];
@@ -108,6 +124,9 @@ static void run(int rank, int world, const std::string &raw, const std::string &
             s[3]->copy_from(rt, decoder.expert_output());
             s[4]->copy_from(rt, state.streams);
             s[5]->copy_from(rt, state.mixes);
+            if (layers[j].engram) {
+                s[6]->copy_from(rt, decoder.engram.injected());
+            }
         }
     };
     if (graph) {
@@ -127,5 +146,8 @@ static void run(int rank, int world, const std::string &raw, const std::string &
 }
 PYBIND11_MODULE(decoder_test, m) {
     m.def("unique_id", &unique_id);
-    m.def("run", &run);
+    // Keep the owner stream alive across all eager and graph calls.
+    py::class_<runtime::Runtime, std::shared_ptr<runtime::Runtime>>(m, "Rank", py::module_local())
+        .def(py::init([](int rank) { return runtime::Runtime::create({runtime::Device::Type::kHygon, rank}); }))
+        .def("run", &run);
 }
