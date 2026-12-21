@@ -14,6 +14,14 @@
 #include <utility>
 #include <vector>
 
+#if defined(WITH_MARS)
+namespace infini::ops {
+class FlashAttnWithKvcache;
+class MoeFusedDense;
+class W8a8ExpertsInfinilm;
+} // namespace infini::ops
+#endif
+
 namespace infinilm::execution {
 
 enum class RecordingPolicy { AllowHostReplay,
@@ -190,6 +198,14 @@ void submit(infinilm::runtime::Runtime &runtime, RecordingPolicy policy,
     if (bytes && !shared_bytes) {
         workspace = ShareStreamWorkspace ? runtime.auxiliaryWorkspace(bytes) : runtime.allocateMemory(bytes);
     }
+#elif defined(WITH_MARS)
+    // These Mars kernels use scratch only on the submission stream. A graph
+    // owns the largest reservation, independent of other captured batches.
+    constexpr bool sequential = std::is_same_v<OpsKey, infini::ops::FlashAttnWithKvcache>
+                             || std::is_same_v<OpsKey, infini::ops::MoeFusedDense>
+                             || std::is_same_v<OpsKey, infini::ops::W8a8ExpertsInfinilm>;
+    const auto shared_bytes = sequential && runtime.device().type() == infini::rt::Device::Type::kMars ? bytes : 0;
+    auto workspace = bytes && !shared_bytes ? runtime.allocateMemory(bytes) : std::shared_ptr<infinilm::runtime::Memory>{};
 #else
     auto workspace = bytes ? runtime.allocateMemory(bytes) : std::shared_ptr<infinilm::runtime::Memory>{};
 #endif
@@ -236,6 +252,8 @@ void submit(infinilm::runtime::Runtime &runtime, RecordingPolicy policy,
         },
 #if defined(INFINILM_V4_FULL_INT8) || defined(INFINILM_V4_PACKED_INT4)
         capture_safe, !parallel_region && policy != RecordingPolicy::DeviceOnly, std::move(prepare_capture), shared_bytes));
+#elif defined(WITH_MARS)
+        capture_safe, policy != RecordingPolicy::DeviceOnly, std::move(prepare_capture), shared_bytes));
 #elif defined(INFINILM_V4_DYNAMIC_OFFSET)
         capture_safe, !parallel_region && policy != RecordingPolicy::DeviceOnly, std::move(prepare_capture)));
 #else
