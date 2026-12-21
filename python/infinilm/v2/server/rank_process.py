@@ -163,7 +163,7 @@ def _serve():
         if "--skip-load" in sys.argv[5:]:
             return
         model = LocalWeights(worker, config, rank, ep)
-        cfg = model.hf_config
+        cfg = model.hf_config.get("text_config", model.hf_config)
         load_model_state_dict_by_file(
             model,
             sys.argv[4],

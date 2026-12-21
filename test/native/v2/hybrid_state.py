@@ -14,6 +14,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--model", required=True)
     p.add_argument("--device", default="hygon")
+    p.add_argument("--rank-executor", choices=("thread", "process"), default="thread")
     p.add_argument("--graph", action="store_true")
     p.add_argument("--reference", type=Path, help="Compare against an eager run")
     p.add_argument("--output", type=Path, required=True)
@@ -25,6 +26,8 @@ def main():
             opts.model,
             "--device",
             opts.device,
+            "--rank-executor",
+            opts.rank_executor,
             "--attention-backend",
             "flash-attn",
             "--num-blocks",
@@ -86,7 +89,8 @@ def main():
         return outputs
 
     try:
-        load_model_state_dict_by_file(engine, opts.model, dtype=engine.dtype)
+        if opts.rank_executor == "thread":
+            load_model_state_dict_by_file(engine, opts.model, dtype=engine.dtype)
         engine.start()
         single = [wave([i])[0] for i in range(3)]
         print("Answers:", tok.batch_decode(single))
