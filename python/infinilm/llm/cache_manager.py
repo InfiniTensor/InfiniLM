@@ -223,14 +223,9 @@ class BlockManager:
             for _ in range(num_blocks_needed):
                 block_table.append(self._allocate_block().block_id)
 
-            slot_mapping = []
-            for token_idx in range(num_computed_tokens, total_tokens):
-                block_idx = token_idx // self.block_size
-                block_offset = token_idx % self.block_size
-                slot_mapping.append(
-                    block_table[block_idx] * self.block_size + block_offset
-                )
-            return block_table, slot_mapping
+            return block_table, self.update_blocks_slot(
+                block_table, num_computed_tokens, total_tokens
+            )
     else:
 
         def allocate_slots(
@@ -261,14 +256,9 @@ class BlockManager:
             for _ in range(num_blocks_needed):
                 block_table.append(self._allocate_block().block_id)
 
-            slot_mapping = []
-            for token_idx in range(num_computed_tokens, total_tokens):
-                block_idx = token_idx // self.block_size
-                block_offset = token_idx % self.block_size
-                slot_mapping.append(
-                    block_table[block_idx] * self.block_size + block_offset
-                )
-            return block_table, slot_mapping
+            return block_table, self.update_blocks_slot(
+                block_table, num_computed_tokens, total_tokens
+            )
 
     def append_slots(
         self, block_table: List[int], start_num_tokens: int, num_slots: int
@@ -620,15 +610,14 @@ class BlockManager:
     def update_blocks_slot(
         self, block_table: List[int], num_computed_tokens: int, total_tokens: int
     ) -> List[int]:
-        """Build slots for the recomputed suffix after a partial remote load."""
-        if num_computed_tokens >= total_tokens:
-            return []
-
-        new_slot_mapping = []
-        for token_idx in range(num_computed_tokens, total_tokens):
-            block_idx = token_idx // self.block_size
-            block_offset = token_idx % self.block_size
-            new_slot_mapping.append(
-                block_table[block_idx] * self.block_size + block_offset
-            )
-        return new_slot_mapping
+        """Map the logical suffix to contiguous runs within physical pages."""
+        slots = []
+        size = self.block_size
+        pos = num_computed_tokens
+        while pos < total_tokens:
+            page, offset = divmod(pos, size)
+            start = block_table[page] * size + offset
+            count = min(size - offset, total_tokens - pos)
+            slots.extend(range(start, start + count))
+            pos += count
+        return slots
