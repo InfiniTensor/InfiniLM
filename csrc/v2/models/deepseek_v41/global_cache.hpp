@@ -64,6 +64,7 @@ public:
         for (size_t i = 0; i < plan.layers.size(); ++i) {
             const auto &layer = plan.layers[i];
             owners_.push_back(layer.kv_source);
+            ratios_.push_back(layer.ratio);
             if (layer.kv_source != int(i)) {
                 continue;
             }
@@ -72,6 +73,9 @@ public:
             sources_[i] = {alloc(row_bytes(shape.head_dim, kv_block)), alloc(row_bytes(shape.index_dim, index_block))};
         }
     }
+
+    const runtime::Tensor &packed_keys(size_t layer) const { return lookup(layer).keys; }
+    int ratio(size_t layer) const { return ratios_.at(layer); }
 
     // Physical ids from the full or paired page table. Incomplete groups,
     // idle replicas and padding use -1, never a writable sentinel row.
@@ -91,5 +95,8 @@ public:
     void gather_keys(runtime::Runtime &rt, size_t layer, const runtime::Tensor &ids, runtime::Tensor &out) const {
         read(rt, lookup(layer).keys, ids, index_block, out);
     }
+
+private:
+    std::vector<int> ratios_;
 };
 } // namespace infinilm::v2::deepseek_v41
