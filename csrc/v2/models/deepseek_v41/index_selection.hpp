@@ -25,7 +25,7 @@ public:
     // A model may skip compaction when all reachable blocks fit; that
     // decision must use the bucket upper bound, not host reads of lengths.
     void select(runtime::Runtime &rt, int layer, const runtime::Tensor &scores,
-                const runtime::Tensor &lengths, bool compact) {
+                const runtime::Tensor &lengths, bool compact, size_t offset = 0) {
         if (layer < 0 || plan_.layers.at(layer).index_source != layer || scores->ndim() != 2) {
             throw std::invalid_argument("layer does not own an indexer");
         }
@@ -40,10 +40,13 @@ public:
             execution::submit<Op>(rt, execution::RecordingPolicy::DeviceOnly, Op::DefaultConfig(rt.device().type()),
                                   scores, lengths, blocks, block_, publish, output);
         };
+        auto n = scores->size(0);
+        auto positions = positions_->narrow({{0, offset, n}});
         if (layer == plan_.candidate_source) {
-            submit(std::nullopt, true, candidates_);
+            auto blocks = candidates_->narrow({{0, offset, n}});
+            submit(std::nullopt, true, blocks);
         }
-        submit(compact ? std::make_optional(candidates_) : std::nullopt, false, positions_);
+        submit(compact ? std::make_optional(candidates_->narrow({{0, offset, n}})) : std::nullopt, false, positions);
     }
     const runtime::Tensor &positions() const { return positions_; }
     const runtime::Tensor &candidates() const { return candidates_; }
