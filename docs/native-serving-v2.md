@@ -198,13 +198,31 @@ python3 test/native/v2/hybrid_state.py --model /models/Qwen3.5-0.8B --output eag
 python3 test/native/v2/hybrid_state.py --model /models/Qwen3.5-0.8B --graph --reference eager.json --output graph.json
 ```
 
-### Reduced DeepSeek V4.1 Flash (development only)
+### DeepSeek V4.1 Flash (experimental text serving)
 
 The original 1214 checkpoint can be used **without creating new checkpoint
 files**. Build V2 with the matching DeepSeek InfiniOps providers. The
-experimental text path loads the first N complete blocks, including their
-experts and Engram tables, plus the original embedding, norm and output head.
-It is not a trained N-layer model. Its output is for numerical testing only.
+text path loads all decoder blocks by default. For differential testing,
+`--deepseek-num-layers N` selects the first N blocks with the original
+embedding, norm and output head. Reduced output is not meaningful text.
+
+For the 40-layer checkpoint on eight 64 GiB Hygon devices:
+
+```bash
+HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python3 -m infinilm.v2.server.inference_server \
+  --model-path /models/DeepSeek-V4.1-Flash-1214 --device hygon --tp-size 8 \
+  --engram-config '{"placement":"cpu"}' --max-running-requests 2 --num-blocks 16 \
+  --chunked-prefill-size 64 --max-prefill-tokens 128 --disable-radix-cache \
+  --temperature 0 --port 32141
+```
+
+Engram defaults to GPU placement. CPU placement registers about 189 GiB
+of host RAM for the two tables and their scales combined. Reserve additional
+RAM for loading and the OS. Each rank maps only its own shard. Hashing,
+lookup, reduction and gating still run on the device. Only unreplicated
+shards with all-reduce lookup are supported.
+
+Reduced GPU-resident example:
 
 ```bash
 HIP_VISIBLE_DEVICES=4,5,6,7 python3 -m infinilm.v2.server.inference_server \
@@ -216,14 +234,14 @@ curl http://127.0.0.1:32141/v1/chat/completions -H 'Content-Type: application/js
   -d '{"prompt":"The capital of France is","max_tokens":9,"ignore_eos":true}'
 ```
 
-Use a plain text prompt. The tested path requires a reduced depth, explicit
+Use a plain text prompt. The tested path requires explicit
 request slots, eager threaded TP on one Hygon node, fixed page capacity and
 greedy sampling. It uses native sparse attention, not FlashAttention. V2
 leases a window slot for each active request (also its hash history and pair
 carry), plus separate primary and completed-pair pages. All ranks complete
 before the scheduler advances or releases a lease. Cross-request radix
 reuse and speculative lookahead are disabled. Only complete prompt tails
-and decode steps emit tokens. Do not use this path for full-depth serving.
+and decode steps emit tokens.
 
 For a differential test run `test/native/v2/dsv41_serving_reference.py emit`
 on four devices, then `check` on one device in the same directory. Both

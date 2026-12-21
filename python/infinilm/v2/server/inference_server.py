@@ -262,7 +262,12 @@ class NativeServer:
             from infinilm.v2.server.deepseek_v41 import load_engine
 
             self.engine = load_engine(args)
-            self.model_id += f"-{args.deepseek_num_layers}L"
+            if (
+                args.deepseek_num_layers is not None
+                and args.deepseek_num_layers
+                < args.model_config["text_config"]["num_hidden_layers"]
+            ):
+                self.model_id += f"-{args.deepseek_num_layers}L"
         else:
             self.engine = NativeModelEngine(args)
         config = self.engine.hf_config
@@ -798,6 +803,11 @@ def parse_args(argv=None):
         type=int,
         help="Development only: serve the first N DeepSeek V4.1 text layers and original output head",
     )
+    parser.add_argument(
+        "--engram-config",
+        type=json.loads,
+        help='DeepSeek V4.1 Engram placement: {"placement":"cpu"} for mapped host shards, default gpu',
+    )
     parser.add_argument("--device", default="cuda")
     parser.add_argument(
         "--rank-executor",
@@ -1035,6 +1045,20 @@ def parse_args(argv=None):
         and args.model_config.get("model_type") != "deepseek_v41"
     ):
         parser.error("--deepseek-num-layers requires a DeepSeek V4.1 checkpoint")
+    if args.engram_config is not None:
+        cfg = args.engram_config
+        if args.model_config.get("model_type") != "deepseek_v41":
+            parser.error("--engram-config requires a DeepSeek V4.1 checkpoint")
+        if (
+            not isinstance(cfg, dict)
+            or cfg.keys() - {"placement", "replication", "lookup"}
+            or cfg.get("placement", "gpu") not in ("gpu", "cpu")
+            or cfg.get("replication", "none") != "none"
+            or cfg.get("lookup", "auto") not in ("auto", "all_reduce")
+        ):
+            parser.error(
+                "--engram-config requires cpu/gpu placement, no replication and all_reduce lookup"
+            )
     resolve_defaults(args, args.model_config)
     try:
         validate_backends(args)

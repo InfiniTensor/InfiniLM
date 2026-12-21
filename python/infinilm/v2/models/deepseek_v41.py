@@ -16,7 +16,10 @@ class AttentionCheckpoint:
     can select its own sparse rows without reducing the score matrix.
     """
 
-    def __init__(self, root, tp_size, tp_rank, device):
+    def __init__(self, root, tp_size, tp_rank, device, *, engram_placement="gpu"):
+        if engram_placement not in ("cpu", "gpu"):
+            raise ValueError("Expected cpu or gpu Engram placement")
+        self.engram_placement = engram_placement
         self.root = Path(root)
         self.device = device
         self.config = json.loads((self.root / "config.json").read_text())["text_config"]
@@ -178,16 +181,23 @@ class AttentionCheckpoint:
                 "F8_E4M3" if key.endswith(".weight") else "F8_E8M0"
             ):
                 raise ValueError(f"Unexpected Engram table or scales: {key}")
+
             # Avoid a full-table temporary even when a shard exceeds 32-bit indexing.
-            out = torch.empty(
-                (end - first, shape[1]), dtype=torch.uint8, device=self.device
-            )
-            chunk = 1 << 20
-            for start in range(first, end, chunk):
-                stop = min(end, start + chunk)
-                out[start - first : stop - first].copy_(
-                    data[start:stop].view(torch.uint8)
-                )
+            def populate(out):
+                chunk = 1 << 20
+                for start in range(first, end, chunk):
+                    stop = min(end, start + chunk)
+                    out[start - first : stop - first].copy_(
+                        data[start:stop].view(torch.uint8)
+                    )
+
+            local = (end - first, shape[1])
+            if self.engram_placement == "cpu":
+                from .engram_host import HostEngramShard
+
+                return HostEngramShard(local, self.rank, populate)
+            out = torch.empty(local, dtype=torch.uint8, device=self.device)
+            populate(out)
             return out
 
     def load_engram(self, layer):

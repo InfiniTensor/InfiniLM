@@ -1,4 +1,4 @@
-"""Single-node eager DeepSeek V4.1 text serving with explicitly reduced depth."""
+"""Single-node eager DeepSeek V4.1 text serving."""
 
 import json
 import logging
@@ -40,10 +40,11 @@ def load_engine(args):
         raise RuntimeError("Rebuild V2 with DeepSeek V4.1 InfiniOps support")
     config = args.model_config["text_config"]
     depth = args.deepseek_num_layers
-    if not depth or not 1 <= depth < config["num_hidden_layers"]:
-        raise ValueError(
-            "Reduced DeepSeek serving requires --deepseek-num-layers below the full depth"
-        )
+    if depth is None:
+        depth = config["num_hidden_layers"]
+    if not 1 <= depth <= config["num_hidden_layers"]:
+        raise ValueError("Invalid DeepSeek serving depth")
+    placement = (args.engram_config or {}).get("placement", "gpu")
     if (
         args.device != "hygon"
         or args.nnodes != 1
@@ -66,26 +67,33 @@ def load_engine(args):
         )
     context = min(config["max_position_embeddings"], args.num_blocks * args.block_size)
     logger.warning(
-        "Reduced DeepSeek V4.1: %d/%d layers, TP%d, %d slots, context %d, greedy, prefix reuse disabled",
+        "DeepSeek V4.1: %d/%d layers, TP%d, %d slots, context %d, greedy, prefix reuse disabled, Engram %s",
         depth,
         config["num_hidden_layers"],
         args.tp,
         slots,
         context,
+        placement,
     )
     local = rope_table(config, context, False)
     compressed = rope_table(config, context, True)
 
     def load(rank):
         with torch.cuda.device(rank):
-            checkpoint = AttentionCheckpoint(args.model, args.tp, rank, "cuda")
+            checkpoint = AttentionCheckpoint(
+                args.model, args.tp, rank, "cuda", engram_placement=placement
+            )
             data = dict(
                 **checkpoint.load_text_weights(),
                 **checkpoint.engram_state(slots),
                 local_rope=local.cuda(),
                 compressed_rope=compressed.cuda(),
-                blocks=[checkpoint.load_block(layer) for layer in range(depth)],
+                blocks=[],
             )
+            for layer in range(depth):
+                data["blocks"].append(checkpoint.load_block(layer))
+                if rank == 0:
+                    logger.info("DeepSeek rank 0 loaded layer %d/%d", layer + 1, depth)
             torch.cuda.synchronize()
             logger.info(
                 "Loaded DeepSeek rank %d: %.2f GiB checkpoint tensors",

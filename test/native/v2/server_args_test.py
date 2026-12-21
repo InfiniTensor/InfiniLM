@@ -33,6 +33,29 @@ class ServerArgsTest(unittest.TestCase):
                 parse_args(flags + ["--attn", "flash-attn"]).attn, "flash-attn"
             )
 
+    def test_engram_config(self):
+        with TemporaryDirectory() as model:
+            flags = ["--model", model, "--device", "hygon", "--engram-config"]
+            host = '{"placement":"cpu"}'
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                parse_args(flags + [host])
+            (Path(model) / "config.json").write_text('{"model_type":"deepseek_v41"}')
+            args = parse_args(flags + [host])
+            self.assertIsNone(args.deepseek_num_layers)
+            self.assertEqual(args.engram_config, {"placement": "cpu"})
+            for invalid in [
+                "[]",
+                '{"placement":"disk"}',
+                '{"replication":"per_node"}',
+                '{"lookup":"peer_read"}',
+            ]:
+                with (
+                    self.subTest(value=invalid),
+                    redirect_stderr(StringIO()),
+                    self.assertRaises(SystemExit),
+                ):
+                    parse_args(flags + [invalid])
+
     def test_serving_policy(self):
         config = {
             "model_type": "qwen3_moe",

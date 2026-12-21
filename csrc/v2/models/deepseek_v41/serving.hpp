@@ -169,7 +169,7 @@ public:
             throw std::invalid_argument("request exceeds DeepSeek cache capacity");
         }
         if (temperature > 0 && top_p > 0 && top_k != 1) {
-            throw std::invalid_argument("DeepSeek reduced serving only supports greedy sampling");
+            throw std::invalid_argument("DeepSeek serving only supports greedy sampling");
         }
     }
 

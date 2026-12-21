@@ -17,12 +17,23 @@ RankWeights borrow_rank(const nlohmann::json &c, int rank, py::dict tensors) {
     static const std::map<std::string, D> types = {{"torch.bfloat16", D::kBFloat16}, {"torch.uint8", D::kUInt8}, {"torch.int32", D::kInt32}, {"torch.int64", D::kInt64}, {"torch.float32", D::kFloat32}};
     auto get = [&](py::dict source, const std::string &key) {
         auto x = source[key.c_str()];
+        const runtime::Device device{runtime::Device::Type::kHygon, rank};
+        // Only the immutable lookup buffers may be HIP-mapped host memory.
+        // The binding keeps their registration owners alive with the engine.
+        if ((key == "engram_table" || key == "engram_scales") && py::hasattr(x, "mapped_device_ptr")) {
+            auto ptr = x.attr("mapped_device_ptr").cast<uintptr_t>();
+            auto shape = x.attr("shape").cast<runtime::Shape>();
+            if (!ptr || x.attr("rank").cast<int>() != rank || shape.size() != 2 || shape[0] <= 0 || shape[1] <= 0 || x.attr("nbytes").cast<size_t>() != static_cast<size_t>(shape[0]) * shape[1]) {
+                throw std::invalid_argument("invalid mapped DeepSeek shard: " + key);
+            }
+            return T::from_blob(reinterpret_cast<void *>(ptr), shape, D::kUInt8, device);
+        }
         if (!x.attr("is_cuda").cast<bool>() || x.attr("get_device")().cast<int>() != rank || !x.attr("is_contiguous")().cast<bool>()) {
             throw std::invalid_argument("invalid DeepSeek rank tensor: " + key);
         }
         return T::from_blob(reinterpret_cast<void *>(x.attr("data_ptr")().cast<uintptr_t>()),
                             x.attr("shape").cast<runtime::Shape>(), types.at(py::str(x.attr("dtype")).cast<std::string>()),
-                            runtime::Device{runtime::Device::Type::kHygon, rank});
+                            device);
     };
     auto t = [&](const char *name) { return get(tensors, name); };
     RankWeights weights{{t("embedding"), t("norm"), t("head")},
