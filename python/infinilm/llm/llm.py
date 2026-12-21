@@ -1540,7 +1540,9 @@ class LLMEngine:
                         ) + [token_id]
                     # Cache only decoding of already emitted single vocabulary
                     # pieces. Incomplete UTF-8 spans still need the full sequence.
-                    if _v4_profile == "block_fp8" and len(pending_tokens) == 1:
+                    if len(pending_tokens) == 1 and (
+                        _v4_profile == "block_fp8" or getattr(self, "_cache_token_text", False)
+                    ):
                         decoder = self.tokenizer.decode
                         cache = getattr(self, "_v4_decoded_tokens", None)
                         if cache is None or cache[0] != decoder:

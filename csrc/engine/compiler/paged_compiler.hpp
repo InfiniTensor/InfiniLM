@@ -73,6 +73,9 @@ private:
 
     infinilm::runtime::Tensor block_tables_holder_;
     infinilm::runtime::Tensor short_block_tables_holder_;
+#if defined(WITH_MARS) && !defined(INFINILM_V4_DYNAMIC_OFFSET)
+    std::shared_ptr<infinilm::runtime::Memory> mars_upload_;
+#endif
 #if defined(INFINILM_V4_DYNAMIC_OFFSET)
     infinilm::runtime::Tensor ratio4_block_tables_holder_;
     infinilm::runtime::Tensor ratio128_block_tables_holder_;

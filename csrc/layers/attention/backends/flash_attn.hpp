@@ -2,6 +2,7 @@
 
 #include "../../../global_state/forward_context.hpp"
 #include "runtime/tensor.hpp"
+#include <functional>
 #include <tuple>
 
 namespace infinilm::layers::attention {
@@ -15,6 +16,10 @@ namespace infinilm::layers::attention::backends {
 
 class FlashAttentionImpl {
 public:
+    // An optional fused transform can write both cache tensors after
+    // ordinary paged cache validation. It executes during submission only.
+    using CacheUpdate = std::function<void(const runtime::Tensor &, const runtime::Tensor &, const runtime::Tensor &)>;
+
     FlashAttentionImpl(size_t num_heads,
                        size_t head_size,
                        float scale,
@@ -39,14 +44,16 @@ public:
                                       infinilm::runtime::Tensor &kv_cache,
                                       const infinilm::global_state::AttentionMetadata &attn_metadata,
                                       infinilm::runtime::Runtime &runtime,
-                                      bool pre_transpose = false) const;
+                                      bool pre_transpose = false,
+                                      const CacheUpdate &update = {}) const;
 
     std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> do_kv_cache_update(const AttentionLayer &layer,
                                                                                         const infinilm::runtime::Tensor key,
                                                                                         const infinilm::runtime::Tensor value,
                                                                                         infinilm::runtime::Tensor &kv_cache,
                                                                                         const infinilm::runtime::Tensor slot_mapping,
-                                                                                        infinilm::runtime::Runtime &runtime) const;
+                                                                                        infinilm::runtime::Runtime &runtime,
+                                                                                        const CacheUpdate &update = {}) const;
 
 private:
     size_t num_heads_;

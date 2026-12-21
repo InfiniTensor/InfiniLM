@@ -33,7 +33,7 @@ infinilm::runtime::Tensor FlashAttentionImpl::forward(const AttentionLayer &laye
                                                       infinilm::runtime::Tensor &kv_cache,
                                                       const infinilm::global_state::AttentionMetadata &attn_metadata,
                                                       infinilm::runtime::Runtime &runtime,
-                                                      bool pre_transpose) const {
+                                                      bool pre_transpose, const CacheUpdate &update) const {
     runtime.assertOwnerThread();
     if (!query || !key || !value || !kv_cache) {
         throw std::invalid_argument("Flash Attention requires non-null Q/K/V and KV cache tensors");
@@ -65,7 +65,7 @@ infinilm::runtime::Tensor FlashAttentionImpl::forward(const AttentionLayer &laye
     }
 
     // 1. update paged kv cache
-    auto [k_total, v_total] = do_kv_cache_update(layer, key, value, kv_cache, slot_mapping.value(), runtime);
+    auto [k_total, v_total] = do_kv_cache_update(layer, key, value, kv_cache, slot_mapping.value(), runtime, update);
 
     // 2. Compute attention
     auto attn_output = infinilm::runtime::Tensor::empty(
@@ -121,13 +121,16 @@ std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> FlashAttentionI
                                                                                                         const infinilm::runtime::Tensor value,
                                                                                                         infinilm::runtime::Tensor &kv_cache,
                                                                                                         const infinilm::runtime::Tensor slot_mapping,
-                                                                                                        infinilm::runtime::Runtime &runtime) const {
+                                                                                                        infinilm::runtime::Runtime &runtime,
+                                                                                                        const CacheUpdate &update) const {
     auto k_cache_layer = kv_cache->narrow({{0, 0, 1}})->squeeze(0);
     auto v_cache_layer = kv_cache->narrow({{0, 1, 1}})->squeeze(0);
     const auto &paged_mapping = slot_mapping;
     const auto paged_config = infinilm::execution::paged_cache_checks::validate(
         runtime, k_cache_layer, v_cache_layer, key, value, paged_mapping);
-    if (paged_config) {
+    if (paged_config && update) {
+        update(k_cache_layer, v_cache_layer, paged_mapping);
+    } else if (paged_config) {
         const auto paged_tokens = paged_mapping->size(0);
         const infini::ops::Tensor paged_scale{nullptr, {1}, infinilm::runtime::DataType::kFloat32, runtime.device()};
         const std::string paged_mode{"auto"};

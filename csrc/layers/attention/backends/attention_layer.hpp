@@ -38,11 +38,16 @@ public:
                    infinilm::quantization::KVQuantAlgo kv_quant_scheme,
                    std::vector<int64_t> window_size = {-1, -1});
 
+    bool uses_flash() const {
+        return std::holds_alternative<std::shared_ptr<backends::FlashAttentionImpl>>(attn_backend_impl_);
+    }
+
     infinilm::runtime::Tensor forward(
         infinilm::runtime::Tensor &query,
         infinilm::runtime::Tensor &key,
         infinilm::runtime::Tensor &value,
-        infinilm::global_state::ForwardContext &forward_context) const;
+        infinilm::global_state::ForwardContext &forward_context,
+        const backends::FlashAttentionImpl::CacheUpdate &update = {}) const;
 
     // LM composition for eager prefill with live device KV lengths.
     void prefill_paged(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor out,

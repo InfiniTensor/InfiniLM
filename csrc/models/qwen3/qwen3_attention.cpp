@@ -8,6 +8,8 @@
 #include "../../utils.hpp"
 #include "../../weights/weights.hpp"
 #include "../models_registry.hpp"
+#include <cstdlib>
+#include <cstring>
 #include <exception>
 
 namespace infinilm::models::qwen3 {
@@ -211,6 +213,29 @@ infinilm::runtime::Tensor Qwen3Attention::forward_paged_(const infinilm::runtime
         && pos_ids_for_rope->dtype() == infinilm::runtime::DataType::kInt64
         && pos_ids_for_rope->is_contiguous() && q_reshaped->strides()[2] == 1 && k_reshaped->strides()[2] == 1
         && !infini::ops::FusedQkRmsNormRope::active_implementation_indices(device_.type()).empty()) {
+#if defined(INFINI_OPS_HAS_FUSED_QK_RMS_NORM_ROPE_CACHE)
+        using Store = infini::ops::FusedQkRmsNormRopeCache;
+        const auto *store = std::getenv("INFINILM_MARS_QK_CACHE");
+        const auto &meta = forward_context.attn_metadata;
+        if (store && std::strcmp(store, "1") == 0 && attn_->uses_flash()
+            && num_attention_heads_ == 8 && num_key_value_heads_ == 1
+            && seq_len > 0 && meta.total_sequence_lengths && *meta.total_sequence_lengths
+            && seq_len == meta.total_sequence_lengths.value()->numel()
+            && meta.slot_mapping && *meta.slot_mapping && meta.slot_mapping.value()->is_contiguous()
+            && meta.slot_mapping.value()->ndim() == 1 && meta.slot_mapping.value()->numel() == seq_len
+            && layer_idx_ < forward_context.kv_cache_vec.size() && forward_context.kv_cache_vec[layer_idx_]
+            && forward_context.kv_cache_vec[layer_idx_]->is_contiguous()
+            && v_reshaped->strides()[2] == 1 && !Store::active_implementation_indices(device_.type()).empty()) {
+            auto update = [&](const auto &kc, const auto &vc, const auto &slots) {
+                infinilm::execution::submit<Store>(*forward_context.runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                                                   Store::DefaultConfig(device_.type()), q_reshaped, k_reshaped, v_reshaped,
+                                                   q_norm_->weight(), k_norm_->weight(), static_cast<float>(q_norm_->eps()),
+                                                   pos_ids_for_rope, rotary_emb_->cos_cache(), rotary_emb_->sin_cache(), slots, kc, vc);
+            };
+            auto out = attn_->forward(q_reshaped, k_reshaped, v_reshaped, forward_context, update);
+            return o_proj_->forward(*forward_context.runtime, out);
+        }
+#endif
         using Op = infini::ops::FusedQkRmsNormRope;
         infinilm::execution::submit<Op>(*forward_context.runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
                                         Op::DefaultConfig(device_.type()), q_reshaped, k_reshaped, q_norm_->weight(), k_norm_->weight(),

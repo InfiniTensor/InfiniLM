@@ -6,7 +6,7 @@
 #include "paged_decode_bucket.hpp"
 #include "paged_prepare_inputs.hpp"
 #include "prepare_state_guard.hpp"
-#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+#if defined(INFINILM_V4_DYNAMIC_OFFSET) || defined(WITH_MARS)
 #include "runtime/memory.hpp"
 #endif
 #include "runtime/utils.hpp"
@@ -16,7 +16,7 @@
 
 #endif
 #include <algorithm>
-#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+#if defined(INFINILM_V4_DYNAMIC_OFFSET) || defined(WITH_MARS)
 #include <array>
 #include <cstddef>
 #endif
@@ -25,7 +25,7 @@
 #include <cstdio>
 #endif
 #include <cstdlib>
-#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+#if defined(INFINILM_V4_DYNAMIC_OFFSET) || defined(WITH_MARS)
 #include <cstring>
 #include <exception>
 #endif
@@ -153,6 +153,71 @@ bool optional_tensors_compatible(
     return !target.has_value()
         || tensors_compatible(target.value(), source.value());
 }
+
+#if defined(WITH_MARS) && !defined(INFINILM_V4_DYNAMIC_OFFSET)
+bool upload_mars_decode_inputs(infinilm::runtime::Runtime &runtime,
+                               const InfinilmModel::Input &dst, const InfinilmModel::Input &src,
+                               std::shared_ptr<infinilm::runtime::Memory> &staging) {
+    using namespace infinilm::runtime;
+    std::array<std::pair<Tensor, Tensor>, 7> fields{{
+        {*dst.input_ids, *src.input_ids},
+        {*dst.position_ids, *src.position_ids},
+        {*dst.total_sequence_lengths, *src.total_sequence_lengths},
+        {*dst.input_offsets, *src.input_offsets},
+        {*dst.cu_seqlens, *src.cu_seqlens},
+        {*dst.slot_mapping, *src.slot_mapping},
+        {*dst.block_tables, *src.block_tables},
+    }};
+    const auto &[table, rows] = fields.back();
+    if (table->dtype() != DataType::kInt32 || rows->ndim() != 2 || table->ndim() != 2
+        || table->size(0) != rows->size(0) || table->size(1) < rows->size(1)) {
+        return false;
+    }
+    size_t bytes = 0;
+    for (const auto &[target, source] : fields) {
+        if (target->device() != runtime.device() || !target->is_contiguous()
+            || source->device().type() != Device::Type::kCpu || !source->is_contiguous()
+            || target->nbytes() > std::numeric_limits<size_t>::max() - bytes) {
+            return false;
+        }
+        bytes += target->nbytes();
+    }
+    if (!staging || staging->size() < bytes) {
+        staging = runtime.allocatePinnedHostMemory(bytes);
+    }
+    // Prepare the full padded table on the host. The device graph retains
+    // its original input addresses and all transfers share one stream.
+    auto *ptr = staging->data();
+    for (size_t i = 0; i + 1 < fields.size(); ++i) {
+        const auto &[target, source] = fields[i];
+        std::memcpy(ptr, source->data(), target->nbytes());
+        ptr += target->nbytes();
+    }
+    const auto pitch = table->size(1) * sizeof(int32_t);
+    const auto width = rows->size(1) * sizeof(int32_t);
+    std::memset(ptr, 0xFF, table->nbytes());
+    for (size_t i = 0; i < rows->size(0); ++i) {
+        std::memcpy(ptr + i * pitch, rows->data() + i * width, width);
+    }
+    ptr = staging->data();
+    try {
+        for (auto &field : fields) {
+            auto &target = field.first;
+            runtime.memcpyH2D(target->data(), ptr, target->nbytes(), true);
+            ptr += target->nbytes();
+        }
+        runtime.syncStream();
+    } catch (...) {
+        try {
+            runtime.syncStream();
+        } catch (...) {
+            std::terminate();
+        }
+        throw;
+    }
+    return true;
+}
+#endif
 
 #if defined(INFINILM_V4_DYNAMIC_OFFSET)
 bool upload_host_graph_inputs(infinilm::runtime::Runtime &runtime,
@@ -1310,6 +1375,12 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
         std::copy_n(lengths, batch_size, selected_result->host_sequence_lengths->begin());
     }
 
+#if defined(WITH_MARS) && !defined(INFINILM_V4_DYNAMIC_OFFSET)
+    const auto *batch_upload = std::getenv("INFINILM_MARS_BATCH_UPLOAD");
+    if (!(runtime_.device().type() == infinilm::runtime::Device::Type::kMars
+          && batch_upload && std::strcmp(batch_upload, "1") == 0 && !use_short_decode_graph
+          && upload_mars_decode_inputs(runtime_, graph_input, input, mars_upload_))) {
+#endif
 #if defined(INFINILM_V4_DYNAMIC_OFFSET)
     const bool direct_host_upload = runtime_.device().type() == infinilm::runtime::Device::Type::kAscend
                                  && graph_input.ratio4_block_tables && graph_input.ratio128_block_tables
@@ -1432,6 +1503,9 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
 #if defined(INFINILM_V4_DYNAMIC_OFFSET)
 #else
     graph_input.slot_mapping.value()->copy_from(runtime_, input.slot_mapping.value());
+#endif
+#if defined(WITH_MARS) && !defined(INFINILM_V4_DYNAMIC_OFFSET)
+    }
 #endif
 
 #if defined(INFINILM_V4_DYNAMIC_OFFSET)
