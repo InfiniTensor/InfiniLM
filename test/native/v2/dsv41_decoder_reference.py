@@ -164,7 +164,8 @@ def native(
 
 def attention(x, j, global_kv, tp=2):
     base = f"layers.{j}.attn."
-    freq = frequencies(j)
+    n = x.shape[0]
+    freq = frequencies(j)[:n]
 
     def w(name):
         return ref.cpu(base + name + ".weight").cuda()
@@ -285,14 +286,47 @@ def experts(x, base):
     return output.bfloat16(), ids
 
 
-def check(layers=layers, name="block", engram=None, tp=2, prefill=None):
+def load_mhc():
     from typing import Tuple
 
-    mhc = ref.read_functions(
+    return ref.read_functions(
         ref.src / "layernorm/mhc.py",
         ["_mhc_pre_torch", "_mhc_post_torch"],
         {"Tuple": Tuple},
     )
+
+
+def pre_mix(mhc, prefix, side):
+    w, bias, scale = [
+        ref.cpu(prefix + "hc_" + side + "_" + k).cuda() for k in ("fn", "base", "scale")
+    ]
+    norm_weight = ref.cpu(prefix + side + "_norm.weight").cuda()
+
+    def prepare(residual, delayed):
+        post, comb, _ = mhc["_mhc_pre_torch"](
+            residual,
+            w,
+            scale,
+            bias,
+            c["rms_norm_eps"],
+            c["hc_eps"],
+            c["hc_eps"],
+            2.0,
+            c["hc_sinkhorn_iters"],
+        )
+        x = (residual.float() * delayed.unsqueeze(-1)).sum(1).bfloat16()
+        raw = residual.flatten(1).float()
+        stats = (raw @ w[:s].T) * torch.rsqrt(
+            raw.square().mean(1, keepdim=True) + c["rms_norm_eps"]
+        )
+        fresh = torch.sigmoid(stats * scale[0] + bias[:s]) + c["hc_eps"]
+        return ref.norm(x, norm_weight), fresh, post, comb
+
+    return prepare
+
+
+def check(layers=layers, name="block", engram=None, tp=2, prefill=None):
+    mhc = load_mhc()
     native = load_file(f"{name}-0-eager.safetensors", device="cuda:0")
     for rank in range(tp):
         for mode in ("eager", "graph"):
@@ -331,32 +365,7 @@ def check(layers=layers, name="block", engram=None, tp=2, prefill=None):
             streams = engram.verify(native, streams, restart, record)
             restart = stage("injected")
         for side in ("attn", "ffn"):
-            w, bias, scale = [
-                ref.cpu(prefix + "hc_" + side + "_" + k).cuda()
-                for k in ("fn", "base", "scale")
-            ]
-            norm_weight = ref.cpu(prefix + side + "_norm.weight").cuda()
-
-            def prepare(residual, delayed):
-                post, comb, _ = mhc["_mhc_pre_torch"](
-                    residual,
-                    w,
-                    scale,
-                    bias,
-                    c["rms_norm_eps"],
-                    c["hc_eps"],
-                    c["hc_eps"],
-                    2.0,
-                    c["hc_sinkhorn_iters"],
-                )
-                x = (residual.float() * delayed.unsqueeze(-1)).sum(1).bfloat16()
-                raw = residual.flatten(1).float()
-                stats = (raw @ w[:s].T) * torch.rsqrt(
-                    raw.square().mean(1, keepdim=True) + c["rms_norm_eps"]
-                )
-                fresh = torch.sigmoid(stats * scale[0] + bias[:s]) + c["hc_eps"]
-                return ref.norm(x, norm_weight), fresh, post, comb
-
+            prepare = pre_mix(mhc, prefix, side)
             x, previous, post, comb = prepare(streams, previous)
             probe, pre, p, m = prepare(restart, pre)
             sublayer = stage("attention" if side == "attn" else "moe")

@@ -1,7 +1,7 @@
 // Test-only Python bridge: borrow contiguous, live checkpoint tensors and
 // expose stage outputs. Execution and both TP reductions stay in InfiniLM.
-#include "v2/models/deepseek_v41/decoder_step.hpp"
 #include "v2/models/deepseek_v41/scheduled_state.hpp"
+#include "v2/models/deepseek_v41/text_model.hpp"
 #include "v2/scheduler/cache_manager.hpp"
 #include <cstring>
 #include <map>
@@ -245,6 +245,89 @@ static void connected(runtime::Runtime &rt, const engine::distributed::RankInfo 
     }
 }
 
+// One request, fixed generation length. Only the prompt is supplied by the
+// caller. Later embedding and n-gram inputs are the preceding GPU samples.
+static void generate(runtime::Runtime &rt, const engine::distributed::RankInfo &rank,
+                     const nlohmann::json &c, std::vector<DecoderLayer> layers,
+                     std::optional<EngramState> engram, TextWeights weights, T prompt,
+                     T local_rope, T compressed_rope, T logits, T sampled, T norms,
+                     T residuals, T coeffs, T hashes, bool graph) {
+    const size_t length = prompt->numel(), rounds = sampled->numel();
+    if (!length || !rounds) {
+        throw std::invalid_argument("empty generation fixture");
+    }
+    const size_t n = length + rounds - 1, page = 4, pages = (n + page - 1) / page,
+                 pairs = std::max<size_t>(1, (n / 2 + page - 1) / page);
+    StatePlan plan(c);
+    WindowLayout layout{plan.window, plan.window, 1, 1, int(length)};
+    CacheManager leases(pages, page, false, plan.groups(1, pairs, page));
+    DecoderCache cache(rt, c, layout, page, page,
+                       {pages * page, pairs * page, c.at("head_dim"), c.at("index_head_dim")},
+                       std::move(layers), std::move(engram));
+    auto r = std::make_shared<RequestState>();
+    r->admission_id = 1;
+    r->max_new_tokens = rounds;
+    r->prompt_token_ids.resize(length);
+    struct Bucket {
+        std::unique_ptr<TextModelBucket> model;
+        T tokens, tail;
+        std::shared_ptr<execution::graph::Graph> replay;
+    } prefill, decode;
+    T previous = prompt;
+    for (size_t i = 0; i < rounds; ++i) {
+        auto &b = i ? decode : prefill;
+        size_t count = i ? 1 : length, end = length + i;
+        if (!b.model) {
+            layout.rows = int(count);
+            b.model = std::make_unique<TextModelBucket>(rt, c, rank, cache, layout, 32, n, local_rope, compressed_rope, weights, 1);
+            b.tokens = T::empty(rt, {count}, D::kInt64);
+            b.tail = T::empty(rt, {1}, D::kInt64);
+            int64_t last = int64_t(count) - 1;
+            rt.memcpyH2D(b.tail->data(), &last, sizeof(last), false);
+        }
+        if (!leases.extend(*r, end)) {
+            throw std::runtime_error("model fixture lease exhausted");
+        }
+        ScheduleBatch batch;
+        batch.requests = {r};
+        batch.ends = {end};
+        batch.input_token_count = count;
+        batch.num_decode_requests = i != 0;
+        b.model->step.stage(rt, batch);
+        b.tokens->copy_from(rt, previous);
+        if (!graph || !b.replay) {
+            if (graph) {
+                rt.startGraphRecording(true);
+            }
+            b.model->forward(rt, b.tokens, b.tail);
+            b.model->greedy(rt);
+            if (graph) {
+                b.replay = rt.stopGraphRecording();
+                auto report = b.replay->execution_report();
+                if (report.device_graph_segments != 1 || report.host_segments) {
+                    throw std::runtime_error("non-device model graph");
+                }
+            }
+        }
+        if (graph) {
+            b.replay->run();
+        }
+        b.model->step.submitted(batch);
+        previous = b.model->sampled();
+        auto store = [&](T dst, const T &src) { dst->narrow({{0, i, 1}})->copy_from(rt, src); };
+        store(sampled, previous);
+        store(logits, b.model->logits());
+        store(norms, b.model->normalized());
+        store(residuals, b.model->state().streams->narrow({{0, count - 1, 1}}));
+        store(coeffs, b.model->state().mixes->narrow({{0, count - 1, 1}}));
+        hashes->narrow({{1, end - count, count}})->copy_from(rt, b.model->step.bucket.engram.ids());
+        r->num_computed_tokens = end;
+    }
+    rt.syncStream();
+    r->num_committed_tokens = n;
+    leases.release(*r);
+}
+
 static void run(runtime::Runtime &rt, int world, const std::string &raw, const std::string &config,
                 int first, py::list blocks, py::dict tensors, bool graph) {
     const auto c = nlohmann::json::parse(config);
@@ -275,8 +358,9 @@ static void run(runtime::Runtime &rt, int world, const std::string &raw, const s
         return T::from_blob(reinterpret_cast<void *>(x.attr("data_ptr")().cast<uintptr_t>()),
                             x.attr("shape").cast<runtime::Shape>(), types.at(py::str(x.attr("dtype")).cast<std::string>()), rt.device());
     };
-    DecoderState state{borrow(tensors["streams"]), borrow(tensors["mixes"])};
-    const size_t n = state.streams->size(0), page = 64, pages = (n + page - 1) / page;
+    const bool generation = tensors.contains("head");
+    const bool scheduled = generation || tensors.contains("restored");
+    const size_t n = generation ? 0 : borrow(tensors["streams"])->size(0), page = 64, pages = (n + page - 1) / page;
     StatePlan plan(c);
     WindowLayout layout{plan.window, 2 * plan.window, 1, 1, int(n)};
     std::vector<DecoderLayer> layers;
@@ -286,13 +370,13 @@ static void run(runtime::Runtime &rt, int world, const std::string &raw, const s
         auto t = [&](std::string k) { return b.contains(k.c_str()) ? borrow(b[k.c_str()]) : T{}; };
         auto hc = [&](std::string k) { return HyperConnections{t(k + "_fn"), t(k + "_scale"), t(k + "_base"), c.at("rms_norm_eps"), c.at("hc_eps"), c.at("hc_sinkhorn_iters")}; };
         const int layer = first + int(layers.size());
-        if (!tensors.contains("restored") && plan.layers.at(layer).ratio == 1) {
+        if (!scheduled && plan.layers.at(layer).ratio == 1) {
             throw std::runtime_error("probe expects local or 2:1 layers");
         }
         AttentionLayer a;
         a.weights = {t("wq_a"), t("q_norm"), t("wq_b"), t("wkv"), t("kv_norm"), t("wo_a"), t("wo_b"), t("sink"), t("index_q"), t("index_weights")};
         a.compression = {t("kw"), t("gw"), t("norm"), t("iw"), t("knorm")};
-        if (!tensors.contains("restored")) {
+        if (!scheduled) {
             a.ring = T::empty(rt, {size_t(layout.capacity), 1, c.at("head_dim")}, D::kBFloat16);
             a.carry = T::empty(rt, {1, 2, c.at("head_dim")}, D::kFloat32);
         }
@@ -310,6 +394,13 @@ static void run(runtime::Runtime &rt, int world, const std::string &raw, const s
         hashes = borrow(tensors["hashes"]);
         engram = EngramState{borrow(tensors["vocab"]), borrow(tensors["multipliers"]), borrow(tensors["primes"]), borrow(tensors["offsets"]), borrow(tensors["history"])};
     }
+    if (generation) {
+        auto get = [&](const char *k) { return borrow(tensors[k]); };
+        generate(rt, group, c, std::move(layers), engram, {get("embedding"), get("norm"), get("head")}, tokens,
+                 get("local_rope"), get("compressed_rope"), get("logits"), get("sampled"), get("normalized"), get("residuals"), get("coeffs"), hashes, graph);
+        return;
+    }
+    DecoderState state{borrow(tensors["streams"]), borrow(tensors["mixes"])};
     if (tensors.contains("restored")) {
         connected(rt, group, c, std::move(layers), engram, state, tokens, hashes, borrow(tensors["local_rope"]),
                   borrow(tensors["compressed_rope"]), tensors["prompt"].cast<std::vector<int64_t>>(),

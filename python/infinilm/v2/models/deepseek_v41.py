@@ -213,6 +213,19 @@ class AttentionCheckpoint:
             ),
         )
 
+    def load_text_weights(self):
+        """Load the token embedding, final RMSNorm and rank's vocabulary rows."""
+        vocab = self.config["vocab_size"]
+        if vocab % self.tp:
+            raise ValueError("TP must partition the vocabulary evenly.")
+        size = vocab // self.tp
+        rows = slice(self.rank * size, (self.rank + 1) * size)
+        return dict(
+            embedding=self._slice("embed.weight").to(self.device),
+            norm=self._slice("norm.weight").to(self.device),
+            head=self._slice("head.weight", rows).to(self.device, torch.float32),
+        )
+
     def load_block(self, layer):
         """Load one text block. Expert shards follow the attention TP group."""
         c = self.config

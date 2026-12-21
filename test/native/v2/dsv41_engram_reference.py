@@ -9,7 +9,7 @@ import dsv41_decoder_reference as decoder
 import numpy as np
 import torch
 import torch.distributed as dist
-from dsv41_decoder_reference import c, n, ref
+from dsv41_decoder_reference import c, ref
 from safetensors import safe_open
 from tokenizers import Tokenizer
 
@@ -23,7 +23,7 @@ class TokenizerView:
 
 
 class EngramProbe:
-    def __init__(self, layer):
+    def __init__(self, layer, tokens=None):
         self.layer = layer
         self.key = f"layers.{layer}.engram."
         self.sg = ref.read_functions(
@@ -59,11 +59,14 @@ class EngramProbe:
             primes.append(p)
         primes = torch.tensor(primes).view(len(layers), order - 1, heads)
         offsets = primes.flatten(1).cumsum(1) - primes.flatten(1)
-        self.tokens = torch.tensor(
-            [0, 5, 403, 881, 1918, 220, 18, 1309, 81, 120001, 5, 220, 10001]
+        self.tokens = (
+            tokens
+            if tokens is not None
+            else torch.tensor(
+                [0, 5, 403, 881, 1918, 220, 18, 1309, 81, 120001, 5, 220, 10001]
+            )
         )
-        assert self.tokens.numel() == n
-        pos = torch.arange(n)[:, None] - torch.arange(order)
+        pos = torch.arange(self.tokens.numel())[:, None] - torch.arange(order)
         self.ids = (
             self.sg["compute_engram_hash_ids"](
                 self.tokens[pos.clamp_min(0)],
@@ -109,11 +112,7 @@ class EngramProbe:
 
         return SparseRead
 
-    def verify(self, native, streams, restart, record):
-        assert torch.equal(native["hashes"].cpu(), self.ids)
-        history = self.vocab[self.tokens.flip(0)[: c["engram_max_ngram_size"] - 1]]
-        assert torch.equal(native["history"].cpu().flatten(), history)
-
+    def projection(self):
         def read(suffix):
             key = self.key + "embed." + suffix
             with safe_open(ref.root / ref.idx[key], framework="pt", device="cpu") as f:
@@ -124,9 +123,16 @@ class EngramProbe:
 
         vals = read("weight").view(torch.float8_e4m3fn).float()
         scales = torch.exp2(read("scale").float() - 127).repeat_interleave(32, dim=1)
-        features = (vals * scales).reshape(n, -1).bfloat16().cuda()
+        features = (vals * scales).reshape(self.tokens.numel(), -1).bfloat16().cuda()
         kv = (ref.qdq(features) @ ref.dense(self.key + "wkv").T).bfloat16()
         q, k = [ref.cpu(self.key + kind + "_weight").cuda() for kind in ("q", "k")]
+        return kv, q, k
+
+    def verify(self, native, streams, restart, record):
+        assert torch.equal(native["hashes"].cpu(), self.ids)
+        history = self.vocab[self.tokens.flip(0)[: c["engram_max_ngram_size"] - 1]]
+        assert torch.equal(native["history"].cpu().flatten(), history)
+        kv, q, k = self.projection()
         injected = self.sg["engram_gate"](streams, kv, q, k, c["rms_norm_eps"], 1e-6)
         isolated = self.sg["engram_gate"](restart, kv, q, k, c["rms_norm_eps"], 1e-6)
         got = native[f"{self.layer}.injected"]
