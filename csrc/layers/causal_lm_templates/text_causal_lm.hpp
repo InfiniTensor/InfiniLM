@@ -78,10 +78,11 @@ public:
 
             model_ = this->bind_child("model", std::make_shared<Model>(runtime, model_config, rank_info, attention_backend, ep_config));
             if (is_last_pp_stage()) {
+                const auto model_type = model_config->get_config_json().value("model_type", std::string{});
                 const auto *tp_head = std::getenv("INFINILM_MOORE_TP_HEAD");
                 if (runtime.device().type() == infinilm::runtime::Device::Type::kMoore
                     && tp_head && std::string(tp_head) == "1"
-                    && model_config->get_config_json().value("model_type", std::string{}) == "qwen3_moe"
+                    && (model_type == "qwen3_moe" || model_type == "fm9g7b")
                     && dtype == infinilm::runtime::DataType::kBFloat16 && !head_output_dtype
                     && rank_info.tp_size == 8 && rank_info.comm && vocab_size % 8 == 0
                     && !model_config->get_config_json().value("tie_word_embeddings", false)) {

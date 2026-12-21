@@ -3,6 +3,7 @@
 #include "../../execution/submit.hpp"
 #include <base/fill.h>
 #include <base/gemm.h>
+#include <base/linear.h>
 #include <base/matmul_weight_nz.h>
 #include <base/mul.h>
 #include <optional>
@@ -69,6 +70,21 @@ inline infinilm::runtime::Tensor dense_projection(
     const auto input_view = input->view({rows, packed_weight->size(0)});
     const auto output_view = output->view({rows, packed_weight->size(1)});
     const auto device = runtime.device().type();
+    // Fuse the projection and bias where the graph-safe Linear provider is available.
+    if (device == infinilm::runtime::Device::Type::kMoore && !packed && bias && alpha == 1.0F
+        && dtype == infinilm::runtime::DataType::kBFloat16 && rows <= 16) {
+        using LinearOp = infini::ops::Linear;
+        using infinilm::execution::detail::view;
+        infini::ops::Config config;
+        config.set_implementation_index(3);
+        if (LinearOp::CanMake(config, view(input_view), view(weight), view(bias), view(output_view))) {
+            infinilm::execution::submit<LinearOp>(
+                runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                config, input_view, weight, bias, output_view);
+            INFINILM_TRACE_OP(Linear, output_view);
+            return output;
+        }
+    }
     infinilm::execution::submit<infini::ops::Gemm>(
         runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
         infini::ops::Gemm::DefaultConfig(device), input_view, packed_weight,

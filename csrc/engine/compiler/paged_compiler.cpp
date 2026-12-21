@@ -769,7 +769,8 @@ void PagedCompiler::compile() {
 
 #if !defined(INFINILM_V4_DYNAMIC_OFFSET)
             if (runtime_.device().type() == infinilm::runtime::Device::Type::kMoore &&
-                model_config && model_config->get_or<std::string>("model_type", "") == "qwen3_moe" &&
+                model_config && (model_config->get_or<std::string>("model_type", "") == "qwen3_moe" ||
+                                 model_config->get_or<std::string>("model_type", "") == "fm9g7b") &&
                 b <= 16 && block_per_req <= 32 &&
                 std::getenv("INFINILM_MOORE_SEPARATE_UPLOADS") == nullptr) {
                 moore_upload = std::make_shared<MooreDecodeUpload>(runtime_, input);

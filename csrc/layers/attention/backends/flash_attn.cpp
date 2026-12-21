@@ -81,7 +81,7 @@ infinilm::runtime::Tensor FlashAttentionImpl::forward(const AttentionLayer &laye
         const bool direct_prefill = runtime.device().type() == infinilm::runtime::Device::Type::kMoore
                                  && query->dtype() == infinilm::runtime::DataType::kBFloat16
                                  && num_heads_ == 8 && head_dim_ == 128
-                                 && key->ndim() == 3 && key->size(1) == 1
+                                 && key->ndim() == 3 && (key->size(1) == 1 || key->size(1) == num_heads_)
                                  && key->size(0) == seq_len && key->shape() == value->shape()
                                  && seq_len % batch == 0 && seq_len / batch == attn_metadata.max_sequence_length
                                  && attn_metadata.max_query_length == attn_metadata.max_sequence_length;
