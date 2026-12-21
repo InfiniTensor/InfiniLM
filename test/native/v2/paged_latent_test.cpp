@@ -1,5 +1,6 @@
-// Offline Hygon differential. Input directories contain the 1214 projected
-// query/local fixtures, not model checkpoints. Run the same schedule twice.
+// Offline Hygon differential. dsv41_attention_reference.py emits rank-local
+// weights and hidden inputs. No precomputed attention activations are used.
+#include "v2/models/deepseek_v41/attention_projection.hpp"
 #include "v2/models/deepseek_v41/latent_projection.hpp"
 #include "v2/models/deepseek_v41/paged_attention.hpp"
 #include "v2/models/deepseek_v41/scheduled_state.hpp"
@@ -21,7 +22,8 @@ static void verify(runtime::Runtime &rt, nlohmann::json text, int layer, bool gr
     }
     StatePlan plan(text);
     const int ratio = plan.layers.at(layer).ratio;
-    const size_t count = 576 * ratio + 1, page = 64, pages = (count + page - 1) / page;
+    const size_t count = 576 * std::max(1, ratio) + 1, page = 64, pages = (count + page - 1) / page;
+    const size_t tp = layer == 20 ? 4 : 8, heads = 64 / tp, out_rank = 8192 / tp;
     auto dir = std::to_string(layer) + "/";
     auto alloc = [&](runtime::Shape shape, D type = D::kBFloat16) { return T::empty(rt, shape, type); };
     auto load = [&](const char *name, runtime::Shape shape, D type = D::kBFloat16) {
@@ -53,10 +55,15 @@ static void verify(runtime::Runtime &rt, nlohmann::json text, int layer, bool gr
         upload(t, v);
         return t;
     };
-    CompressionWeights w{load("kw", {512, 5120}), ratio == 2 ? load("gw", {512, 5120}) : T{}, load("norm", {512}), load("iw", {128, 512}), load("knorm", {128})};
-    auto x = load("x", {count, 5120}), local = load("local", {count, 1, 512}), q = load("q", {count, 8, 512});
-    auto iq = load("ikq", {count, 32, 128}), weights = load("weights", {count, 32});
-    auto sink = load("sink", {8}, D::kFloat32), rope = load("rope_cache", {count, 64}, D::kFloat32);
+    CompressionWeights w;
+    AttentionWeights a{load("wq_a", {1280, 5120}), load("q_norm", {1280}), load("wq_b", {heads * 512, 1280}), load("wkv", {512, 5120}), load("kv_norm", {512}), load("wo_a", {out_rank, 4096}), load("wo_b", {5120, out_rank}), load("sink", {heads}, D::kFloat32), {}, {}};
+    if (ratio) {
+        w = {load("kw", {512, 5120}), ratio == 2 ? load("gw", {512, 5120}) : T{}, load("norm", {512}), load("iw", {128, 512}), load("knorm", {128})};
+        a.index_q = load("index_q", {4096, 1280});
+        a.index_weights = load("index_weights", {32, 5120});
+    }
+    auto x = load("x", {count, 5120});
+    auto rope = load("rope_cache", {count, 64}, D::kFloat32);
     auto carry = alloc({1, 2, 512}, D::kFloat32), ring = alloc({256, 1, 512});
     GlobalCache cache(rt, plan, {pages * page, pages * page, 512, 128});
     auto req = std::make_shared<RequestState>();
@@ -79,22 +86,34 @@ static void verify(runtime::Runtime &rt, nlohmann::json text, int layer, bool gr
         LatentProjection projection(rt, n, 512, 128, text.at("rms_norm_eps").get<float>());
         auto writes = ints(ratio == 1 ? state.full_writes : state.pair_writes);
         auto positions = ints(ratio == 1 ? state.full_rope : state.pair_rope);
+        auto absolute = ints(state.full_rope);
+        AttentionProjection projections(rt, text, n, tp);
         PageView view{table, ints(state.requests), ints(ratio == 1 ? state.full_lengths : state.pair_lengths), page};
         auto slice = [&](const T &t) { return t->narrow({{0, start, n}}); };
-        auto y = alloc({n, 8, 512});
+        auto y = alloc({n, heads, 512}), before_output = alloc(y->shape()), result = alloc({n, 5120});
         auto reused = compact ? alloc(y->shape()) : T{};
         upload(window.descriptors(), state.windows);
-        window.current()->copy_from(rt, slice(local));
         auto step = [&] {
             window.prepare(rt);
-            projection.publish(rt, cache, layer, w, slice(x), window.slots(), window.positions(), carry, positions, rope, writes);
+            projections.prepare(rt, a, slice(x), absolute, rope, ratio != 0, window.current());
+            if (ratio) {
+                projection.publish(rt, cache, layer, w, slice(x), window.slots(), window.positions(), carry, positions, rope, writes);
+            }
             window.stage(rt, ring);
             attn.begin_batch();
-            attn.forward(rt, layer, cache, view, window, slice(iq), slice(weights), slice(q), sink, y);
-            if (compact) {
-                attn.forward(rt, 24, cache, view, window, slice(iq), slice(weights), slice(q), sink, y);
-                attn.forward(rt, 25, cache, view, window, T{}, T{}, slice(q), sink, reused);
+            auto q = projections.query(), iq = projections.index_query(), weights = projections.head_weights();
+            if (ratio) {
+                attn.forward(rt, layer, cache, view, window, iq, weights, q, a.sink, y);
+            } else {
+                sparse_attention(rt, q, window.bank(), window.indices(), a.sink, y);
             }
+            if (compact) {
+                attn.forward(rt, 24, cache, view, window, iq, weights, q, a.sink, y);
+                attn.forward(rt, 25, cache, view, window, T{}, T{}, q, a.sink, reused);
+            }
+            // Test-only snapshot: finish consumes y in place.
+            before_output->copy_from(rt, y);
+            projections.finish(rt, a, absolute, rope, y, result);
         };
         if (graph) {
             rt.startGraphRecording(true);
@@ -110,13 +129,22 @@ static void verify(runtime::Runtime &rt, nlohmann::json text, int layer, bool gr
             step();
             rt.syncStream();
         }
-        save("indices", attn.positions(), start == 0);
-        save("out", y, start == 0);
+        if (ratio) {
+            save("indices", attn.positions(), start == 0);
+            save("index_query", projections.index_query(), start == 0);
+            save("head_weights", projections.head_weights(), start == 0);
+        }
+        save("out", before_output, start == 0);
+        save("projection", result, start == 0);
         if (compact) {
             save("reused", reused, start == 0);
             save("blocks", attn.candidates(), start == 0);
         }
         start += n;
+    }
+    std::cout << "layer=" << layer << " graph=" << graph << " tokens=" << start << std::endl;
+    if (!ratio) {
+        return;
     }
     std::vector<int32_t> ids;
     for (size_t i = 0; i < count / ratio; i++) {
@@ -128,7 +156,6 @@ static void verify(runtime::Runtime &rt, nlohmann::json text, int layer, bool gr
     rt.syncStream();
     save("gathered", kv);
     save("keys", keys);
-    std::cout << "layer=" << layer << " graph=" << graph << " tokens=" << start << std::endl;
 }
 
 int main(int argc, char **argv) {
@@ -138,7 +165,7 @@ int main(int argc, char **argv) {
     const auto text = nlohmann::json::parse(std::ifstream(argv[1])).at("text_config");
     auto rt = runtime::Runtime::create({runtime::Device::Type::kHygon, 0});
     rt->activate();
-    for (int layer : {2, 20}) {
+    for (int layer : {0, 2, 20}) {
         verify(*rt, text, layer, false);
         verify(*rt, text, layer, true);
     }

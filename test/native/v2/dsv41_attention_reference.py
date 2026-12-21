@@ -151,11 +151,16 @@ def rel(x, y):
     return float((x.float() - y.float()).norm() / y.float().norm())
 
 
-def probe(layer):
+def probe(layer, tp, rank):
     ratio = config["compress_ratios"][layer]
-    L = 576 * ratio + 1
+    L = 576 * max(1, ratio) + 1
     x = norm(cpu("embed.weight", L).cuda())
     base = f"layers.{layer}.attn."
+    heads = config["num_attention_heads"] // tp
+    groups = config["o_groups"] // tp
+    first = rank * heads
+    out_width = groups * config["o_lora_rank"]
+    out_slice = slice(rank * out_width, (rank + 1) * out_width)
 
     def w(name):
         return cpu(base + name + ".weight").cuda()
@@ -167,8 +172,8 @@ def probe(layer):
     freq = rot["precompute_freqs_cis"](
         64,
         L,
-        rs["original_max_position_embeddings"],
-        config["compress_rope_theta"],
+        rs["original_max_position_embeddings"] if ratio else 0,
+        config["compress_rope_theta"] if ratio else config["rope_theta"],
         rs["factor"],
         rs["beta_fast"],
         rs["beta_slow"],
@@ -177,13 +182,67 @@ def probe(layer):
     def rope(t, span=1, inv=False):
         return sg_rope(t, freq[: len(t) * span : span], 64, inv)
 
+    directory = Path(str(layer))
+    directory.mkdir(exist_ok=True)
+
+    def save(name, tensor):
+        tensor.contiguous().view(torch.uint8).cpu().numpy().tofile(directory / name)
+
+    def get(name, dt):
+        import numpy as np
+
+        return (
+            torch.from_numpy(np.fromfile(directory / name, dtype=np.uint8))
+            .view(dt)
+            .cuda()
+        )
+
+    if args.action == "emit":
+        loader = runpy.run_path(
+            str(
+                Path(__file__).resolve().parents[3]
+                / "python/infinilm/v2/models/deepseek_v41.py"
+            )
+        )["AttentionCheckpoint"]
+        for name, tensor in loader(root, tp, rank, "cuda").load(layer).items():
+            save(name, tensor)
+        save("x", x)
+        save("rope_cache", torch.cat([freq.real, freq.imag], 1).float())
+        return
+
+    # Slice the full reference projections independently of the native loader.
     qr = norm(project(x, "wq_a"), w("q_norm"))
-    q = rope(project(qr, "wq_b", 4096).view(L, 8, 512))
+    q = rope(
+        project(qr, "wq_b").view(L, -1, 512)[:, first : first + heads].contiguous()
+    )
+    sink = cpu(base + "attn_sink").cuda()[first : first + heads]
+    local = qdq(rope(norm(project(x, "wkv"), w("kv_norm")))).bfloat16()
+    pos = torch.arange(L, dtype=torch.int32, device="cuda")
+    idx = pos[:, None] - torch.arange(128, device="cuda")[None, :]
+    woa = dense(base + "wo_a")[out_slice].bfloat16().reshape(groups, 1024, -1)
+    wob = dense(base + "wo_b")[:, out_slice]
+
+    def proj(t):
+        z = rope(t.bfloat16().clone(), 1, True)
+        grouped = qdq(z.flatten(1)).bfloat16().view(L, groups, -1)
+        a = torch.einsum("tgd,grd->tgr", grouped, woa)
+        return (qdq(a.flatten(1)) @ wob.T).bfloat16()
+
+    att = get("out", torch.bfloat16).view_as(q)
+    contribution = get("projection", torch.bfloat16).view_as(x)
+    if not ratio:
+        target = reference(q, [csr(local, idx[:, None, :].int())], sink)
+        data = dict(
+            layer=layer,
+            attention=rel(att, target),
+            projection=rel(contribution, proj(target)),
+        )
+        print(data, flush=True)
+        (directory / "sg-result.json").write_text(json.dumps(data, indent=2))
+        assert data["attention"] < 0.02 and data["projection"] < 0.03
+        return
     ikq = quant4(rope(project(qr, "indexer.wq_b").view(L, 32, 128)), 32)
     weights = (x @ w("indexer.weights_proj").T) * (128**-0.5 * 32**-0.5)
-    sink = cpu(base + "attn_sink").cuda()[:8]
-    local = qdq(rope(norm(project(x, "wkv"), w("kv_norm")))).bfloat16()
-    W = 128
 
     K = 512
     chunks = [1, 127, 1, 271, L - 401, 1]
@@ -207,12 +266,6 @@ def probe(layer):
     full, key = lat(truth)
     full = quant4(full, 16)
     key = quant4(key, 32)
-    pos = torch.arange(L, dtype=torch.int32, device="cuda")
-    directory = Path(".") / str(layer)
-    directory.mkdir(exist_ok=True)
-
-    def save(name, tensor):
-        tensor.contiguous().view(torch.uint8).cpu().numpy().tofile(directory / name)
 
     lengths = (pos + 1) // ratio
     scores = reduce(torch.einsum("thd,nd->thn", ikq, key), weights)
@@ -221,44 +274,13 @@ def probe(layer):
     )
     picked = scores.topk(K, dim=1, sorted=False).indices.sort(1).values.int()
     picked[picked >= lengths[:, None]] = -1
-    idx = pos[:, None] - torch.arange(W, device="cuda")[None, :]
 
     def gold(ids):
         return reference(
             q, [csr(local, idx[:, None, :].int()), csr(full, ids[:, None, :])], sink
         )
 
-    if args.action == "emit":
-        for name, t in dict(
-            x=x,
-            kw=w("compressor.wkv"),
-            norm=w("compressor.norm"),
-            iw=w("indexer.wk"),
-            knorm=w("indexer.k_norm"),
-            q=q,
-            ikq=ikq,
-            weights=weights,
-            sink=sink.float(),
-            local=local,
-            rope_cache=torch.cat([freq.real, freq.imag], 1).float(),
-        ).items():
-            print(name, t.shape, t.dtype)
-            save(name, t.contiguous())
-        if ratio == 2:
-            save("gw", w("compressor.wgate"))
-        return
-
-    def get(name, dt):
-        import numpy as np
-
-        return (
-            torch.from_numpy(np.fromfile(directory / name, dtype=np.uint8))
-            .view(dt)
-            .cuda()
-        )
-
     ids = get("indices", torch.int32).view(L, K)
-    att = get("out", torch.bfloat16).view_as(q)
     kv = get("gathered", torch.bfloat16).view_as(full)
     k = get("keys", torch.bfloat16).view_as(key)
     assert torch.equal((ids >= 0).sum(-1), lengths.clamp_max(K))
@@ -269,14 +291,9 @@ def probe(layer):
     deficit = (threshold - score.min(1).values).clamp_min(0)
     target = gold(picked)
     same = gold(ids)
-    woa = dense(base + "wo_a", 1024).bfloat16()
-    wob = dense(base + "wo_b")[:, :1024]
-
-    def proj(t):
-        z = rope(t.bfloat16().clone(), 1, True)
-        return (qdq(qdq(z.flatten(1)).bfloat16() @ woa.T) @ wob.T).bfloat16()
-
-    actual_scores = reduce(torch.einsum("thd,nd->thn", ikq, k), weights)
+    native_iq = get("index_query", torch.bfloat16).view_as(ikq)
+    native_weights = get("head_weights", torch.bfloat16).view_as(weights)
+    actual_scores = reduce(torch.einsum("thd,nd->thn", native_iq, k), native_weights)
     actual_scores.masked_fill_(
         torch.arange(len(k), device="cuda")[None, :] >= lengths[:, None], -torch.inf
     )
@@ -302,7 +319,10 @@ def probe(layer):
         max_deficit=float(deficit.max()),
         same_ids=rel(att, same),
         attention=rel(att, target),
-        projection=rel(proj(att), proj(target)),
+        projection=rel(contribution, proj(target)),
+        output_only=rel(contribution, proj(att)),
+        index_query=rel(native_iq, ikq),
+        head_weights=rel(native_weights, weights),
         max_err=float((att.float() - target).abs().max()),
     )
     assert data["stored_key_misses"] == 0
@@ -350,5 +370,5 @@ def probe(layer):
     )
 
 
-for layer in [2, 20]:
-    probe(layer)
+for layer, tp, rank in [(0, 8, 7), (2, 8, 0), (20, 4, 1)]:
+    probe(layer, tp, rank)
