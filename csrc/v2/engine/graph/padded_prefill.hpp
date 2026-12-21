@@ -45,7 +45,7 @@ public:
             return runtime::Tensor::from_blob(v.data(), shape, sizeof(v[0]) == 8 ? runtime::DataType::kInt64 : runtime::DataType::kInt32, {runtime::Device::Type::kCpu});
         };
         views_ = {view(ids_, {1, tokens}), view(positions_, {tokens}), view(past_, {rows}), view(lengths_, {rows}), view(offsets_, {rows + 1}), view(cumulative_, {rows + 1}), view(table_, {rows, width}), view(slots_, {tokens})};
-        RankTicket::Fields out;
+        RankTicket::Fields out{};
         for (size_t i = 0; i < 8; ++i) {
             out[i] = &views_[i];
         }

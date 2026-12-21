@@ -171,6 +171,33 @@ identifies the source of each selection. Validation runs separately: an
 unsupported combination produces an error, never a hidden backend switch.
 See the [two-node Hygon profile](v2-multinode-dp-ep.md#automatic-serving-defaults).
 
+### Qwen3.5 text with recurrent state
+
+On Hygon, build InfiniOps with causal convolution, fused GDN gating, chunk
+and recurrent gated delta rule, MRoPE, and the ordinary dense attention
+operators. Use TP1. Example with real weights:
+
+```bash
+python3 -m infinilm.v2.server.inference_server --model-path /models/Qwen3.5-0.8B \
+    --device hygon --attention-backend flash-attn --num-blocks 64 \
+    --max-running-requests 8 --chunked-prefill-size 512 --enable-graph
+```
+
+The model's recurrent pool has `max(2, num_blocks // 4)` rows. Row zero is
+read-only. Each admitted request leases one other row across all its chunks
+and decode steps. A new request always reads zero first, even when reusing a
+row. The server caps concurrency to the writable rows and disables radix
+reuse: a KV prefix alone cannot restore recurrent state. Use an explicit
+KV budget, not `--mem-fraction-static`. Prefill and mixed batches are eager;
+only exact-size decode graphs are supported. This path does not serve images.
+
+Check greedy token IDs, chunk continuation, abort, and slot reuse:
+
+```bash
+python3 test/native/v2/hybrid_state.py --model /models/Qwen3.5-0.8B --output eager.json
+python3 test/native/v2/hybrid_state.py --model /models/Qwen3.5-0.8B --graph --reference eager.json --output graph.json
+```
+
 ### Hygon Qwen3 MoE
 
 For tensor-sharded BF16 Qwen3 MoE, build InfiniOps with

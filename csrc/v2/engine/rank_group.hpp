@@ -25,6 +25,7 @@ struct ExecutionHandle {
 
 struct StepPlan {
     std::vector<std::int64_t> input_ids, position_ids, slot_mapping;
+    std::vector<std::int32_t> initial_states, final_states;
     std::vector<std::int32_t> past_lengths, total_lengths, input_offsets, cu_seqlens;
     std::vector<std::tuple<float, float, int>> sampling_rows;
 

@@ -15,7 +15,8 @@ namespace infinilm::v2 {
 // publishes the event; the scheduler drains it before recycling this slot.
 struct RankTicket {
     using Tensor = runtime::Tensor;
-    using Fields = std::array<const std::optional<Tensor> *, 8>;
+    using Fields = std::array<const std::optional<Tensor> *, 10>;
+    using Views = std::array<Tensor, 10>;
     std::shared_ptr<runtime::Memory> host, result, gpu;
     Tensor resident_table;
     runtime::Shape resident_shape;
@@ -58,10 +59,10 @@ struct RankTicket {
         }
     }
 
-    std::array<Tensor, 8> stage(runtime::Runtime &rt, const Fields &fields, const Tensor &previous,
-                                const std::vector<size_t> &source_rows, const Tensor &source_table,
-                                const std::shared_ptr<runtime::Memory> &fixed_gpu = {}, size_t fixed_width = 0,
-                                size_t piecewise_rows = 0) {
+    Views stage(runtime::Runtime &rt, const Fields &fields, const Tensor &previous,
+                const std::vector<size_t> &source_rows, const Tensor &source_table,
+                const std::shared_ptr<runtime::Memory> &fixed_gpu = {}, size_t fixed_width = 0,
+                size_t piecewise_rows = 0) {
         prepare_event(rt);
         padded_prefill_graph = false;
         piecewise_graph = fixed_gpu && piecewise_rows;
@@ -76,15 +77,22 @@ struct RankTicket {
                 throw std::logic_error("stale token row");
             }
         }
-        std::array<size_t, 8> offsets{};
+        std::array<size_t, 10> offsets{};
         std::size_t bytes = 0;
         // Compute the metadata offsets relative to the end of the ID array.
         // Keep the page table last so a hit still needs only one H2D.
         constexpr size_t table = 6;
         // Slot mapping is consumed by captured KV writes. Put it before
         // variable-length row metadata so its address depends only on tokens.
-        const std::array<int, 7> order = piecewise_rows ? std::array<int, 7>{1, 7, 2, 3, 4, 5, 6} : std::array<int, 7>{1, 2, 3, 4, 5, 7, 6};
+        const bool recurrent = fields[8] && fields[8]->has_value();
+        if (recurrent != (fields[9] && fields[9]->has_value())) {
+            throw std::logic_error("recurrent state needs both read and write indices");
+        }
+        const std::array<int, 9> order = piecewise_rows ? std::array<int, 9>{1, 7, 2, 3, 4, 5, 8, 9, 6} : std::array<int, 9>{1, 2, 3, 4, 5, 7, 8, 9, 6};
         for (auto i : order) {
+            if (i >= 8 && !recurrent) {
+                continue;
+            }
             bytes = (bytes + 7) & ~size_t{7};
             offsets[i] = bytes;
             bytes += i == table && fixed_width ? fields[i]->value()->size(0) * fixed_width * sizeof(int32_t) : fields[i]->value()->nbytes();
@@ -114,8 +122,8 @@ struct RankTicket {
         const auto &destination = fixed_gpu ? fixed_gpu : gpu;
         reused_table = !fixed_gpu && resident_table && resident_table->data() == source_table->data()
                     && resident_shape == src_table->shape() && table_offset == new_offset;
-        std::array<Tensor, 8> views;
-        for (size_t i = 0; i < fields.size(); ++i) {
+        Views views{};
+        for (size_t i = 0; i < (recurrent ? fields.size() : 8); ++i) {
             const auto &src = fields[i]->value();
             const auto offset = i ? id_bytes + offsets[i] : 0;
             const auto prefix = i ? 0 : skip;

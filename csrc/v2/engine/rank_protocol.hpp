@@ -72,6 +72,8 @@ inline Packet encode(uint64_t sequence, const StepPlan &p) {
     out.put(p.input_ids);
     out.put(p.position_ids);
     out.put(p.slot_mapping);
+    out.put(p.initial_states);
+    out.put(p.final_states);
     out.put(p.past_lengths);
     out.put(p.total_lengths);
     out.put(p.input_offsets);
@@ -97,6 +99,8 @@ inline StepPlan decode(Packet &in, uint64_t sequence) {
     p.input_ids = in.vector<int64_t>();
     p.position_ids = in.vector<int64_t>();
     p.slot_mapping = in.vector<int64_t>();
+    p.initial_states = in.vector<int32_t>();
+    p.final_states = in.vector<int32_t>();
     p.past_lengths = in.vector<int32_t>();
     p.total_lengths = in.vector<int32_t>();
     p.input_offsets = in.vector<int32_t>();

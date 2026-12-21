@@ -20,8 +20,8 @@ double milliseconds(Clock::duration duration) {
 
 } // namespace
 
-Scheduler::Scheduler(std::size_t blocks, std::size_t page_size, std::size_t max_batch, std::size_t budget, bool prefix_cache, const std::string &policy, std::size_t chunk_size)
-    : num_blocks_(blocks), block_size_(page_size), max_batch_size_(max_batch), max_prefill_tokens_(budget), cache_(blocks, page_size, prefix_cache), policy_(policy), chunk_size_(chunk_size) {
+Scheduler::Scheduler(std::size_t blocks, std::size_t page_size, std::size_t max_batch, std::size_t budget, bool prefix_cache, const std::string &policy, std::size_t chunk_size, const std::vector<StateGroup> &groups)
+    : num_blocks_(blocks), block_size_(page_size), max_batch_size_(max_batch), max_prefill_tokens_(budget), cache_(blocks, page_size, prefix_cache, groups), policy_(policy), chunk_size_(chunk_size) {
     if (!blocks || !page_size || !max_batch || !budget) {
         throw std::invalid_argument("V2 scheduler requires positive cache and batch limits");
     }
@@ -71,6 +71,9 @@ void Scheduler::submit(
         }
         if (maximum_blocks > num_blocks_) {
             throw std::invalid_argument("request maximum sequence length exceeds the paged cache");
+        }
+        if (!cache_.states().fits(request->prompt_token_ids.size() + max_new_tokens - 1)) {
+            throw std::invalid_argument("request maximum sequence length exceeds a hybrid state pool");
         }
         if (requests_.count(request->request_id) != 0) {
             throw std::invalid_argument("duplicate native scheduler request ID");

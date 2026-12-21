@@ -41,6 +41,14 @@ RankExecutor::Input RankInputs::materialize(StepPlan plan) {
     const auto owner = std::static_pointer_cast<void>(storage);
     input.input_ids = tensor_from_vector(
         owner, storage->input_ids, {1, storage->input_ids.size()}, runtime::DataType::kInt64);
+    if (!storage->final_states.empty() || !storage->initial_states.empty()) {
+        if (storage->initial_states.size() != rows || storage->final_states.size() != rows) {
+            throw std::logic_error("missing recurrent state assignment");
+        }
+        input.mamba_init_state_indices = tensor_from_vector(owner, storage->initial_states, {rows}, runtime::DataType::kInt32);
+        input.mamba_final_state_indices = tensor_from_vector(owner, storage->final_states, {rows}, runtime::DataType::kInt32);
+    }
+    // MRoPE accepts one row when all three axes agree (text only).
     input.position_ids = tensor_from_vector(
         owner, storage->position_ids, {storage->position_ids.size()}, runtime::DataType::kInt64);
     input.past_sequence_lengths = tensor_from_vector(

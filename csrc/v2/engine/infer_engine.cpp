@@ -16,9 +16,10 @@ std::shared_ptr<config::ModelConfig> checked_config(
     auto cfg = config::ConfigFactory::createConfig(json);
     const auto type = cfg->get<std::string>("model_type");
     const bool moe = type == "qwen3_moe";
-    if (!moe && type != "qwen3" && type != "llama" && type != "qwen2") {
+    const bool hybrid = type == "qwen3_5";
+    if (!moe && !hybrid && type != "qwen3" && type != "llama" && type != "qwen2") {
         throw std::invalid_argument("V2 has no optimized execution path for model_type=" + type
-                                    + "; supported model types: llama, qwen2, qwen3, qwen3_moe");
+                                    + "; supported model types: llama, qwen2, qwen3, qwen3_moe, qwen3_5");
     }
     const auto local = dist.tp_device_ids.size();
     if (!nodes.count || nodes.rank >= nodes.count || !local || nodes.count > INT_MAX / local
@@ -82,10 +83,22 @@ std::shared_ptr<config::ModelConfig> checked_config(
     if (graph && !use_tickets()) {
         throw std::invalid_argument("V2 CUDA graphs require execution tickets");
     }
-    if (cfg->get<std::size_t>("position_id_axes") != 1) {
-        throw std::invalid_argument("V2 optimized execution requires one-dimensional position IDs");
+    if (cfg->get<std::size_t>("position_id_axes") != (hybrid ? 3u : 1u)) {
+        throw std::invalid_argument("V2 position axes do not match the text model");
     }
     return cfg;
+}
+
+std::vector<StateGroup> state_plan(const config::ModelConfig &model, const cache::PagedKVCacheConfig *cache) {
+    if (model.get<std::string>("model_type") != "qwen3_5") {
+        return {};
+    }
+    if (!cache) {
+        throw std::invalid_argument("Qwen3.5 requires a paged cache");
+    }
+    // Match qwen3_next_allocate_cache_tensors. Physical row zero is read-only.
+    const auto slots = std::max<size_t>(2, cache->num_blocks() / 4) - 1;
+    return {{StateGroup::Kind::RequestSlot, slots}};
 }
 } // namespace
 
@@ -121,7 +134,7 @@ NativeServingEngine::NativeServingEngine(
                                                            weight_load_mode,
                                                            pre_transpose, std::move(graphs), dp_size, grouped_experts, nodes);
       }()),
-      scheduler_(cache_config ? cache_config->num_blocks() : 0, cache_config ? cache_config->block_size() : 0, cache_config ? cache_config->max_batch_size() : 0, max_num_batched_tokens, prefix_cache, policy, chunk_size),
+      scheduler_(cache_config ? cache_config->num_blocks() : 0, cache_config ? cache_config->block_size() : 0, cache_config ? cache_config->max_batch_size() : 0, max_num_batched_tokens, prefix_cache, policy, chunk_size, state_plan(*model_config_, cache_config)),
       loop_(scheduler_, *group_, use_tickets()) {
     if (auto *workers = dynamic_cast<engine::ProcessRankGroup *>(group_.get())) {
         if (workers->pages() != scheduler_.num_blocks_) {
@@ -143,6 +156,9 @@ NativeServingEngine::~NativeServingEngine() {
 }
 
 void NativeServingEngine::configure_kv_budget(double fraction, size_t max_pages) {
+    if (model_config_->get<std::string>("model_type") == "qwen3_5") {
+        throw std::invalid_argument("Qwen3.5 requires an explicit token budget for its recurrent pool");
+    }
 
     std::lock_guard guard(startup_mutex_);
     std::lock_guard lock(scheduler_.scheduler_mutex_);
