@@ -46,6 +46,8 @@ public:
         return result;
     }
 
+    void process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
+
     // Module information
     size_t hidden_size() const { return hidden_size_; }
     size_t intermediate_size() const { return intermediate_size_; }
@@ -57,6 +59,7 @@ protected:
     size_t hidden_size_;
     size_t intermediate_size_;
     bool use_bias_;
+    infinilm::runtime::Tensor packed_gate_up_;
 };
 
 } // namespace infinilm::layers::mlp
