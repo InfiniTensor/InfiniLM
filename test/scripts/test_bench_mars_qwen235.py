@@ -77,3 +77,56 @@ def test_host_mismatch(tmp_path):
     ]
     with pytest.raises(ValueError, match="host"):
         BENCH["compare"](paths)
+
+
+def test_startup_prefill(tmp_path):
+    paths = [
+        write_run(tmp_path, engine, rate)
+        for engine, rate in zip(BENCH["ENGINES"], [100, 125, 130])
+    ]
+    for path in paths:
+        lines = path.read_text().splitlines()
+        meta = json.loads(lines[0][10:])
+        meta["startup_prefill"] = 3840
+        lines[0] = "BENCHMARK " + json.dumps(meta)
+        path.write_text("\n".join(lines))
+        with pytest.raises(ValueError, match="startup"):
+            BENCH["read_results"](path, meta["engine"])
+        lines.insert(1, "STARTUP_PREFILL 2.5")
+        path.write_text("\n".join(lines))
+    assert BENCH["compare"](paths)
+    paths[0].write_text(
+        paths[0]
+        .read_text()
+        .replace('"startup_prefill": 3840', '"startup_prefill": 3072')
+    )
+    with pytest.raises(ValueError, match="startup"):
+        BENCH["compare"](paths)
+
+
+def test_mixed_legacy_warmup(tmp_path):
+    paths = [
+        write_run(tmp_path, engine, rate)
+        for engine, rate in zip(BENCH["ENGINES"], [100, 125, 130])
+    ]
+    for path in paths:
+        path.write_text("\n".join(path.read_text().splitlines()[1:-1]))
+    assert BENCH["compare"](paths)
+    paths[1].write_text("STARTUP_PREFILL 2.5\n" + paths[1].read_text())
+    with pytest.raises(ValueError, match="startup"):
+        BENCH["compare"](paths)
+
+
+@pytest.mark.parametrize(
+    "budget,batch,n,steps",
+    [
+        (3840, 16, 1024, 1029),
+        (3840, 16, 4096, 4113),
+        (3840, 4, 4096, 4100),
+        (3072, 16, 4096, 4117),
+        (4096, 16, 1024, 1027),
+        (1024, 16, 4096, 4159),
+    ],
+)
+def test_full_prompt_chunks_and_packed_tails(budget, batch, n, steps):
+    assert BENCH["expected_steps"](batch, n, budget) == steps

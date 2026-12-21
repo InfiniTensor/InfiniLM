@@ -73,7 +73,22 @@ def measure(generate):
         print("RESULT", json.dumps(result), flush=True)
 
 
-def baseline(directory):
+def startup(generate, length):
+    if not length:
+        return
+    start = time.perf_counter()
+    ids = [[10] * length]
+    outputs, _ = generate(ids, 1, start)
+    if (
+        len(outputs) != 1
+        or outputs[0].prompt_token_ids != ids[0]
+        or len(outputs[0].outputs[0].token_ids) != 1
+    ):
+        raise RuntimeError("Invalid startup prefill")
+    print("STARTUP_PREFILL", time.perf_counter() - start, flush=True)
+
+
+def baseline(directory, startup_prefill):
     from vllm import LLM, SamplingParams
 
     model = LLM(
@@ -95,10 +110,11 @@ def baseline(directory):
             use_tqdm=False,
         ), None
 
+    startup(generate, startup_prefill)
     measure(generate)
 
 
-def candidate(directory, precision, prefill, blocks):
+def candidate(directory, precision, prefill, blocks, startup_prefill):
     # Set these before importing the runtime or initializing HCCL.
     os.environ.update(
         INFINILM_GRAPH_BATCH_SIZES="1,4,8,16",
@@ -108,6 +124,8 @@ def candidate(directory, precision, prefill, blocks):
         INFINILM_MARS_TP_EMBEDDING="1" if precision == "bf16" else "0",
         INFINILM_MAX_NUM_BATCHED_TOKENS=str(prefill),
         INFINILM_PREFILL_BURST_LIMIT="64",
+        INFINILM_MARS_BATCH_UPLOAD="1",
+        INFINILM_MARS_QK_CACHE="1",
         INFINIOPS_MARS_SPLIT_KV="1",
         INFINIOPS_MARS_GROUPED_DECODE="1",
         INFINICORE_GRAPH_DEBUG="1",
@@ -136,11 +154,12 @@ def candidate(directory, precision, prefill, blocks):
         enable_prefix_caching=False,
     )
     engine = model.engine
+    engine._cache_token_text = True
 
     def generate(ids, length, start):
         requests = []
         for i, row in enumerate(ids):
-            engine.check_request_budget(length, length)
+            engine.check_request_budget(len(row), length)
             req = InferenceRequest(
                 request_id=f"{len(ids)}-{length}-{i}",
                 prompt_token_ids=row,
@@ -167,6 +186,7 @@ def candidate(directory, precision, prefill, blocks):
         return [r.to_request_output() for r in requests], steps
 
     try:
+        startup(generate, startup_prefill)
         messages = [
             {
                 "role": "user",
@@ -202,10 +222,21 @@ def candidate(directory, precision, prefill, blocks):
         model.close()
 
 
+def expected_steps(batch, length, budget):
+    # Without mixed batching, complete budget-sized chunks run alone.
+    # Once every request reaches its final slice, pack whole slices only.
+    chunks, tail = divmod(length, budget)
+    prefills = batch * chunks
+    if tail:
+        prefills += math.ceil(batch / (budget // tail))
+    return prefills + length - 1
+
+
 def read_results(path, engine):
     records = {}
     meta = None
     complete = False
+    initialized = False
     for line in path.read_text(errors="replace").splitlines():
         if line == "BENCHMARK_OK":
             if not meta or complete or len(records) != len(CASES) + 1:
@@ -217,6 +248,11 @@ def read_results(path, engine):
             meta = json.loads(line[10:])
             if meta["engine"] != engine:
                 raise ValueError(f"{path}: wrong engine")
+        if line.startswith("STARTUP_PREFILL "):
+            duration = float(line.split()[1])
+            if initialized or records or not math.isfinite(duration) or duration <= 0:
+                raise ValueError(f"{path}: invalid startup prefill")
+            initialized = True
         if not line.startswith("RESULT "):
             continue
         row = json.loads(line[7:])
@@ -232,7 +268,7 @@ def read_results(path, engine):
         if not math.isclose(rate, row["tps"], rel_tol=1e-9):
             raise ValueError(f"{path}: invalid throughput")
         if meta and engine != "vllm":
-            expected = case[1] - 1 + math.ceil(case[0] * case[1] / meta["prefill"])
+            expected = expected_steps(*case, meta["prefill"])
             if row["steps"] != expected:
                 raise ValueError(f"{path}: unexpected scheduler step count at {case}")
         records[case] = rate
@@ -240,6 +276,12 @@ def read_results(path, engine):
         raise ValueError(f"{path}: expected warmup and five ordered cases")
     if meta and not complete:
         raise ValueError(f"{path}: missing success marker")
+    if meta and bool(meta.get("startup_prefill", 0)) != initialized:
+        raise ValueError(f"{path}: inconsistent startup prefill")
+    # Legacy logs contain the duration, but omit the startup prompt length.
+    # Keep them distinct from older logs that had no extra warmup.
+    if not meta and initialized:
+        meta = dict(host=None, startup_prefill="unknown")
     return records, meta
 
 
@@ -250,6 +292,8 @@ def compare(paths):
     hosts = {meta["host"] if meta else None for _, meta in rows}
     if len(hosts) != 1:
         raise ValueError("Inconsistent host metadata")
+    if len({(meta or {}).get("startup_prefill", 0) for _, meta in rows}) != 1:
+        raise ValueError("Inconsistent startup prefill lengths")
     v, b, w = (rates for rates, _ in rows)
     print("|Batch|In = Out|vLLM BF16|Target|BF16|BF vs vLLM|W8A8|W vs BF|W vs vLLM|")
     print("|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
@@ -269,7 +313,13 @@ def main():
     run = commands.add_parser("run")
     run.add_argument("engine", choices=ENGINES)
     run.add_argument("directory", type=Path)
-    run.add_argument("--prefill", type=int, choices=(1024, 2048, 4096))
+    run.add_argument("--prefill", type=int, choices=(1024, 2048, 3072, 3840, 4096))
+    run.add_argument(
+        "--startup-prefill",
+        type=int,
+        choices=(0, 1024, 2048, 3072, 3840, 4096),
+        default=3840,
+    )
     run.add_argument(
         "--fc-blocks",
         type=int,
@@ -289,9 +339,10 @@ def main():
     os.environ.pop("HCCL_FC_MAX_BLOCKS", None)
     is_ref = args.engine == "vllm"
     if args.prefill is None:
-        args.prefill = 1024 if args.engine == "bf16" else 4096
+        args.prefill = 3840 if args.engine == "bf16" else 4096
     meta = dict(
         engine=args.engine,
+        startup_prefill=args.startup_prefill,
         host=socket.gethostname(),
         model=str(directory),
         prefill=2048 if is_ref else args.prefill,
@@ -299,9 +350,11 @@ def main():
     )
     print("BENCHMARK", json.dumps(meta), flush=True)
     if is_ref:
-        baseline(directory)
+        baseline(directory, args.startup_prefill)
     else:
-        candidate(directory, args.engine, args.prefill, args.fc_blocks)
+        candidate(
+            directory, args.engine, args.prefill, args.fc_blocks, args.startup_prefill
+        )
     print("BENCHMARK_OK", flush=True)
     return 0
 

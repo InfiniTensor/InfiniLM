@@ -69,7 +69,7 @@ python3 "$bench" compare vllm.log bf16.log w8a8.log
 ```
 
 The reference uses 2048 batched tokens, 0.93 GPU memory utilization and
-the default HCCL settings. InfiniLM uses 1024 batched tokens for BF16
+the default HCCL settings. InfiniLM uses 3840 batched tokens for BF16
 and 4096 for W8A8. A 4096-token BF16 prefill exhausted memory on the
 tested host. Both candidates use 512 pages of 256 tokens, a sharded LM
 head, grouped attention, and graph batch sizes 1, 4, 8 and 16. BF16 also
@@ -78,12 +78,25 @@ prioritizes full offline batches and can delay the first output. The
 global scheduler default remains unchanged. The KV capacity differs
 between engines and can affect throughput for 16 long requests.
 
-Each run uses a 4 × 128 warmup and five measured batches in order.
+The CLI enables two optional Mars paths. `INFINILM_MARS_BATCH_UPLOAD=1`
+stages seven graph inputs in pinned host memory and synchronizes once.
+`INFINILM_MARS_QK_CACHE=1` combines Q/K RMSNorm, rotary embedding and
+paged KV writes for BF16 decode with eight query heads per KV head
+and head dimension 128 on each rank. Other shapes retain the separate
+cache update. The benchmark also caches decoded text for individual
+vocabulary pieces. Pending UTF-8 spans still decode together. No model
+outputs or KV pages are shared across requests.
+
+Each engine first processes 3840 copies of token 10 and generates one
+token. The CLI prints its duration separately. Use the same
+`--startup-prefill` on all three runs, or set it to 0 on all three
+to omit this extra warmup. Each candidate also answers a short question
+before the common 4 × 128 warmup. Five measured batches follow in order.
 Batch sizes and lengths are 16 × 128, 4 × 1024, 4 × 4096, 16 × 1024
 and 16 × 4096. Each request generates exactly as many tokens as its
 input length with EOS ignored. Output tokens per second include request
 submission, prefill, decoding and result assembly. Weight loading, graph
-capture, input generation and the warmup are excluded.
+capture, input generation, chat checks and warmups are excluded.
 
 The comparison verifies the input digests, case order, elapsed times
 and rates. New logs include engine, host, prefill and completion metadata
