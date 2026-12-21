@@ -75,6 +75,7 @@ public:
     }
 
     const runtime::Tensor &packed_keys(size_t layer) const { return lookup(layer).keys; }
+    const runtime::Tensor &packed_kv(size_t layer) const { return lookup(layer).kv; }
     int ratio(size_t layer) const { return ratios_.at(layer); }
 
     // Physical ids from the full or paired page table. Incomplete groups,

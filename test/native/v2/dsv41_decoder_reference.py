@@ -53,7 +53,9 @@ def frequencies(layer=2):
     ).cuda()
 
 
-def native(layers=layers, name="block", engram=None, runner=None, resume=None):
+def native(
+    layers=layers, name="block", engram=None, runner=None, resume=None, connected=False
+):
     import decoder_test
     import torch.distributed as dist
 
@@ -65,7 +67,7 @@ def native(layers=layers, name="block", engram=None, runner=None, resume=None):
     if owns_group:
         dist.init_process_group("gloo")
     world = dist.get_world_size()
-    if world != 2:
+    if not connected and world != 2:
         raise ValueError("Expected one node with two ranks")
     checkpoint = runpy.run_path(
         str(
@@ -79,6 +81,24 @@ def native(layers=layers, name="block", engram=None, runner=None, resume=None):
     blocks = []
     outputs = {}
     extra = engram.inputs(loader, outputs) if engram else {}
+    if connected:
+
+        def table(index):
+            f = frequencies(index)
+            return torch.cat([f.real, f.imag], 1).float()
+
+        restored = torch.empty((2 * n, s, h), device="cuda", dtype=torch.bfloat16)
+        extra.update(
+            local_rope=table(0),
+            compressed_rope=table(2),
+            restored=restored,
+            prompt=engram.tokens.tolist() if engram else list(range(n)),
+        )
+        if engram:
+            extra["history"] = extra["history"].new_zeros(
+                (3, c["engram_max_ngram_size"] - 1)
+            )
+            outputs["history"] = extra["history"][:1]
     for j in layers:
         b = loader.load_block(j)
         if "engram_table" in b:
@@ -123,6 +143,16 @@ def native(layers=layers, name="block", engram=None, runner=None, resume=None):
             data,
             mode == "graph",
         )
+        if connected:
+            expected = outputs[f"{layers.stop - 1}.output"]
+            for length, branch in zip((5, 8), restored.chunk(2)):
+                assert torch.equal(branch[length:], expected[length:]), (
+                    mode,
+                    rank,
+                    length,
+                    ref.rel(branch[length:], expected[length:]),
+                )
+            print(name, mode, rank, "both restored suffixes exact", flush=True)
         save_file(
             previous | {k: v.cpu() for k, v in outputs.items()},
             f"{name}-{rank}-{mode}.safetensors",
@@ -132,7 +162,7 @@ def native(layers=layers, name="block", engram=None, runner=None, resume=None):
         dist.destroy_process_group()
 
 
-def attention(x, j, global_kv):
+def attention(x, j, global_kv, tp=2):
     base = f"layers.{j}.attn."
     freq = frequencies(j)
 
@@ -149,31 +179,37 @@ def attention(x, j, global_kv):
     q = rope(project(qr, "wq_b").view(n, -1, 512))
     local = ref.qdq(rope(ref.norm(project(x, "wkv"), w("kv_norm")))).bfloat16()
     pos = torch.arange(n, device="cuda")
+    ratio = c["compress_ratios"][j]
     if j in c["kv_source_layer_ids"]:
 
         def pairs(name):
             return ref.sg_mm(x, w("compressor." + name))[: n // 2 * 2].view(-1, 2, 512)
 
-        raw = ref.pool(pairs("wkv"), pairs("wgate")).bfloat16()
+        raw = (
+            ref.pool(pairs("wkv"), pairs("wgate"))
+            if ratio == 2
+            else ref.sg_mm(x, w("compressor.wkv"))
+        ).bfloat16()
         latent = ref.norm(raw, w("compressor.norm"))
         global_kv = ref.quant4(
-            ref.sg_rope(latent, freq[: n // 2 * 2 : 2], 64, False), 16
+            ref.sg_rope(latent, freq[: n // ratio * ratio : ratio], 64, False), 16
         )
-    # All causally visible pairs fit top-k for this short probe.
-    assert n // 2 <= c["index_topk"]
     wi = pos[:, None] - torch.arange(c["sliding_window"], device="cuda")
-    gi = torch.arange(n // 2, device="cuda").expand(n, -1)
-    gi = gi.masked_fill(gi >= (pos[:, None] + 1) // 2, -1)
     sources = [ref.csr(local, wi[:, None].int())]
-    if c["compress_ratios"][j]:
+    if ratio:
+        assert n // ratio <= c["index_topk"]
+        gi = torch.arange(n // ratio, device="cuda").expand(n, -1)
+        gi = gi.masked_fill(gi >= (pos[:, None] + 1) // ratio, -1)
         sources.append(ref.csr(global_kv, gi[:, None].int()))
     out = ref.reference(q, sources, ref.cpu(base + "attn_sink").cuda())
     heads = ref.qdq(rope(out.bfloat16(), True)).bfloat16().view(n, c["o_groups"], -1)
     a = ref.dense(base + "wo_a").bfloat16().view(c["o_groups"], c["o_lora_rank"], -1)
     z = torch.einsum("tgd,grd->tgr", heads, a)
     # RowParallelLinear rounds each local result to BF16 before summing.
-    # Compute both halves independently from the original checkpoint.
-    parts = zip(ref.qdq(z.flatten(1)).chunk(2, 1), ref.dense(base + "wo_b").chunk(2, 1))
+    # Compute the shards independently from the original checkpoint.
+    parts = zip(
+        ref.qdq(z.flatten(1)).chunk(tp, 1), ref.dense(base + "wo_b").chunk(tp, 1)
+    )
     partials = [(x @ w.T).bfloat16().float() for x, w in parts]
     return sum(partials).bfloat16(), global_kv
 
@@ -249,7 +285,7 @@ def experts(x, base):
     return output.bfloat16(), ids
 
 
-def check(layers=layers, name="block", engram=None):
+def check(layers=layers, name="block", engram=None, tp=2, prefill=None):
     from typing import Tuple
 
     mhc = ref.read_functions(
@@ -258,7 +294,7 @@ def check(layers=layers, name="block", engram=None):
         {"Tuple": Tuple},
     )
     native = load_file(f"{name}-0-eager.safetensors", device="cuda:0")
-    for rank in range(2):
+    for rank in range(tp):
         for mode in ("eager", "graph"):
             other = load_file(f"{name}-{rank}-{mode}.safetensors", device="cuda:0")
             for key, value in native.items():
@@ -326,11 +362,11 @@ def check(layers=layers, name="block", engram=None):
             sublayer = stage("attention" if side == "attn" else "moe")
             restart = mhc["_mhc_post_torch"](sublayer, restart, p, m)
             if side == "attn":
-                branch, global_kv = attention(x, j, global_kv)
+                branch, global_kv = attention(x, j, global_kv, tp)
                 err("attention", branch)
                 # A later layer can read the source layer's compressed KV.
                 # Do not leak the independent chain's KV into this restart.
-                isolated, restart_kv = attention(probe, j, restart_kv)
+                isolated, restart_kv = attention(probe, j, restart_kv, tp)
                 record["same_state_attention"] = ref.rel(stage("attention"), isolated)
             else:
                 record["same_state_ffn_input"] = ref.rel(stage("expert_input"), probe)
@@ -357,6 +393,23 @@ def check(layers=layers, name="block", engram=None):
                 )
             streams = mhc["_mhc_post_torch"](branch, streams, post, comb)
         err("output", streams)
+        if prefill is not None:
+            # A few high-norm prompt tokens can mask errors on individual
+            # decode rows. Apply the restart tolerances to every token.
+            for metric, key, expected in [
+                ("same_state_attention", "attention", isolated),
+                ("same_input_moe", "moe", same),
+                ("same_state_ffn_input", "expert_input", probe),
+                ("same_branches_output", "output", restart),
+            ]:
+                record[metric + "_by_token"] = [
+                    ref.rel(a, b) for a, b in zip(stage(key), expected)
+                ]
+            record["prefill_l2"] = ref.rel(stage("output")[:prefill], streams[:prefill])
+            record["decode_l2"] = ref.rel(stage("output")[prefill:], streams[prefill:])
+            record["token_l2"] = [
+                ref.rel(a, b) for a, b in zip(stage("output"), streams)
+            ]
         record["cosine"] = float(
             torch.nn.functional.cosine_similarity(
                 streams.float().flatten(), stage("output").float().flatten(), dim=0
@@ -367,10 +420,16 @@ def check(layers=layers, name="block", engram=None):
     Path(f"{name}s.json").write_text(json.dumps(report, indent=2))
     for entry in report:
         assert entry["same_input_route_changes"] == 0
-        assert entry["same_state_attention"] < 0.01
-        assert entry["same_input_moe"] < 0.01
-        assert entry["same_state_ffn_input"] < 0.005
-        assert entry["same_branches_output"] < 0.005
+        for key, limit in [
+            ("same_state_attention", 0.01),
+            ("same_input_moe", 0.01),
+            ("same_state_ffn_input", 0.005),
+            ("same_branches_output", 0.005),
+        ]:
+            assert entry[key] < limit
+            if prefill is not None:
+                for i, error in enumerate(entry[key + "_by_token"]):
+                    assert error < limit, (entry["layer"], key, i, error)
         assert entry["same_branches_coeff"] < 0.005
         assert entry["output"] < 0.05
 
