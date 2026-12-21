@@ -3,13 +3,11 @@ Scheduler - Request scheduling and batch management with Paged Attention KV Cach
 """
 
 import logging
-
-from infinilm._v4_profile import PROFILE as _v4_profile
-
-if _v4_profile in ("channel_int8", "packed_int4") or _v4_profile == "dynamic_offset":
-    import os
+import os
 import queue
 import threading
+
+from infinilm._v4_profile import PROFILE as _v4_profile
 
 if _v4_profile == "dynamic_offset":
     from collections import deque
@@ -1081,6 +1079,23 @@ class Scheduler:
             # cannot starve decode work already in the running queue.
             self._last_batch_was_prefill = False
 
+            # A bounded burst lets offline batches start decoding together.
+            # Keep alternating for online, mixed, remote and stateful paths.
+            self._prefill_burst_limit = 1
+            self._prefill_burst_remaining = 0
+            if (
+                not _v4_profile
+                and self.chunked_prefill_size is not None
+                and not self.enable_mixed_batching
+                and connector is None
+                and not has_mamba_cache
+                and nsa_owner_pool_epoch is None
+            ):
+                limit = int(os.getenv("INFINILM_PREFILL_BURST_LIMIT", "1"))
+                if limit < 1:
+                    raise ValueError("INFINILM_PREFILL_BURST_LIMIT must be positive")
+                self._prefill_burst_limit = limit
+
     def add_request(self, request: InferenceRequest):
         if request is not None:
             if self._completion_failed:
@@ -1381,22 +1396,24 @@ class Scheduler:
                 self._get_prefill_extra_blocks(req) for req in scheduled_requests
             )
 
-            # With chunked prefill enabled, a long prompt is split
-            # over several prefill batches. Always returning the
-            # prefill batch first would delay every running decode
-            # by one step per chunk. Alternate: after a prefill
-            # batch, run decode first if any decode work exists.
+            # Only coalesce the initial prefill. Once decode has started,
+            # new arrivals must alternate with it until the running queue drains.
+            running = self.running_queue.sync_q.qsize()
+            waiting = self.waiting_queue.sync_q.qsize()
+            if not running:
+                self._prefill_burst_remaining = self._prefill_burst_limit
+            elif running + waiting > self.max_batch_size:
+                self._prefill_burst_remaining = 0
             skip_waiting = (
                 self.chunked_prefill_size is not None
                 and not self.enable_mixed_batching
                 and self._last_batch_was_prefill
-                and self.running_queue.sync_q.qsize() > 0
+                and running > 0
+                and not self._prefill_burst_remaining
             )
 
             # Process Waiting queue (prefill phase)
-            waiting_to_inspect = (
-                0 if skip_waiting else self.waiting_queue.sync_q.qsize()
-            )
+            waiting_to_inspect = 0 if skip_waiting else waiting
         if retry_whole:
             waiting_to_inspect += 1
         while (
@@ -2326,6 +2343,10 @@ class Scheduler:
                         break  # Defer promotion to next schedule() if batch is full
 
         if scheduled_requests:
+            if _v4_profile not in ("channel_int8", "packed_int4", "dynamic_offset"):
+                self._prefill_burst_remaining = (
+                    max(0, self._prefill_burst_remaining - 1) if is_prefill else 0
+                )
             self._last_batch_was_prefill = is_prefill
             if self._nsa_owner_clock is not None:
                 self.cache_manager.validate_nsa_request_writes(

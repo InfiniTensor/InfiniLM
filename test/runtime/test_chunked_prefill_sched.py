@@ -91,6 +91,59 @@ def blocks_held(s):
     )
 
 
+@unittest.skipIf(_v4_profile, "standard paged scheduler only")
+class PrefillBurstTest(unittest.TestCase):
+    def drive(self, limit, count, batch_size=4, blocks=64):
+        from unittest.mock import patch
+
+        with patch.dict("os.environ", {"INFINILM_PREFILL_BURST_LIMIT": str(limit)}):
+            s = make_scheduler(
+                max_num_batched_tokens=32,
+                chunked_prefill_size=32,
+                max_batch_size=batch_size,
+                num_blocks=blocks,
+            )
+        reqs = [make_request(str(i), 32, max_tokens=4) for i in range(count)]
+        for req in reqs:
+            s.add_request(req)
+        phases = []
+        self.assertTrue(run_scheduler(s, reqs, phases), phases)
+        self.assertEqual(blocks_held(s), 0)
+        self.assertTrue(all(r.get_num_generated_tokens() == 4 for r in reqs))
+        return phases
+
+    def test_coalesces_initial_decode(self):
+        self.assertEqual(
+            self.drive(4, 4), ["P:0", "P:1", "P:2", "P:3"] + ["D:0,1,2,3"] * 3
+        )
+
+    def test_bounded_burst(self):
+        self.assertEqual(self.drive(2, 4)[:3], ["P:0", "P:1", "D:0,1"])
+
+    def test_backlog_and_low_kv(self):
+        self.assertEqual(self.drive(4, 5)[:2], ["P:0", "D:0"])
+        self.drive(4, 4, blocks=6)
+
+    def test_no_new_burst_after_decode_starts(self):
+        from unittest.mock import patch
+
+        with patch.dict("os.environ", {"INFINILM_PREFILL_BURST_LIMIT": "8"}):
+            s = make_scheduler(chunked_prefill_size=32)
+        short = make_request("short", 16)
+        s.add_request(short)
+        self.assertFalse(run_scheduler(s, [short], limit=2))
+        long = make_request("long", 160)
+        s.add_request(long)
+        phases = []
+        self.assertTrue(run_scheduler(s, [short, long], phases))
+        self.assertEqual(phases[:4], ["P:long", "D:short"] * 2)
+        self.assertEqual(blocks_held(s), 0)
+
+    def test_invalid_burst(self):
+        with self.assertRaisesRegex(ValueError, "INFINILM_PREFILL_BURST_LIMIT"):
+            self.drive(0, 1)
+
+
 class ChunkedPrefillSchedTest(unittest.TestCase):
     if _v4_profile == "dynamic_offset":
 
