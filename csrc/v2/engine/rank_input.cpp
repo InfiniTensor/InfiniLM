@@ -83,14 +83,14 @@ RankExecutor::Input::to_model_input(
     if (device.type() != infinilm::runtime::Device::Type::kCpu && runtime.device() != device) {
         throw std::invalid_argument("input transfer Runtime and target device differ");
     }
-    v2::RankTicket::Fields fields{&input_ids, &position_ids, &past_sequence_lengths, &total_sequence_lengths, &input_offsets, &cu_seqlens, &block_tables, &slot_mapping};
-    std::array<runtime::Tensor, 8> staged;
+    v2::RankTicket::Fields fields{&input_ids, &position_ids, &past_sequence_lengths, &total_sequence_lengths, &input_offsets, &cu_seqlens, &block_tables, &slot_mapping, &mamba_init_state_indices, &mamba_final_state_indices};
+    v2::RankTicket::Views staged;
     if (v2_ticket) {
         staged = v2_ticket->ranks.at(tp_rank).stage(runtime, fields, previous_ids, v2_ticket->source_rows, v2_ticket->source_table);
     }
     auto to_device = [&](const std::optional<infinilm::runtime::Tensor> &t)
         -> std::optional<infinilm::runtime::Tensor> {
-        if (v2_ticket) {
+        if (v2_ticket && t.has_value()) {
             for (size_t i = 0; i < fields.size(); ++i) {
                 if (&t == fields[i]) {
                     return staged[i];

@@ -40,6 +40,15 @@ engine::StepPlan BatchInputBuilder::build(const ScheduleBatch &batch, std::size_
         const bool decode = row < batch.num_decode_requests;
         const std::size_t total_length = batch.ends[row];
         const std::size_t past_length = decode ? total_length - 1 : request->num_computed_tokens;
+        if (!request->state_tables.empty()) {
+            const auto &slots = request->state_tables.front();
+            if (request->state_tables.size() != 1 || slots.size() != 1) {
+                throw std::logic_error("unsupported recurrent state layout");
+            }
+            const auto slot = slots.front() + 1;
+            plan.initial_states.push_back(past_length ? slot : 0);
+            plan.final_states.push_back(slot);
+        }
 
         if (decode) {
             const auto token = request->generated_token_ids.empty()

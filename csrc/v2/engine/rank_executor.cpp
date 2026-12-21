@@ -337,7 +337,7 @@ void RankExecutor::run(const Input &local_args) {
             const bool balanced_decode = !experts_ || (!experts_->global_has_prefill && std::all_of(experts_->tokens.begin(), experts_->tokens.end(), [&](size_t n) { return n == experts_->tokens.front(); }));
             if (graph_runner_ && balanced_decode && local_args.v2_ticket && !local_args.sample_all_positions) {
                 const auto &a = local_args;
-                const RankTicket::Fields fields{&a.input_ids, &a.position_ids, &a.past_sequence_lengths, &a.total_sequence_lengths, &a.input_offsets, &a.cu_seqlens, &a.block_tables, &a.slot_mapping};
+                const RankTicket::Fields fields{&a.input_ids, &a.position_ids, &a.past_sequence_lengths, &a.total_sequence_lengths, &a.input_offsets, &a.cu_seqlens, &a.block_tables, &a.slot_mapping, &a.mamba_init_state_indices, &a.mamba_final_state_indices};
                 execution::graph::Graph::ExecutionReport report;
                 logits = graph_runner_->replay(*runtime_, a.v2_ticket->ranks.at(rank_info_.tp_rank), fields, previous_v2_ids_, *a.v2_ticket, report);
                 if (logits) {

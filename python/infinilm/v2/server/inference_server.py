@@ -92,7 +92,19 @@ class NativeModelEngine(_native_v2.NativeServingEngine):
             self.hf_config["moe_align_block_size"] = moe_tile
         self.hf_generation_config = read_hf_generation_config(args.model)
         position_axes = _infer_position_id_axes(self.hf_config)
-        if position_axes != 1:
+        hybrid = self.hf_config.get("model_type") == "qwen3_5"
+        if hybrid:
+            if getattr(args, "mem_fraction_static", None) is not None:
+                raise ValueError(
+                    "Qwen3.5 needs --max-total-tokens instead of --mem-fraction-static"
+                )
+            if getattr(args, "piecewise_cuda_graph_tokens", None):
+                raise ValueError("Qwen3.5 supports decode graphs only")
+            if not args.disable_prefix_caching:
+                logger.info(
+                    "Disabling radix reuse: Qwen3.5 recurrent states are request-local"
+                )
+        elif position_axes != 1:
             raise ValueError(
                 "native V2 currently supports one-dimensional position IDs"
             )
@@ -124,6 +136,11 @@ class NativeModelEngine(_native_v2.NativeServingEngine):
         self.max_running_requests = resolve_max_running_requests(
             args.max_batch_size, tokens, self.hf_config
         )
+        if hybrid:
+            # The shared model allocator reserves row zero for fresh requests.
+            available = max(2, args.num_blocks // 4) - 1
+            self.max_running_requests = min(self.max_running_requests, available)
+            logger.info("Qwen3.5 recurrent cache: %d writable slots", available)
         logger.info(
             "V2 request capacity: max_running_requests=%d, requested=%s, KV tokens=%d",
             self.max_running_requests,
@@ -154,7 +171,7 @@ class NativeModelEngine(_native_v2.NativeServingEngine):
                 "async",
                 False,
                 args.max_num_batched_tokens,
-                not args.disable_prefix_caching,
+                not (hybrid or args.disable_prefix_caching),
                 args.schedule_policy,
                 args.chunked_prefill_size,
                 args.cuda_graph_max_bs_decode,
@@ -194,7 +211,8 @@ class NativeModelEngine(_native_v2.NativeServingEngine):
     @property
     def eos_token_ids(self):
         value = self.hf_generation_config.get(
-            "eos_token_id", self.hf_config.get("eos_token_id", [])
+            "eos_token_id",
+            self.hf_config.get("text_config", self.hf_config).get("eos_token_id", []),
         )
         if value is None:
             return []
@@ -276,6 +294,12 @@ class NativeServer:
             args.model,
             trust_remote_code=True,
         )
+        self.eos_token_ids = list(self.engine.eos_token_ids)
+        if config.get("model_type") == "qwen3_5":
+            # Some checkpoints only declare endoftext, not the chat turn delimiter.
+            turn_end = self.tokenizer.eos_token_id
+            if turn_end is not None and turn_end not in self.eos_token_ids:
+                self.eos_token_ids.append(turn_end)
         self.request_queues: dict[str, asyncio.Queue] = {}
         self.poller_task = None
         self.execution_failed = False
@@ -537,7 +561,7 @@ class NativeServer:
                     request_id,
                     prompt_token_ids,
                     max_tokens,
-                    self.engine.eos_token_ids,
+                    self.eos_token_ids,
                     ignore_eos,
                     temperature,
                     top_p,
