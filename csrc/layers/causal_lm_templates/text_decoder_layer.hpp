@@ -5,6 +5,7 @@
 #include "../../config/model_config.hpp"
 #include "../../global_state/forward_context.hpp"
 #include "../../weights/weights.hpp"
+#include "../normalization/peer_rms.hpp"
 #include "../normalization/rmsnorm.hpp"
 #include "runtime/device.hpp"
 #include "runtime/runtime.hpp"
@@ -65,6 +66,24 @@ public:
         post_attention_layernorm_->forward_inplace(*forward_context.runtime, hidden_states, residual);
         hidden_states = mlp_->forward(*forward_context.runtime, hidden_states);
         return std::make_tuple(hidden_states, residual);
+    }
+
+    // Consume the preceding down projection and return a local partial
+    // for the next layer. Only the first layer starts with a complete input.
+    void forward_peer(const infinilm::runtime::Tensor &positions,
+                      infinilm::runtime::Tensor &hidden_states,
+                      infinilm::runtime::Tensor &residual,
+                      infinilm::global_state::ForwardContext &context,
+                      const PeerRms &peer) {
+        auto &runtime = *context.runtime;
+        if (layer_idx_ == 0) {
+            input_layernorm_->forward_inplace(runtime, hidden_states, residual);
+        } else {
+            peer.apply(runtime, *input_layernorm_, hidden_states, residual);
+        }
+        hidden_states = self_attn_->forward_local(positions, hidden_states, context);
+        peer.apply(runtime, *post_attention_layernorm_, hidden_states, residual);
+        hidden_states = mlp_->forward(runtime, hidden_states, true);
     }
 
     size_t layer_idx() const { return layer_idx_; }

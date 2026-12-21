@@ -61,7 +61,7 @@ public:
 
 using FM9GDecoderLayer = infinilm::layers::causal_lm_templates::TextDecoderLayer<FM9GAttention, FM9GMLP>;
 
-using FM9GModel = infinilm::layers::causal_lm_templates::TextModel<FM9GDecoderLayer, true>;
+using FM9GModel = infinilm::layers::causal_lm_templates::TextModel<FM9GDecoderLayer, true, true>;
 
 // FM9GForCausalLM: extends TextCausalLM, sets MuP alpha on lm_head
 class FM9GForCausalLM : public infinilm::layers::causal_lm_templates::TextCausalLM<FM9GModel> {

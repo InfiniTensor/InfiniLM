@@ -58,7 +58,7 @@ MLP::MLP(infinilm::runtime::Runtime &runtime, std::shared_ptr<config::ModelConfi
 }
 
 infinilm::runtime::Tensor MLP::forward(infinilm::runtime::Runtime &runtime,
-                                       const infinilm::runtime::Tensor &hidden_states) const {
+                                       const infinilm::runtime::Tensor &hidden_states, bool local) const {
     auto hidden_states_mutable = hidden_states;
     // GateUpParallelLinear produces the packed [gate, up] layout expected here.
     auto gate_up = gate_up_proj_->forward(runtime, hidden_states_mutable);
@@ -69,6 +69,12 @@ infinilm::runtime::Tensor MLP::forward(infinilm::runtime::Runtime &runtime,
     activation_shape.back() /= 2;
     auto intermediate = infinilm::runtime::Tensor::empty(runtime, activation_shape, gate_up->dtype());
     infinilm::layers::mlp::packed_activation_into(runtime, intermediate, gate_up);
+    if (local) {
+        if (use_bias_) {
+            throw std::invalid_argument("Cannot defer reduction for a biased down projection");
+        }
+        return down_proj_->BaseLinear::forward(runtime, intermediate);
+    }
     auto output = down_proj_->forward(runtime, intermediate);
     return output;
 }

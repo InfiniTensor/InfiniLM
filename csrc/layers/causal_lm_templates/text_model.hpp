@@ -2,6 +2,7 @@
 #include "../../weights/weights.hpp"
 #include "execution/submit.hpp"
 #include <exception>
+#include <spdlog/spdlog.h>
 #pragma once
 
 #include "../../config/model_config.hpp"
@@ -10,6 +11,7 @@
 #include "../../models/infinilm_model.hpp"
 #include "../../parallel/topology.hpp"
 #include "../embedding/embedding.hpp"
+#include "../normalization/peer_rms.hpp"
 #include "../normalization/rmsnorm.hpp"
 #include "runtime/tensor.hpp"
 #include <memory>
@@ -30,7 +32,7 @@ namespace infinilm::layers::causal_lm_templates {
  * @tparam KvOnlyPrepare Opt in only when the decoder has no request state
  *         outside the ordinary ForwardContext KV caches.
  */
-template <typename DecoderLayer, bool KvOnlyPrepare = false>
+template <typename DecoderLayer, bool KvOnlyPrepare = false, bool PeerDecode = false>
 class TextModel : public infinilm::weights::ModelWeights {
 public:
     static constexpr bool kv_only_prepare = KvOnlyPrepare;
@@ -65,6 +67,15 @@ public:
                 embed_tokens_ = this->bind_child("embed_tokens", std::make_shared<infinilm::layers::Embedding>(runtime, vocab_size, hidden_size_, std::nullopt, dtype));
             }
 
+            if constexpr (PeerDecode) {
+                if (rank_info.atomic_peer_group && is_first_pp_stage() && is_last_pp_stage()
+                    && hidden_size_ == 8192 && model_config->get_dtype() == infinilm::runtime::DataType::kBFloat16
+                    && attention_backend != backends::AttentionBackend::STATIC_ATTN
+                    && !model_config->get_or<bool>("attention_output_bias", false)
+                    && !model_config->get_or<bool>("mlp_bias", false)) {
+                    peer_.init(runtime, rank_info.atomic_peer_group, rank_info.tp_rank);
+                }
+            }
             layers_.reserve(local_layer_end_ - local_layer_begin_);
             for (size_t i = local_layer_begin_; i < local_layer_end_; ++i) {
                 layers_.push_back(this->bind_child("layers." + std::to_string(i), std::make_shared<DecoderLayer>(runtime, model_config, i, rank_info, attention_backend, ep_config)));
@@ -144,6 +155,17 @@ private:
                 *forward_context.runtime,
                 infini::ops::Fill::DefaultConfig(forward_context.runtime->device().type()),
                 residual, 0.0, residual);
+        }
+        if constexpr (PeerDecode) {
+            auto &runtime = *forward_context.runtime;
+            if (!layers_.empty() && peer_.enabled(runtime, hidden_states)) {
+                spdlog::info("Peer RMS graph capture, {} reductions", 2 * layers_.size());
+                for (const auto &layer : layers_) {
+                    layer->forward_peer(positions, hidden_states, residual, forward_context, peer_);
+                }
+                peer_.apply(runtime, *norm_, hidden_states, residual);
+                return hidden_states;
+            }
         }
         for (size_t i = 0; i < layers_.size(); ++i) {
             layers_.at(i)->forward(
@@ -254,6 +276,7 @@ private:
     size_t tp_rank_{0};
     infinicclComm_t tp_comm_{nullptr};
     infinicclComm_t world_comm_{nullptr};
+    PeerRms peer_;
     size_t local_layer_begin_{0};
     size_t local_layer_end_{0};
 };

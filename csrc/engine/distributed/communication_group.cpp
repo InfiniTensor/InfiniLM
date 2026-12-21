@@ -1,4 +1,5 @@
-#if defined(INFINILM_V4_BLOCK_FP8)
+#include <infini/ops.h>
+#if defined(INFINILM_V4_BLOCK_FP8) || defined(INFINI_OPS_BASE_MUSA_FUSED_ALLREDUCE_RESIDUAL_RMS_NORM_NO_RAW_H_)
 #include <infini/rt/peer_access.h>
 #include <atomic>
 #endif
@@ -597,9 +598,14 @@ CommunicationGroup::CommunicationGroup(const DistConfig &dist_config,
                     communicators_);
             }
 #endif
+#if defined(INFINILM_V4_BLOCK_FP8) || defined(INFINI_OPS_BASE_MUSA_FUSED_ALLREDUCE_RESIDUAL_RMS_NORM_NO_RAW_H_)
 #if defined(INFINILM_V4_BLOCK_FP8)
-            if (tp_size == 8 && topology_.pp_size() == 1 &&
-                infini::rt::EnableAtomicPeerAccess(device_type_, dist_config_.tp_device_ids)) {
+            const bool enable_peer = true;
+#else
+            const auto *peer = std::getenv("INFINILM_MOORE_PEER_RMS");
+            const bool enable_peer = peer && std::string(peer) == "1";
+#endif
+            if (enable_peer && tp_size == 8 && topology_.pp_size() == 1 && infini::rt::EnableAtomicPeerAccess(device_type_, dist_config_.tp_device_ids)) {
                 static std::atomic<int64_t> next_group{1};
                 atomic_peer_group_ = next_group.fetch_add(1, std::memory_order_relaxed);
             }
@@ -673,9 +679,7 @@ RankInfo CommunicationGroup::get_rank_info(int rank) const {
     info.tp_size = topology_.tp_size();
     info.tp_rank = rank;
     info.comm = communicators_[rank];
-#if defined(INFINILM_V4_BLOCK_FP8)
     info.atomic_peer_group = atomic_peer_group_;
-#endif
     info.pp_size = topology_.pp_size();
     info.pp_stage = topology_.pp_stage();
     info.world_size = topology_.world_size();

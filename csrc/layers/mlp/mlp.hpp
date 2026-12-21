@@ -38,7 +38,7 @@ public:
      * @return Output tensor of shape [batch, seq_len, hidden_size]
      */
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
-                                      const infinilm::runtime::Tensor &hidden_states) const;
+                                      const infinilm::runtime::Tensor &hidden_states, bool local = false) const;
 
     std::vector<std::shared_ptr<infinilm::weights::ModelWeights>> loading_children() const override {
         auto result = ModelWeights::loading_children();

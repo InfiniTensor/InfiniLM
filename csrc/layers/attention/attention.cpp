@@ -141,6 +141,19 @@ infinilm::runtime::Tensor Attention::forward(
     return forward_paged_(positions, hidden_states, forward_context);
 }
 
+infinilm::runtime::Tensor Attention::forward_local(
+    const infinilm::runtime::Tensor &positions,
+    const infinilm::runtime::Tensor &hidden_states,
+    infinilm::global_state::ForwardContext &forward_context) const {
+    if (!forward_context.runtime || construction_owner_ != forward_context.runtime
+        || attention_backend_ == ::infinilm::backends::AttentionBackend::STATIC_ATTN
+        || o_proj_->has_bias()) {
+        throw std::invalid_argument("Local attention projection requires bias-free paged attention on its owner");
+    }
+    construction_owner_->assertOwnerThread();
+    return forward_paged_(positions, hidden_states, forward_context, true);
+}
+
 infinilm::runtime::Tensor Attention::forward_static_(const infinilm::runtime::Tensor &position_ids,
                                                      const infinilm::runtime::Tensor &hidden_states,
                                                      infinilm::global_state::ForwardContext &forward_context) const {
@@ -188,7 +201,7 @@ infinilm::runtime::Tensor Attention::forward_static_(const infinilm::runtime::Te
 
 infinilm::runtime::Tensor Attention::forward_paged_(const infinilm::runtime::Tensor &position_ids,
                                                     const infinilm::runtime::Tensor &hidden_states,
-                                                    infinilm::global_state::ForwardContext &forward_context) const {
+                                                    infinilm::global_state::ForwardContext &forward_context, bool local) const {
     // hidden_states shape: [batch, seq_len, hidden_size]
     auto hidden_states_mutable = hidden_states;
     auto shape = hidden_states->shape();
@@ -226,6 +239,9 @@ infinilm::runtime::Tensor Attention::forward_paged_(const infinilm::runtime::Ten
     // 5. Attn Backend calculate
     auto attn_output = attn_->forward(q_reshaped, k_reshaped, v_reshaped, forward_context);
 
+    if (local) {
+        return o_proj_->BaseLinear::forward(*forward_context.runtime, attn_output);
+    }
     // 6. Project output
     auto output = o_proj_->forward(*forward_context.runtime, attn_output);
     return output;
