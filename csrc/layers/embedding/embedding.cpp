@@ -16,19 +16,25 @@ using infinilm::runtime::Tensor;
 
 Embedding::Embedding(Runtime &runtime, size_t num_embeddings, size_t embedding_dim,
                      std::optional<int64_t> padding_idx, const DataType &dtype)
+    : Embedding(runtime, num_embeddings, embedding_dim, padding_idx, dtype, 0, 1) {}
+
+Embedding::Embedding(Runtime &runtime, size_t num_embeddings, size_t embedding_dim,
+                     std::optional<int64_t> padding_idx, const DataType &dtype,
+                     size_t rank, size_t parts)
     : num_embeddings_(num_embeddings), embedding_dim_(embedding_dim),
       padding_idx_(padding_idx), dtype_(dtype) {
     runtime.assertOwnerThread();
     if (runtime.isGraphRecording()) {
         throw std::logic_error("Embedding construction requires eager Runtime");
     }
-    if (!num_embeddings || !embedding_dim
+    if (!parts || rank >= parts || !num_embeddings || !embedding_dim || embedding_dim % parts
         || (padding_idx && (*padding_idx < 0 || static_cast<uint64_t>(*padding_idx) >= num_embeddings))) {
         throw std::invalid_argument("Invalid explicit Embedding construction geometry");
     }
     device_ = runtime.device();
     try {
-        weight_ = infinilm::weights::Weight(runtime, {num_embeddings, embedding_dim}, dtype_);
+        embedding_dim_ = embedding_dim / parts;
+        weight_ = infinilm::weights::Weight(runtime, {num_embeddings, embedding_dim}, dtype_, parts == 1 ? 0 : 1, rank, parts);
         this->bind_weight("weight", weight_);
         // Same legacy semantics: padding row is not additionally zero-initialized.
     } catch (...) {

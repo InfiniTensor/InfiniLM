@@ -498,6 +498,19 @@ class ChunkedPrefillDeadlockTest(unittest.TestCase):
         self.assertEqual(b.get_num_generated_tokens(), 16)
         self.assertEqual(blocks_held(s), 0)
 
+    def test_running_decode_credit_for_partial_last_page(self):
+        for pages in [15, 16]:
+            s = make_scheduler(
+                num_blocks=pages, chunked_prefill_size=32, max_num_batched_tokens=32
+            )
+            requests = [make_request(str(i), 32, 32) for i in range(4)]
+            for req in requests:
+                s.add_request(req)
+            phases = []
+            self.assertTrue(run_scheduler(s, requests, phases))
+            self.assertEqual("D:0,1,2,3" in phases, pages == 16, phases[:12])
+            self.assertEqual(blocks_held(s), 0)
+
     def test_admission_counts_waiting_chunked_blocks(self):
         # A holds 4 blocks pending and needs ceil((144+16)/16)-4
         # = 6 more; B needs ceil((112+16)/16) = 8. 4+6+8 = 18 > 12,

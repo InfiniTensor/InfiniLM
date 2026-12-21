@@ -12,8 +12,10 @@
 #include "../embedding/embedding.hpp"
 #include "../normalization/rmsnorm.hpp"
 #include "runtime/tensor.hpp"
+#include <cstdlib>
 #include <memory>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 namespace infinilm::layers::causal_lm_templates {
@@ -62,7 +64,11 @@ public:
             local_layer_end_ = local_layers.second;
 
             if (is_first_pp_stage()) {
-                embed_tokens_ = this->bind_child("embed_tokens", std::make_shared<infinilm::layers::Embedding>(runtime, vocab_size, hidden_size_, std::nullopt, dtype));
+                const auto *opt = std::getenv("INFINILM_MARS_TP_EMBEDDING");
+                const auto &cfg = model_config->get_config_json();
+                shard_embedding_ = opt && std::string_view(opt) == "1" && runtime.device().type() == infinilm::runtime::Device::Type::kMars && cfg.value("model_type", std::string{}) == "qwen3_moe" && !cfg.value("tie_word_embeddings", false) && tp_comm_ && tp_size_ > 1 && hidden_size_ % tp_size_ == 0 && pp_size_ == 1 && dtype == infinilm::runtime::DataType::kBFloat16;
+                embed_tokens_ = this->bind_child("embed_tokens", std::make_shared<infinilm::layers::Embedding>(
+                                                                     runtime, vocab_size, hidden_size_, std::nullopt, dtype, shard_embedding_ ? tp_rank_ : 0, shard_embedding_ ? tp_size_ : 1));
             }
 
             layers_.reserve(local_layer_end_ - local_layer_begin_);
@@ -121,7 +127,7 @@ public:
         if (!embed_tokens_) {
             throw std::runtime_error("TextModel::embed_tokens called on a non-first pipeline stage");
         }
-        return embed_tokens_->forward(*forward_context.runtime, input_ids);
+        return lookup_embedding(*forward_context.runtime, input_ids);
     }
 
 protected:
@@ -130,6 +136,21 @@ protected:
     std::shared_ptr<infinilm::layers::RMSNorm> norm_;
 
 private:
+    bool shard_embedding_{false};
+    infinilm::runtime::Tensor lookup_embedding(infinilm::runtime::Runtime &runtime,
+                                               const infinilm::runtime::Tensor &input_ids) const {
+        auto local = embed_tokens_->forward(runtime, input_ids);
+        if (!shard_embedding_) {
+            return local;
+        }
+        const size_t rows = input_ids->numel(), width = hidden_size_ / tp_size_;
+        auto full = infinilm::runtime::Tensor::empty(runtime, {tp_size_, rows, width}, local->dtype());
+        infinilm::engine::distributed::allgather_(runtime, full, local, tp_comm_);
+        auto shape = input_ids->shape();
+        shape.push_back(hidden_size_);
+        return full->permute({1, 0, 2})->contiguous(runtime)->view(shape);
+    }
+
     infinilm::runtime::Tensor forward_hidden(
         const infinilm::runtime::Tensor &positions,
         infinilm::runtime::Tensor hidden_states,
@@ -169,7 +190,7 @@ private:
         infinilm::runtime::Runtime &runtime) const {
         auto input_ids = input.input_ids.value();
         if (is_first_pp_stage()) {
-            return embed_tokens_->forward(runtime, input_ids);
+            return lookup_embedding(runtime, input_ids);
         }
         auto shape = input_ids->shape();
         return recv_pipeline_hidden(shape[0], shape[1], input_ids->dtype(), input_ids->device(), runtime);

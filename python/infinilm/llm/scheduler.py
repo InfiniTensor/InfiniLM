@@ -2396,7 +2396,9 @@ class Scheduler:
 
         def _schedule_running(self, scheduled_requests, seen_request_objects, limit):
             # Process Running queue (decode phase)
-            if _v4_profile == "packed_int4" and isinstance(self.running_queue, PriorityRequestQueue):
+            if _v4_profile == "packed_int4" and isinstance(
+                self.running_queue, PriorityRequestQueue
+            ):
                 self.running_queue.reorder_for_decode(self._decode_priority)
             else:
                 running_requests = []
@@ -2406,7 +2408,9 @@ class Scheduler:
                     except queue.Empty:
                         break
                 running_requests.sort(
-                    key=lambda req: self._decode_priority.get(req.request_id, float("inf"))
+                    key=lambda req: self._decode_priority.get(
+                        req.request_id, float("inf")
+                    )
                 )
                 for running_request in running_requests:
                     self.running_queue.sync_q.put_nowait(running_request)
@@ -3273,12 +3277,9 @@ class Scheduler:
             for _ in range(running_queue_size):
                 req = self.running_queue.sync_q.get()
                 if self.chunked_prefill_size is not None:
-                    remaining_tokens = (
-                        req.sampling_params.max_tokens - req.get_num_generated_tokens()
-                    )
-                    num_blocks_needed = (
-                        remaining_tokens + self.block_size - 1
-                    ) // self.block_size
+                    # The current page may still have room for decode tokens.
+                    # Charge only pages not already held by this request.
+                    num_blocks_needed = self._get_prefill_extra_blocks(req)
                 else:
                     total_sequence_length = (
                         req.get_prompt_length() + req.sampling_params.max_tokens
@@ -3374,12 +3375,9 @@ class Scheduler:
             for _ in range(running_queue_size):
                 req = self.running_queue.sync_q.get()
                 if self.chunked_prefill_size is not None:
-                    remaining_tokens = (
-                        req.sampling_params.max_tokens - req.get_num_generated_tokens()
-                    )
-                    num_blocks_needed = (
-                        remaining_tokens + self.block_size - 1
-                    ) // self.block_size
+                    # The current page may still have room for decode tokens.
+                    # Charge only pages not already held by this request.
+                    num_blocks_needed = self._get_prefill_extra_blocks(req)
                 else:
                     total_sequence_length = (
                         req.get_prompt_length() + req.sampling_params.max_tokens

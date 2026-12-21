@@ -42,6 +42,11 @@ public:
               std::optional<int64_t> padding_idx = std::nullopt,
               const DataType &dtype = DataType::kFloat32);
 
+    // Column-sharded embedding. Each rank returns its local hidden slice.
+    Embedding(Runtime &runtime, size_t num_embeddings, size_t embedding_dim,
+              std::optional<int64_t> padding_idx, const DataType &dtype,
+              size_t rank, size_t parts);
+
     /**
      * @brief Forward pass: lookup embeddings for given indices
      *
