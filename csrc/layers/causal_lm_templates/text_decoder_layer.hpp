@@ -74,15 +74,15 @@ public:
                       infinilm::runtime::Tensor &hidden_states,
                       infinilm::runtime::Tensor &residual,
                       infinilm::global_state::ForwardContext &context,
-                      const PeerRms &peer) {
+                      const PeerRms &peer, infinilm::runtime::Tensor &retained) {
         auto &runtime = *context.runtime;
         if (layer_idx_ == 0) {
             input_layernorm_->forward_inplace(runtime, hidden_states, residual);
         } else {
-            peer.apply(runtime, *input_layernorm_, hidden_states, residual);
+            peer.apply(runtime, *input_layernorm_, hidden_states, residual, &retained);
         }
         hidden_states = self_attn_->forward_local(positions, hidden_states, context);
-        peer.apply(runtime, *post_attention_layernorm_, hidden_states, residual);
+        peer.apply(runtime, *post_attention_layernorm_, hidden_states, residual, &retained);
         hidden_states = mlp_->forward(runtime, hidden_states, true);
     }
 

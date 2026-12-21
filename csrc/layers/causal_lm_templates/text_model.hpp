@@ -160,8 +160,11 @@ private:
             auto &runtime = *forward_context.runtime;
             if (!layers_.empty() && peer_.enabled(runtime, hidden_states)) {
                 spdlog::info("Peer RMS graph capture, {} reductions", 2 * layers_.size());
+                // Retain each projection until the next peer operation is recorded.
+                // The final call fences its own input before leaving this graph.
+                infinilm::runtime::Tensor retained;
                 for (const auto &layer : layers_) {
-                    layer->forward_peer(positions, hidden_states, residual, forward_context, peer_);
+                    layer->forward_peer(positions, hidden_states, residual, forward_context, peer_, retained);
                 }
                 peer_.apply(runtime, *norm_, hidden_states, residual);
                 return hidden_states;
