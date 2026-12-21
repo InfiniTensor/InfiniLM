@@ -11,6 +11,7 @@
 #include "prefill_body.hpp"
 #include <cstdlib>
 #include <map>
+#include <numeric>
 #include <spdlog/spdlog.h>
 
 namespace infinilm::v2 {
@@ -48,8 +49,12 @@ public:
             }
         };
         const auto *cfg = dynamic_cast<const cache::PagedKVCacheConfig *>(model.get_cache_config());
-        if (!cfg || !model.supports_kv_only_prepare()) {
+        const bool hybrid = model.get_model_config()->get<std::string>("model_type") == "qwen3_5";
+        if (!cfg || (!hybrid && !model.supports_kv_only_prepare())) {
             throw std::invalid_argument("V2 CUDA graphs require an ordinary paged KV model");
+        }
+        if (hybrid && (!graphs.prefill_tokens.empty() || graphs.padded_full)) {
+            throw std::invalid_argument("Qwen3.5 supports decode graphs only");
         }
         const size_t pages = cfg->num_blocks(), page = cfg->block_size();
         scratch_page_ = pages - 1;
@@ -137,7 +142,29 @@ public:
             if (page_count(longest) > width || touched > pages) {
                 throw std::invalid_argument("V2 graph warmup exceeds paged KV capacity");
             }
-            ::infinilm::engine::PrepareStateGuard restore(rt, ctx, ::infinilm::engine::paged_prepare_views(rt, ctx, pages, page, touched, std::min(page, longest)));
+            // Capture against production addresses. Each dummy request reads
+            // the immutable zero row and writes its own disposable state.
+            auto prepare_views = [&]() {
+                if (!hybrid) {
+                    return ::infinilm::engine::paged_prepare_views(rt, ctx, pages, page, touched, std::min(page, longest));
+                }
+                global_state::ForwardContext dense;
+                dense.kv_cache_vec = ctx.kv_cache_vec;
+                auto views = ::infinilm::engine::paged_prepare_views(rt, dense, pages, page, touched, 1);
+                for (auto pool : {&ctx.conv_state_vec, &ctx.ssm_state_vec}) {
+                    for (const auto &state : *pool) {
+                        if (!state) {
+                            continue;
+                        }
+                        if (state->size(0) <= rows || state->device() != rt.device()) {
+                            throw std::invalid_argument("V2 graph warmup exceeds recurrent state pool");
+                        }
+                        views.push_back(state->narrow({{0, 1, rows}}));
+                    }
+                }
+                return views;
+            };
+            ::infinilm::engine::PrepareStateGuard restore(rt, ctx, prepare_views());
             std::vector<int64_t> ids(tokens, 0), pos(tokens), slots(tokens);
             std::vector<int32_t> past(rows, 0), lengths(rows), offsets(rows + 1), table(rows * width, -1);
             size_t first_page = 0;
@@ -157,10 +184,17 @@ public:
             auto host = [](auto &v, runtime::Shape shape) -> std::optional<Tensor> {
                 return Tensor::from_blob(v.data(), shape, sizeof(v[0]) == 8 ? runtime::DataType::kInt64 : runtime::DataType::kInt32, runtime::Device{runtime::Device::Type::kCpu});
             };
-            std::array<std::optional<Tensor>, 8> h{host(ids, {1, tokens}), host(pos, {tokens}), host(past, {rows}), host(lengths, {rows}), host(offsets, {rows + 1}), host(offsets, {rows + 1}), host(table, {rows, width}), host(slots, {tokens})};
+            std::array<std::optional<Tensor>, 10> h{host(ids, {1, tokens}), host(pos, {tokens}), host(past, {rows}), host(lengths, {rows}), host(offsets, {rows + 1}), host(offsets, {rows + 1}), host(table, {rows, width}), host(slots, {tokens})};
+            std::vector<int32_t> writes;
+            if (hybrid) {
+                writes.resize(rows);
+                std::iota(writes.begin(), writes.end(), 1);
+                h[8] = host(past, {rows});
+                h[9] = host(writes, {rows});
+            }
             RankTicket dummy;
             try {
-                auto v = dummy.stage(rt, {&h[0], &h[1], &h[2], &h[3], &h[4], &h[5], &h[6], &h[7]}, {}, {}, *h[6], {}, width, piece ? std::min(row_capacity_, tokens - 1) : 0);
+                auto v = dummy.stage(rt, {&h[0], &h[1], &h[2], &h[3], &h[4], &h[5], &h[6], &h[7], &h[8], &h[9]}, {}, {}, *h[6], {}, width, piece ? std::min(row_capacity_, tokens - 1) : 0);
                 InfinilmModel::Input input{};
                 input.input_ids = v[0];
                 input.position_ids = v[1];
@@ -170,6 +204,11 @@ public:
                 input.cu_seqlens = v[5];
                 input.block_tables = v[6];
                 input.slot_mapping = v[7];
+                if (hybrid) {
+                    input.mamba_init_state_indices = v[8];
+                    input.mamba_final_state_indices = v[9];
+                    ctx.mamba_metadata = {v[4], v[8], v[9]};
+                }
                 ctx.attn_metadata = {v[2], v[3], v[4], v[5], v[6], v[7], tokens, width * page};
                 // NCCL warmup, capture, and first replay must be collective on the same ranks.
                 synchronize();

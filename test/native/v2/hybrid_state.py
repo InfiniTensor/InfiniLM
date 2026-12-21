@@ -5,10 +5,9 @@ import json
 import time
 from pathlib import Path
 
-from transformers import AutoTokenizer
-
 from infinilm.modeling_utils import load_model_state_dict_by_file
 from infinilm.v2.server.inference_server import NativeModelEngine, parse_args
+from transformers import AutoTokenizer
 
 
 def main():
@@ -16,6 +15,7 @@ def main():
     p.add_argument("--model", required=True)
     p.add_argument("--device", default="hygon")
     p.add_argument("--graph", action="store_true")
+    p.add_argument("--reference", type=Path, help="Compare against an eager run")
     p.add_argument("--output", type=Path, required=True)
     opts = p.parse_args()
     tok = AutoTokenizer.from_pretrained(opts.model)
@@ -90,6 +90,9 @@ def main():
         engine.start()
         single = [wave([i])[0] for i in range(3)]
         print("Answers:", tok.batch_decode(single))
+        if opts.reference:
+            expected = json.loads(opts.reference.read_text())["single"]
+            assert single == expected, (single, expected)
         for order in ([2, 0, 1], [1, 2, 0, 1]):
             assert wave(order) == [single[i] for i in order]
         wave([0, 1, 2], cancel=True)
@@ -97,6 +100,8 @@ def main():
         stats = engine.stats()
         if opts.graph:
             assert stats["graph_decode_steps"] > 0, stats
+        else:
+            assert stats["graph_decode_steps"] == 0, stats
         opts.output.write_text(json.dumps({"single": single, "stats": stats}))
     finally:
         engine.close()

@@ -161,6 +161,8 @@ target(extension)
     add_files("csrc/**.cc|runtime/**.cc|execution/graph/graph.cc|execution/trace/op_trace.cc")
 
     if extension == "_native_v2" then
+        remove_files("csrc/models/qwen3_next/qwen3_next_gated_deltanet.cpp",
+                     "csrc/layers/rotary_embedding/rope.cpp")
         remove_files("csrc/layers/attention/backends/flash_attn.cpp")
         remove_files("csrc/layers/attention/backends/paged_attn.cpp")
         remove_files("csrc/models/qwen3_moe/qwen3_moe_topk_router.cpp",
