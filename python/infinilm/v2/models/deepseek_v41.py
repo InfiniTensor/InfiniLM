@@ -32,6 +32,7 @@ class AttentionCheckpoint:
         self.heads = c["num_attention_heads"] // tp_size
         self.groups = c["o_groups"] // tp_size
         self.rank = tp_rank
+        self.tp = tp_size
         # Some Hygon PyTorch builds cannot cast the checkpoint's FP8 format.
         self.e4m3 = (
             torch.arange(256, dtype=torch.uint8)
@@ -102,4 +103,64 @@ class AttentionCheckpoint:
             )
             if c["compress_ratios"][layer] == 2:
                 tensors["gw"] = weight("compressor.wgate")
+        return tensors
+
+    def load_block(self, layer):
+        """Load one text block. Expert shards follow the attention TP group."""
+        c = self.config
+        if layer in c["engram_layer_ids"]:
+            raise NotImplementedError("Engram input injection is not wired yet")
+        if c["n_routed_experts"] % self.tp or c["n_shared_experts"] != 1:
+            raise ValueError(
+                "Expected evenly sharded routed experts and one shared expert"
+            )
+        tensors = self.load(layer)
+        prefix = f"layers.{layer}."
+        for side in ("attn", "ffn"):
+            key = side + "_norm"
+            tensors[key] = self._slice(prefix + key + ".weight").to(self.device)
+            for suffix in ("fn", "scale", "base"):
+                name = f"hc_{side}_{suffix}"
+                tensors[name] = self._slice(prefix + name).to(self.device)
+        prefix += "ffn."
+        for name in ("weight", "bias"):
+            tensors["gate_" + name] = self._slice(prefix + "gate." + name).to(
+                self.device, torch.float32
+            )
+        order = ("w1", "w3", "w2")
+        if self.rank == 0:
+            tensors["shared"] = torch.stack(
+                [self._matrix(prefix + "shared_experts." + w).flatten() for w in order]
+            )
+        hidden, intermediate = c["hidden_size"], c["moe_intermediate_size"]
+        local = c["n_routed_experts"] // self.tp
+        # Preserve checkpoint nibbles and UE8M0 bytes. Group reads by file so
+        # the safetensors header is parsed once, not once per expert matrix.
+        files = {}
+        for kind, block in (("weight", 2), ("scale", 32)):
+            dst = torch.empty(
+                (local, 3, hidden * intermediate // block),
+                dtype=torch.uint8,
+                device=self.device,
+            )
+            tensors["expert_" + kind] = dst
+            for i in range(local):
+                expert = self.rank * local + i
+                for j, name in enumerate(order):
+                    key = f"{prefix}experts.{expert}.{name}.{kind}"
+                    rows, cols = (
+                        (hidden, intermediate)
+                        if name == "w2"
+                        else (intermediate, hidden)
+                    )
+                    files.setdefault(self.index[key], []).append(
+                        (key, dst[i, j], (rows, cols // block))
+                    )
+        for filename, entries in files.items():
+            with safe_open(self.root / filename, framework="pt", device="cpu") as f:
+                for key, target, shape in entries:
+                    value = f.get_tensor(key)
+                    if value.element_size() != 1 or value.shape != shape:
+                        raise ValueError(f"Invalid MXFP4 matrix or scale layout: {key}")
+                    target.copy_(value.view(torch.uint8).flatten())
         return tensors

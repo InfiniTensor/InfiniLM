@@ -396,5 +396,6 @@ def probe(layer, tp, rank):
     )
 
 
-for layer, tp, rank in [(0, 8, 7), (2, 8, 0), (20, 4, 1)]:
-    probe(layer, tp, rank)
+if __name__ == "__main__":
+    for layer, tp, rank in [(0, 8, 7), (2, 8, 0), (20, 4, 1)]:
+        probe(layer, tp, rank)
