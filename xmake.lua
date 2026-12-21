@@ -197,7 +197,7 @@ target("test_rank_barrier")
 target_end()
 
 if has_config("use-scheduler-v2") then
-    for _, name in ipairs({"prefill_budget", "state_groups"}) do
+    for _, name in ipairs({"prefill_budget", "state_groups", "window_layout"}) do
         target("test_v2_" .. name)
             set_default(false)
             set_kind("binary")
