@@ -76,6 +76,14 @@ class RequestStatus(Enum):
     FAILED = "failed"
 
 
+_TERMINAL_STATUSES = (
+    RequestStatus.FINISHED,
+    RequestStatus.CANCELED,
+    RequestStatus.FAILED,
+    RequestStatus.TIMEOUT,
+)
+
+
 class FinishReason(Enum):
     """Reason for finishing generation."""
 
@@ -387,12 +395,7 @@ class InferenceRequest:
         return self.mm_token_index_mappings
 
     def is_finished(self) -> bool:
-        return self.status in [
-            RequestStatus.FINISHED,
-            RequestStatus.CANCELED,
-            RequestStatus.FAILED,
-            RequestStatus.TIMEOUT,
-        ]
+        return self.status in _TERMINAL_STATUSES
 
     def abort(self):
         """Signal that the request has been aborted and should stop generation."""

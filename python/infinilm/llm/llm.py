@@ -194,7 +194,7 @@ class LLMEngine:
         # byte sequences still go through the full pending-token decoder.
         self._cache_token_text = _v4_profile == "block_fp8" or (
             config.device == "musa"
-            and hf_config.get("model_type") == "qwen3_moe"
+            and hf_config.get("model_type") in ("qwen3_moe", "fm9g7b", "fm9g")
             and getattr(self.tokenizer, "is_fast", False)
         )
         if _v4_profile == "block_fp8":
@@ -1529,12 +1529,20 @@ class LLMEngine:
                     with req._terminal_lock:
                         if req.is_finished() or req.is_aborted():
                             break
-                        pending_tokens = list(
-                            req.generated_token_ids[req._token_decode_offset :]
-                        ) + [token_id]
+                        # Usually there is no incomplete UTF-8 span. Avoid
+                        # slicing the live view and copying an empty list.
+                        if req._token_decode_offset == req.get_num_generated_tokens():
+                            pending_tokens = [token_id]
+                        else:
+                            pending_tokens = list(
+                                req.generated_token_ids[req._token_decode_offset :]
+                            )
+                            pending_tokens.append(token_id)
                     # Cache only decoding of already emitted single vocabulary
                     # pieces. Incomplete UTF-8 spans still need the full sequence.
-                    if len(pending_tokens) == 1 and getattr(self, "_cache_token_text", False):
+                    if len(pending_tokens) == 1 and getattr(
+                        self, "_cache_token_text", False
+                    ):
                         decoder = self.tokenizer.decode
                         cache = getattr(self, "_v4_decoded_tokens", None)
                         if cache is None or cache[0] != decoder:
