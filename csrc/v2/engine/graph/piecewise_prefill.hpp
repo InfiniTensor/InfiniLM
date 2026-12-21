@@ -1,5 +1,6 @@
 #pragma once
 #include "execution/submit.hpp"
+#include "../execution_ticket.hpp"
 #include <base/flash_attn_varlen_func.h>
 
 namespace infinilm::v2 {
@@ -43,7 +44,7 @@ public:
     }
 
     size_t boundaries() const { return boundaries_.size(); }
-    void run(runtime::Runtime &rt, const Graph &tail, const std::array<Tensor, 8> &live,
+    void run(runtime::Runtime &rt, const Graph &tail, const RankTicket::Views &live,
              int64_t max_q, int64_t max_k) const {
         if (boundaries_.empty()) {
             throw std::logic_error("piecewise capture did not encounter varlen attention");
