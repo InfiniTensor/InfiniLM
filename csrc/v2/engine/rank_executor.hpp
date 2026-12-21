@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <random>
 #include <string>
 #include <tuple>
@@ -136,7 +137,7 @@ public:
                              Commit };
     void finalize_w4(WeightPhase phase);
     void run(const Input &input);
-    void compile();
+    void compile(const std::function<bool(bool)> &process_vote = {});
     void reset_cache(const cache::CacheConfig *config, std::uint64_t epoch);
 
     const distributed::RankInfo &rank() const { return rank_info_; }

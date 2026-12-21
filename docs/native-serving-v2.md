@@ -20,6 +20,38 @@ This adds `infinilm.v2._native_v2` and the `test_v2_prefill_budget` target.
 The legacy server still uses the original engine. Launch the V2 server explicitly
 with `python -m infinilm.v2.server.inference_server --model-path MODEL`.
 
+### Choosing how ranks run
+
+`--rank-executor thread` (default) runs an in-process worker thread per device.
+`--rank-executor process` is an opt-in Linux backend for dense tensor parallelism
+and Qwen3 MoE collective EP (`gather` or `sum-len`). Use the same flag on
+every node. Keep the normal global `--tp-size`, `--ep-size`, and
+`--attn-dp-size` values; the launcher creates only the local workers.
+For example, on a machine with two available Hygon devices:
+
+```bash
+python -m infinilm.v2.server.inference_server --model-path /models/Qwen2.5-7B \
+    --device hygon --attention-backend flash-attn --tp-size 2 \
+    --rank-executor process --cuda-graph-backend-decode full \
+    --cuda-graph-bs-decode 1 2 4 8 16 --max-running-requests 16 --max-total-tokens 16384
+```
+
+- The scheduler, request queues, admission and prefix cache stay in the node
+  engine. Python spawns and supervises fresh interpreters; one per device
+  independently reads the checkpoint and owns a C++ rank executor, KV storage,
+  streams and graph plans. Budget extra host RAM and startup I/O per rank.
+- Only step metadata and sampled IDs cross private Unix sockets. Submission
+  and completion use different channels. Activations stay on the devices and
+  collectives use InfiniCCL. The same replica plan includes idle participants.
+  Process mode requires execution tickets. Sparse dispatch and its grouped
+  runner are not supported. DP+EP graphs cover decode, not mixed/prefill.
+- Rank loss is terminal for the group. Restart the service; no step is retried
+  with a partially updated KV cache. Weight inspection and tensor-based loading
+  on the parent are thread-only. To test startup, EOS, cancellation, replay
+  and teardown, replace `-m infinilm.v2.server.inference_server` in the example
+  with `test/native/v2/process_ranks.py`. Optionally add `--kill-rank` to
+  terminate a test worker after the normal checks and verify failure propagation.
+
 Xmake remembers configuration options. To switch an enabled checkout back to
 legacy only, use the same ABI and explicitly disable V2, then reinstall:
 

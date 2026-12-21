@@ -39,7 +39,14 @@ class RankGraphRunner {
 
 public:
     RankGraphRunner(InfinilmModel &model, runtime::Runtime &rt, global_state::ForwardContext &ctx, ::infinilm::engine::RankBarrier &ranks,
-                    size_t tp_size, const GraphCaptureOptions &graphs) : padded_full_(graphs.padded_full) {
+                    size_t tp_size, const GraphCaptureOptions &graphs, const std::function<bool(bool)> &process_vote = {}) : padded_full_(graphs.padded_full) {
+        auto synchronize = [&] {
+            if (process_vote) {
+                process_vote(true);
+            } else {
+                ranks.wait();
+            }
+        };
         const auto *cfg = dynamic_cast<const cache::PagedKVCacheConfig *>(model.get_cache_config());
         if (!cfg || !model.supports_kv_only_prepare()) {
             throw std::invalid_argument("V2 CUDA graphs require an ordinary paged KV model");
@@ -61,7 +68,7 @@ public:
         } else if (!requested_limit && tp_size > 1) {
             // Heterogeneous TP ranks must agree on every NCCL capture.
             for (size_t tier : {512, 256, 160, 48, 32, 8}) {
-                if (ranks.all(limit >= tier)) {
+                if (process_vote ? process_vote(limit >= tier) : ranks.all(limit >= tier)) {
                     limit = tier;
                     break;
                 }
@@ -165,7 +172,7 @@ public:
                 input.slot_mapping = v[7];
                 ctx.attn_metadata = {v[2], v[3], v[4], v[5], v[6], v[7], tokens, width * page};
                 // NCCL warmup, capture, and first replay must be collective on the same ranks.
-                ranks.wait();
+                synchronize();
                 if (warm_only || !capture) {
                     (void)model.forward(input, ctx);
                     rt.syncStream();
@@ -178,14 +185,14 @@ public:
                 ::infinilm::engine::GraphRecordingGuard recording(rt);
                 PiecewisePrefill::Scope scope(piece.get());
                 auto output = !key_rows ? prefill_body_->forward(input, ctx) : model.forward(input, ctx).logits;
-                ranks.wait();
+                synchronize();
                 auto graph = recording.finish();
                 const auto report = graph->execution_report();
                 if (!report.device_graph_segments || report.host_segments) {
                     throw std::runtime_error("V2 full capture did not produce a device-only graph for rows=" + std::to_string(rows) + " tokens=" + std::to_string(tokens) + ": " + report.fallback_reason);
                 }
                 auto result = execution::graph::GraphTensor(rt, output, execution::graph::GraphTensor::SnapshotPolicy::kBlob);
-                ranks.wait();
+                synchronize();
                 if (piece) {
                     piece->run(rt, *graph, v, longest, longest);
                 } else {
