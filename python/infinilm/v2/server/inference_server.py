@@ -255,7 +255,16 @@ class NativeServer:
         self.model_id = os.path.basename(os.path.normpath(args.model))
         logger.info("Initializing native V2 model engine from %s", args.model)
         started = time.perf_counter()
-        self.engine = NativeModelEngine(args)
+        deepseek = (getattr(args, "model_config", None) or {}).get(
+            "model_type"
+        ) == "deepseek_v41"
+        if deepseek:
+            from infinilm.v2.server.deepseek_v41 import load_engine
+
+            self.engine = load_engine(args)
+            self.model_id += f"-{args.deepseek_num_layers}L"
+        else:
+            self.engine = NativeModelEngine(args)
         config = self.engine.hf_config
         self.vocab_size = config.get("text_config", config)["vocab_size"]
         self.context_limit = config.get("text_config", config).get(
@@ -285,7 +294,7 @@ class NativeServer:
                 args.device,
             )
         if not args.skip_load:
-            if not self.engine._processes:
+            if not deepseek and not self.engine._processes:
                 started = time.perf_counter()
                 load_model_state_dict_by_file(
                     self.engine, args.model, dtype=self.engine.dtype
@@ -784,6 +793,11 @@ def parse_args(argv=None):
         description="InfiniLM native V2 text server", allow_abbrev=False
     )
     parser.add_argument("--model-path", "--model", dest="model", required=True)
+    parser.add_argument(
+        "--deepseek-num-layers",
+        type=int,
+        help="Development only: serve the first N DeepSeek V4.1 text layers and original output head",
+    )
     parser.add_argument("--device", default="cuda")
     parser.add_argument(
         "--rank-executor",
@@ -1016,6 +1030,11 @@ def parse_args(argv=None):
         if os.path.isfile(os.path.join(args.model, "config.json"))
         else {}
     )
+    if (
+        args.deepseek_num_layers is not None
+        and args.model_config.get("model_type") != "deepseek_v41"
+    ):
+        parser.error("--deepseek-num-layers requires a DeepSeek V4.1 checkpoint")
     resolve_defaults(args, args.model_config)
     try:
         validate_backends(args)

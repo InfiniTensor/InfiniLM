@@ -198,6 +198,40 @@ python3 test/native/v2/hybrid_state.py --model /models/Qwen3.5-0.8B --output eag
 python3 test/native/v2/hybrid_state.py --model /models/Qwen3.5-0.8B --graph --reference eager.json --output graph.json
 ```
 
+### Reduced DeepSeek V4.1 Flash (development only)
+
+The original 1214 checkpoint can be used **without creating new checkpoint
+files**. Build V2 with the matching DeepSeek InfiniOps providers. The
+experimental text path loads the first N complete blocks, including their
+experts and Engram tables, plus the original embedding, norm and output head.
+It is not a trained N-layer model. Its output is for numerical testing only.
+
+```bash
+HIP_VISIBLE_DEVICES=4,5,6,7 python3 -m infinilm.v2.server.inference_server \
+  --model-path /models/DeepSeek-V4.1-Flash-1214 --device hygon --tp-size 4 \
+  --deepseek-num-layers 5 --max-running-requests 3 --num-blocks 4 \
+  --chunked-prefill-size 3 --max-prefill-tokens 8 --disable-radix-cache \
+  --temperature 0 --port 32141
+curl http://127.0.0.1:32141/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"prompt":"The capital of France is","max_tokens":9,"ignore_eos":true}'
+```
+
+Use a plain text prompt. The tested path requires a reduced depth, explicit
+request slots, eager threaded TP on one Hygon node, fixed page capacity and
+greedy sampling. It uses native sparse attention, not FlashAttention. V2
+leases a window slot for each active request (also its hash history and pair
+carry), plus separate primary and completed-pair pages. All ranks complete
+before the scheduler advances or releases a lease. Cross-request radix
+reuse and speculative lookahead are disabled. Only complete prompt tails
+and decode steps emit tokens. Do not use this path for full-depth serving.
+
+For a differential test run `test/native/v2/dsv41_serving_reference.py emit`
+on four devices, then `check` on one device in the same directory. Both
+commands require `--model PATH --sglang TRUSTED_SOURCE_TREE --trust-source`.
+Review the sources first: the reference executes selected checkpoint and
+SGLang functions. The test observes raw token IDs at scheduler completion,
+checks the HTTP app and recomputes logits on the exact served histories.
+
 ### Hygon Qwen3 MoE
 
 For tensor-sharded BF16 Qwen3 MoE, build InfiniOps with

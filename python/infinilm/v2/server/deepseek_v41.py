@@ -1,0 +1,117 @@
+"""Single-node eager DeepSeek V4.1 text serving with explicitly reduced depth."""
+
+import json
+import logging
+import math
+from concurrent.futures import ThreadPoolExecutor
+
+import torch
+
+from infinilm.v2 import _native_v2
+from infinilm.v2.models.deepseek_v41 import AttentionCheckpoint
+
+logger = logging.getLogger(__name__)
+
+
+def rope_table(config, length, compressed):
+    dim = config["qk_rope_head_dim"]
+    base = config["compress_rope_theta" if compressed else "rope_theta"]
+    freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim))
+    if compressed:
+        scaling = config["rope_scaling"]
+        original = scaling["original_max_position_embeddings"]
+
+        def coordinate(turns):
+            return (
+                dim * math.log(original / (2 * math.pi * turns)) / (2 * math.log(base))
+            )
+
+        lo = max(0, math.floor(coordinate(scaling["beta_fast"])))
+        hi = min(dim - 1, math.ceil(coordinate(scaling["beta_slow"])))
+        smooth = 1 - ((torch.arange(dim // 2) - lo) / (hi - lo or 0.001)).clamp(0, 1)
+        freq = freq / scaling["factor"] * (1 - smooth) + freq * smooth
+    angles = torch.outer(torch.arange(length), freq)
+    cis = torch.polar(torch.ones_like(angles), angles)
+    return torch.cat((cis.real, cis.imag), dim=1).contiguous()
+
+
+def load_engine(args):
+    if not hasattr(_native_v2, "DeepSeekServingEngine"):
+        raise RuntimeError("Rebuild V2 with DeepSeek V4.1 InfiniOps support")
+    config = args.model_config["text_config"]
+    depth = args.deepseek_num_layers
+    if not depth or not 1 <= depth < config["num_hidden_layers"]:
+        raise ValueError(
+            "Reduced DeepSeek serving requires --deepseek-num-layers below the full depth"
+        )
+    if (
+        args.device != "hygon"
+        or args.nnodes != 1
+        or args.dp_size != 1
+        or args.ep_size != 1
+        or args.rank_executor != "thread"
+        or args.enable_graph
+        or args.skip_load
+        or args.mem_fraction_static is not None
+        or args.attn != "default"
+        or args.moe_align_block_size is not None
+    ):
+        raise ValueError(
+            "DeepSeek V4.1 requires Hygon eager threaded TP, native sparse attention, real weights and fixed KV capacity"
+        )
+    slots = args.max_batch_size
+    if not slots or args.tp > torch.cuda.device_count():
+        raise ValueError(
+            "Specify --max-running-requests and expose all requested TP devices"
+        )
+    context = min(config["max_position_embeddings"], args.num_blocks * args.block_size)
+    logger.warning(
+        "Reduced DeepSeek V4.1: %d/%d layers, TP%d, %d slots, context %d, greedy, prefix reuse disabled",
+        depth,
+        config["num_hidden_layers"],
+        args.tp,
+        slots,
+        context,
+    )
+    local = rope_table(config, context, False)
+    compressed = rope_table(config, context, True)
+
+    def load(rank):
+        with torch.cuda.device(rank):
+            checkpoint = AttentionCheckpoint(args.model, args.tp, rank, "cuda")
+            data = dict(
+                **checkpoint.load_text_weights(),
+                **checkpoint.engram_state(slots),
+                local_rope=local.cuda(),
+                compressed_rope=compressed.cuda(),
+                blocks=[checkpoint.load_block(layer) for layer in range(depth)],
+            )
+            torch.cuda.synchronize()
+            logger.info(
+                "Loaded DeepSeek rank %d: %.2f GiB checkpoint tensors",
+                rank,
+                torch.cuda.memory_allocated() / 2**30,
+            )
+            return data
+
+    with ThreadPoolExecutor(max_workers=args.tp) as pool:
+        weights = list(pool.map(load, range(args.tp)))
+
+    class Engine(_native_v2.DeepSeekServingEngine):
+        hf_config = args.model_config
+        hf_generation_config = {}
+        max_running_requests = slots
+        supports_stochastic_sampling = False
+        eos_token_ids = [hf_config["eos_token_id"]]
+
+    return Engine(
+        json.dumps(config),
+        weights,
+        slots,
+        args.num_blocks,
+        args.block_size,
+        context,
+        args.max_num_batched_tokens,
+        args.chunked_prefill_size,
+        args.schedule_policy,
+    )

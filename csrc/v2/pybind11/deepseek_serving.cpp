@@ -1,0 +1,103 @@
+#include "scheduler_engine.hpp"
+
+// The provisional DeepSeek ops are not part of the released SDK yet.
+#if __has_include(<base/ngram_hash.h>) && __has_include(<base/mxfp4_moe.h>)
+#include "../models/deepseek_v41/serving.hpp"
+#include <map>
+#include <pybind11/stl.h>
+
+namespace py = pybind11;
+namespace infinilm::v2 {
+namespace {
+using namespace deepseek_v41;
+using T = runtime::Tensor;
+using D = runtime::DataType;
+
+RankWeights borrow_rank(const nlohmann::json &c, int rank, py::dict tensors) {
+    static const std::map<std::string, D> types = {{"torch.bfloat16", D::kBFloat16}, {"torch.uint8", D::kUInt8}, {"torch.int32", D::kInt32}, {"torch.int64", D::kInt64}, {"torch.float32", D::kFloat32}};
+    auto get = [&](py::dict source, const std::string &key) {
+        auto x = source[key.c_str()];
+        if (!x.attr("is_cuda").cast<bool>() || x.attr("get_device")().cast<int>() != rank || !x.attr("is_contiguous")().cast<bool>()) {
+            throw std::invalid_argument("invalid DeepSeek rank tensor: " + key);
+        }
+        return T::from_blob(reinterpret_cast<void *>(x.attr("data_ptr")().cast<uintptr_t>()),
+                            x.attr("shape").cast<runtime::Shape>(), types.at(py::str(x.attr("dtype")).cast<std::string>()),
+                            runtime::Device{runtime::Device::Type::kHygon, rank});
+    };
+    auto t = [&](const char *name) { return get(tensors, name); };
+    RankWeights weights{{t("embedding"), t("norm"), t("head")},
+                        {t("vocab"), t("multipliers"), t("primes"), t("offsets"), t("history")},
+                        t("local_rope"),
+                        t("compressed_rope"),
+                        {}};
+    for (auto obj : tensors["blocks"].cast<py::list>()) {
+        auto block = py::reinterpret_borrow<py::dict>(obj);
+        auto w = [&](const std::string &name) { return get(block, name); };
+        auto opt = [&](const char *name) { return block.contains(name) ? w(name) : T{}; };
+        auto hc = [&](std::string key) {
+            return HyperConnections{w(key + "_fn"), w(key + "_scale"), w(key + "_base"),
+                                    c.at("rms_norm_eps"), c.at("hc_eps"), c.at("hc_sinkhorn_iters")};
+        };
+        AttentionLayer a;
+        a.weights = {w("wq_a"), w("q_norm"), w("wq_b"), w("wkv"), w("kv_norm"), w("wo_a"), w("wo_b"), w("sink"), opt("index_q"), opt("index_weights")};
+        a.compression = {opt("kw"), opt("gw"), opt("norm"), opt("iw"), opt("knorm")};
+        weights.blocks.push_back({int(weights.blocks.size()), a, hc("hc_attn"), hc("hc_ffn"), w("attn_norm"), w("ffn_norm"),
+                                  w("gate_weight"), w("gate_bias"), w("expert_weight"), w("expert_scale"), rank == 0 ? std::make_optional(w("shared")) : std::nullopt, std::nullopt});
+        if (block.contains("engram_table")) {
+            weights.blocks.back().engram = EngramLayer{w("engram_table"), w("engram_scales"), w("engram_wkv"), w("engram_gate")};
+        }
+    }
+    return weights;
+}
+} // namespace
+
+void bind_deepseek_serving_engine(py::module_ &module) {
+    using Engine = deepseek_v41::ServingEngine;
+    py::class_<Engine>(module, "DeepSeekServingEngine", py::release_gil_before_calling_cpp_dtor())
+        .def(py::init([](std::string config, py::list ranks, int slots, int pages, int page, int context, int budget, int chunk, std::string policy) {
+                 if (slots < 1 || pages < 1 || page < 1 || context < 2 || budget < 1 || chunk < 0 || int64_t(pages) * page > INT32_MAX || int64_t(slots) * (context / 2 + int64_t(page)) > INT32_MAX) {
+                     throw std::invalid_argument("invalid DeepSeek serving capacity");
+                 }
+                 ServingConfig cfg{nlohmann::json::parse(config), slots, pages, page, context};
+                 std::vector<RankWeights> weights;
+                 for (auto rank : ranks) {
+                     weights.push_back(borrow_rank(cfg.text, int(weights.size()), py::cast<py::dict>(rank)));
+                     if (weights.back().blocks.empty() || weights.back().blocks.size() != weights.front().blocks.size()) {
+                         throw std::invalid_argument("inconsistent DeepSeek rank depths");
+                     }
+                 }
+                 py::gil_scoped_release release;
+                 return std::make_unique<Engine>(std::move(cfg), std::move(weights), budget, chunk, policy);
+             }),
+             py::keep_alive<1, 3>())
+        .def("start", [](Engine &e) { e.loop.start(); })
+        .def("close", [](Engine &e) { e.loop.close(); }, py::call_guard<py::gil_scoped_release>())
+        .def("stats", [](Engine &e) { return e.scheduler.stats(); })
+        .def("abort", [](Engine &e, std::string id) { return e.scheduler.abort(id); })
+        .def("submit", [](Engine &e, std::string id, std::vector<int64_t> prompt, size_t limit, std::vector<int64_t> eos, bool ignore, float temperature, float top_p, int top_k, double elapsed, std::string salt) {
+            e.validate_request(prompt, limit, temperature, top_p, top_k);
+            e.scheduler.submit(std::move(id), std::move(prompt), limit, std::move(eos), ignore, temperature, top_p, top_k, elapsed, std::move(salt)); })
+        .def("poll", [](Engine &e, size_t count, size_t timeout) {
+            std::vector<Scheduler::Event> events;
+            {
+                py::gil_scoped_release release;
+                events = e.scheduler.poll(count, timeout);
+            }
+            py::list result;
+            for (const auto &event : events) {
+                py::dict item;
+                item["request_id"] = event.request_id;
+                item["token_id"] = event.token_id;
+                item["finished"] = event.finished;
+                item["finish_reason"] = event.finish_reason;
+                item["prompt_tokens"] = event.prompt_tokens;
+                item["completion_tokens"] = event.completion_tokens;
+                item["admission_to_first_schedule_ms"] = event.admission_to_first_schedule_ms;
+                result.append(item);
+            }
+            return result; });
+}
+} // namespace infinilm::v2
+#else
+void infinilm::v2::bind_deepseek_serving_engine(pybind11::module_ &) {}
+#endif

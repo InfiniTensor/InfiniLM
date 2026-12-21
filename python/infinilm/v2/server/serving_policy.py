@@ -19,6 +19,8 @@ _GENERIC = {
 
 def _hygon_defaults(args, model):
     yield "hygon", {"block_size": 64}
+    if model.get("model_type") == "deepseek_v41":
+        yield "hygon/deepseek-v41", {"attn": "default"}
     # Full BF16 checkpoint, two attention replicas, dense expert exchange.
     # See docs/v2-multinode-dp-ep.md for the benchmark and scope.
     if (

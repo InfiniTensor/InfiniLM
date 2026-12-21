@@ -12,6 +12,27 @@ from infinilm.v2.server.inference_server import NativeServer, parse_args
 
 
 class ServerArgsTest(unittest.TestCase):
+    def test_deepseek_reduced(self):
+        with TemporaryDirectory() as model:
+            flags = [
+                "--model",
+                model,
+                "--device",
+                "hygon",
+                "--deepseek-num-layers",
+                "5",
+            ]
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                parse_args(flags)
+            (Path(model) / "config.json").write_text('{"model_type":"deepseek_v41"}')
+            args = parse_args(flags)
+            self.assertEqual(args.deepseek_num_layers, 5)
+            self.assertEqual(args.attn, "default")
+            self.assertFalse(args.enable_graph)
+            self.assertEqual(
+                parse_args(flags + ["--attn", "flash-attn"]).attn, "flash-attn"
+            )
+
     def test_serving_policy(self):
         config = {
             "model_type": "qwen3_moe",

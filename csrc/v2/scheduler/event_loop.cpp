@@ -150,7 +150,7 @@ void EventLoop::run() noexcept {
                 scheduler_.timing_metrics_.input_build.record(milliseconds(forward_start - schedule_end));
             }
             auto scheduling_gap = forward_start - scheduler_.previous_step_end_;
-            auto output = group_.submit(std::move(input));
+            auto output = group_->submit(std::move(input));
             const auto forward_end = Clock::now();
             if (tickets_) {
                 std::future<Clock::time_point> done;
@@ -219,7 +219,7 @@ void EventLoop::run() noexcept {
                         attach(next_input, next, batch);
                     }
                     done = completions->submit([this, batch, ahead, handle = output.handle, prep = forward_start - preparation_start, forward_start, scheduling_gap] {
-                        auto samples = group_.collect(handle);
+                        auto samples = group_->collect(handle);
                         scheduler_.process_batch_result(batch, samples.ids.data(), prep, Clock::now() - forward_start, scheduling_gap, ahead, samples.scores);
                         return Clock::now();
                     });
@@ -238,12 +238,12 @@ void EventLoop::run() noexcept {
                         scheduler_.timing_metrics_.schedule_round.record(milliseconds(schedule_end - preparation_start));
                         scheduler_.timing_metrics_.input_build.record(milliseconds(forward_start - schedule_end));
                     }
-                    output = group_.submit(std::move(input));
+                    output = group_->submit(std::move(input));
                 }
                 scheduler_.previous_step_end_ = Clock::now();
                 continue;
             }
-            const auto samples = group_.collect(output.handle);
+            const auto samples = group_->collect(output.handle);
             const auto *token_ids = samples.ids.data();
 
             scheduler_.process_batch_result(
