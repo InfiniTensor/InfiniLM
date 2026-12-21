@@ -378,29 +378,17 @@ class ModelRunner:
 
     def _init_device(self):
         """Initialize infinicore device and dtype."""
-        if _v4_profile == "dspark":
-            supported_devices = [
-                "cpu",
-                "cuda",
-                "hygon",
-                "iluvatar",
-                "mars",
-                "metax",
-                "mlu",
-                "musa",
-                "npu",
-            ]
-        else:
-            supported_devices = [
-                "cpu",
-                "cuda",
-                "hygon",
-                "iluvatar",
-                "metax",
-                "mlu",
-                "musa",
-                "npu",
-            ]
+        supported_devices = [
+            "cpu",
+            "cuda",
+            "hygon",
+            "iluvatar",
+            "mars",
+            "metax",
+            "mlu",
+            "musa",
+            "npu",
+        ]
         device_str = self.config.device
         if device_str not in supported_devices:
             raise ValueError(

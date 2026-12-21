@@ -20,6 +20,7 @@ public:
                                       const infinilm::runtime::Tensor &hidden_states) const;
 
 protected:
+    bool standard_dispatch_ = false;
     std::shared_ptr<Qwen3MoeTopKRouter> gate_;
     std::shared_ptr<Qwen3MoeExperts> experts_;
     std::shared_ptr<infinilm::layers::moe::FusedMoE> fused_moe_;

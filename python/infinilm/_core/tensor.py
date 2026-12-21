@@ -160,18 +160,11 @@ def from_torch(torch_tensor, *, device=None):
 
     if target.index != index:
         raise ValueError("device index must match the source Torch tensor")
-    if _v4_profile == "dspark":
-        if owner.device.type == "cuda":
-            if target.type not in ("cuda", "mars", "metax", "iluvatar", "hygon"):
-                raise ValueError("device is not compatible with a Torch CUDA tensor")
-        elif target.type != owner.device.type:
-            raise ValueError("device type must match the source Torch tensor")
-    else:
-        if owner.device.type == "cuda":
-            if target.type not in ("cuda", "metax", "iluvatar", "hygon"):
-                raise ValueError("device is not compatible with a Torch CUDA tensor")
-        elif target.type != owner.device.type:
-            raise ValueError("device type must match the source Torch tensor")
+    if owner.device.type == "cuda":
+        if target.type not in ("cuda", "mars", "metax", "iluvatar", "hygon"):
+            raise ValueError("device is not compatible with a Torch CUDA tensor")
+    elif target.type != owner.device.type:
+        raise ValueError("device type must match the source Torch tensor")
 
     dtype = to_infinicore_dtype(owner.dtype)
     borrowed = Tensor(

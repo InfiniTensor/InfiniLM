@@ -14,6 +14,32 @@ std::shared_ptr<infinilm::config::ModelConfig> create_qwen3_moe_model_config(std
     if ("qwen3_moe" != model_type) {
         throw std::runtime_error("create_qwen3_moe_model_config: model_type is not qwen3_moe");
     }
+    auto &cfg = model_config->get_config_json();
+    if (cfg.contains("expert_quantization_config")) {
+        throw std::invalid_argument("Unexpected internal expert quantization configuration");
+    }
+    if (cfg.contains("quantization_config") && cfg.at("quantization_config").is_object()) {
+        auto q = cfg.at("quantization_config");
+        const auto &groups = q.at("config_groups");
+        if (q.value("quant_method", "") != "compressed-tensors"
+            || !groups.is_object() || groups.size() != 1
+            || groups.begin()->at("targets") != nlohmann::json::array({R"(re:.*mlp\.experts.*)"})
+            || !q.value("ignore", nlohmann::json{}).empty()
+            || !q.value("kv_cache_scheme", nlohmann::json{}).is_null()
+            || !q.value("kv_cache_quant_params", nlohmann::json{}).is_null()
+            || !q.value("sparsity_config", nlohmann::json{}).empty()
+            || model_config->get_dtype() != runtime::DataType::kBFloat16) {
+            throw std::invalid_argument("Expected expert-only Qwen3 MoE W8A8 with dense BF16 attention");
+        }
+        // This exporter labels unpacked INT8 matrices pack-quantized. The
+        // checkpoint loader also verifies the actual dtype and matrix shape.
+        if (q.value("format", "") == "pack-quantized") {
+            q["format"] = "int-quantized";
+        }
+        (void)quantization::CompressedTensors(q);
+        cfg["expert_quantization_config"] = std::move(q);
+        cfg.erase("quantization_config");
+    }
     if (model_config->get_quant_scheme() != infinilm::quantization::QuantScheme::NONE) {
         throw std::invalid_argument("Qwen3MoE requires NONE quantization");
     }

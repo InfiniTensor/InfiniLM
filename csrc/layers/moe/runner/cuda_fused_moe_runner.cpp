@@ -1,4 +1,8 @@
+#if defined(WITH_MARS) && !defined(INFINI_INTERNAL_V4)
+#define INFINI_INTERNAL_V4 1
+#endif
 #include "cuda_fused_moe_runner.hpp"
+#include <limits>
 
 #include "../../../execution/submit.hpp"
 #include "runtime/runtime.hpp"
@@ -111,6 +115,22 @@ CombineInput CudaFusedMoeRunner::run(infinilm::runtime::Runtime &runtime,
     CudaFusedMoeRunnerInput runner_input;
     const bool recording = runtime.isGraphRecording();
     try {
+        if (weights.packed_w13_scale || weights.packed_w2_scale) {
+#if defined(WITH_MARS) && defined(INFINI_OPS_BASE_W8A8_EXPERTS_INFINILM_H_)
+            using Op = infini::ops::W8a8ExpertsInfinilm;
+            const auto &x = dispatch_output.hidden_states;
+            const auto &routes = dispatch_output.topk_output;
+            auto result = runtime::Tensor::empty(runtime, x->shape(), x->dtype());
+            execution::submit<Op>(runtime, execution::RecordingPolicy::DeviceOnly,
+                                  Op::DefaultConfig(runtime.device().type()), x, routes.topk_weights,
+                                  routes.topk_ids, weights.packed_w13, weights.packed_w13_scale,
+                                  weights.packed_w2, weights.packed_w2_scale,
+                                  static_cast<double>(std::numeric_limits<float>::max()), std::optional<double>{1.0}, result);
+            return {CombineInputFormat::Standard, result, routes, {}};
+#else
+            throw std::runtime_error("The selected provider does not support expert-only W8A8");
+#endif
+        }
         runner_input = prepare_runner_input(runtime, dispatch_output, workspace);
         auto runner_output = run_fused_core(runtime, runner_input, weights, workspace);
         return CombineInput{
@@ -218,13 +238,20 @@ CudaFusedMoeRunnerOutput CudaFusedMoeRunner::run_fused_core(infinilm::runtime::R
         runner_input.hidden_states->device(),
         runner_input.hidden_states->dtype(),
         {num_local_experts_, hidden_size_, intermediate_size_per_partition_});
-    ensure_tensor(
-        runtime,
-        workspace.fused_moe_output,
-        runner_input.hidden_states->shape(),
-        runner_input.hidden_states->dtype(),
-        runner_input.hidden_states->device());
-    workspace.fused_moe_output_tokens_capacity = runner_input.hidden_states->shape()[0];
+    infinilm::runtime::Tensor output;
+    if (runtime.device().type() == infinilm::runtime::Device::Type::kMars) {
+        const auto &x = runner_input.hidden_states;
+        output = infinilm::runtime::Tensor::empty(runtime, x->shape(), x->dtype());
+    } else {
+        ensure_tensor(
+            runtime,
+            workspace.fused_moe_output,
+            runner_input.hidden_states->shape(),
+            runner_input.hidden_states->dtype(),
+            runner_input.hidden_states->device());
+        workspace.fused_moe_output_tokens_capacity = runner_input.hidden_states->shape()[0];
+        output = workspace.fused_moe_output;
+    }
     const auto bias1 = weights.packed_b13
                          ? std::optional<infinilm::runtime::Tensor>{weights.packed_b13}
                          : std::nullopt;
@@ -233,8 +260,8 @@ CudaFusedMoeRunnerOutput CudaFusedMoeRunner::run_fused_core(infinilm::runtime::R
                          : std::nullopt;
     infinilm::execution::submit<infini::ops::MoeFusedDense>(
         runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
-        infini::ops::MoeFusedDense::DefaultConfig(workspace.fused_moe_output->device().type()),
-        workspace.fused_moe_output,
+        infini::ops::MoeFusedDense::DefaultConfig(output->device().type()),
+        output,
         runner_input.hidden_states,
         weights.packed_w13,
         weights.packed_w2,
@@ -246,9 +273,9 @@ CudaFusedMoeRunnerOutput CudaFusedMoeRunner::run_fused_core(infinilm::runtime::R
         align_block_size_,
         bias1,
         bias2);
-    INFINILM_TRACE_OP(MoeFusedDense, workspace.fused_moe_output);
+    INFINILM_TRACE_OP(MoeFusedDense, output);
     return CudaFusedMoeRunnerOutput{
-        workspace.fused_moe_output,
+        output,
     };
 }
 

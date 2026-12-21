@@ -1,40 +1,22 @@
 import builtins
 
-from infinilm._v4_profile import PROFILE as _v4_profile
-
 from .lib import _infinicore
 
-if _v4_profile == "dspark":
-    _TYPE_ALIASES = {
-        "cpu": (_infinicore.Device.Type.CPU, "cpu"),
-        "cuda": (_infinicore.Device.Type.NVIDIA, "cuda"),
-        "nvidia": (_infinicore.Device.Type.NVIDIA, "cuda"),
-        "cambricon": (_infinicore.Device.Type.CAMBRICON, "mlu"),
-        "mlu": (_infinicore.Device.Type.CAMBRICON, "mlu"),
-        "ascend": (_infinicore.Device.Type.ASCEND, "npu"),
-        "npu": (_infinicore.Device.Type.ASCEND, "npu"),
-        "mars": (_infinicore.Device.Type.MARS, "mars"),
-        "metax": (_infinicore.Device.Type.METAX, "metax"),
-        "moore": (_infinicore.Device.Type.MOORE, "musa"),
-        "musa": (_infinicore.Device.Type.MOORE, "musa"),
-        "iluvatar": (_infinicore.Device.Type.ILUVATAR, "iluvatar"),
-        "hygon": (_infinicore.Device.Type.HYGON, "hygon"),
-    }
-else:
-    _TYPE_ALIASES = {
-        "cpu": (_infinicore.Device.Type.CPU, "cpu"),
-        "cuda": (_infinicore.Device.Type.NVIDIA, "cuda"),
-        "nvidia": (_infinicore.Device.Type.NVIDIA, "cuda"),
-        "cambricon": (_infinicore.Device.Type.CAMBRICON, "mlu"),
-        "mlu": (_infinicore.Device.Type.CAMBRICON, "mlu"),
-        "ascend": (_infinicore.Device.Type.ASCEND, "npu"),
-        "npu": (_infinicore.Device.Type.ASCEND, "npu"),
-        "metax": (_infinicore.Device.Type.METAX, "metax"),
-        "moore": (_infinicore.Device.Type.MOORE, "musa"),
-        "musa": (_infinicore.Device.Type.MOORE, "musa"),
-        "iluvatar": (_infinicore.Device.Type.ILUVATAR, "iluvatar"),
-        "hygon": (_infinicore.Device.Type.HYGON, "hygon"),
-    }
+_TYPE_ALIASES = {
+    "cpu": (_infinicore.Device.Type.CPU, "cpu"),
+    "cuda": (_infinicore.Device.Type.NVIDIA, "cuda"),
+    "nvidia": (_infinicore.Device.Type.NVIDIA, "cuda"),
+    "cambricon": (_infinicore.Device.Type.CAMBRICON, "mlu"),
+    "mlu": (_infinicore.Device.Type.CAMBRICON, "mlu"),
+    "ascend": (_infinicore.Device.Type.ASCEND, "npu"),
+    "npu": (_infinicore.Device.Type.ASCEND, "npu"),
+    "mars": (_infinicore.Device.Type.MARS, "mars"),
+    "metax": (_infinicore.Device.Type.METAX, "metax"),
+    "moore": (_infinicore.Device.Type.MOORE, "musa"),
+    "musa": (_infinicore.Device.Type.MOORE, "musa"),
+    "iluvatar": (_infinicore.Device.Type.ILUVATAR, "iluvatar"),
+    "hygon": (_infinicore.Device.Type.HYGON, "hygon"),
+}
 
 _NATIVE_TO_NAME = {native: name for native, name in set(_TYPE_ALIASES.values())}
 

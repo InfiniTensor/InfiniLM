@@ -567,7 +567,9 @@ else:
                 "F64": infinicore.float64,
             }
             cast_types = (infinicore.float32, infinicore.float16, infinicore.bfloat16)
-            with SafeTensorsMmap(file_path) as shard:
+            with SafeTensorsMmap(
+                file_path, read_mode=os.getenv("INFINILM_WEIGHT_READ_MODE", "mmap")
+            ) as shard:
                 if shard.metadata is not None and shard.metadata.get("format") not in (
                     "pt",
                     "tf",

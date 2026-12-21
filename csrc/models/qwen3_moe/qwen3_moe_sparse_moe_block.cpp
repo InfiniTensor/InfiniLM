@@ -14,6 +14,7 @@ Qwen3MoeSparseMoeBlock::Qwen3MoeSparseMoeBlock(infinilm::runtime::Runtime &runti
                                                const engine::distributed::RankInfo &rank_info, backends::AttentionBackend attention_backend,
                                                const layers::moe::EPConfig &ep_config) {
     (void)attention_backend;
+    standard_dispatch_ = ep_config.backend == layers::moe::EPBackend::Disabled;
     models::validate_runtime_construction(model_config, runtime, rank_info);
     try {
         gate_ = this->bind_child("gate", std::make_shared<Qwen3MoeTopKRouter>(runtime, model_config, rank_info, ep_config));
@@ -45,10 +46,18 @@ infinilm::runtime::Tensor Qwen3MoeSparseMoeBlock::forward(
         std::tie(routing_weights, selected_experts) = gate_->forward(runtime, flattened);
         topk = {routing_weights, selected_experts, infinilm::runtime::Tensor()};
         borrowed = fused_moe_->forward(runtime, flattened, topk, weights);
+        // Standard TP combines in place. On Mars the runner owns
+        // its output independently of the reusable workspace.
+        if (standard_dispatch_
+            && runtime.device().type() == infinilm::runtime::Device::Type::kMars) {
+            return borrowed->view({shape[0], shape[1], shape[2]});
+        }
         independent = infinilm::runtime::Tensor::empty(runtime, borrowed->shape(), borrowed->dtype());
         independent->copy_from(runtime, borrowed);
         result = independent->view({shape[0], shape[1], shape[2]});
-        runtime.syncStream();
+        if (runtime.device().type() != infinilm::runtime::Device::Type::kMars) {
+            runtime.syncStream();
+        }
         return result;
     } catch (...) {
         if (runtime.isGraphRecording()) {

@@ -347,7 +347,7 @@ void allgather_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor o
     submitCollective(runtime, output, input,
                      runtime.device().type() == infinilm::runtime::Device::Type::kHygon,
 #else
-    submitCollective(runtime, output, input, false,
+    submitCollective(runtime, output, input, runtime.device().type() == infinilm::runtime::Device::Type::kMars,
 #endif
                      [count, dtype, communicator](const void *src, void *dst, void *stream) {
                          return infinicclAllGather(src, dst, count, dtype, communicator, stream);

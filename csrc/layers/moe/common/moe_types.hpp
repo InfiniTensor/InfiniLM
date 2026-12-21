@@ -55,6 +55,8 @@ struct MoeWeights {
     infinilm::runtime::Tensor packed_w2;
     infinilm::runtime::Tensor packed_b13{};
     infinilm::runtime::Tensor packed_b2{};
+    infinilm::runtime::Tensor packed_w13_scale{};
+    infinilm::runtime::Tensor packed_w2_scale{};
 
     bool empty() const {
         return !packed_w13 && !packed_w2;

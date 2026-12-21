@@ -32,11 +32,22 @@ Qwen3MoeExperts::Qwen3MoeExperts(infinilm::runtime::Runtime &runtime, std::share
         ASSERT(intermediate_size % static_cast<size_t>(tp_size_) == 0);
         intermediate_size_per_partition_ = intermediate_size / static_cast<size_t>(tp_size_);
 
-        w1_ = infinilm::weights::Weight(runtime, {num_experts_, 2 * intermediate_size_per_partition_, hidden_size_}, dtype);
+        const bool quantized = model_config->get_config_json().contains("expert_quantization_config");
+        if (quantized && (ep_config.backend != layers::moe::EPBackend::Disabled || runtime.device().type() != runtime::Device::Type::kMars)) {
+            throw std::invalid_argument("Expert-only W8A8 requires Mars tensor parallelism");
+        }
+        const auto storage = quantized ? runtime::DataType::kInt8 : dtype;
+        w1_ = weights::Weight(runtime, {num_experts_, 2 * intermediate_size_per_partition_, hidden_size_}, storage);
         this->bind_derived_weight("w1", w1_);
-        w2_ = infinilm::weights::Weight(runtime, {num_experts_, hidden_size_, intermediate_size_per_partition_}, dtype);
+        w2_ = infinilm::weights::Weight(runtime, {num_experts_, hidden_size_, intermediate_size_per_partition_}, storage);
         this->bind_derived_weight("w2", w2_);
 
+        if (quantized) {
+            w1_scale_ = weights::Weight(runtime, {num_experts_, 2 * intermediate_size_per_partition_, 1}, runtime::DataType::kFloat32);
+            w2_scale_ = weights::Weight(runtime, {num_experts_, hidden_size_, 1}, runtime::DataType::kFloat32);
+            bind_derived_weight("w1_scale", w1_scale_);
+            bind_derived_weight("w2_scale", w2_scale_);
+        }
         for (size_t expert = 0; expert < num_experts_; ++expert) {
             auto gate_weight = w1_
                                    ->narrow({{0, expert, 1}, {1, 0, intermediate_size_per_partition_}})
@@ -49,6 +60,13 @@ Qwen3MoeExperts::Qwen3MoeExperts(infinilm::runtime::Runtime &runtime, std::share
                                    ->squeeze(0);
 
             const std::string prefix = std::to_string(expert) + ".";
+            if (quantized) {
+                const auto mid = intermediate_size_per_partition_;
+                auto scales = w1_scale_->narrow({{0, expert, 1}})->squeeze(0);
+                bind_weight(prefix + "gate_proj.weight_scale", weights::Weight(scales->narrow({{0, 0, mid}}), 0, tp_rank, tp_size_));
+                bind_weight(prefix + "up_proj.weight_scale", weights::Weight(scales->narrow({{0, mid, mid}}), 0, tp_rank, tp_size_));
+                bind_weight(prefix + "down_proj.weight_scale", weights::Weight(w2_scale_->narrow({{0, expert, 1}})->squeeze(0)));
+            }
             this->bind_weight(
                 prefix + "gate_proj.weight",
                 infinilm::weights::Weight(gate_weight, 0, tp_rank, tp_size_));
@@ -77,7 +95,7 @@ infinilm::layers::moe::MoeWeights Qwen3MoeExperts::moe_weights(infinilm::runtime
     if (w1_->device() != runtime.device() || w2_->device() != runtime.device()) {
         throw std::invalid_argument("Legacy MoE packed weights device mismatch");
     }
-    return {static_cast<infinilm::runtime::Tensor>(w1_), static_cast<infinilm::runtime::Tensor>(w2_)};
+    return {w1_.tensor(), w2_.tensor(), {}, {}, w1_scale_.tensor(), w2_scale_.tensor()};
 }
 
 } // namespace infinilm::models::qwen3_moe
