@@ -33,7 +33,9 @@ class TestGemma4EndToEnd(unittest.TestCase):
             device=cls.device,
             dtype="bfloat16",
             tensor_parallel_size=1,
-            enable_paged_attn=True,
+            cache_type="paged",
+            attn_backend="paged-attn",
+            num_blocks=int(os.environ.get("GEMMA4_NUM_BLOCKS", "512")),
             enable_graph=True,
             enable_prefix_caching=True,
         )

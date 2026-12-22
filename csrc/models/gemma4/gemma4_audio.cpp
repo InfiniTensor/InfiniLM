@@ -112,6 +112,16 @@ std::pair<infinilm::runtime::Tensor, std::vector<bool>> Gemma4AudioSubSample::fo
                   ->permute({0, 3, 1, 2})
                   ->contiguous(runtime);
 
+    std::vector<bool> mask0(t0, false);
+    std::vector<float> mask0_values(t0, 0.0f);
+    for (size_t i = 0; i < t0; ++i) {
+        const size_t src = i * 2;
+        mask0[i] = src < time ? input_mask[src] : false;
+        mask0_values[i] = mask0[i] ? 1.0f : 0.0f;
+    }
+    auto mask0_tensor = upload_bf16(runtime, mask0_values, {1, 1, t0, 1});
+    h0 = gemma4_mul_tensor(runtime, h0, mask0_tensor);
+
     // Layer1.
     auto conv1 = gemma4_conv2d(runtime, h0, layer1_conv_weight_);
     const size_t t1 = conv1->size(2);
@@ -120,25 +130,16 @@ std::pair<infinilm::runtime::Tensor, std::vector<bool>> Gemma4AudioSubSample::fo
     auto norm1 = gemma4_layer_norm(
         runtime, norm1_in, layer1_norm_weight_, static_cast<float>(rms_norm_eps_));
     auto act1 = gemma4_relu(runtime, norm1);
-    auto h1 = act1->view({1, t1, w1, conv_channels_1_})
-                  ->permute({0, 3, 1, 2})
-                  ->contiguous(runtime);
 
-    std::vector<bool> mask0(t0, false);
-    for (size_t i = 0; i < t0; ++i) {
-        const size_t src = i * 2;
-        mask0[i] = src < time ? input_mask[src] : false;
-    }
     std::vector<bool> mask1(t1, false);
     for (size_t i = 0; i < t1; ++i) {
         const size_t src = i * 2;
         mask1[i] = src < t0 ? mask0[src] : false;
     }
 
-    auto merged = h1->view({1, t1, w1, conv_channels_1_})
-                      ->permute({0, 2, 3, 1})
-                      ->contiguous(runtime)
-                      ->view({t1, w1 * conv_channels_1_});
+    // act1 is already laid out as [t1, w1, conv_channels_1_], matching
+    // HF hidden_states.permute(0, 2, 3, 1).contiguous().reshape(1, t1, -1).
+    auto merged = act1->view({t1, w1 * conv_channels_1_});
     auto projected = input_proj_linear_->forward(runtime, merged);
     return {projected, mask1};
 }
