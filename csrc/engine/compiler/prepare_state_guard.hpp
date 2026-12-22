@@ -14,17 +14,64 @@ namespace infinilm::engine {
 
 namespace detail {
 
-inline void require_no_recurrent_prepare_state(const global_state::ForwardContext &context) {
+// A prepare may either have no recurrent state, or a uniform pool whose last
+// row is reserved as the isolated warmup row (all warmup requests read and
+// write it). The caller must back up and restore that row.
+inline void validate_recurrent_prepare_state(const global_state::ForwardContext &context) {
+    for (const auto &state : context.conv_state_vec) {
+        if (!state) {
+            continue;
+        }
+        if (state->ndim() != 3 || state->size(0) < 2) {
+            throw std::invalid_argument("Preparation requires a recurrent conv pool with a spare row.");
+        }
+    }
+    for (const auto &state : context.ssm_state_vec) {
+        if (!state) {
+            continue;
+        }
+        if (state->ndim() != 4 || state->size(0) < 2) {
+            throw std::invalid_argument("Preparation requires a recurrent SSM pool with a spare row.");
+        }
+    }
+}
+
+// The row every recurrent pool reserves for decode warmups: its last row.
+inline size_t recurrent_warmup_row(const global_state::ForwardContext &context) {
+    size_t depth = 0;
+    for (const auto *pools : {&context.conv_state_vec, &context.ssm_state_vec}) {
+        for (const auto &state : *pools) {
+            if (!state) {
+                continue;
+            }
+            // One index tensor drives every pool, so they must share a depth.
+            if (depth == 0) {
+                depth = state->size(0);
+            } else if (state->size(0) != depth) {
+                throw std::invalid_argument(
+                    "Paged preparation requires uniform recurrent pool depth.");
+            }
+        }
+    }
+    return depth == 0 ? 0 : depth - 1;
+}
+
+// The warmup row of every recurrent state pool: its last row.
+inline std::vector<infinilm::runtime::Tensor> recurrent_prepare_views(
+    infinilm::runtime::Runtime &runtime, const global_state::ForwardContext &context) {
+    runtime.assertOwnerThread();
+    std::vector<infinilm::runtime::Tensor> views;
     for (const auto &state : context.conv_state_vec) {
         if (state) {
-            throw std::invalid_argument("prepare cannot isolate convolution state");
+            views.push_back(state->narrow({{0, state->size(0) - 1, 1}}));
         }
     }
     for (const auto &state : context.ssm_state_vec) {
         if (state) {
-            throw std::invalid_argument("prepare cannot isolate SSM state");
+            views.push_back(state->narrow({{0, state->size(0) - 1, 1}}));
         }
     }
+    return views;
 }
 
 } // namespace detail
@@ -33,7 +80,16 @@ inline void require_no_recurrent_prepare_state(const global_state::ForwardContex
 inline std::vector<infinilm::runtime::Tensor> static_prepare_views(
     infinilm::runtime::Runtime &runtime, const global_state::ForwardContext &context) {
     runtime.assertOwnerThread();
-    detail::require_no_recurrent_prepare_state(context);
+    for (const auto &state : context.conv_state_vec) {
+        if (state) {
+            throw std::invalid_argument("Preparation cannot isolate convolution state.");
+        }
+    }
+    for (const auto &state : context.ssm_state_vec) {
+        if (state) {
+            throw std::invalid_argument("Preparation cannot isolate SSM state.");
+        }
+    }
     if (context.kv_cache_vec.empty()) {
         throw std::invalid_argument("static prepare requires ordinary nonempty KV caches");
     }
@@ -58,7 +114,7 @@ inline std::vector<infinilm::runtime::Tensor> paged_prepare_views(
     infinilm::runtime::Runtime &runtime, const global_state::ForwardContext &context,
     size_t num_blocks, size_t block_size, size_t prepare_blocks, size_t token_count) {
     runtime.assertOwnerThread();
-    detail::require_no_recurrent_prepare_state(context);
+    detail::validate_recurrent_prepare_state(context);
     if (num_blocks == 0 || block_size == 0 || prepare_blocks == 0 || token_count == 0
         || prepare_blocks > num_blocks || token_count > block_size) {
         throw std::invalid_argument("paged prepare write region is out of bounds");
