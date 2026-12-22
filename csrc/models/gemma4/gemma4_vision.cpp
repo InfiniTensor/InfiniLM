@@ -3,10 +3,10 @@
 
 #include "../../models/models_registry.hpp"
 
+#include <algorithm>
 #include <base/flash_attn_varlen_func.h>
 #include <base/rotary_embedding.h>
 #include <base/sum.h>
-#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -54,8 +54,8 @@ void Gemma4ClippableLinear::process_weights_after_loading(
         infinilm::runtime::Device::Type::kCpu, 0};
     auto to_cpu = [&](const infinilm::runtime::Tensor &t) {
         return t->device().type() == infinilm::runtime::Device::Type::kCpu
-                   ? t
-                   : t->to(runtime, cpu_device);
+                 ? t
+                 : t->to(runtime, cpu_device);
     };
     auto h_in_min = to_cpu(input_min_w_);
     auto h_in_max = to_cpu(input_max_w_);
@@ -72,8 +72,12 @@ void Gemma4ClippableLinear::process_weights_after_loading(
 }
 
 bool Gemma4ClippableLinear::has_same_input_bounds(const Gemma4ClippableLinear &other) const {
-    if (use_clipped_linears_ != other.use_clipped_linears_) return false;
-    if (!use_clipped_linears_) return true;
+    if (use_clipped_linears_ != other.use_clipped_linears_) {
+        return false;
+    }
+    if (!use_clipped_linears_) {
+        return true;
+    }
     return bounds_ready_ && other.bounds_ready_
         && input_min_ == other.input_min_ && input_max_ == other.input_max_;
 }
@@ -103,7 +107,9 @@ bool Gemma4ClippableLinear::has_output_bounds() const {
 infinilm::runtime::Tensor Gemma4ClippableLinear::clamp_output(
     infinilm::runtime::Runtime &runtime,
     const infinilm::runtime::Tensor &output) const {
-    if (!use_clipped_linears_) return output;
+    if (!use_clipped_linears_) {
+        return output;
+    }
     if (!bounds_ready_) {
         throw std::runtime_error("Gemma4 clippable linear bounds were not initialized");
     }
@@ -303,8 +309,12 @@ Gemma4VisionAttention::Gemma4VisionAttention(
 
 void Gemma4VisionAttention::process_weights_after_loading(
     infinilm::runtime::Runtime &runtime, bool pre_transpose) {
-    if (qkv_weight_ || pre_transpose) return;
-    if (!q_proj_->has_same_input_bounds(*k_proj_) || !q_proj_->has_same_input_bounds(*v_proj_)) return;
+    if (qkv_weight_ || pre_transpose) {
+        return;
+    }
+    if (!q_proj_->has_same_input_bounds(*k_proj_) || !q_proj_->has_same_input_bounds(*v_proj_)) {
+        return;
+    }
     auto qw = q_proj_->weight();
     auto kw = k_proj_->weight();
     auto vw = v_proj_->weight();
@@ -447,8 +457,12 @@ Gemma4VisionMLP::Gemma4VisionMLP(
 
 void Gemma4VisionMLP::process_weights_after_loading(
     infinilm::runtime::Runtime &runtime, bool pre_transpose) {
-    if (gate_up_weight_ || pre_transpose) return;
-    if (!gate_proj_->has_same_input_bounds(*up_proj_)) return;
+    if (gate_up_weight_ || pre_transpose) {
+        return;
+    }
+    if (!gate_proj_->has_same_input_bounds(*up_proj_)) {
+        return;
+    }
     auto gw = gate_proj_->weight();
     auto uw = up_proj_->weight();
     if (!gw || !uw || gw->ndim() != 2 || uw->ndim() != 2
@@ -672,7 +686,9 @@ infinilm::runtime::Tensor Gemma4VisionTower::forward(
     auto cs_x = upload_bf16(runtime, cs_x_host, {patches, seg_dim});
     auto cs_y = upload_bf16(runtime, cs_y_host, {patches, seg_dim});
     std::vector<int64_t> rope_pos_host(patches);
-    for (size_t i = 0; i < patches; ++i) rope_pos_host[i] = static_cast<int64_t>(i);
+    for (size_t i = 0; i < patches; ++i) {
+        rope_pos_host[i] = static_cast<int64_t>(i);
+    }
     auto rope_pos = upload_i64(runtime, rope_pos_host, {patches});
     auto hidden = patch_embedder_->forward(runtime, pixels, pos_host);
     auto cu_seqlens = upload_i32(

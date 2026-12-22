@@ -81,7 +81,7 @@ infinilm::runtime::Tensor StaticAttentionImpl::forward(const AttentionLayer &lay
             v_scale);
     }
 
-    auto q_reshaped = q_rope->permute({0, 2, 1, 3});     // [bs, n_q_head, seq_len, head_dim]
+    auto q_reshaped = q_rope->permute({0, 2, 1, 3}); // [bs, n_q_head, seq_len, head_dim]
     infinilm::runtime::Tensor k_permuted;
     infinilm::runtime::Tensor v_permuted;
     if (update_kv_cache) {

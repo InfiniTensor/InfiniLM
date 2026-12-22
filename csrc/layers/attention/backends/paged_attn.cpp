@@ -117,8 +117,8 @@ infinilm::runtime::Tensor PagedAttentionImpl::forward(const AttentionLayer &laye
             const auto max_seqlen_k = block_width * page_size;
             if (!attn_metadata.paged_prefill_chunks.empty()) {
                 const auto block_tables_contig = block_tables.value()->is_contiguous()
-                                                     ? block_tables.value()
-                                                     : block_tables.value()->contiguous(runtime);
+                                                   ? block_tables.value()
+                                                   : block_tables.value()->contiguous(runtime);
                 for (const auto &chunk : attn_metadata.paged_prefill_chunks) {
                     if (chunk.query_start + chunk.query_length > seq_len
                         || chunk.request_index >= block_tables_contig->size(0)

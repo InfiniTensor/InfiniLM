@@ -87,7 +87,9 @@ def resolve_multimodal_inputs(messages: Union[List[dict], dict]):
                     audio_value = item["audio_url"]["url"]
                 else:
                     audio_value = item.get("audio")
-                if isinstance(audio_value, str) and audio_value.startswith("data:audio/"):
+                if isinstance(audio_value, str) and audio_value.startswith(
+                    "data:audio/"
+                ):
                     _, encoded = audio_value.split(",", 1)
                     raw = base64.b64decode(encoded, validate=True)
                     audio_id = f"data:audio:{hashlib.sha256(raw).hexdigest()}"
@@ -97,7 +99,9 @@ def resolve_multimodal_inputs(messages: Union[List[dict], dict]):
                     if isinstance(audio_value, str):
                         audio_id = audio_value
                     else:
-                        audio_id = f"audio:{len(audio_urls)}:{type(audio_value).__name__}"
+                        audio_id = (
+                            f"audio:{len(audio_urls)}:{type(audio_value).__name__}"
+                        )
                 audio_urls.append(audio_id)
             else:
                 raise NotImplementedError(

@@ -1264,9 +1264,7 @@ def _remap_gemma4(state_dict, config=None):
     num_layers = int(text_config.get("num_hidden_layers", 0))
     num_shared = int(text_config.get("num_kv_shared_layers", 0) or 0)
     first_shared = num_layers - num_shared
-    shared_layers = (
-        set(range(first_shared, num_layers)) if num_shared > 0 else set()
-    )
+    shared_layers = set(range(first_shared, num_layers)) if num_shared > 0 else set()
 
     def _env_disabled(name):
         import os
@@ -1280,7 +1278,7 @@ def _remap_gemma4(state_dict, config=None):
     for key, tensor in state_dict.items():
         prefix = "model.language_model."
         if key.startswith(prefix):
-            new_key = "model." + key[len(prefix):]
+            new_key = "model." + key[len(prefix) :]
         elif key.startswith(("model.vision_tower.", "model.embed_vision.")):
             if disable_vision:
                 continue

@@ -104,8 +104,7 @@ std::pair<infinilm::runtime::Tensor, std::vector<bool>> Gemma4AudioSubSample::fo
     auto conv0 = gemma4_conv2d(runtime, x, layer0_conv_weight_);
     const size_t t0 = conv0->size(2);
     const size_t w0 = conv0->size(3);
-    auto norm0_in = conv0->permute({0, 2, 3, 1})->contiguous(runtime)
-                        ->view({t0 * w0, conv_channels_0_});
+    auto norm0_in = conv0->permute({0, 2, 3, 1})->contiguous(runtime)->view({t0 * w0, conv_channels_0_});
     auto norm0 = gemma4_layer_norm(
         runtime, norm0_in, layer0_norm_weight_, static_cast<float>(rms_norm_eps_));
     auto act0 = gemma4_relu(runtime, norm0);
@@ -117,8 +116,7 @@ std::pair<infinilm::runtime::Tensor, std::vector<bool>> Gemma4AudioSubSample::fo
     auto conv1 = gemma4_conv2d(runtime, h0, layer1_conv_weight_);
     const size_t t1 = conv1->size(2);
     const size_t w1 = conv1->size(3);
-    auto norm1_in = conv1->permute({0, 2, 3, 1})->contiguous(runtime)
-                        ->view({t1 * w1, conv_channels_1_});
+    auto norm1_in = conv1->permute({0, 2, 3, 1})->contiguous(runtime)->view({t1 * w1, conv_channels_1_});
     auto norm1 = gemma4_layer_norm(
         runtime, norm1_in, layer1_norm_weight_, static_cast<float>(rms_norm_eps_));
     auto act1 = gemma4_relu(runtime, norm1);
@@ -342,8 +340,7 @@ infinilm::runtime::Tensor Gemma4AudioAttention::forward(
         rel_keys_cache_ = rel_keys->permute({1, 2, 0})->contiguous(runtime);
         rel_keys_ready_ = true;
     }
-    auto rel_scores = gemma4_gemm(runtime, q_h, rel_keys_cache_, inv_cap)->view(
-        {num_heads_, time, pos_embed->size(0)});
+    auto rel_scores = gemma4_gemm(runtime, q_h, rel_keys_cache_, inv_cap)->view({num_heads_, time, pos_embed->size(0)});
     auto zero_col = gemma4_make_zeros(
         runtime, {num_heads_, time, 1}, scores->dtype());
     auto rel_padded = gemma4_cat(runtime, {rel_scores, zero_col}, 2);
@@ -355,8 +352,7 @@ infinilm::runtime::Tensor Gemma4AudioAttention::forward(
     scores = gemma4_add(runtime, scores, attn_mask);
     scores = gemma4_softmax(runtime, scores, -1);
     auto out_h = gemma4_gemm(runtime, scores, v_h, 1.0f);
-    auto merged = out_h->permute({1, 0, 2})->contiguous(runtime)
-                      ->view({time, hidden_size_});
+    auto merged = out_h->permute({1, 0, 2})->contiguous(runtime)->view({time, hidden_size_});
     return post_->forward(runtime, merged);
 }
 
@@ -418,8 +414,7 @@ infinilm::runtime::Tensor Gemma4AudioLightConv::forward(
     auto conv = gemma4_conv1d(
         runtime, padded, depthwise_conv_weight_,
         static_cast<int64_t>(hidden_size_));
-    auto conv2 = conv->permute({0, 2, 1})->contiguous(runtime)
-                     ->view({time, hidden_size_});
+    auto conv2 = conv->permute({0, 2, 1})->contiguous(runtime)->view({time, hidden_size_});
     const double clip = std::min(
         gradient_clipping_,
         static_cast<double>(std::numeric_limits<float>::max()));
@@ -532,8 +527,7 @@ Gemma4AudioTower::Gemma4AudioTower(
             for (size_t j = 0; j < num_timescales; ++j) {
                 const double angle = pos * inv[j];
                 pos_vals[r * spec.hidden_size + j] = static_cast<float>(std::sin(angle));
-                pos_vals[r * spec.hidden_size + num_timescales + j] =
-                    static_cast<float>(std::cos(angle));
+                pos_vals[r * spec.hidden_size + num_timescales + j] = static_cast<float>(std::cos(angle));
             }
         }
         pos_embed_ = upload_bf16(runtime, pos_vals, {num_pos, spec.hidden_size});
@@ -560,8 +554,8 @@ infinilm::runtime::Tensor Gemma4AudioTower::forward(
     const size_t time = hidden->size(0);
     const size_t num_pos = pos_embed_->size(0);
     const int64_t left_window = spec_.attention_context_left > 0
-                                    ? static_cast<int64_t>(spec_.attention_context_left - 1)
-                                    : 0;
+                                  ? static_cast<int64_t>(spec_.attention_context_left - 1)
+                                  : 0;
     const int64_t right_window = static_cast<int64_t>(spec_.attention_context_right);
 
     std::vector<int64_t> rel_idx(time * time, static_cast<int64_t>(num_pos));

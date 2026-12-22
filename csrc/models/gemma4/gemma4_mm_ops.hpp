@@ -11,8 +11,8 @@
 #include <base/conv1d.h>
 #include <base/conv2d.h>
 #include <base/embedding.h>
-#include <base/gather.h>
 #include <base/fill.h>
+#include <base/gather.h>
 #include <base/gelu.h>
 #include <base/gemm.h>
 #include <base/glu.h>
@@ -76,19 +76,19 @@ inline double read_device_scalar(infinilm::runtime::Runtime &runtime,
                                  const infinilm::runtime::Tensor &tensor) {
     const infinilm::runtime::Device cpu_device{infinilm::runtime::Device::Type::kCpu, 0};
     auto host = tensor->device().type() == infinilm::runtime::Device::Type::kCpu
-                    ? tensor
-                    : tensor->to(runtime, cpu_device);
+                  ? tensor
+                  : tensor->to(runtime, cpu_device);
     runtime.syncStream();
     return tensor_scalar_to_double(host);
 }
 
 inline std::vector<uint8_t> download_contiguous(infinilm::runtime::Runtime &runtime,
-                                               const infinilm::runtime::Tensor &tensor) {
+                                                const infinilm::runtime::Tensor &tensor) {
     const infinilm::runtime::Device cpu_device{infinilm::runtime::Device::Type::kCpu, 0};
     auto contiguous = tensor->is_contiguous() ? tensor : tensor->contiguous(runtime);
     auto host = contiguous->device().type() == infinilm::runtime::Device::Type::kCpu
-                    ? contiguous
-                    : contiguous->to(runtime, cpu_device);
+                  ? contiguous
+                  : contiguous->to(runtime, cpu_device);
     runtime.syncStream();
     std::vector<uint8_t> bytes(host->nbytes());
     if (!bytes.empty()) {

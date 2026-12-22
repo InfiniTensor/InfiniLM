@@ -82,12 +82,11 @@ infinilm::runtime::Tensor FlashAttentionImpl::forward(const AttentionLayer &laye
         runtime, {seq_len, num_heads_, head_dim_}, query->dtype());
     if (is_prefill) {
         const auto prefill_query = pre_transpose && !query->is_contiguous()
-                                       ? query->contiguous(runtime)
-                                       : query;
-        const auto prefill_block_tables =
-            pre_transpose && !block_tables.value()->is_contiguous()
-                ? block_tables.value()->contiguous(runtime)
-                : block_tables.value();
+                                     ? query->contiguous(runtime)
+                                     : query;
+        const auto prefill_block_tables = pre_transpose && !block_tables.value()->is_contiguous()
+                                            ? block_tables.value()->contiguous(runtime)
+                                            : block_tables.value();
         infinilm::execution::submit<infini::ops::FlashAttnVarlenFunc>(
             runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
             infini::ops::Config::Automatic(),

@@ -156,8 +156,8 @@ infinilm::InfinilmModel::Output Gemma4ForCausalLM::forward(
 
     auto embedding_weight = model_->embed_tokens_weight();
     const float lm_alpha = (final_logit_softcapping_ > 0.0)
-                               ? static_cast<float>(1.0 / final_logit_softcapping_)
-                               : 1.0f;
+                             ? static_cast<float>(1.0 / final_logit_softcapping_)
+                             : 1.0f;
     auto logits = infinilm::layers::linear::dense_projection(
         runtime, lm_head_input, embedding_weight,
         std::optional<infinilm::runtime::Tensor>{}, lm_alpha,

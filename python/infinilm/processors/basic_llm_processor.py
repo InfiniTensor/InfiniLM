@@ -313,16 +313,26 @@ class BasicLLMProcessor(InfinilmProcessor):
                 bt_t = infinicore.from_list([req.block_table], dtype=infinicore.int32)
                 self._cached_b1_block_table = (bt_key, bt_t)
             return {
-                "input_ids": infinicore.from_list([[last_token]], dtype=infinicore.int64),
-                "position_ids": infinicore.from_list([seq_len - 1], dtype=infinicore.int64),
+                "input_ids": infinicore.from_list(
+                    [[last_token]], dtype=infinicore.int64
+                ),
+                "position_ids": infinicore.from_list(
+                    [seq_len - 1], dtype=infinicore.int64
+                ),
                 "past_kv_lengths": infinicore.from_list(
                     [req.num_local_cached_tokens], dtype=infinicore.int32
                 ),
-                "total_kv_lengths": infinicore.from_list([seq_len], dtype=infinicore.int32),
+                "total_kv_lengths": infinicore.from_list(
+                    [seq_len], dtype=infinicore.int32
+                ),
                 "input_offsets": offsets_t,
-                "cu_seqlens": infinicore.from_list([0, seq_len], dtype=infinicore.int32),
+                "cu_seqlens": infinicore.from_list(
+                    [0, seq_len], dtype=infinicore.int32
+                ),
                 "block_tables": bt_t,
-                "slot_mapping": infinicore.from_list(req.slot_mapping, dtype=infinicore.int64),
+                "slot_mapping": infinicore.from_list(
+                    req.slot_mapping, dtype=infinicore.int64
+                ),
                 "temperature": temperature,
                 "top_k": top_k,
                 "top_p": top_p,

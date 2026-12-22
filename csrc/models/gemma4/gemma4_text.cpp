@@ -315,8 +315,8 @@ infinilm::runtime::Tensor Gemma4TextModel::forward(
             throw std::invalid_argument("Gemma4 media tensors, bounds and metadata count mismatch");
         }
         const auto &req_ids = input.image_req_ids.has_value()
-                                  ? input.image_req_ids.value()
-                                  : forward_context.mm_metadata.image_req_ids.value();
+                                ? input.image_req_ids.value()
+                                : forward_context.mm_metadata.image_req_ids.value();
         if (req_ids.size() != input.pixel_values->size()) {
             throw std::invalid_argument("Gemma4 media request ids count mismatch");
         }

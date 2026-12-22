@@ -77,8 +77,8 @@ std::pair<infinilm::runtime::Tensor, infinilm::runtime::Tensor> Gemma4Router::fo
             runtime, {tokens, num_experts_}, normed->dtype());
     }
     auto logits = logits_workspace_->size(0) == tokens
-                      ? logits_workspace_
-                      : logits_workspace_->narrow({{0, 0, tokens}});
+                    ? logits_workspace_
+                    : logits_workspace_->narrow({{0, 0, tokens}});
     infinilm::layers::linear::dense_projection(
         runtime, normed, proj_->weight(),
         std::optional<infinilm::runtime::Tensor>{}, 1.0f,
@@ -93,14 +93,14 @@ std::pair<infinilm::runtime::Tensor, infinilm::runtime::Tensor> Gemma4Router::fo
             runtime, {tokens, top_k_experts_}, infinilm::runtime::DataType::kInt32);
     }
     auto scores = workspace_tokens_ == tokens
-                      ? scores_workspace_
-                      : scores_workspace_->narrow({{0, 0, tokens}});
+                    ? scores_workspace_
+                    : scores_workspace_->narrow({{0, 0, tokens}});
     auto indices = workspace_tokens_ == tokens
-                       ? indices_workspace_
-                       : indices_workspace_->narrow({{0, 0, tokens}});
+                     ? indices_workspace_
+                     : indices_workspace_->narrow({{0, 0, tokens}});
     auto scratch = workspace_tokens_ == tokens
-                       ? scratch_workspace_
-                       : scratch_workspace_->narrow({{0, 0, tokens}});
+                     ? scratch_workspace_
+                     : scratch_workspace_->narrow({{0, 0, tokens}});
     infini::ops::TopkSoftmaxConfig topk_config{0.0f, 0.0f};
     topk_config.set_implementation_index(
         infini::ops::TopkSoftmax::DefaultConfig(runtime.device().type()).implementation_index());
@@ -162,8 +162,8 @@ infinilm::runtime::Tensor Gemma4Experts::forward(
     const size_t pairs = tokens * topk;
     const size_t align_experts = num_experts_ + 1;
     const size_t max_padded = pairs < align_experts
-                                  ? pairs * block_size_
-                                  : pairs + align_experts * (block_size_ - 1);
+                                ? pairs * block_size_
+                                : pairs + align_experts * (block_size_ - 1);
     const size_t sorted_cap = ((max_padded + 3) / 4) * 4;
     const size_t blocks_cap = (max_padded + block_size_ - 1) / block_size_;
     if (!sorted_token_ids_ || sorted_token_ids_capacity_ < sorted_cap) {
@@ -186,14 +186,11 @@ infinilm::runtime::Tensor Gemma4Experts::forward(
         output_tokens_capacity_ = tokens;
     }
     auto output = output_tokens_capacity_ == tokens
-                      ? output_workspace_
-                      : output_workspace_->narrow({{0, 0, tokens}});
+                    ? output_workspace_
+                    : output_workspace_->narrow({{0, 0, tokens}});
     // The MoeFusedDenseGelu small-token fast path directly reads topk ids and
     // does not consume alignment metadata; skip its launch for decode.
-    const bool decode_fast_path =
-        tokens <= 2 && hidden_flat->dtype() == infinilm::runtime::DataType::kBFloat16 &&
-        topk_weights->dtype() == infinilm::runtime::DataType::kFloat32 &&
-        topk_ids->dtype() == infinilm::runtime::DataType::kInt32;
+    const bool decode_fast_path = tokens <= 2 && hidden_flat->dtype() == infinilm::runtime::DataType::kBFloat16 && topk_weights->dtype() == infinilm::runtime::DataType::kFloat32 && topk_ids->dtype() == infinilm::runtime::DataType::kInt32;
     if (!decode_fast_path) {
         infinilm::execution::submit<infini::ops::MoeAlignBlockSize>(
             runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,

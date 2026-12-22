@@ -4,9 +4,9 @@
 #include "../../global_state/forward_context.hpp"
 #include "../../layers/attention/backends/attention_layer.hpp"
 #include "../../layers/linear/linear.hpp"
+#include "../../layers/moe/ep/ep_config.hpp"
 #include "../../layers/normalization/rmsnorm.hpp"
 #include "../../layers/rotary_embedding/rope.hpp"
-#include "../../layers/moe/ep/ep_config.hpp"
 #include "../../weights/weights.hpp"
 #include "gemma4_config.hpp"
 #include <memory>

@@ -1,8 +1,8 @@
 #include "gemma4_attention.hpp"
-#include "../../layers/linear/dense.hpp"
-#include "../../models/models_registry.hpp"
 #include "../../execution/submit.hpp"
+#include "../../layers/linear/dense.hpp"
 #include "../../layers/rotary_embedding/rotary_embedding.hpp"
+#include "../../models/models_registry.hpp"
 #include "gemma4_ops.hpp"
 #include <base/fill.h>
 
@@ -75,7 +75,6 @@ std::shared_ptr<infinilm::layers::RoPE> make_gemma4_rope(
         infinilm::layers::RoPE::Algo::GPT_NEOX,
         model_config->get_dtype(), runtime.device(), scaling);
 }
-
 
 } // namespace
 
@@ -154,8 +153,8 @@ Gemma4Attention::Gemma4Attention(
             throw std::invalid_argument("Gemma4 initial attention does not support KV cache quantization");
         }
         std::vector<int64_t> window = is_sliding_
-                                          ? std::vector<int64_t>{static_cast<int64_t>(sliding_window_) - 1, 0}
-                                          : std::vector<int64_t>{-1, -1};
+                                        ? std::vector<int64_t>{static_cast<int64_t>(sliding_window_) - 1, 0}
+                                        : std::vector<int64_t>{-1, -1};
         attn_ = std::make_shared<infinilm::layers::attention::AttentionLayer>(
             num_attention_heads_, head_dim_, 1.0f, num_key_value_heads_, layer_idx_,
             infinilm::runtime::Tensor{}, infinilm::runtime::Tensor{},

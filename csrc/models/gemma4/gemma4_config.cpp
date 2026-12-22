@@ -27,8 +27,6 @@ nlohmann::json default_rope_parameters() {
         {"full_attention", {{"rope_type", "proportional"}, {"rope_theta", 1000000.0}, {"partial_rotary_factor", 0.25}}}};
 }
 
-
-
 void flatten_text_config(nlohmann::json &config_json) {
     if (!config_json.contains("text_config") || !config_json["text_config"].is_object()) {
         return;
@@ -74,8 +72,8 @@ Gemma4Spec parse_gemma4_spec(const infinilm::config::ModelConfig &config) {
     const nlohmann::json &json = config.get_config_json();
     const size_t sliding_head_dim = positive_size(config, "head_dim");
     const size_t global_head_dim = json.contains("global_head_dim") && !json.at("global_head_dim").is_null()
-                                       ? positive_size(config, "global_head_dim")
-                                       : sliding_head_dim;
+                                     ? positive_size(config, "global_head_dim")
+                                     : sliding_head_dim;
     const size_t sliding_kv_heads = positive_size(config, "num_key_value_heads");
     const bool k_eq_v = config.get_or<bool>("attention_k_eq_v", false);
     size_t global_kv_heads = sliding_kv_heads;
@@ -130,11 +128,11 @@ Gemma4Spec parse_gemma4_spec(const infinilm::config::ModelConfig &config) {
 
     spec.pad_token_id = static_cast<size_t>(std::max<int64_t>(0, config.get_or<int64_t>("pad_token_id", 0)));
     spec.image_token_id = config.get_or<int64_t>("image_token_id", 0) > 0
-                              ? static_cast<size_t>(config.get_or<int64_t>("image_token_id", 0))
-                              : 0;
+                            ? static_cast<size_t>(config.get_or<int64_t>("image_token_id", 0))
+                            : 0;
     spec.audio_token_id = config.get_or<int64_t>("audio_token_id", 0) > 0
-                              ? static_cast<size_t>(config.get_or<int64_t>("audio_token_id", 0))
-                              : 0;
+                            ? static_cast<size_t>(config.get_or<int64_t>("audio_token_id", 0))
+                            : 0;
     if (json.contains("vision_config") && json.at("vision_config").is_object()) {
         const auto &v = json.at("vision_config");
         auto &vs = spec.vision;
@@ -144,8 +142,8 @@ Gemma4Spec parse_gemma4_spec(const infinilm::config::ModelConfig &config) {
         vs.num_layers = v.at("num_hidden_layers").get<size_t>();
         vs.num_heads = v.at("num_attention_heads").get<size_t>();
         vs.head_dim = v.contains("head_dim") && !v.at("head_dim").is_null()
-                          ? v.at("head_dim").get<size_t>()
-                          : vs.hidden_size / vs.num_heads;
+                        ? v.at("head_dim").get<size_t>()
+                        : vs.hidden_size / vs.num_heads;
         vs.patch_size = v.value("patch_size", 16);
         vs.pooling_kernel_size = v.value("pooling_kernel_size", 3);
         vs.position_embedding_size = v.value("position_embedding_size", 10240);

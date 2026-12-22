@@ -126,7 +126,6 @@ inline infinilm::runtime::Tensor gemma4_rms_norm_raw(infinilm::runtime::Runtime 
     return out->view(shape);
 }
 
-
 inline infinilm::runtime::Tensor gemma4_gelu_tanh_and_mul(infinilm::runtime::Runtime &runtime,
                                                           const infinilm::runtime::Tensor &gate,
                                                           const infinilm::runtime::Tensor &up) {

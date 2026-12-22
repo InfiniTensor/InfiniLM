@@ -1,10 +1,10 @@
-#include <cstring>
 #include "paged_compiler.hpp"
 #include "../../utils.hpp"
 #include "paged_decode_bucket.hpp"
 #include "paged_prepare_inputs.hpp"
 #include "prepare_state_guard.hpp"
 #include "runtime/utils.hpp"
+#include <cstring>
 
 #include <algorithm>
 #include <cstdint>
@@ -589,21 +589,22 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
         const size_t src_stride = block_per_req;
         const size_t dst_stride = compiled_block_per_req;
         const size_t active_count = batch_size * active_cols;
-        bool bt_unchanged =
-            (cached_bt_dev_ptr_ == graph_block_tables->data()
-             && cached_bt_total_bytes_ == graph_block_tables->nbytes()
-             && cached_bt_rows_ == batch_size
-             && cached_bt_active_cols_ == active_cols
-             && cached_bt_values_.size() == active_count);
+        bool bt_unchanged = (cached_bt_dev_ptr_ == graph_block_tables->data()
+                             && cached_bt_total_bytes_ == graph_block_tables->nbytes()
+                             && cached_bt_rows_ == batch_size
+                             && cached_bt_active_cols_ == active_cols
+                             && cached_bt_values_.size() == active_count);
         if (bt_unchanged) {
             if (active_cols == src_stride) {
                 bt_unchanged = (std::memcmp(cached_bt_values_.data(), src_bt,
-                                            active_count * sizeof(int32_t)) == 0);
+                                            active_count * sizeof(int32_t))
+                                == 0);
             } else {
                 for (size_t r = 0; r < batch_size && bt_unchanged; ++r) {
                     if (std::memcmp(cached_bt_values_.data() + r * active_cols,
                                     src_bt + r * src_stride,
-                                    active_cols * sizeof(int32_t)) != 0) {
+                                    active_cols * sizeof(int32_t))
+                        != 0) {
                         bt_unchanged = false;
                     }
                 }

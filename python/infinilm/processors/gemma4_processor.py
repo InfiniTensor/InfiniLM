@@ -1,7 +1,9 @@
-import os
 import base64
 import io
 import json
+import os
+import shutil
+import subprocess
 import wave
 
 import numpy as np
@@ -13,7 +15,22 @@ from .basic_llm_processor import BasicLLMProcessor
 from .processor import register_processor
 
 
-def _decode_wav_bytes(raw: bytes):
+def _resample_to_16k(data: np.ndarray, rate: int) -> np.ndarray:
+    if rate == 16000 or data.size == 0:
+        return data.astype(np.float32, copy=False)
+    try:
+        from scipy.signal import resample_poly
+
+        gcd = int(np.gcd(rate, 16000))
+        return resample_poly(data, 16000 // gcd, rate // gcd).astype(np.float32)
+    except Exception:
+        target_len = max(1, int(round(data.shape[0] * 16000.0 / float(rate))))
+        x_old = np.linspace(0.0, 1.0, num=data.shape[0], endpoint=False)
+        x_new = np.linspace(0.0, 1.0, num=target_len, endpoint=False)
+        return np.interp(x_new, x_old, data).astype(np.float32)
+
+
+def _decode_wav_bytes(raw: bytes) -> np.ndarray:
     with wave.open(io.BytesIO(raw), "rb") as wf:
         channels = wf.getnchannels()
         width = wf.getsampwidth()
@@ -24,35 +41,103 @@ def _decode_wav_bytes(raw: bytes):
     elif width == 4:
         data = np.frombuffer(frames, dtype="<i4").astype(np.float32) / 2147483648.0
     elif width == 1:
-        data = (np.frombuffer(frames, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+        data = (
+            np.frombuffer(frames, dtype=np.uint8).astype(np.float32) - 128.0
+        ) / 128.0
     else:
         raise ValueError(f"Unsupported WAV sample width: {width}")
     if channels > 1:
         data = data.reshape(-1, channels).mean(axis=1)
-    if rate != 16000:
-        try:
-            from scipy.signal import resample_poly
+    return _resample_to_16k(data, rate)
 
-            gcd = np.gcd(rate, 16000)
-            data = resample_poly(data, 16000 // gcd, rate // gcd).astype(np.float32)
-        except Exception:
-            pass
-    return data.astype(np.float32)
+
+def _decode_with_ffmpeg(
+    path: str | None = None, raw: bytes | None = None
+) -> np.ndarray:
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        raise RuntimeError("ffmpeg not found in PATH")
+    src = path if path is not None else "pipe:0"
+    cmd = [
+        ffmpeg_bin,
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        src,
+        "-f",
+        "f32le",
+        "-acodec",
+        "pcm_f32le",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "pipe:1",
+    ]
+    proc = subprocess.run(
+        cmd,
+        input=raw,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"ffmpeg failed to decode audio: {err}")
+    return np.frombuffer(proc.stdout, dtype="<f4").copy()
+
+
+def _decode_audio_bytes(raw: bytes) -> np.ndarray:
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WAVE":
+        return _decode_wav_bytes(raw)
+    try:
+        return _decode_with_ffmpeg(raw=raw)
+    except Exception:
+        pass
+    try:
+        import soundfile as sf
+
+        data, rate = sf.read(io.BytesIO(raw), dtype="float32", always_2d=False)
+        if data.ndim > 1:
+            data = data.mean(axis=1)
+        return _resample_to_16k(data, int(rate))
+    except Exception:
+        pass
+    try:
+        import librosa
+
+        data, _ = librosa.load(io.BytesIO(raw), sr=16000, mono=True)
+        return np.asarray(data, dtype=np.float32)
+    except Exception as exc:
+        raise RuntimeError(
+            "Unable to decode non-WAV audio bytes; install ffmpeg, soundfile, or librosa"
+        ) from exc
 
 
 def _load_audio(value):
     if value is None:
         return None
     if isinstance(value, bytes):
-        return _decode_wav_bytes(value)
+        return _decode_audio_bytes(value)
     if isinstance(value, (np.ndarray, list, tuple)):
         return np.asarray(value, dtype=np.float32)
     if isinstance(value, str) and value.startswith("data:audio/"):
         _, encoded = value.split(",", 1)
-        return _decode_wav_bytes(base64.b64decode(encoded))
+        return _decode_audio_bytes(base64.b64decode(encoded))
     if isinstance(value, str):
-        with open(value, "rb") as f:
-            return _decode_wav_bytes(f.read())
+        path = value[7:] if value.startswith("file://") else value
+        with open(path, "rb") as f:
+            header = f.read(12)
+        if len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WAVE":
+            with open(path, "rb") as f:
+                return _decode_wav_bytes(f.read())
+        try:
+            return _decode_with_ffmpeg(path=path)
+        except Exception:
+            with open(path, "rb") as f:
+                return _decode_audio_bytes(f.read())
     raise TypeError(f"Unsupported audio input type: {type(value)}")
 
 
@@ -69,7 +154,9 @@ class Gemma4Processor(BasicLLMProcessor):
         )
         self.tokenizer = getattr(self.hf_processor, "tokenizer", self.hf_processor)
         self.image_token_id = int(
-            config.get("image_token_id", self.tokenizer.convert_tokens_to_ids("<|image|>"))
+            config.get(
+                "image_token_id", self.tokenizer.convert_tokens_to_ids("<|image|>")
+            )
         )
         self.audio_token_id = int(
             config.get(
@@ -113,9 +200,7 @@ class Gemma4Processor(BasicLLMProcessor):
                     raise NotImplementedError(
                         f"Unsupported Gemma4 content type: {item_type}"
                     )
-            normalized.append(
-                {"role": message.get("role", "user"), "content": items}
-            )
+            normalized.append({"role": message.get("role", "user"), "content": items})
         return self.hf_processor.apply_chat_template(
             normalized,
             tokenize=False,
@@ -148,7 +233,10 @@ class Gemma4Processor(BasicLLMProcessor):
         import torch
 
         prev_threads = torch.get_num_threads()
-        passive = (os.environ.get("OMP_WAIT_POLICY", "").upper() == "PASSIVE" or os.environ.get("KMP_BLOCKTIME") == "0")
+        passive = (
+            os.environ.get("OMP_WAIT_POLICY", "").upper() == "PASSIVE"
+            or os.environ.get("KMP_BLOCKTIME") == "0"
+        )
         target_threads = min(32 if passive else 4, os.cpu_count() or 1)
         if images and prev_threads < target_threads:
             torch.set_num_threads(target_threads)
@@ -193,12 +281,16 @@ class Gemma4Processor(BasicLLMProcessor):
         img_i = 0
         for start, end in self._iter_spans(prompt_token_ids, self.image_token_id):
             ident = image_ids[img_i] if img_i < len(image_ids) else f"image:{img_i}"
-            entries.append({"start_index": start, "end_index": end - 1, "identifier": ident})
+            entries.append(
+                {"start_index": start, "end_index": end - 1, "identifier": ident}
+            )
             img_i += 1
         aud_i = 0
         for start, end in self._iter_spans(prompt_token_ids, self.audio_token_id):
             ident = audio_ids[aud_i] if aud_i < len(audio_ids) else f"audio:{aud_i}"
-            entries.append({"start_index": start, "end_index": end - 1, "identifier": ident})
+            entries.append(
+                {"start_index": start, "end_index": end - 1, "identifier": ident}
+            )
             aud_i += 1
         entries.sort(key=lambda item: item["start_index"])
         return entries
@@ -260,7 +352,9 @@ class Gemma4Processor(BasicLLMProcessor):
                 if not isinstance(pos_all, torch.Tensor):
                     pos_all = torch.as_tensor(pos_all)
                 if len(img_spans) > pv_all.shape[0]:
-                    raise RuntimeError("Not enough image features for Gemma4 image spans")
+                    raise RuntimeError(
+                        "Not enough image features for Gemma4 image spans"
+                    )
                 for img_i, (start, end) in enumerate(img_spans):
                     pv = pv_all[img_i]
                     pos = pos_all[img_i]
@@ -273,12 +367,19 @@ class Gemma4Processor(BasicLLMProcessor):
                             f"Gemma4 image token mismatch: span={end - start}, expected={expected}"
                         )
                     prev_t = torch.get_num_threads()
-                    passive_t = (os.environ.get("OMP_WAIT_POLICY", "").upper() == "PASSIVE" or os.environ.get("KMP_BLOCKTIME") == "0")
+                    passive_t = (
+                        os.environ.get("OMP_WAIT_POLICY", "").upper() == "PASSIVE"
+                        or os.environ.get("KMP_BLOCKTIME") == "0"
+                    )
                     tgt_t = min(32 if passive_t else 4, os.cpu_count() or 1)
                     if prev_t < tgt_t:
                         torch.set_num_threads(tgt_t)
                     try:
-                        pv_f32 = pv_valid if pv_valid.dtype == torch.float32 else pv_valid.to(torch.float32)
+                        pv_f32 = (
+                            pv_valid
+                            if pv_valid.dtype == torch.float32
+                            else pv_valid.to(torch.float32)
+                        )
                         pv_scaled = pv_f32.mul(2.0).sub_(1.0).to(self.dtype)
                     finally:
                         if prev_t < tgt_t:
@@ -302,7 +403,9 @@ class Gemma4Processor(BasicLLMProcessor):
                 if not isinstance(mask_all, torch.Tensor):
                     mask_all = torch.as_tensor(mask_all)
                 if len(aud_spans) > feats_all.shape[0]:
-                    raise RuntimeError("Not enough audio features for Gemma4 audio spans")
+                    raise RuntimeError(
+                        "Not enough audio features for Gemma4 audio spans"
+                    )
                 for aud_i, (start, end) in enumerate(aud_spans):
                     feats = feats_all[aud_i].to(self.dtype).contiguous()
                     mask = mask_all[aud_i].to(self.dtype).contiguous()
