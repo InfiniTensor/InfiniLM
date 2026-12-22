@@ -25,10 +25,7 @@ public:
     infinilm::runtime::Tensor forward(const infinilm::runtime::Tensor &hidden_states,
                                       const global_state::ForwardContext &forward_context,
                                       const state_routing::Plan *route = nullptr) const;
-    void process_weights_after_loading(infinilm::runtime::Runtime &, bool pre_transpose) override {
-        // The model traversal has already processed dt_proj and its other children.
-        dt_projection_prepacked_ = pre_transpose;
-    }
+    void process_weights_after_loading(infinilm::runtime::Runtime &, bool pre_transpose) override;
 
 private:
     size_t layer_idx_;
@@ -44,6 +41,7 @@ private:
     infinilm::weights::Weight conv1d_weight_;
     infinilm::weights::Weight conv1d_bias_;
     infinilm::weights::Weight A_log_;
+    infinilm::runtime::Tensor A_neg_;
     infinilm::weights::Weight D_;
 };
 

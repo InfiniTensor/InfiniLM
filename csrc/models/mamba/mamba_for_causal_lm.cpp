@@ -4,9 +4,14 @@
 #include "../../weights/weights.hpp"
 #include "../models_registry.hpp"
 #include "base/mamba_selective_scan.h"
+#if defined(INFINILM_WITH_MAMBA_MOORE_FAST_PATH)
+#include "base/causal_conv1d_silu.h"
+#include "base/mamba_selective_scan_precomputed_a.h"
+#endif
 #include "runtime/runtime.hpp"
 #include "runtime/utils.hpp"
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <limits>
@@ -16,6 +21,26 @@
 namespace infinilm::models::mamba {
 
 namespace {
+#if defined(INFINILM_WITH_MAMBA_MOORE_FAST_PATH)
+bool mamba_moore_fast_path_enabled() {
+    const auto *value = std::getenv("INFINILM_METRIC5_OPT");
+    return value && std::strcmp(value, "1") == 0;
+}
+
+template <class Op, class... Tensors>
+bool try_mamba_moore_op(infinilm::runtime::Runtime &runtime, const Tensors &...tensors) {
+    if (Op::active_implementation_indices(runtime.device().type()).empty()) {
+        return false;
+    }
+    const auto config = Op::DefaultConfig(runtime.device().type());
+    if (!Op::CanMake(config, infinilm::execution::detail::view(tensors)...)) {
+        return false;
+    }
+    infinilm::execution::submit<Op>(runtime, infinilm::execution::RecordingPolicy::HostOnly, config, tensors...);
+    return true;
+}
+#endif
+
 template <class Owner>
 void safe_metadata_d2h(Owner &owner, void *dst, const void *src, size_t bytes) {
     try {
@@ -251,6 +276,30 @@ MambaMixer::MambaMixer(infinilm::runtime::Runtime &runtime,
     }
 }
 
+void MambaMixer::process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) {
+    // The model traversal has already processed dt_proj and its other children.
+    dt_projection_prepacked_ = pre_transpose;
+#if defined(INFINILM_WITH_MAMBA_MOORE_FAST_PATH)
+    A_neg_ = {};
+    const auto &a_log = A_log_.tensor();
+    if (!mamba_moore_fast_path_enabled() || runtime.device().type() != infinilm::runtime::Device::Type::kMoore || !a_log || a_log->dtype() != infinilm::runtime::DataType::kFloat32 || !a_log->is_contiguous() || intermediate_size_ != 4096 || state_size_ != 16) {
+        return;
+    }
+    // Refresh once after each weight load. The host buffer is used only during
+    // model setup and is released after the synchronous upload.
+    std::vector<float> param(a_log->numel());
+    safe_metadata_d2h(runtime, param.data(), a_log->data(), a_log->nbytes());
+    for (auto &value : param) {
+        value = -std::exp(value);
+    }
+    auto a_neg = infinilm::runtime::Tensor::empty(runtime, a_log->shape(), a_log->dtype());
+    runtime.memcpyH2D(a_neg->data(), param.data(), a_neg->nbytes(), false);
+    A_neg_ = std::move(a_neg);
+#else
+    (void)runtime;
+#endif
+}
+
 infinilm::runtime::Tensor MambaMixer::forward(const infinilm::runtime::Tensor &hidden_states,
                                               const global_state::ForwardContext &forward_context,
                                               const state_routing::Plan *route) const {
@@ -305,12 +354,25 @@ infinilm::runtime::Tensor MambaMixer::forward(const infinilm::runtime::Tensor &h
     if (!conv_state || !conv_weight) {
         throw std::invalid_argument("causal conv required tensor missing");
     }
-    infinilm::execution::submit<infini::ops::CausalConv1d>(
-        runtime, infinilm::execution::RecordingPolicy::HostOnly,
-        infini::ops::CausalConv1d::DefaultConfig(runtime.device().type()),
-        x, conv_weight, conv_state, conv_bias, no_conv_tensor, no_conv_tensor,
-        no_conv_tensor, conv_out, std::optional<infinilm::runtime::Tensor>{conv_state});
-    INFINILM_TRACE_OP(CausalConv1d, conv_out);
+    bool fused_conv = false;
+#if defined(INFINILM_WITH_MAMBA_MOORE_FAST_PATH)
+    const bool try_fast_path = mamba_moore_fast_path_enabled() && !runtime.isGraphRecording() && runtime.device().type() == infinilm::runtime::Device::Type::kMoore && x->dtype() == infinilm::runtime::DataType::kFloat32;
+    if (try_fast_path) {
+        fused_conv = try_mamba_moore_op<infini::ops::CausalConv1dSilu>(
+            runtime, x, conv_weight, conv_bias, conv_state, conv_out);
+        if (fused_conv) {
+            INFINILM_TRACE_OP(CausalConv1dSilu, conv_out);
+        }
+    }
+#endif
+    if (!fused_conv) {
+        infinilm::execution::submit<infini::ops::CausalConv1d>(
+            runtime, infinilm::execution::RecordingPolicy::HostOnly,
+            infini::ops::CausalConv1d::DefaultConfig(runtime.device().type()),
+            x, conv_weight, conv_state, conv_bias, no_conv_tensor, no_conv_tensor,
+            no_conv_tensor, conv_out, std::optional<infinilm::runtime::Tensor>{conv_state});
+        INFINILM_TRACE_OP(CausalConv1d, conv_out);
+    }
     if (route) {
         // Preserve the existing eager boundary: convolution state is committed
         // before activation/projection/scan; a later failure is not rollback.
@@ -318,10 +380,12 @@ infinilm::runtime::Tensor MambaMixer::forward(const infinilm::runtime::Tensor &h
             copy_state_row(runtime, conv_pool->narrow({{0, slot, 1}}), conv_state->narrow({{0, request, 1}}));
         });
     }
-    auto activated = infinilm::runtime::Tensor::empty(runtime, conv_out->shape(), conv_out->dtype());
-    infinilm::execution::submit<infini::ops::Silu>(
-        runtime, infini::ops::Silu::DefaultConfig(runtime.device().type()), conv_out, activated);
-    conv_out = activated;
+    if (!fused_conv) {
+        auto activated = infinilm::runtime::Tensor::empty(runtime, conv_out->shape(), conv_out->dtype());
+        infinilm::execution::submit<infini::ops::Silu>(
+            runtime, infini::ops::Silu::DefaultConfig(runtime.device().type()), conv_out, activated);
+        conv_out = activated;
+    }
 
     auto ssm_params_in = conv_out;
     auto ssm_params = x_proj_->forward(runtime, ssm_params_in);
@@ -334,11 +398,26 @@ infinilm::runtime::Tensor MambaMixer::forward(const infinilm::runtime::Tensor &h
         runtime, time_step, dt_proj_->weight(), std::nullopt, dt_proj_->alpha(),
         std::nullopt, dt_projection_prepacked_);
     auto scan = infinilm::runtime::Tensor::empty(runtime, conv_out->shape(), conv_out->dtype());
-    infinilm::execution::submit<infini::ops::MambaSelectiveScan>(
-        runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
-        infini::ops::MambaSelectiveScan::DefaultConfig(runtime.device().type()),
-        scan, conv_out, dt, b, c, A_log_.tensor(), D_.tensor(), gate, dt_proj_->bias(), ssm_state);
-    INFINILM_TRACE_OP(MambaSelectiveScan, scan);
+    bool precomputed_scan = false;
+#if defined(INFINILM_WITH_MAMBA_MOORE_FAST_PATH)
+    const auto length = conv_out->size(1);
+    if (try_fast_path && A_neg_ && (length == 1 || (conv_out->size(0) == 1 && length >= 4 && length <= 4096 && length % 4 == 0))) {
+        const auto b_scan = length == 1 ? b : b->permute({0, 2, 1})->contiguous(runtime)->permute({0, 2, 1});
+        const auto c_scan = length == 1 ? c : c->permute({0, 2, 1})->contiguous(runtime)->permute({0, 2, 1});
+        precomputed_scan = try_mamba_moore_op<infini::ops::MambaSelectiveScanPrecomputedA>(
+            runtime, scan, conv_out, dt, b_scan, c_scan, A_neg_, D_.tensor(), gate, dt_proj_->bias(), ssm_state);
+        if (precomputed_scan) {
+            INFINILM_TRACE_OP(MambaSelectiveScanPrecomputedA, scan);
+        }
+    }
+#endif
+    if (!precomputed_scan) {
+        infinilm::execution::submit<infini::ops::MambaSelectiveScan>(
+            runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
+            infini::ops::MambaSelectiveScan::DefaultConfig(runtime.device().type()),
+            scan, conv_out, dt, b, c, A_log_.tensor(), D_.tensor(), gate, dt_proj_->bias(), ssm_state);
+        INFINILM_TRACE_OP(MambaSelectiveScan, scan);
+    }
     if (route) {
         state_routing::commit(*route, [&](size_t slot, size_t request) {
             copy_state_row(runtime, ssm_pool->narrow({{0, slot, 1}}), ssm_state->narrow({{0, request, 1}}));
@@ -535,6 +614,11 @@ void MambaForCausalLM::reset_cache(
     size_t max_batch_size = 1;
     if (auto static_config = dynamic_cast<const cache::StaticKVCacheConfig *>(cache_config)) {
         max_batch_size = static_config->max_batch_size();
+        if (max_batch_size == std::numeric_limits<size_t>::max()) {
+            throw std::length_error("Mamba static state pool size overflow");
+        }
+        // Append a zero-state row without changing default forward row numbers.
+        ++max_batch_size;
     } else if (auto paged_config = dynamic_cast<const cache::PagedKVCacheConfig *>(cache_config)) {
         max_batch_size = paged_config->num_blocks();
     }

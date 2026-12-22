@@ -38,6 +38,12 @@ if is_mode("release") then
     set_optimize("fastest")
 end
 
+option("mamba-moore-fast-path")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Enable the Moore FP32 Mamba fast path with compatible InfiniOps")
+option_end()
+
 option("cxx11-abi")
     set_default(nil)
     set_showmenu(true)
@@ -131,6 +137,10 @@ target("_infinilm")
     add_rules("python.module", {soabi = true})
     set_languages("cxx17")
     set_kind("shared")
+
+    if has_config("mamba-moore-fast-path") then
+        add_defines("INFINILM_WITH_MAMBA_MOORE_FAST_PATH=1")
+    end
 
     add_deps("infinilm_runtime")
 
