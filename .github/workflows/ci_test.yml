@@ -63,8 +63,19 @@ jobs:
         run: |
           expected=$(git ls-tree HEAD third_party/InfiniCore | awk '$1==160000 {print $3}')
           actual=$(git -C third_party/InfiniCore rev-parse HEAD)
-          test -n "$expected" && test "$actual" = "$expected"
-          git submodule status --recursive | awk '/^[+-U]/ {bad=1} END {exit bad}'
+          test -n "$expected"
+          test "$actual" = "$expected"
+          # InfiniOps disables checkout of the Ascend-only dependency for this NVIDIA job.
+          ops=third_party/InfiniCore/submodules/InfiniOps
+          optional=
+          if [[ "$(git -C "$ops" config -f .gitmodules --get submodule.third_party/ops-transformer.update)" == none ]]; then
+            optional="$ops/third_party/ops-transformer"
+          fi
+          git submodule status --recursive | awk -v optional="$optional" '
+            /^-/ && $2 == optional { next }
+            /^[-+U]/ { print "Unexpected submodule status: " $0 > "/dev/stderr"; bad=1 }
+            END { exit bad }
+          '
           printf 'sha=%s\n' "$actual" >> "$GITHUB_OUTPUT"
 
   ci:
