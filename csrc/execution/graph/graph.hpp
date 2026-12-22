@@ -1,5 +1,6 @@
 #pragma once
 
+#include <any>
 #include <capture_handle.h>
 #include <functional>
 #include <memory>
@@ -31,6 +32,8 @@ public:
 
 class RecordedCall final {
 public:
+    std::any capture_args;
+
     explicit RecordedCall(std::function<void()> call,
                           bool device_graph_capture_safe,
                           bool explicit_host_replay = true)
@@ -183,6 +186,7 @@ private:
 
         bool capture_safe;
         std::vector<std::shared_ptr<RecordedCall>> ops;
+        std::shared_ptr<runtime::Memory> rewrite_scratch;
         std::unique_ptr<DeviceGraph> device_graph_;
     };
     std::vector<std::unique_ptr<Segment>> segments_;

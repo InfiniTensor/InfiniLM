@@ -1,4 +1,5 @@
 #include "kv_cache.hpp"
+#include "../cache/moore_decode.hpp"
 #include "../execution/submit.hpp"
 
 #include "../engine/distributed/communication_group.hpp"
@@ -197,6 +198,12 @@ infinilm::runtime::Tensor create_layer_kv_cache(
     size_t num_blocks_per_layer = config.num_blocks();
     size_t block_size = config.block_size();
 
+    if (infinilm::moore::private_paged_cache()) {
+        if (num_blocks_per_layer == 0 || num_blocks_per_layer > 1024 || block_size != 256 || num_rank_k_heads != 8 || k_dim != 128 || dtype != infinilm::runtime::DataType::kBFloat16 || runtime.device().type() != infinilm::runtime::Device::Type::kMoore) {
+            throw std::runtime_error("Private BF16 paged layout is incompatible");
+        }
+        ++num_blocks_per_layer;
+    }
     // Canonical FlashAttention cache layout: [K/V, blocks, block, heads, dim].
     infinilm::runtime::Shape kv_shape = {
         2, num_blocks_per_layer, block_size, num_rank_k_heads, k_dim};

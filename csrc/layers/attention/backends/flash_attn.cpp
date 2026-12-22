@@ -1,4 +1,5 @@
 #include "flash_attn.hpp"
+#include "../../../cache/moore_decode.hpp"
 #include "attention_layer.hpp"
 
 #include "../../../execution/paged_cache_checks.hpp"
@@ -65,7 +66,11 @@ infinilm::runtime::Tensor FlashAttentionImpl::forward(const AttentionLayer &laye
     }
 
     // 1. update paged kv cache
-    auto [k_total, v_total] = do_kv_cache_update(layer, key, value, kv_cache, slot_mapping.value(), runtime, transform);
+    const bool packed = infinilm::moore::private_paged_cache() && block_tables.value()->size(1) > infinilm::moore::kPlainPages;
+    if (packed && transform) {
+        throw std::invalid_argument("Packed pages require ordinary QKV inputs");
+    }
+    auto [k_total, v_total] = do_kv_cache_update(layer, key, value, kv_cache, slot_mapping.value(), runtime, transform, packed);
 
     // 2. Compute attention
     auto attn_output = infinilm::runtime::Tensor::empty(
@@ -85,6 +90,9 @@ infinilm::runtime::Tensor FlashAttentionImpl::forward(const AttentionLayer &laye
                                  && key->size(0) == seq_len && key->shape() == value->shape()
                                  && seq_len % batch == 0 && seq_len / batch == attn_metadata.max_sequence_length
                                  && attn_metadata.max_query_length == attn_metadata.max_sequence_length;
+        if (packed && !direct_prefill) {
+            throw std::runtime_error("Private cache requires full direct prefill without a prefix");
+        }
         const auto prefill_block_tables = pre_transpose && !block_tables.value()->is_contiguous()
                                             ? block_tables.value()->contiguous(runtime)
                                             : block_tables.value();
@@ -113,10 +121,21 @@ infinilm::runtime::Tensor FlashAttentionImpl::forward(const AttentionLayer &laye
             std::nullopt, attn_metadata.logical_kv_upper_bound);
         infini::ops::FlashAttnWithKvcacheConfig kv_config(kv_bound);
         kv_config.set_implementation_index(infini::ops::Config::kAutomaticImplementation);
+        const infini::ops::Config *read_config = &kv_config;
+#if defined(INFINI_OPS_PACKED_KV_READ)
+        infini::ops::internal::PackedKvReadConfig packed_read(kv_bound);
+        if (packed) {
+            read_config = &packed_read;
+        }
+#else
+        if (packed) {
+            throw std::runtime_error("InfiniOps packed read support required");
+        }
+#endif
         const std::optional<infinilm::runtime::Tensor> kv_none;
         infinilm::execution::submit<infini::ops::FlashAttnWithKvcache>(
             runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-            kv_config, q_for_fa, k_total, v_total, kv_none, kv_none, kv_none,
+            *read_config, q_for_fa, k_total, v_total, kv_none, kv_none, kv_none,
             kv_none,
             std::optional<infinilm::runtime::Tensor>{total_sequence_lengths.value()}, kv_none, kv_none,
             std::optional<infinilm::runtime::Tensor>{block_tables.value()}, kv_none,
@@ -133,7 +152,7 @@ std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> FlashAttentionI
                                                                                                         infinilm::runtime::Tensor &kv_cache,
                                                                                                         const infinilm::runtime::Tensor slot_mapping,
                                                                                                         infinilm::runtime::Runtime &runtime,
-                                                                                                        const QkNormRopeUpdate *transform) const {
+                                                                                                        const QkNormRopeUpdate *transform, bool packed) const {
     auto k_cache_layer = kv_cache->narrow({{0, 0, 1}})->squeeze(0);
     auto v_cache_layer = kv_cache->narrow({{0, 1, 1}})->squeeze(0);
     const auto &paged_mapping = slot_mapping;
@@ -174,6 +193,17 @@ std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> FlashAttentionI
 #endif
     }
     if (paged_config) {
+        const infini::ops::Config *write_config = &*paged_config;
+#if defined(INFINI_OPS_PACKED_KV_WRITE)
+        infini::ops::internal::PackedKvWriteConfig packed_write;
+        if (packed) {
+            write_config = &packed_write;
+        }
+#else
+        if (packed) {
+            throw std::runtime_error("InfiniOps packed write support required");
+        }
+#endif
         const auto paged_tokens = paged_mapping->size(0);
         const infini::ops::Tensor paged_scale{nullptr, {1}, infinilm::runtime::DataType::kFloat32, runtime.device()};
         const std::string paged_mode{"auto"};
@@ -183,7 +213,7 @@ std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> FlashAttentionI
             auto paged_value = value->narrow({{0, paged_start, paged_count}});
             auto paged_slots = paged_mapping->narrow({{0, paged_start, paged_count}});
             infinilm::execution::submit<infini::ops::ReshapeAndCacheFlash>(
-                runtime, infinilm::execution::RecordingPolicy::AllowHostReplay, *paged_config,
+                runtime, infinilm::execution::RecordingPolicy::AllowHostReplay, *write_config,
                 paged_key, paged_value, paged_slots, paged_scale, paged_scale, paged_mode, k_cache_layer, v_cache_layer);
             INFINILM_TRACE_OP(PagedCaching, k_cache_layer);
             paged_start += paged_count;

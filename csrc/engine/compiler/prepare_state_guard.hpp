@@ -1,4 +1,5 @@
 #pragma once
+#include "../../cache/moore_decode.hpp"
 #include "../../execution/submit.hpp"
 
 #include "../../global_state/forward_context.hpp"
@@ -68,6 +69,11 @@ inline std::vector<infinilm::runtime::Tensor> paged_prepare_views(
         || prepare_blocks > num_blocks || token_count > block_size) {
         throw std::invalid_argument("paged prepare write region is out of bounds");
     }
+    const bool packed = infinilm::moore::private_paged_cache();
+    if (packed && (token_count != 1 || prepare_blocks > num_blocks / 2)) {
+        throw std::invalid_argument("Private cache warmup region out of range");
+    }
+    const size_t physical_pages = num_blocks + size_t(packed);
     size_t active_layers = 0;
     for (const auto &cache : context.kv_cache_vec) {
         if (!cache) {
@@ -76,7 +82,7 @@ inline std::vector<infinilm::runtime::Tensor> paged_prepare_views(
 #if defined(INFINILM_V4_DYNAMIC_OFFSET)
         const bool ordinary_kv = cache->ndim() == 5
                               && cache->size(0) == 2
-                              && cache->size(1) == num_blocks
+                              && cache->size(1) == physical_pages
                               && cache->size(2) == block_size
                               && cache->size(3) != 0
                               && cache->size(4) != 0;
@@ -93,7 +99,7 @@ inline std::vector<infinilm::runtime::Tensor> paged_prepare_views(
             || (!ordinary_kv && !paged_state)) {
 #else
             || cache->ndim() != 5 || cache->size(0) != 2
-            || cache->size(1) != num_blocks || cache->size(2) != block_size
+            || cache->size(1) != physical_pages || cache->size(2) != block_size
             || cache->size(3) == 0 || cache->size(4) == 0) {
 #endif
             throw std::invalid_argument("paged prepare requires ordinary contiguous KV caches");
@@ -107,6 +113,15 @@ inline std::vector<infinilm::runtime::Tensor> paged_prepare_views(
     views.reserve(active_layers);
     for (const auto &cache : context.kv_cache_vec) {
         if (cache) {
+            if (packed) {
+                views.push_back(cache->narrow({{1, 0, prepare_blocks}, {2, 1, 1}}));
+                // Offset one uses K and V vectors 16..31 and 80..95,
+                // respectively, in the first group of every head.
+                auto storage = cache->narrow({{0, 0, 1}, {1, 0, 2 * prepare_blocks}});
+                auto heads = storage->view({prepare_blocks, 8, 128, 512});
+                views.push_back(heads->narrow({{2, 0, 2}, {3, 128, 128}}));
+                continue;
+            }
 #if defined(INFINILM_V4_DYNAMIC_OFFSET)
             if (cache->ndim() == 5) {
                 views.push_back(cache->narrow(

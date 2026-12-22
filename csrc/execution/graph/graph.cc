@@ -1,4 +1,13 @@
+#include "../../cache/moore_decode.hpp"
 #include "graph_manager.hpp"
+#if defined(__GNUC__) && __has_include(<base/moore_capture_sequence.h>)
+#include <base/moore_capture_sequence.h>
+#define INFINILM_HAS_MOORE_CAPTURE
+namespace infini::ops::moore_capture {
+bool TryLowerGate(const std::any &, const std::any &, void *, void *) __attribute__((weak));
+bool TryLower(const std::any &, const std::any &, const std::any &, void *, void *) __attribute__((weak));
+} // namespace infini::ops::moore_capture
+#endif
 
 #include "runtime/runtime.hpp"
 #include "runtime/utils.hpp"
@@ -344,6 +353,16 @@ void Graph::instantiate(const infini::ops::HostInputLookup &host_input) {
         segment->device_graph_->device_index = current_device.index();
         segment->device_graph_->stream = runtime_lease_->stream();
 
+#ifdef INFINILM_HAS_MOORE_CAPTURE
+        size_t fused = 0, candidates = 0, gate_inputs = 0;
+        const bool lower_qkv = infinilm::moore::fuse_qkv() && infini::ops::moore_capture::TryLower;
+        const bool lower_gate = infinilm::moore::fuse_gate_input() && infini::ops::moore_capture::TryLowerGate;
+        if (current_device.type() == infinilm::runtime::Device::Type::kMoore && (lower_qkv || lower_gate)) {
+            // A pinned graph address may be in the free list after commit_pin_mode().
+            // This scratch must remain private even across replays.
+            segment->rewrite_scratch = runtime_lease_->allocateParameterMemory(infini::ops::moore_capture::kScratch);
+        }
+#endif
         StreamCaptureGuard capture_guard{segment->device_graph_->stream};
         execution_report_.capture_attempted = true;
         auto begin_status = capture_guard.begin();
@@ -352,7 +371,30 @@ void Graph::instantiate(const infini::ops::HostInputLookup &host_input) {
                                      + std::to_string(static_cast<int>(begin_status)) + ")");
         }
 
-        for (const auto &op : segment->ops) {
+        for (size_t idx = 0; idx < segment->ops.size(); ++idx) {
+            const auto &op = segment->ops[idx];
+#ifdef INFINILM_HAS_MOORE_CAPTURE
+            // Both rewrites consume their scratch in full on the capture stream
+            // before any subsequent operator can reuse it.
+            if (lower_gate && segment->rewrite_scratch && idx + 1 < segment->ops.size() && op->capture_args.has_value()
+                && segment->ops[idx + 1]->capture_args.has_value()
+                && infini::ops::moore_capture::TryLowerGate(op->capture_args, segment->ops[idx + 1]->capture_args,
+                                                            segment->rewrite_scratch->data(), runtime_lease_->stream())) {
+                ++gate_inputs;
+                ++idx;
+                continue;
+            }
+            if (lower_qkv && segment->rewrite_scratch && idx + 2 < segment->ops.size() && op->capture_args.has_value()
+                && segment->ops[idx + 1]->capture_args.has_value() && segment->ops[idx + 2]->capture_args.has_value()) {
+                ++candidates;
+                if (infini::ops::moore_capture::TryLower(op->capture_args, segment->ops[idx + 1]->capture_args,
+                                                         segment->ops[idx + 2]->capture_args, segment->rewrite_scratch->data(), runtime_lease_->stream())) {
+                    ++fused;
+                    idx += 2;
+                    continue;
+                }
+            }
+#endif
 #if defined(INFINILM_V4_FULL_INT8)
             op->capture(segment->device_graph_->updates, workspace_.get());
 #else
@@ -361,6 +403,16 @@ void Graph::instantiate(const infini::ops::HostInputLookup &host_input) {
         }
 
         auto end_status = capture_guard.end(&segment->device_graph_->graph);
+#ifdef INFINILM_HAS_MOORE_CAPTURE
+        if (std::getenv("INFINICORE_GRAPH_DEBUG") != nullptr) {
+            if (lower_gate) {
+                fprintf(stderr, "Moore gate input tiles=%zu\n", gate_inputs);
+            }
+            if (lower_qkv) {
+                fprintf(stderr, "Moore QKV scratch=%d candidates=%zu lowered=%zu\n", int(bool(segment->rewrite_scratch)), candidates, fused);
+            }
+        }
+#endif
         if (end_status != rt_runtime::kSuccess) {
             // A failed StreamEndCapture may leave the device stream in an
             // error state. Replaying on that stream would not be a safe

@@ -1,4 +1,5 @@
 #pragma once
+#include "../../cache/moore_decode.hpp"
 
 #include "runtime/runtime.hpp"
 #include "runtime/tensor.hpp"
@@ -60,6 +61,15 @@ inline void initialize_paged_prepare_metadata(
 #endif
     for (size_t row = 0; row < batch; ++row) {
         table[row * blocks->size(1)] = static_cast<int32_t>(row);
+        // The private warmup uses the second slot so the first-append path
+        // never clears an existing tile. Replay always uses caller slots.
+        if (infinilm::moore::private_paged_cache()) {
+            if (block_size != 256 || slots->size(0) != batch) {
+                throw std::invalid_argument("Unsupported private cache warmup");
+            }
+            positions[row] = static_cast<int64_t>(row * block_size + 1);
+            continue;
+        }
 #if defined(INFINILM_V4_DYNAMIC_OFFSET)
         for (size_t token = 0; token < tokens_per_request; ++token) {
             positions[row * tokens_per_request + token] = static_cast<int64_t>(row * block_size + token);

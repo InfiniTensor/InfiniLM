@@ -103,29 +103,36 @@ def _prefill_by_request(
     rows_per_batch,
 ):
     """Prefill complete rows in groups while keeping their global KV slots."""
-    outputs = []
+    outputs = None
     for start in range(0, batch_size, rows_per_batch):
         rows = min(rows_per_batch, batch_size - start)
         offset = start * seq_len
         tokens = rows * seq_len
         # Every prompt has the same length. Offsets within a submission
         # restart at zero, while page IDs and physical slots stay global.
-        outputs.append(
-            engine(
-                input_ids=input_ids.narrow(1, offset, tokens),
-                position_ids=position_ids.narrow(0, offset, tokens),
-                past_kv_lengths=past_kv_lengths.narrow(0, start, rows),
-                total_kv_lengths=total_kv_lengths.narrow(0, start, rows),
-                input_offsets=input_offsets.narrow(0, 0, rows + 1),
-                cu_seqlens=cu_seqlens.narrow(0, 0, rows + 1),
-                block_tables=block_tables.narrow(0, start, rows),
-                slot_mapping=slot_mapping.narrow(0, offset, tokens),
-                temperature=generation_config.temperature,
-                top_k=generation_config.top_k,
-                top_p=generation_config.top_p,
-            )
+        ids = engine(
+            input_ids=input_ids.narrow(1, offset, tokens),
+            position_ids=position_ids.narrow(0, offset, tokens),
+            past_kv_lengths=past_kv_lengths.narrow(0, start, rows),
+            total_kv_lengths=total_kv_lengths.narrow(0, start, rows),
+            input_offsets=input_offsets.narrow(0, 0, rows + 1),
+            cu_seqlens=cu_seqlens.narrow(0, 0, rows + 1),
+            block_tables=block_tables.narrow(0, start, rows),
+            slot_mapping=slot_mapping.narrow(0, offset, tokens),
+            temperature=generation_config.temperature,
+            top_k=generation_config.top_k,
+            top_p=generation_config.top_p,
         )
-    return infinicore.cat(outputs, dim=0)
+        # The output_ids binding can keep the entire forward result alive,
+        # including this group's device hidden states. Keep only the sampled
+        # IDs while processing the following groups.
+        if outputs is None:
+            outputs = infinicore.empty(
+                [batch_size, *ids.shape[1:]], dtype=ids.dtype, device=ids.device
+            )
+        outputs.narrow(0, start, rows).copy_(ids)
+        del ids
+    return outputs
 
 
 def _apply_torch_dtype_defaults(config: dict) -> dict:
@@ -1998,6 +2005,16 @@ class InferEngine(_infinilm.InferEngine):
             max_blocks_per_batch = (
                 initial_seqlen + generation_config.max_new_tokens + paged_block_size - 1
             ) // paged_block_size
+
+            if os.getenv("INFINILM_MOORE_PRIVATE_PAGED_KV") == "1":
+                # The extra physical page stores metadata, never request data.
+                # Count the reservation of each row, including its partial page.
+                required = batch_size * max_blocks_per_batch
+                available = self.get_cache_config().num_blocks()
+                if required > available:
+                    raise ValueError(
+                        f"Generation requires {required} KV pages, only {available} available"
+                    )
 
             block_tables_list = [
                 list(range(i * max_blocks_per_batch, (i + 1) * max_blocks_per_batch))

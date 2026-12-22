@@ -55,7 +55,7 @@ public:
                                                                                         infinilm::runtime::Tensor &kv_cache,
                                                                                         const infinilm::runtime::Tensor slot_mapping,
                                                                                         infinilm::runtime::Runtime &runtime,
-                                                                                        const QkNormRopeUpdate *transform = nullptr) const;
+                                                                                        const QkNormRopeUpdate *transform = nullptr, bool packed = false) const;
 
 private:
     size_t num_heads_;

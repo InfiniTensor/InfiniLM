@@ -1,3 +1,4 @@
+#include "../cache/moore_decode.hpp"
 #if defined(INFINILM_V4_CHANNEL_INT8)
 #include <cstdlib>
 #include <string_view>
@@ -541,6 +542,9 @@ bool RankWorker::drain_nsa_owner_noexcept() noexcept {
 }
 
 std::vector<infinilm::runtime::Tensor> RankWorker::get_kv_cache() {
+    if (infinilm::moore::private_paged_cache()) {
+        throw std::runtime_error("Experimental private KV cannot be exported");
+    }
     std::unique_lock<std::mutex> lk(mutex_);
     if (nsa_pool_epoch_) {
         throw std::invalid_argument("NSA borrowed KV writer unsupported");
@@ -714,6 +718,11 @@ void RankWorker::thread_loop() {
         std::unordered_map<size_t, infinilm::runtime::Tensor> mtp_single_draft_offsets;
 #endif
 
+        const char *trim_option = std::getenv("INFINILM_MOORE_TRIM_ON_GROWTH");
+        const bool trim_on_growth = runtime_->device().type() == infinilm::runtime::Device::Type::kMoore
+                                 && infinilm::moore::private_paged_cache() && trim_option && std::string(trim_option) == "1";
+        size_t largest_submission = 0;
+
         // Main loop: wait for jobs or exit
         while (true) {
             Command local_cmd = Command::INIT;
@@ -878,6 +887,17 @@ void RankWorker::thread_loop() {
                 cv_.notify_all();
             } else if (local_cmd == Command::RUN) {
                 try {
+                    // Larger prefills use different pool size classes. Discard
+                    // idle blocks from smaller submissions once at each new
+                    // high-water mark. Graph-pinned and live buffers stay valid.
+                    if (trim_on_growth && local_args.input_ids && *local_args.input_ids) {
+                        const size_t tokens = (*local_args.input_ids)->numel();
+                        if (tokens > largest_submission) {
+                            runtime_->syncStream();
+                            runtime_->trimMemory();
+                            largest_submission = tokens;
+                        }
+                    }
                     if (nsa_pool_epoch_) {
                         nsa_drain_required_ = true;
                     }

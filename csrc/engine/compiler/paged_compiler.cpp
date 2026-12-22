@@ -1,4 +1,5 @@
 #include "paged_compiler.hpp"
+#include "../../cache/moore_decode.hpp"
 #if defined(INFINILM_V4_DYNAMIC_OFFSET)
 #include "../../models/deepseek_v4/deepseek_v4_cache.hpp"
 #endif
@@ -909,6 +910,10 @@ void PagedCompiler::compile() {
                 std::make_pair(b, size_t{0}),
                 capture_decode(b, graph_blocks_per_request, candidate_holder, 0));
 #if !defined(INFINILM_V4_DYNAMIC_OFFSET) && !defined(INFINILM_V4_FULL_INT8)
+            if (infinilm::moore::private_paged_cache() && graph_blocks_per_request > infinilm::moore::kPlainPages) {
+                candidate_decode.emplace(std::make_pair(b, size_t{4096}),
+                                         capture_decode(b, infinilm::moore::kPlainPages, candidate_holder, 0));
+            }
             // A one-page table avoids dispatching empty MHA splits on short
             // sequences. Keep the full-width graph for all other layouts.
             if (b >= 8 && b <= 16 && graph_blocks_per_request > 1 && graph_blocks_per_request <= 32
@@ -1223,6 +1228,12 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
         }
         selected_result = &general_result->second;
 #if !defined(INFINILM_V4_DYNAMIC_OFFSET) && !defined(INFINILM_V4_FULL_INT8)
+        if (infinilm::moore::private_paged_cache() && logical_bound == 0 && block_per_req <= infinilm::moore::kPlainPages) {
+            auto plain = compiled_map_decode_.find(std::make_pair(batch_size, size_t{4096}));
+            if (plain != compiled_map_decode_.end()) {
+                selected_result = &plain->second;
+            }
+        }
         if (logical_bound == 0 && block_per_req == 1 && batch_size >= 8) {
             const auto single = compiled_map_decode_.find(std::make_pair(batch_size, kBoundedDecodePageSize));
             if (single != compiled_map_decode_.end()

@@ -1,4 +1,5 @@
 #pragma once
+#include "../cache/moore_decode.hpp"
 
 #include "execution/graph/graph.hpp"
 #include "runtime/runtime.hpp"
@@ -6,6 +7,7 @@
 #include <infini/rt/device_guard.h>
 #include <tuning.h>
 
+#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -191,7 +193,7 @@ void submit(infinilm::runtime::Runtime &runtime, RecordingPolicy policy,
             };
         }
     }
-    runtime.addGraphOperator(std::make_shared<infinilm::execution::graph::RecordedCall>(
+    auto node = std::make_shared<infinilm::execution::graph::RecordedCall>(
         [recorded = std::move(recorded), instance = std::move(instance),
 #if defined(INFINILM_V4_DYNAMIC_OFFSET)
          workspace = std::move(workspace), owner = runtime.shared_from_this(), submission_stream](infini::ops::Handle &handle) mutable {
@@ -216,12 +218,48 @@ void submit(infinilm::runtime::Runtime &runtime, RecordingPolicy policy,
             std::apply([&](const auto &...args) { (*instance)(handle, args...); }, values);
         },
 #if defined(INFINILM_V4_FULL_INT8)
-        capture_safe, policy != RecordingPolicy::DeviceOnly, std::move(prepare_capture), shared_bytes));
+        capture_safe, policy != RecordingPolicy::DeviceOnly, std::move(prepare_capture), shared_bytes);
 #elif defined(INFINILM_V4_DYNAMIC_OFFSET)
-        capture_safe, !parallel_region && policy != RecordingPolicy::DeviceOnly, std::move(prepare_capture)));
+        capture_safe, !parallel_region && policy != RecordingPolicy::DeviceOnly, std::move(prepare_capture));
 #else
-        capture_safe, policy != RecordingPolicy::DeviceOnly, std::move(prepare_capture)));
+        capture_safe, policy != RecordingPolicy::DeviceOnly, std::move(prepare_capture));
 #endif
+#if defined(INFINI_OPS_BASE_LINEAR_H_) && defined(INFINI_OPS_BASE_ROTARY_EMBEDDING_H_) && defined(INFINI_OPS_BASE_RESHAPE_AND_CACHE_FLASH_H_) && !defined(INFINILM_V4_DYNAMIC_OFFSET)
+    if constexpr (std::is_same_v<OpsKey, infini::ops::Linear>
+                  || std::is_same_v<OpsKey, infini::ops::RotaryEmbedding>
+                  || std::is_same_v<OpsKey, infini::ops::ReshapeAndCacheFlash>) {
+        if (capture_safe && runtime.device().type() == infinilm::runtime::Device::Type::kMoore
+            && infinilm::moore::fuse_qkv()
+            && (!std::is_same_v<OpsKey, infini::ops::Linear> || config.implementation_index() == 3)) {
+            node->capture_args = views;
+#if defined(INFINI_OPS_PACKED_KV_WRITE)
+            if constexpr (std::is_same_v<OpsKey, infini::ops::ReshapeAndCacheFlash>) {
+                if (dynamic_cast<const infini::ops::internal::PackedKvWriteConfig *>(&config)) {
+                    node->capture_args = std::make_pair(views, true);
+                }
+            }
+#endif
+        }
+    }
+#endif
+#if !defined(INFINILM_V4_DYNAMIC_OFFSET)
+#if defined(INFINI_OPS_BASE_MUSA_FUSED_ALLREDUCE_RESIDUAL_RMS_NORM_NO_RAW_H_)
+    if constexpr (std::is_same_v<OpsKey, infini::ops::MusaFusedAllreduceResidualRmsNormNoRaw>) {
+        if (capture_safe && runtime.device().type() == infinilm::runtime::Device::Type::kMoore && infinilm::moore::fuse_gate_input()) {
+            node->capture_args = views;
+        }
+    }
+#endif
+#if defined(INFINI_OPS_PACKED_GATE_UP)
+    if constexpr (std::is_same_v<OpsKey, infini::ops::internal::GateUpSwiglu>) {
+        if (capture_safe && config.implementation_index() == 2
+            && runtime.device().type() == infinilm::runtime::Device::Type::kMoore && infinilm::moore::fuse_gate_input()) {
+            node->capture_args = views;
+        }
+    }
+#endif
+#endif
+    runtime.addGraphOperator(std::move(node));
 }
 
 #if defined(INFINILM_V4_FULL_INT8)
