@@ -87,6 +87,47 @@ class _PagedDecodeMetadataBuffers:
         )
 
 
+def _prefill_by_request(
+    engine,
+    input_ids,
+    position_ids,
+    past_kv_lengths,
+    total_kv_lengths,
+    input_offsets,
+    cu_seqlens,
+    block_tables,
+    slot_mapping,
+    generation_config,
+    batch_size,
+    seq_len,
+    rows_per_batch,
+):
+    """Prefill complete rows in groups while keeping their global KV slots."""
+    outputs = []
+    for start in range(0, batch_size, rows_per_batch):
+        rows = min(rows_per_batch, batch_size - start)
+        offset = start * seq_len
+        tokens = rows * seq_len
+        # Every prompt has the same length. Offsets within a submission
+        # restart at zero, while page IDs and physical slots stay global.
+        outputs.append(
+            engine(
+                input_ids=input_ids.narrow(1, offset, tokens),
+                position_ids=position_ids.narrow(0, offset, tokens),
+                past_kv_lengths=past_kv_lengths.narrow(0, start, rows),
+                total_kv_lengths=total_kv_lengths.narrow(0, start, rows),
+                input_offsets=input_offsets.narrow(0, 0, rows + 1),
+                cu_seqlens=cu_seqlens.narrow(0, 0, rows + 1),
+                block_tables=block_tables.narrow(0, start, rows),
+                slot_mapping=slot_mapping.narrow(0, offset, tokens),
+                temperature=generation_config.temperature,
+                top_k=generation_config.top_k,
+                top_p=generation_config.top_p,
+            )
+        )
+    return infinicore.cat(outputs, dim=0)
+
+
 def _apply_torch_dtype_defaults(config: dict) -> dict:
     if config.get("torch_dtype") is None:
         config["torch_dtype"] = config.get("dtype") or _MODEL_DEFAULTS.get(
@@ -1975,6 +2016,26 @@ class InferEngine(_infinilm.InferEngine):
                     [[row] for row in range(batch_size)], dtype=infinicore.int32
                 )
 
+        prefill_rows = initial_batch_size
+        if (
+            self.enable_paged_attn
+            and initial_batch_size > 1
+            and initial_seqlen > 1
+            and generation_config.top_k == 1
+            and self.position_id_axes == 1
+            and mamba_state_indices is None
+            and prompt_position_ids is None
+            and pixel_values is None
+            and image_bound is None
+            and tgt_sizes is None
+            and image_grid_thw is None
+            and image_req_ids is None
+        ):
+            budget = int(os.getenv("INFINILM_MAX_NUM_BATCHED_TOKENS", "0"))
+            if budget > 0:
+                # Never split the tokens of an individual prompt.
+                prefill_rows = max(1, budget // initial_seqlen)
+
         decode_metadata = None
         for iter in range(0, generation_config.max_new_tokens):
             if _measure_and_log_time:
@@ -2102,26 +2163,43 @@ class InferEngine(_infinilm.InferEngine):
                     dtype=infinicore.int32,
                 )
 
-            output_id = self(
-                input_ids=input_ids,
-                pixel_values=pixel_values if iter == 0 else None,
-                position_ids=position_ids,
-                past_kv_lengths=past_kv_lengths,
-                total_kv_lengths=total_kv_lengths,
-                input_offsets=input_offsets,
-                cu_seqlens=cu_seqlens,
-                block_tables=block_tables,
-                slot_mapping=slot_mapping,
-                mamba_init_state_indices=mamba_init_state_indices,
-                mamba_final_state_indices=mamba_final_state_indices,
-                image_bound=image_bound if iter == 0 else None,
-                tgt_sizes=tgt_sizes if iter == 0 else None,
-                image_grid_thw=image_grid_thw if iter == 0 else None,
-                image_req_ids=image_req_ids if iter == 0 else None,
-                temperature=generation_config.temperature,
-                top_k=generation_config.top_k,
-                top_p=generation_config.top_p,
-            )
+            if iter == 0 and prefill_rows < batch_size:
+                output_id = _prefill_by_request(
+                    self,
+                    input_ids,
+                    position_ids,
+                    past_kv_lengths,
+                    total_kv_lengths,
+                    input_offsets,
+                    cu_seqlens,
+                    block_tables,
+                    slot_mapping,
+                    generation_config,
+                    batch_size,
+                    seq_len,
+                    prefill_rows,
+                )
+            else:
+                output_id = self(
+                    input_ids=input_ids,
+                    pixel_values=pixel_values if iter == 0 else None,
+                    position_ids=position_ids,
+                    past_kv_lengths=past_kv_lengths,
+                    total_kv_lengths=total_kv_lengths,
+                    input_offsets=input_offsets,
+                    cu_seqlens=cu_seqlens,
+                    block_tables=block_tables,
+                    slot_mapping=slot_mapping,
+                    mamba_init_state_indices=mamba_init_state_indices,
+                    mamba_final_state_indices=mamba_final_state_indices,
+                    image_bound=image_bound if iter == 0 else None,
+                    tgt_sizes=tgt_sizes if iter == 0 else None,
+                    image_grid_thw=image_grid_thw if iter == 0 else None,
+                    image_req_ids=image_req_ids if iter == 0 else None,
+                    temperature=generation_config.temperature,
+                    top_k=generation_config.top_k,
+                    top_p=generation_config.top_p,
+                )
             if _v4_profile == "channel_int8":
                 should_stop = False
                 if check_eos:
