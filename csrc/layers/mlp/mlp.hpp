@@ -60,6 +60,8 @@ protected:
     size_t intermediate_size_;
     bool use_bias_;
     infinilm::runtime::Tensor packed_gate_up_;
+    size_t layer_idx_;
+    infinilm::runtime::Tensor packed_down_;
 };
 
 } // namespace infinilm::layers::mlp

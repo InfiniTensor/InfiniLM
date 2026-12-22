@@ -9,6 +9,7 @@
 #include "fused_activation.hpp"
 #include "runtime/runtime.hpp"
 #include <algorithm>
+#include <charconv>
 #include <cstdlib>
 #include <exception>
 #include <limits>
@@ -18,8 +19,7 @@ namespace infinilm::layers::mlp {
 
 MLP::MLP(infinilm::runtime::Runtime &runtime, std::shared_ptr<config::ModelConfig> model_config,
          size_t layer_idx, const engine::distributed::RankInfo &rank_info,
-         backends::AttentionBackend attention_backend, const layers::moe::EPConfig &ep_config) {
-    (void)layer_idx;
+         backends::AttentionBackend attention_backend, const layers::moe::EPConfig &ep_config) : layer_idx_(layer_idx) {
     (void)attention_backend;
     (void)ep_config; // MLP does not consume EP resources.
     runtime.assertOwnerThread();
@@ -67,6 +67,7 @@ MLP::MLP(infinilm::runtime::Runtime &runtime, std::shared_ptr<config::ModelConfi
 void MLP::process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) {
     runtime.assertOwnerThread();
     packed_gate_up_ = {};
+    packed_down_ = {};
 #if defined(INFINI_OPS_PACKED_GATE_UP)
     using Layout = infini::ops::internal::PackedGateUp;
     using Op = infini::ops::internal::GateUpSwiglu;
@@ -90,7 +91,7 @@ void MLP::process_weights_after_loading(infinilm::runtime::Runtime &runtime, boo
         throw std::logic_error("Invalid runtime for gate/up weight preparation");
     }
     // Keep the original checkpoint layout for prefill and eager calls.
-    auto packed = runtime::Tensor::empty(runtime, {weight->size(0), Layout::kStride}, runtime::DataType::kUInt8);
+    auto packed = runtime::Tensor::empty_parameter(runtime, {weight->size(0), Layout::kStride}, runtime::DataType::kUInt8);
     try {
         Layout::Prepare(execution::detail::view(weight), execution::detail::view(packed), reinterpret_cast<void *>(runtime.stream()));
         runtime.syncStream();
@@ -103,6 +104,49 @@ void MLP::process_weights_after_loading(infinilm::runtime::Runtime &runtime, boo
         throw;
     }
     packed_gate_up_ = std::move(packed);
+#if defined(INFINI_OPS_PACKED_DOWN)
+    using Down = infini::ops::internal::PackedDownConfig;
+    // Each additional down matrix is optional. Bound the device memory
+    // spent on this representation by the number of layers requested.
+    const auto *down_opt = std::getenv("INFINILM_MOORE_PACKED_DOWN_LAYERS");
+    if (!down_opt) {
+        return;
+    }
+    const auto *end = down_opt + std::string_view(down_opt).size();
+    size_t layers = 0;
+    const auto parsed = std::from_chars(down_opt, end, layers);
+    if (parsed.ptr != end || parsed.ec != std::errc{}) {
+        throw std::invalid_argument("Invalid INFINILM_MOORE_PACKED_DOWN_LAYERS");
+    }
+    if (layer_idx_ >= layers || std::find(slots.begin(), slots.end(), 2) == slots.end()
+        || down_proj_->get_quantization()->get_quant_scheme() != quantization::QuantScheme::NONE
+        || down_proj_->alpha() != 1.0f || down_proj_->output_dtype() != runtime::DataType::kBFloat16) {
+        return;
+    }
+    const auto linear = infini::ops::Linear::active_implementation_indices(runtime.device().type());
+    if (std::find(linear.begin(), linear.end(), 1) == linear.end()) {
+        return;
+    }
+    const auto down = down_proj_->weight();
+    if (!down || down->device() != runtime.device() || down->dtype() != runtime::DataType::kBFloat16
+        || !down->is_contiguous() || down->ndim() != 2 || down->size(0) != hidden_size_ || down->size(1) != weight->size(0) / 2
+        || down->size(1) > Down::kMaxChannels || reinterpret_cast<uintptr_t>(down->data()) % 16) {
+        return;
+    }
+    auto storage = runtime::Tensor::empty_parameter(runtime, {hidden_size_, Down::Width(down->size(1))}, down->dtype());
+    try {
+        Down::Prepare(execution::detail::view(down), execution::detail::view(storage), reinterpret_cast<void *>(runtime.stream()));
+        runtime.syncStream();
+    } catch (...) {
+        try {
+            runtime.syncStream();
+        } catch (...) {
+            std::terminate();
+        }
+        throw;
+    }
+    packed_down_ = std::move(storage);
+#endif
 #endif
 }
 
@@ -110,15 +154,32 @@ infinilm::runtime::Tensor MLP::forward(infinilm::runtime::Runtime &runtime,
                                        const infinilm::runtime::Tensor &hidden_states, bool local) const {
     runtime::Tensor intermediate;
 #if defined(INFINI_OPS_PACKED_GATE_UP)
-    // The packed kernel uses a 16-row tile. At low utilization its
-    // preparation and synchronization cost outweighs the smaller reads.
+    // Use the smaller batch range only with tiled activation and down projection.
+    const size_t minimum_rows = (local && packed_down_) ? 4 : 8;
     if (packed_gate_up_ && runtime.isGraphRecording() && hidden_states->dtype() == runtime::DataType::kBFloat16
         && hidden_states->is_contiguous() && hidden_states->ndim() >= 1 && hidden_states->shape().back() == hidden_size_
-        && hidden_states->numel() >= 8 * hidden_size_ && hidden_states->numel() <= 16 * hidden_size_
+        && hidden_states->numel() >= minimum_rows * hidden_size_ && hidden_states->numel() <= 16 * hidden_size_
         && reinterpret_cast<uintptr_t>(hidden_states->data()) % 16 == 0) {
         auto shape = hidden_states->shape();
         shape.back() = packed_gate_up_->size(0) / 2;
         const auto rows = hidden_states->numel() / hidden_size_;
+#if defined(INFINI_OPS_PACKED_DOWN)
+        // The peer reduction consumes the local output. Other paths still
+        // use RowParallelLinear so the all-reduce is never bypassed.
+        if (local && packed_down_) {
+            constexpr size_t tile_rows = infini::ops::internal::PackedDownConfig::kTileRows;
+            const auto width = packed_down_->size(1);
+            auto tile = runtime::Tensor::empty(runtime, {tile_rows, width}, hidden_states->dtype());
+            auto output = runtime::Tensor::empty(runtime, {tile_rows, hidden_size_}, hidden_states->dtype());
+            infini::ops::Config gate;
+            gate.set_implementation_index(2);
+            execution::submit<infini::ops::internal::GateUpSwiglu>(
+                runtime, gate, hidden_states->view({rows, hidden_size_}), packed_gate_up_, tile);
+            execution::submit<infini::ops::Linear>(
+                runtime, infini::ops::internal::PackedDownConfig{}, tile, packed_down_, std::optional<runtime::Tensor>{}, output);
+            return output->narrow({{0, 0, rows}})->view(hidden_states->shape());
+        }
+#endif
         intermediate = runtime::Tensor::empty(runtime, shape, hidden_states->dtype());
         infini::ops::Config config;
         config.set_implementation_index(1);
