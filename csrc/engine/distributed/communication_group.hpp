@@ -16,16 +16,11 @@ namespace infinilm::engine::distributed {
 
 // LM submission boundary: caller allocates the output and owns the topology.
 // Communicators are borrowed from CommunicationGroup. Models and all recorded
-// calls must be drained/destroyed before their group (InferEngine enforces this).
+// calls must be drained before their group. After the terminal drain, Ascend
+// retires communicators before releasing the inactive graph handles.
 void allreduce_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor output,
                 const infinilm::runtime::Tensor &input, infinicclRedOp_t op,
                 infinicclComm_t communicator);
-#if defined(INFINILM_V4_BLOCK_FP8)
-bool supports_moore_post(infinicclComm_t communicator);
-void allreduce_mhc_post_(runtime::Runtime &runtime, runtime::Tensor output, const runtime::Tensor &input,
-                         const runtime::Tensor &residual, const runtime::Tensor &post, const runtime::Tensor &comb,
-                         infinicclComm_t communicator);
-#endif
 void allgather_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor output,
                 const infinilm::runtime::Tensor &input, infinicclComm_t communicator);
 void reduce_scatter_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor output,
@@ -67,6 +62,8 @@ struct RankInfo {
     int tp_rank;
     // Local communicator for current node
     infinicclComm_t comm;
+    // Unique process-local identity for registered peer-memory operators.
+    int64_t atomic_peer_group = 0;
     // Inter-node pipeline parallelism size
     int pp_size;
     // Inter-node pipeline parallelism stage number of this node
@@ -105,7 +102,8 @@ struct RankInfo {
 // The communication group managed by model infer engine
 class CommunicationGroup {
 public:
-    explicit CommunicationGroup(const DistConfig &dist_config, infinilm::runtime::Device::Type device_type);
+    explicit CommunicationGroup(const DistConfig &dist_config, infinilm::runtime::Device::Type device_type,
+                                bool init_by_rank = false);
     CommunicationGroup(const CommunicationGroup &) = delete;
     CommunicationGroup &operator=(const CommunicationGroup &) = delete;
     CommunicationGroup(CommunicationGroup &&) = delete;
@@ -117,9 +115,12 @@ public:
 
     int tp_size() const;
 
+    // Terminal only. No worker may submit another collective after this call.
+    void retire_ascend_communicators() noexcept;
     ~CommunicationGroup();
 
 protected:
+    int64_t atomic_peer_group_ = 0;
     DistConfig dist_config_;
     infinilm::runtime::Device::Type device_type_;
     parallel::Topology topology_;

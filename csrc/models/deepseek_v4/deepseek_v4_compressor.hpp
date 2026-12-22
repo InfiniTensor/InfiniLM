@@ -1,10 +1,11 @@
-#if defined(INFINILM_V4_BLOCK_FP8)
 #pragma once
+
+#include <infini/ops.h>
 
 #include "../../cache/deepseek_v4_cache.hpp"
 #include "../../weights/weights.hpp"
 
-namespace infinilm::models::deepseek_v4 {
+namespace infinilm::models::deepseek_v4::fp8 {
 class DeepseekV4Compressor : public weights::ModelWeights {
 public:
     DeepseekV4Compressor(runtime::Runtime &runtime, const config::ModelConfig &config, size_t ratio, size_t dim,
@@ -32,5 +33,4 @@ private:
     bool indexer_;
     runtime::Tensor ape_, norm_, norm_fp32_;
 };
-} // namespace infinilm::models::deepseek_v4
-#endif
+} // namespace infinilm::models::deepseek_v4::fp8

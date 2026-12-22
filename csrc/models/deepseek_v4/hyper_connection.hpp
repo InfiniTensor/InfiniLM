@@ -1,4 +1,3 @@
-#if defined(INFINILM_V4_CHANNEL_INT8)
 #pragma once
 
 #include "runtime/tensor.hpp"
@@ -29,4 +28,3 @@ runtime::Tensor hyper_connection_head(
     const runtime::Tensor &bias, double norm_epsilon, double mix_epsilon);
 
 } // namespace infinilm::models::deepseek_v4
-#endif

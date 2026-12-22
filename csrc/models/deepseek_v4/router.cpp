@@ -1,4 +1,3 @@
-#if defined(INFINILM_V4_CHANNEL_INT8)
 #include "router.hpp"
 
 #include "execution/submit.hpp"
@@ -108,4 +107,3 @@ RoutedExperts route_experts(
 }
 
 } // namespace infinilm::models::deepseek_v4
-#endif

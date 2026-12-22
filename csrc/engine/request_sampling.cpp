@@ -41,32 +41,18 @@ void sample_request_token(
     if (greedy) {
         INFINILM_ASSERT((logits->ndim() == 1 || batched) && logits->numel() > 0);
         INFINILM_ASSERT(indices->numel() == num_rows);
-#if defined(INFINILM_V4_BLOCK_FP8)
-        // Prefer a batched reduction when the provider supports it.
-        // Scalar-only providers keep the per-row reduction.
-#elif defined(INFINILM_V4_FULL_INT8)
-#else
-        // Provider Argmax supports the common one-dimensional reduction. Keep
-        // each result scalar (including B=1), matching a full-row reduction.
-#endif
         auto flat_indices = indices->view({num_rows});
-#if defined(INFINILM_V4_BLOCK_FP8)
         const auto config = infini::ops::Argmax::DefaultConfig(device_type);
-        if (batched && infini::ops::Argmax::CanMake(config, execution::detail::view(logits), std::optional<int64_t>{1}, false, execution::detail::view(flat_indices))) {
-            execution::submit<infini::ops::Argmax>(runtime, config, logits,
-                                                   std::optional<int64_t>{1}, false, flat_indices);
+        const std::optional<int64_t> axis = device_type == Device::Type::kCambricon ? -1 : 1;
+        const bool valid_batch = device_type != Device::Type::kAscend
+                              || (num_rows <= 32 && logits->is_contiguous() && flat_indices->is_contiguous()
+                                  && indices->dtype() == DataType::kInt64);
+        if (batched && valid_batch
+            && infini::ops::Argmax::CanMake(config, execution::detail::view(logits), axis, false, execution::detail::view(flat_indices))) {
+            execution::submit<infini::ops::Argmax>(runtime, execution::RecordingPolicy::AllowHostReplay,
+                                                   config, logits, axis, false, flat_indices);
             return;
         }
-#elif defined(INFINILM_V4_FULL_INT8)
-        if (batched && device_type == Device::Type::kCambricon) {
-            execution::submit<infini::ops::Argmax>(
-                runtime, execution::RecordingPolicy::AllowHostReplay,
-                infini::ops::Argmax::DefaultConfig(device_type),
-                logits, std::optional<int64_t>{-1}, false, flat_indices);
-            return;
-        }
-        // Other providers may only support reduction of a single row.
-#endif
         for (size_t row = 0; row < num_rows; ++row) {
             auto row_logits = batched
                                 ? logits->narrow({{0, row, 1}})->view({logits->size(1)})

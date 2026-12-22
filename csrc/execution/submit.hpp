@@ -6,6 +6,7 @@
 #include <infini/rt/device_guard.h>
 #include <tuning.h>
 
+#include <array>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -15,6 +16,21 @@
 #include <vector>
 
 namespace infinilm::execution {
+
+// Registrations are fixed for the lifetime of the loaded InfiniOps library.
+// Cache per device type so hot paths do not allocate a vector on every call.
+template <typename Op>
+bool has_implementation(infini::rt::Device::Type type) {
+    using Type = infini::rt::Device::Type;
+    static const auto available = [] {
+        std::array<bool, static_cast<size_t>(Type::kCount)> result{};
+        for (size_t i = 0; i < result.size(); ++i) {
+            result[i] = !Op::active_implementation_indices(static_cast<Type>(i)).empty();
+        }
+        return result;
+    }();
+    return available.at(static_cast<size_t>(type));
+}
 
 enum class RecordingPolicy { AllowHostReplay,
                              DeviceOnly,
@@ -146,11 +162,7 @@ infini::ops::Config implicit_config(infinilm::runtime::Device::Type device_type)
 
 // This boundary owns submission resources only. Callers allocate outputs and
 // supply the exact public Ops arguments/configuration; Ops owns computation.
-#if defined(INFINILM_V4_FULL_INT8)
 template <class OpsKey, bool ShareStreamWorkspace = false, class... Args>
-#else
-template <class OpsKey, class... Args>
-#endif
 void submit(infinilm::runtime::Runtime &runtime, RecordingPolicy policy,
             const infini::ops::Config &config,
             const Args &...args) {
@@ -167,14 +179,30 @@ void submit(infinilm::runtime::Runtime &runtime, RecordingPolicy policy,
     auto instance = std::shared_ptr<infini::ops::Operator<OpsKey>>{
         std::apply([&](const auto &...values) { return OpsKey::Make(config, values...); }, views)};
     const auto bytes = instance->workspace_size_in_bytes();
-#if defined(INFINILM_V4_FULL_INT8)
-    // Prepared CNNL I8Gemm consumes scratch only on the recording stream.
-    const auto shared_bytes = ShareStreamWorkspace ? bytes : 0;
-    auto workspace = bytes && !shared_bytes ? runtime.allocateMemory(bytes) : std::shared_ptr<infinilm::runtime::Memory>{};
-#else
-    auto workspace = bytes ? runtime.allocateMemory(bytes) : std::shared_ptr<infinilm::runtime::Memory>{};
-#endif
+    // Only operators consuming scratch on the recording stream may reuse the lease.
+    constexpr bool stream_local = std::is_same_v<OpsKey, infini::ops::I8Gemm>
+                               || std::is_same_v<OpsKey, infini::ops::W8a8ExpertsInfinilm>
+                               || std::is_same_v<OpsKey, infini::ops::C4IndexInfinilm>
+                               || std::is_same_v<OpsKey, infini::ops::SparseMlaInfinilm>;
+    const bool sequential = stream_local && runtime.reusesStreamScratch();
+    // Only primary work can reuse the graph scratch. An auxiliary branch
+    // can overlap it on replay even when recorded on the same stream.
+    const bool primary = runtime.graphSubmissionStream() == runtime.stream();
+    const auto shared_bytes = primary && (ShareStreamWorkspace || (sequential && !runtime.recordingAuxiliaryBranch())) ? bytes : 0;
+    std::shared_ptr<infinilm::runtime::Memory> workspace;
+    if (bytes && !shared_bytes) {
+        if (sequential && primary && runtime.recordingAuxiliaryBranch()) {
+            workspace = runtime.leaseGraphAuxScratch(bytes);
+        } else {
+            workspace = ShareStreamWorkspace ? runtime.auxiliaryWorkspace(bytes) : runtime.allocateMemory(bytes);
+        }
+    }
     auto recorded = std::make_tuple(detail::snapshot(runtime, args)...);
+    const auto submission_stream = runtime.graphSubmissionStream();
+    const bool parallel_region = runtime.recordingParallelRegion();
+    if (parallel_region && policy == RecordingPolicy::HostOnly) {
+        throw std::logic_error("parallel graph branches require capture-safe operators");
+    }
     const bool capture_safe = policy != RecordingPolicy::HostOnly && instance->capture_safe();
     std::function<bool(const infini::ops::HostInputLookup &)> prepare_capture;
     if (!capture_safe && policy != RecordingPolicy::HostOnly) {
@@ -186,10 +214,10 @@ void submit(infinilm::runtime::Runtime &runtime, RecordingPolicy policy,
     }
     runtime.addGraphOperator(std::make_shared<infinilm::execution::graph::RecordedCall>(
         [recorded = std::move(recorded), instance = std::move(instance),
-         workspace = std::move(workspace), owner = runtime.shared_from_this()](infini::ops::Handle &handle) mutable {
+         workspace = std::move(workspace), owner = runtime.shared_from_this(), submission_stream](infini::ops::Handle &handle) mutable {
             owner->assertOwnerThread();
             infini::rt::DeviceGuard guard{owner->device().type(), owner->device().index(), true};
-            handle.set_stream(owner->stream());
+            handle.set_stream(submission_stream);
             if (workspace) {
                 handle.set_workspace(workspace->data());
                 handle.set_workspace_size_in_bytes(workspace->size());
@@ -200,25 +228,13 @@ void submit(infinilm::runtime::Runtime &runtime, RecordingPolicy policy,
                                            recorded);
             std::apply([&](const auto &...args) { (*instance)(handle, args...); }, values);
         },
-#if defined(INFINILM_V4_FULL_INT8)
-        capture_safe, policy != RecordingPolicy::DeviceOnly, std::move(prepare_capture), shared_bytes));
-#else
-        capture_safe, policy != RecordingPolicy::DeviceOnly, std::move(prepare_capture)));
-#endif
+        capture_safe, !parallel_region && policy != RecordingPolicy::DeviceOnly, std::move(prepare_capture), shared_bytes));
 }
 
-#if defined(INFINILM_V4_FULL_INT8)
 template <class OpsKey, bool ShareStreamWorkspace = false, class... Args>
-#else
-template <class OpsKey, class... Args>
-#endif
 void submit(infinilm::runtime::Runtime &runtime, const infini::ops::Config &config,
             const Args &...args) {
-#if defined(INFINILM_V4_FULL_INT8)
     submit<OpsKey, ShareStreamWorkspace>(runtime, RecordingPolicy::AllowHostReplay, config, args...);
-#else
-    submit<OpsKey>(runtime, RecordingPolicy::AllowHostReplay, config, args...);
-#endif
 }
 
 } // namespace infinilm::execution

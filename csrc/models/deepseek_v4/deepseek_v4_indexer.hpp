@@ -1,10 +1,11 @@
-#if defined(INFINILM_V4_BLOCK_FP8)
 #pragma once
+
+#include <infini/ops.h>
 
 #include "../../layers/linear/base_linear.hpp"
 #include "deepseek_v4_compressor.hpp"
 
-namespace infinilm::models::deepseek_v4 {
+namespace infinilm::models::deepseek_v4::fp8 {
 struct DecodeGraphPlan;
 
 // Decode can reuse the same normalized block-FP8 query for both projections.
@@ -39,5 +40,4 @@ private:
     runtime::Tensor factors_;
     std::shared_ptr<DeepseekV4Compressor> compressor_;
 };
-} // namespace infinilm::models::deepseek_v4
-#endif
+} // namespace infinilm::models::deepseek_v4::fp8

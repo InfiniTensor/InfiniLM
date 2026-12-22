@@ -1,5 +1,6 @@
-#if defined(INFINILM_V4_BLOCK_FP8)
 #pragma once
+
+#include <infini/ops.h>
 
 #include "../../cache/deepseek_v4_cache.hpp"
 #include "../../execution/graph/graph.hpp"
@@ -13,7 +14,7 @@ namespace infinilm::global_state {
 struct StaticHostInputs;
 }
 
-namespace infinilm::models::deepseek_v4 {
+namespace infinilm::models::deepseek_v4::fp8 {
 enum class DecodeGraphRole { TargetVerify,
                              Draft,
                              Commit };
@@ -28,10 +29,8 @@ struct DecodeStaging {
     size_t used{0};
 };
 
-// Match the S5000's 56 MPs so a full MLA schedule fits in one wave.
-inline size_t mla_schedule_parts(runtime::Device::Type type) {
-    return type == runtime::Device::Type::kMoore ? 56 : 64;
-}
+// Number of independent partitions in the block-FP8 sparse MLA schedule.
+inline constexpr size_t kMlaScheduleParts = 56;
 
 struct DecodeAttentionMetadata {
     runtime::Tensor raw, extra, lengths, extra_lengths, write_slots, metadata, splits;
@@ -57,5 +56,4 @@ struct DecodeGraphPlan {
     InfinilmModel::Output output;
     void publish(const std::vector<cache::DeepseekV4Cache *> &states) const;
 };
-} // namespace infinilm::models::deepseek_v4
-#endif
+} // namespace infinilm::models::deepseek_v4::fp8

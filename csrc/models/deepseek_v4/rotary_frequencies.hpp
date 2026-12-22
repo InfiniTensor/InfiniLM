@@ -1,4 +1,3 @@
-#if defined(INFINILM_V4_CHANNEL_INT8)
 #pragma once
 
 #include "runtime/tensor.hpp"
@@ -24,4 +23,3 @@ runtime::Tensor make_rotary_frequencies(runtime::Runtime &runtime,
                                         bool split_cos_sin = false);
 
 } // namespace infinilm::models::deepseek_v4
-#endif

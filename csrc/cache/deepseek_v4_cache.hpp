@@ -1,4 +1,3 @@
-#if defined(INFINILM_V4_BLOCK_FP8)
 #pragma once
 
 #include "../config/model_config.hpp"
@@ -70,4 +69,3 @@ public:
     std::vector<std::shared_ptr<DeepseekV4Cache>> rows;
 };
 } // namespace infinilm::cache
-#endif

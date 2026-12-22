@@ -1,7 +1,6 @@
-#if defined(INFINILM_V4_CHANNEL_INT8)
 #include "rotary_frequencies.hpp"
 
-#include "base/deepseek_v4_rotary_frequencies.h"
+#include "base/rotary_frequencies_infinilm.h"
 #include "execution/submit.hpp"
 #include "runtime/runtime.hpp"
 
@@ -27,7 +26,7 @@ runtime::Tensor make_rotary_frequencies(runtime::Runtime &runtime,
         || beta_slow <= 0.0 || beta_fast <= beta_slow) {
         throw std::invalid_argument("Invalid DeepSeek V4 rotary frequency configuration");
     }
-    if (runtime.device().type() == runtime::Device::Type::kHygon) {
+    if (runtime.device().type() == runtime::Device::Type::kHygon || runtime.device().type() == runtime::Device::Type::kIluvatar) {
         double low = 0, high = 0;
         if (original_context) {
             constexpr double two_pi = 6.283185307179586476925286766559;
@@ -38,7 +37,7 @@ runtime::Tensor make_rotary_frequencies(runtime::Runtime &runtime,
             high = std::min(std::ceil(correction(beta_slow)), double(dim - 1));
         }
         auto result = runtime::Tensor::empty(runtime, {positions, dim}, runtime::DataType::kFloat32);
-        using Op = infini::ops::DeepseekV4RotaryFrequencies;
+        using Op = infini::ops::RotaryFrequenciesInfinilm;
         execution::submit<Op>(runtime, execution::RecordingPolicy::DeviceOnly,
                               Op::DefaultConfig(runtime.device().type()), result, theta, bool(original_context), low, high, factor, split_cos_sin);
         return result;
@@ -80,4 +79,3 @@ runtime::Tensor make_rotary_frequencies(runtime::Runtime &runtime,
 }
 
 } // namespace infinilm::models::deepseek_v4
-#endif

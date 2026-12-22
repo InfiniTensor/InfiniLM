@@ -1,4 +1,3 @@
-#if defined(INFINILM_V4_CHANNEL_INT8)
 #pragma once
 
 #include "runtime/tensor.hpp"
@@ -85,4 +84,3 @@ private:
 };
 
 } // namespace infinilm::engine
-#endif

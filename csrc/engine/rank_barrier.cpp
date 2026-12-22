@@ -63,7 +63,6 @@ bool RankBarrier::all(bool value) {
     return result;
 }
 
-#if defined(INFINILM_V4_CHANNEL_INT8)
 unsigned RankBarrier::common_decode_slots(unsigned slots) {
     std::unique_lock<std::mutex> lock(mutex_);
     if (!broken_) {
@@ -91,7 +90,6 @@ unsigned RankBarrier::common_decode_slots(unsigned slots) {
     return completed_decode_slots_;
 }
 
-#endif
 void RankBarrier::abort(std::exception_ptr error) noexcept {
     {
         std::lock_guard<std::mutex> lock(mutex_);

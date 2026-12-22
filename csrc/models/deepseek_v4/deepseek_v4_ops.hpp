@@ -1,11 +1,13 @@
-#if defined(INFINILM_V4_BLOCK_FP8)
 #pragma once
+
+#include <infini/ops.h>
 
 #include "../../engine/distributed/communication_group.hpp"
 #include "../../execution/submit.hpp"
+#include <base/peer_vocab_select_infinilm.h>
 #include <cmath>
 
-namespace infinilm::models::deepseek_v4 {
+namespace infinilm::models::deepseek_v4::fp8 {
 using runtime::DataType;
 using runtime::Runtime;
 using runtime::Tensor;
@@ -57,7 +59,8 @@ inline Tensor gather_logits(Runtime &runtime, const Tensor &local, const engine:
     return logits;
 }
 
-inline Tensor greedy_tokens(Runtime &runtime, const Tensor &logits, const engine::distributed::RankInfo &rank) {
+inline Tensor greedy_tokens(Runtime &runtime, const Tensor &logits, const engine::distributed::RankInfo &rank,
+                            const Tensor &peer_signals = {}) {
     auto tokens = Tensor::empty(runtime, {logits->size(0), logits->size(1)}, DataType::kInt64);
     const auto rows = tokens->numel(), width = logits->size(2);
     const auto local = logits->view({rows, width});
@@ -68,6 +71,13 @@ inline Tensor greedy_tokens(Runtime &runtime, const Tensor &logits, const engine
         using Op = infini::ops::VocabParallelArgmaxInfinilm;
         auto candidates = Tensor::empty(runtime, {rows, static_cast<size_t>(rank.tp_size), 2}, DataType::kFloat32);
         execution::submit<Op>(runtime, Op::DefaultConfig(type), local, tokens, static_cast<int64_t>(rank.tp_rank), candidates);
+        if (peer_signals && runtime.isGraphRecording() && rows <= 32) {
+            using Select = infini::ops::PeerVocabSelectInfinilm;
+            execution::submit<Select>(runtime, execution::RecordingPolicy::DeviceOnly, Select::DefaultConfig(type),
+                                      candidates, static_cast<int64_t>(width), peer_signals, rank.atomic_peer_group,
+                                      static_cast<int64_t>(rank.tp_rank), tokens);
+            return tokens;
+        }
         engine::distributed::allreduce_(runtime, candidates, candidates, infinicclSum, rank.comm);
         execution::submit<Op>(runtime, Op::DefaultConfig(type), candidates, static_cast<int64_t>(width), tokens);
     }
@@ -89,10 +99,7 @@ inline void qdq(Runtime &runtime, Tensor x) {
                                                       contiguous, std::string("e4m3"), int64_t{64}, contiguous);
     copy(runtime, contiguous, values);
 }
-} // namespace infinilm::models::deepseek_v4
-#endif
-#if defined(INFINILM_V4_FULL_INT8)
-#pragma once
+} // namespace infinilm::models::deepseek_v4::fp8
 
 #include "execution/submit.hpp"
 #include "execution/tensor_expressions.hpp"
@@ -102,6 +109,8 @@ inline void qdq(Runtime &runtime, Tensor x) {
 #include <base/grouped_int8_scaled_mm.h>
 #include <base/i8_gemm.h>
 #include <base/smooth_quant_int8.h>
+#include <cstdint>
+#include <cstring>
 #include <optional>
 #include <tuple>
 
@@ -134,6 +143,18 @@ inline Tensor pack_gate_up(Runtime &runtime, const Tensor &gate, const Tensor &u
     return both;
 }
 
+// Only inspect immutable BF16 weight data during loading, before graph capture.
+inline bool unit_smoothing(const Tensor &host) {
+    constexpr uint16_t one = 0x3f80;
+    const auto *bytes = host->data();
+    for (size_t i = 0; i < host->nbytes(); i += sizeof(one)) {
+        if (std::memcmp(bytes + i, &one, sizeof(one)) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 class SmoothProjection final : public ModelWeights {
 public:
     SmoothProjection(Runtime &runtime, size_t input, size_t output,
@@ -147,6 +168,12 @@ public:
           smooth_(bind_weight("smooth", Weight(runtime, {input}, kActivation,
                                                0, axis == 1 ? rank : 0, axis == 1 ? ranks : 1))) {}
 
+    void process_weights_after_loading(Runtime &runtime, bool) override {
+        const auto host = smooth_->to(runtime, runtime::Device{runtime::Device::Type::kCpu});
+        runtime.syncStream();
+        unit_ = unit_smoothing(host);
+    }
+
     Tensor forward(Runtime &runtime, const Tensor &input,
                    std::optional<double> swiglu = std::nullopt) const {
         const auto rows = input->size(0), k = data_->size(1), n = data_->size(0);
@@ -155,9 +182,9 @@ public:
         auto result = empty(runtime, {rows, n});
         const std::optional<Tensor> none;
         run<infini::ops::SmoothQuantInt8>(
-            runtime, input, smooth_->view({1, k}), none, swiglu,
+            runtime, input, unit_ ? none : std::optional<Tensor>{smooth_->view({1, k})}, none, swiglu,
             none, xq, scale);
-        if (runtime.device().type() == runtime::Device::Type::kCambricon && rows <= 64) {
+        if (rows <= 64 && !infini::ops::I8Gemm::active_implementation_indices(runtime.device().type()).empty()) {
             execution::submit<infini::ops::I8Gemm, true>(
                 runtime, infini::ops::I8Gemm::DefaultConfig(runtime.device().type()), result, xq, scale->view({rows, 1}), data_->permute({1, 0}),
                 scale_->view({n, 1}), none);
@@ -170,6 +197,7 @@ public:
     }
 
 private:
+    bool unit_ = false;
     Tensor data_, scale_, smooth_;
 };
 
@@ -188,9 +216,9 @@ public:
         auto xs = empty(runtime, {rows}, kScale);
         auto result = empty(runtime, {rows, n});
         run<infini::ops::SmoothQuantInt8>(
-            runtime, input, smooth, offsets, swiglu,
+            runtime, input, unit ? std::nullopt : std::optional<Tensor>{smooth}, offsets, swiglu,
             routing_weights, xq, xs);
-        if (!offsets && runtime.device().type() == runtime::Device::Type::kCambricon && rows <= 64) {
+        if (!offsets && rows <= 64 && !infini::ops::I8Gemm::active_implementation_indices(runtime.device().type()).empty()) {
             execution::submit<infini::ops::I8Gemm, true>(
                 runtime, infini::ops::I8Gemm::DefaultConfig(runtime.device().type()), result, xq, xs->view({rows, 1}),
                 data->view({n, k})->permute({1, 0}), scale->view({n, 1}), std::optional<Tensor>{});
@@ -201,8 +229,8 @@ public:
         return result;
     }
 
+    bool unit = false;
     Tensor data, scale, smooth;
 };
 
 } // namespace infinilm::models::deepseek_v4
-#endif

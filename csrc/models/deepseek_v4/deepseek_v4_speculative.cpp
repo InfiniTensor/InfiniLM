@@ -1,12 +1,12 @@
-#if defined(INFINILM_V4_BLOCK_FP8)
 #include "../../execution/tensor_expressions.hpp"
 #include "../../global_state/forward_context.hpp"
 #include "deepseek_v4_for_causal_lm.hpp"
 #include "deepseek_v4_ops.hpp"
+#include <infini/ops.h>
 
 #include <algorithm>
 
-namespace infinilm::models::deepseek_v4 {
+namespace infinilm::models::deepseek_v4::fp8 {
 InfinilmModel::Output DeepseekV4ForCausalLM::forward_speculative(const Input &input, global_state::ForwardContext &context) const {
     auto &runtime = context.require_runtime();
     auto &cache = cache_state(context);
@@ -169,7 +169,7 @@ InfinilmModel::Output DeepseekV4ForCausalLM::forward_speculative(const Input &in
     }
     // With no EOS list, a resumed one-draft round commits at least the
     // anchor, even when the remaining output budget is just one token.
-    const bool overlap = resumed && depth == 1 && limit_width == 2 && type == runtime::Device::Type::kMoore;
+    const bool overlap = resumed && depth == 1 && limit_width == 2;
     if (overlap) {
         cache::DeepseekV4Cache::save_overlap(runtime, states);
     } else {
@@ -239,5 +239,4 @@ InfinilmModel::Output DeepseekV4ForCausalLM::forward_speculative(const Input &in
     }
     return output;
 }
-} // namespace infinilm::models::deepseek_v4
-#endif
+} // namespace infinilm::models::deepseek_v4::fp8

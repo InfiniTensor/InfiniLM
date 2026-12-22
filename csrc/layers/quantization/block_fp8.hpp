@@ -1,4 +1,3 @@
-#if defined(INFINILM_V4_BLOCK_FP8)
 #pragma once
 
 #include "base_quantization.hpp"
@@ -26,4 +25,3 @@ public:
         int tp_rank, int tp_size, int tp_num_heads) const override;
 };
 } // namespace infinilm::quantization
-#endif

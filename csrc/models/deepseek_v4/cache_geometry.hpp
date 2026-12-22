@@ -1,4 +1,3 @@
-#if defined(INFINILM_V4_CHANNEL_INT8)
 #pragma once
 
 #include <cstddef>
@@ -21,4 +20,3 @@ static_assert(kV4PageSize % compressor_ring_rows(4, true) == 0);
 static_assert(kV4PageSize % compressor_ring_rows(128, true) == 0);
 
 } // namespace infinilm::models::deepseek_v4
-#endif

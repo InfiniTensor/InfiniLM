@@ -16,9 +16,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
-#if defined(INFINILM_V4_CHANNEL_INT8)
 #include <utility>
-#endif
 #include <vector>
 
 namespace infinilm::engine {
@@ -63,13 +61,11 @@ public:
 
     void reset_cache(const cache::CacheConfig *new_config);
 
-#if defined(INFINILM_V4_CHANNEL_INT8)
     // Copy currently leased source pages into private destination pages.
     // A successful return proves completion on every rank's owning stream.
     void clone_v4_cache_pages(const std::vector<std::pair<size_t, size_t>> &copies);
     std::pair<size_t, size_t> deepseek_v4_raw_ring_rows() const;
 
-#endif
     std::vector<std::vector<infinilm::runtime::Tensor>> get_kv_cache();
     void copy_mamba_state(size_t src_row, size_t dst_row);
     // Readonly real VideoNSA raw-pool lifetime; never a tensor pointer.
@@ -91,9 +87,9 @@ protected:
 
     std::vector<std::unique_ptr<RankWorker>> workers_;
     std::unique_ptr<RankBarrier> barrier_;
+    std::shared_ptr<infinilm::config::ModelConfig> model_config_;
     distributed::CommunicationGroup communication_group_;
     std::unique_ptr<cache::CacheConfig> cache_config_;
-    std::shared_ptr<infinilm::config::ModelConfig> model_config_;
     backends::AttentionBackend attention_backend_ = backends::AttentionBackend::Default;
     std::string weight_load_mode_ = "async";
     WeightState weight_state_ = WeightState::Loading;
@@ -105,10 +101,9 @@ protected:
     // time. RankWorker queues are not reentrant for concurrent callers.
     mutable std::mutex submission_mutex_;
     bool use_mla_{false};
-#if defined(INFINILM_V4_CHANNEL_INT8)
+    bool retire_before_graphs_{false};
     bool enable_graph_compiling_{false};
     bool classic_mtp_target_{false};
-#endif
     std::uint64_t nsa_pool_epoch_{0};
 };
 

@@ -1,9 +1,9 @@
-#if defined(INFINILM_V4_BLOCK_FP8)
 #include "deepseek_v4_indexer.hpp"
 #include "deepseek_v4_decode_graph.hpp"
 #include "deepseek_v4_ops.hpp"
+#include <infini/ops.h>
 
-namespace infinilm::models::deepseek_v4 {
+namespace infinilm::models::deepseek_v4::fp8 {
 DeepseekV4Indexer::DeepseekV4Indexer(Runtime &runtime, const config::ModelConfig &config, const Tensor &projection)
     : heads_(config.get<size_t>("index_n_heads")), topk_(config.get<size_t>("index_topk")) {
     wq_b_ = bind_child("wq_b", std::make_shared<nn::BaseLinear>(runtime, config.get<size_t>("q_lora_rank"), heads_ * 128,
@@ -110,18 +110,15 @@ Tensor DeepseekV4Indexer::forward_prepared(Runtime &runtime, const Projection &p
     execution::submit<infini::ops::Fp8MqaLogits>(runtime, infini::ops::Fp8MqaLogits::DefaultConfig(type),
                                                  p.query, cache.index_keys, cache.index_scales,
                                                  p.weights, plan.mqa_starts, plan.mqa_ends, false, int64_t{0}, plan.mqa_scores);
-#if defined(INFINI_OPS_BASE_PAGED_INDEXER_TOPK_INFINILM_H_)
     if (physical) {
         auto pages = Tensor::empty(runtime, {batch, count, topk_}, DataType::kInt32);
         using Op = infini::ops::PagedIndexerTopkInfinilm;
         execution::submit<Op>(runtime, Op::DefaultConfig(type), plan.mqa_scores, plan.mqa_starts, plan.mqa_ends, pages);
         return pages;
     }
-#endif
     auto selected = Tensor::empty(runtime, {batch * padded, topk_}, DataType::kInt32);
     execution::submit<infini::ops::SparseIndexerTopk>(runtime, infini::ops::SparseIndexerTopk::DefaultConfig(type),
                                                       plan.mqa_scores, plan.mqa_starts, plan.mqa_ends, static_cast<int64_t>(topk_), selected);
     return selected->view({batch, padded, topk_})->narrow({{1, 0, count}});
 }
-} // namespace infinilm::models::deepseek_v4
-#endif
+} // namespace infinilm::models::deepseek_v4::fp8

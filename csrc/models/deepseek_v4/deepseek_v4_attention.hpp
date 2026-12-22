@@ -1,5 +1,6 @@
-#if defined(INFINILM_V4_BLOCK_FP8)
 #pragma once
+
+#include <infini/ops.h>
 
 #include "../../engine/distributed/communication_group.hpp"
 #include "../../layers/linear/base_linear.hpp"
@@ -7,7 +8,7 @@
 
 #include <map>
 
-namespace infinilm::models::deepseek_v4 {
+namespace infinilm::models::deepseek_v4::fp8 {
 struct MlaSchedule {
     runtime::Tensor lengths, metadata, splits;
     std::optional<runtime::Tensor> extra_lengths;
@@ -53,10 +54,7 @@ private:
     std::shared_ptr<DeepseekV4Compressor> compressor_;
     std::shared_ptr<DeepseekV4Indexer> indexer_;
 };
-} // namespace infinilm::models::deepseek_v4
-#endif
-#if defined(INFINILM_V4_FULL_INT8)
-#pragma once
+} // namespace infinilm::models::deepseek_v4::fp8
 
 #include "config/model_config.hpp"
 #include "deepseek_v4_ops.hpp"
@@ -74,6 +72,9 @@ struct CompressedBatch {
     Tensor shared_indices, shared_lengths, window_rope;
     int64_t speculative_tokens = 0;
     bool use_all_compressed_rows = false;
+    Tensor local_index_offsets;
+    std::optional<Tensor> index_pages, index_contexts;
+    size_t index_first = 0, index_rows = 0;
 };
 
 struct CompressionRope {
@@ -117,4 +118,3 @@ private:
 };
 
 } // namespace infinilm::models::deepseek_v4
-#endif
