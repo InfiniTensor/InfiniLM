@@ -1,4 +1,3 @@
-#if defined(INFINILM_V4_CHANNEL_INT8)
 #pragma once
 
 #include "config/model_config.hpp"
@@ -14,4 +13,3 @@ std::shared_ptr<config::ModelConfig> create_deepseek_v4_mtp_model_config(
     std::shared_ptr<config::ModelConfig> source);
 
 } // namespace infinilm::models::deepseek_v4
-#endif

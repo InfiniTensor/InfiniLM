@@ -131,11 +131,9 @@ struct Graph::DeviceGraph {
     }
 
     void launch() {
-#if defined(INFINILM_V4_CHANNEL_INT8)
-        // A replay on its already-current device does not need a device
-        // switch or restore. Keep the guarded path for mixed-device callers.
-        // GraphLaunch uses the captured stream and does not change selection.
-        if (infini::rt::runtime_device_type() == device_type) {
+        // Replay callbacks must run on the owning device before each launch.
+        // Only a graph without callbacks may skip the device guard.
+        if (!updates && infini::rt::runtime_device_type() == device_type) {
             int current_index = -1;
             const auto status = rt_runtime::GetDevice(&current_index);
             if (status == rt_runtime::kSuccess && current_index == device_index) {
@@ -143,7 +141,6 @@ struct Graph::DeviceGraph {
                 return;
             }
         }
-#endif
         infini::rt::DeviceGuard guard{device_type, device_index};
         INFINILM_ASSERT(guard.active());
         if (updates) {
@@ -169,11 +166,7 @@ Graph::Segment::Segment(bool capture_safe_) : capture_safe(capture_safe_) {
 
 Graph::Segment::~Segment() noexcept = default;
 
-#if defined(INFINILM_V4_FULL_INT8)
 void Graph::Segment::run(runtime::Memory *workspace) const {
-#else
-void Graph::Segment::run() const {
-#endif
 #ifdef USE_INFINIRT_GRAPH
     if (device_graph_ != nullptr && device_graph_->exec != nullptr) {
         device_graph_->launch();
@@ -181,11 +174,7 @@ void Graph::Segment::run() const {
     }
 #endif
     for (const auto &op : ops) {
-#if defined(INFINILM_V4_FULL_INT8)
         op->run(workspace);
-#else
-        op->run();
-#endif
     }
 }
 
@@ -215,21 +204,13 @@ void Graph::run() const {
     try {
         if (segments_.empty()) {
             for (const auto &op : op_list_) {
-#if defined(INFINILM_V4_FULL_INT8)
                 op->run(workspace_.get());
-#else
-                op->run();
-#endif
             }
             return;
         }
         const Segment *previous = nullptr;
         for (const auto &segment : segments_) {
-#if defined(INFINILM_V4_FULL_INT8)
             segment->run(workspace_.get());
-#else
-            segment->run();
-#endif
             previous = segment.get();
         }
     } catch (...) {
@@ -246,7 +227,6 @@ Graph::ExecutionReport Graph::execution_report() const {
 
 void Graph::add_operator(std::shared_ptr<RecordedCall> op) {
     op_list_.push_back(std::move(op));
-#if defined(INFINILM_V4_FULL_INT8)
 }
 
 void Graph::allocate_workspace(runtime::Runtime &runtime) {
@@ -257,7 +237,6 @@ void Graph::allocate_workspace(runtime::Runtime &runtime) {
     if (bytes != 0) {
         workspace_ = runtime.allocateMemory(bytes);
     }
-#endif
 }
 
 void Graph::instantiate(const infini::ops::HostInputLookup &host_input) {
@@ -353,11 +332,7 @@ void Graph::instantiate(const infini::ops::HostInputLookup &host_input) {
         }
 
         for (const auto &op : segment->ops) {
-#if defined(INFINILM_V4_FULL_INT8)
             op->capture(segment->device_graph_->updates, workspace_.get());
-#else
-            op->capture(segment->device_graph_->updates);
-#endif
         }
 
         auto end_status = capture_guard.end(&segment->device_graph_->graph);

@@ -1,3 +1,4 @@
+#include <cmath>
 #include <infini/ops.h>
 #include <pybind11/pybind11.h>
 #include <stdexcept>
@@ -13,37 +14,37 @@ void bind_runtime(py::module_ &m);
 
 PYBIND11_MODULE(_infinilm, m) {
     m.doc() = "InfiniLM Python bindings";
-
     auto core = m.def_submodule("_core");
     infinilm::runtime::bind_runtime(core);
 
     infinilm::cache::bind_cache(m);
     infinilm::engine::bind_hook_registry(m);
     infinilm::engine::distributed::bind_dist_config(m);
-#if defined(INFINILM_V4_CHANNEL_INT8)
 
     py::class_<infinilm::engine::MtpHiddenPack>(m, "_MtpHiddenPack");
     m.def("_mtp_span_pack", [](
-        const std::vector<infinilm::runtime::Tensor> &source,
-        const std::vector<std::pair<size_t,size_t>> &bounds) {
-        if (source.size()!=8 || bounds.empty())
+                                const std::vector<infinilm::runtime::Tensor> &source,
+                                const std::vector<std::pair<size_t, size_t>> &bounds) {
+        if (source.size() != 8 || bounds.empty()) {
             throw py::value_error("packed HC requires eight ranks and valid rows");
+        }
         infinilm::engine::MtpHiddenPack result;
         result.by_rank.reserve(source.size());
-        for (const auto &t: source) {
-            if (!t || t->ndim()!=3)
+        for (const auto &t : source) {
+            if (!t || t->ndim() != 3) {
                 throw py::value_error("packed HC requires a 3D tensor on each rank");
-            auto &rank=result.by_rank.emplace_back();
+            }
+            auto &rank = result.by_rank.emplace_back();
             rank.reserve(bounds.size());
-            for (const auto &[start,count]: bounds) {
-                if (!count || start>t->size(0) || count>t->size(0)-start)
+            for (const auto &[start, count] : bounds) {
+                if (!count || start > t->size(0) || count > t->size(0) - start) {
                     throw py::value_error("invalid HC row span");
-                rank.emplace_back(t->narrow({{0,start,count}}));
+                }
+                rank.emplace_back(t->narrow({{0, start, count}}));
             }
         }
         return result;
     });
-#endif
     infinilm::engine::bind_infer_engine(m);
 
     // Loading-only CPU conversion. Storage stays with the caller; numerical
@@ -61,6 +62,12 @@ PYBIND11_MODULE(_infinilm, m) {
             || !checkpoint_float(input->dtype()) || !checkpoint_float(output->dtype())) {
             throw std::invalid_argument("checkpoint Cast requires matching CPU shapes and FP32/FP16/BF16 tensors");
 }
+        // A checkpoint conversion cannot overwrite unread source bytes.
+        const auto src = reinterpret_cast<uintptr_t>(input->data());
+        const auto dst = reinterpret_cast<uintptr_t>(output->data());
+        if (input->numel() && (src <= dst ? dst - src < input->nbytes() : src - dst < output->nbytes())) {
+            throw std::invalid_argument("checkpoint Cast requires disjoint input and output storage");
+        }
         if (input->numel() != 0 && input->data() == output->data()
             && input->dtype() != output->dtype()) {
             throw std::invalid_argument("checkpoint dtype conversion requires distinct storage");

@@ -1,4 +1,3 @@
-#if defined(INFINILM_V4_BLOCK_FP8)
 #include "block_fp8.hpp"
 
 #include "execution/submit.hpp"
@@ -96,4 +95,3 @@ std::vector<SplitParam> BlockFp8::split_params(
     return result;
 }
 } // namespace infinilm::quantization
-#endif

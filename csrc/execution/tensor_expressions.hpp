@@ -1,6 +1,7 @@
 #pragma once
 
 #include "tensor_checks.hpp"
+#include <base/pad.h>
 
 namespace infinilm::execution {
 

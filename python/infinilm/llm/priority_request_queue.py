@@ -26,6 +26,29 @@ class PriorityRequestQueue(janus.Queue):
     def _get(self):
         return heapq.heappop(self._queue)[2]
 
+    def reorder_for_decode(self, priorities):
+        """Refresh priorities while preserving the scheduler's stable tie order."""
+        with self._sync_mutex:
+            if not self._queue:
+                return
+            # Previously the scheduler popped the heap, stably sorted by decode
+            # priority, then enqueued every request again. The old heap keys
+            # break ties in that sort. No queue space or task count changes.
+            missing = float("inf")
+            ordered = sorted(
+                self._queue,
+                key=lambda item: (
+                    priorities.get(item[2].request_id, missing),
+                    item[0],
+                    item[1],
+                ),
+            )
+            entries = [(r.priority, next(self._sequence), r) for _, _, r in ordered]
+            if any(type(priority) is not int for priority, _, _ in entries):
+                raise ValueError("request priority must be an integer")
+            heapq.heapify(entries)
+            self._queue = entries
+
     def snapshot(self):
         """Return each queued request once, without consuming or re-enqueueing."""
         with self._sync_mutex:

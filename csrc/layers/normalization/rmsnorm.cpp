@@ -9,7 +9,6 @@
 
 namespace infinilm::layers {
 using infinilm::runtime::DataType;
-using infinilm::runtime::Device;
 using infinilm::runtime::Runtime;
 using infinilm::runtime::Shape;
 using infinilm::runtime::Size;
@@ -52,14 +51,7 @@ void RMSNorm::forward_inplace(Runtime &runtime, Tensor &x, Tensor &residual) con
         residual = x;
         x = forward(runtime, x);
     } else {
-        if (device_.type() == Device::Type::kCpu
-            || device_.type() == Device::Type::kNvidia
-            || device_.type() == Device::Type::kIluvatar
-            || device_.type() == Device::Type::kMetax
-            || device_.type() == Device::Type::kMoore
-            || device_.type() == Device::Type::kCambricon
-            || device_.type() == Device::Type::kHygon
-            || device_.type() == Device::Type::kAscend) {
+        if (execution::has_implementation<infini::ops::FusedAddRmsNorm>(device_.type())) {
             const Tensor weight = weight_.tensor();
             const float epsilon = static_cast<float>(eps_);
             infinilm::layers::check_add_rms_norm(runtime, x, residual, x, residual, weight);

@@ -1,5 +1,12 @@
+import pytest
+from infinilm._v4_profile import PROFILE
 from infinilm.llm.request import FinishReason, InferenceRequest, SamplingParams
 from infinilm.llm.static_scheduler import StaticScheduler
+
+pytestmark = pytest.mark.skipif(
+    PROFILE not in ("block_fp8",),
+    reason="Requires the static batch order scheduler configuration",
+)
 
 
 def test_independent_batches_start_in_same_order():

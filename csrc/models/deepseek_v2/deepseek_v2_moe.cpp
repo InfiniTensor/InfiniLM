@@ -15,23 +15,6 @@
 #include <stdexcept>
 
 namespace infinilm::models::deepseek_v2 {
-namespace {
-
-bool supports_fused_deepseek_moe(infinilm::runtime::Device::Type device_type) {
-    switch (device_type) {
-    case infinilm::runtime::Device::Type::kNvidia:
-    case infinilm::runtime::Device::Type::kHygon:
-    case infinilm::runtime::Device::Type::kIluvatar:
-    case infinilm::runtime::Device::Type::kMetax:
-    case infinilm::runtime::Device::Type::kMoore:
-        return true;
-    default:
-        return false;
-    }
-}
-
-} // namespace
-
 DeepseekV2TopKRouter::DeepseekV2TopKRouter(infinilm::runtime::Runtime &runtime,
                                            std::shared_ptr<infinilm::config::ModelConfig> model_config) {
     runtime.assertOwnerThread();
@@ -226,7 +209,7 @@ infinilm::runtime::Tensor DeepseekV2Experts::forward(infinilm::runtime::Runtime 
     if (hidden_states->device() != runtime.device() || top_k_index->device() != runtime.device() || top_k_weights->device() != runtime.device()) {
         throw std::invalid_argument("Deepseek MoE inputs must belong to the supplied Runtime device");
     }
-    if (supports_fused_deepseek_moe(hidden_states->device().type())
+    if (execution::has_implementation<infini::ops::DeepseekMoe>(hidden_states->device().type())
         && (hidden_states->dtype() == infinilm::runtime::DataType::kBFloat16
             || hidden_states->dtype() == infinilm::runtime::DataType::kFloat16)) {
         // Fallback is selected before entering this branch. Once fused

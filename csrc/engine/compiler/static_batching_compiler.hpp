@@ -15,7 +15,10 @@ public:
 
     void compile() override;
 
-    Compiled get_compiled(const InfinilmModel::Input &input) override;
+    Compiled get_compiled(
+        const InfinilmModel::Input &input,
+        const infinilm::runtime::Tensor &host_input_offsets = {},
+        InfinilmModel::Input *captured_inputs = nullptr) override;
 
 private:
     struct TupleHash {

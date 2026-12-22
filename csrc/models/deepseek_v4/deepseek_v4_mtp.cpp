@@ -1,10 +1,10 @@
-#if defined(INFINILM_V4_BLOCK_FP8)
 #include "deepseek_v4_mtp.hpp"
 #include "deepseek_v4_ops.hpp"
+#include <infini/ops.h>
 
 #include <algorithm>
 
-namespace infinilm::models::deepseek_v4 {
+namespace infinilm::models::deepseek_v4::fp8 {
 DeepseekV4MTP::DeepseekV4MTP(Runtime &runtime, const config::ModelConfig &config,
                              const Tensor &embed, const Tensor &head,
                              const engine::distributed::RankInfo &rank, const layers::moe::EPConfig &ep)
@@ -73,5 +73,4 @@ InfinilmModel::Output DeepseekV4MTP::forward(Runtime &runtime, const Tensor &ids
     auto logits = project(runtime, normalized, head_)->view({batch, count, head_->size(0)});
     return {logits, hidden_states};
 }
-} // namespace infinilm::models::deepseek_v4
-#endif
+} // namespace infinilm::models::deepseek_v4::fp8

@@ -1,26 +1,29 @@
-#if defined(INFINILM_V4_FULL_INT8)
 #include "deepseek_v4_attention.hpp"
+#include "deepseek_v4_decoder.hpp"
 #include "deepseek_v4_moe.hpp"
+#include "model_factory.hpp"
 
 #include "global_state/forward_context.hpp"
 #include "layers/embedding/embedding.hpp"
 #include "layers/linear/dense.hpp"
 #include "models/infinilm_model.hpp"
 #include "models/models_registry.hpp"
+#include <algorithm>
 #include <array>
-#include <base/argmax.h>
-#if __has_include(<base/select_mtp_rows.h>)
-#include <base/select_mtp_rows.h>
-#define INFINILM_HAS_MTP_ROW_SELECTION 1
-#endif
 #include <base/add.h>
+#include <base/argmax.h>
 #include <base/build_compressed_slot_mapping.h>
 #include <base/combine_topk_swa_indices.h>
+#include <base/flash_mla_sparse_fwd.h>
+#include <base/fused_compress_single_kv.h>
 #include <base/fused_mhc.h>
 #include <base/hc_head_reduce_from_mix.h>
 #include <base/mhc_post.h>
 #include <base/mhc_pre_from_mix.h>
 #include <base/mhc_rms_scale.h>
+#include <base/paged_indexer_metadata.h>
+#include <base/select_mtp_rows.h>
+#include <base/vocab_parallel_argmax_infinilm.h>
 #include <cmath>
 #include <cstdlib>
 
@@ -162,13 +165,25 @@ public:
                     const Tensor &cache, const Tensor &input_offsets, const CompressedBatch &compressed,
                     const std::optional<Tensor> &context_lens, const std::vector<RequestRange> &requests,
                     bool fused_mhc) const {
-        const auto attn = attn_mix_.prepare(runtime, state, *attn_norm_, fused_mhc);
-        auto attn_output = attn_->forward(runtime, attn.normalized, positions, slots, blocks, cache,
-                                          input_offsets, compressed, context_lens, requests);
-        const auto ffn = ffn_mix_.prepare(runtime, {attn.residual, attn_output, attn.post, attn.comb},
-                                          *ffn_norm_, fused_mhc);
-        auto ffn_output = experts_->forward(runtime, ffn.normalized, tokens);
-        return {ffn.residual, ffn_output, ffn.post, ffn.comb};
+        return forward_decoder_layer(
+            state,
+            [&](Sublayer branch, const HcState &input) {
+                if (branch == Sublayer::Attention) {
+                    return attn_mix_.prepare(runtime, input, *attn_norm_, fused_mhc);
+                }
+                return ffn_mix_.prepare(runtime, input, *ffn_norm_, fused_mhc);
+            },
+            [&](const HcInput &input) {
+                return attn_->forward(runtime, input.normalized, positions, slots, blocks, cache,
+                                      input_offsets, compressed, context_lens, requests);
+            },
+            [&](const HcInput &input) {
+                return experts_->forward(runtime, input.normalized, tokens);
+            },
+            // Carry post coefficients into the next pre step to preserve fused mHC.
+            [](Sublayer, const HcState &, const HcInput &input, const Tensor &output) {
+                return HcState{input.residual, output, input.post, input.comb};
+            });
     }
 
 private:
@@ -201,11 +216,15 @@ public:
         dim_ = config.get<size_t>("head_dim");
         vocab_ = config.get<size_t>("vocab_size");
         tp_size_ = rank.tp_size;
+        tp_rank_ = rank.tp_rank;
         tp_comm_ = rank.comm;
         const auto layers = config.get<size_t>("num_hidden_layers");
         const auto ratios = config.get<std::vector<int>>("compress_ratios");
-        if (runtime.device().type() != runtime::Device::Type::kCambricon || backend != backends::AttentionBackend::PAGED_ATTN || rank.pp_size != 1 || rank.tp_size != 8 || config.get<size_t>("o_groups") != 8 || config.get<size_t>("n_routed_experts") % rank.tp_size != 0 || config.get<size_t>("num_attention_heads") % rank.tp_size != 0 || (ep.backend != layers::moe::EPBackend::Disabled && (ep.backend != layers::moe::EPBackend::LocalAllReduce || ep.ep_size != static_cast<size_t>(rank.tp_size))) || config.get_dtype() != kActivation || config.get<size_t>("hc_mult") != 4 || hidden_ != 4096 || dim_ != 512 || config.get<size_t>("num_key_value_heads") != 1 || layers == 0 || ratios.size() < layers || vocab_ % tp_size_ != 0 || !tp_comm_) {
-            throw std::invalid_argument("DeepSeek V4 W8A8 requires Cambricon TP8, paged attention and four HC streams");
+        const auto target = runtime.device().type();
+        if (infini::ops::FlashMlaSparseFwd::active_implementation_indices(target).empty()
+            || infini::ops::FusedCompressSingleKv::active_implementation_indices(target).empty()
+            || backend != backends::AttentionBackend::PAGED_ATTN || rank.pp_size != 1 || rank.tp_size != 8 || config.get<size_t>("o_groups") != 8 || config.get<size_t>("n_routed_experts") % rank.tp_size != 0 || config.get<size_t>("num_attention_heads") % rank.tp_size != 0 || (ep.backend != layers::moe::EPBackend::Disabled && (ep.backend != layers::moe::EPBackend::LocalAllReduce || ep.ep_size != static_cast<size_t>(rank.tp_size))) || config.get_dtype() != kActivation || config.get<size_t>("hc_mult") != 4 || hidden_ != 4096 || dim_ != 512 || config.get<size_t>("num_key_value_heads") != 1 || layers == 0 || ratios.size() < layers || vocab_ % tp_size_ != 0 || !tp_comm_) {
+            throw std::invalid_argument("DeepSeek V4 W8A8 requires sparse FlashMLA, KV compression, TP8, paged attention and four HC streams");
         }
 
         try {
@@ -227,12 +246,16 @@ public:
             }
             if (const auto *mtp = std::getenv("INFINILM_DSV4_MTP"); mtp && std::string(mtp) == "1") {
                 if (const char *enabled = std::getenv("INFINILM_DSV4_RECURRENT"); enabled && std::string(enabled) == "1") {
-#ifdef INFINILM_HAS_MTP_ROW_SELECTION
-                    recurrent_ = runtime.device().type() == runtime::Device::Type::kCambricon;
-#endif
+                    recurrent_ = !infini::ops::SelectMtpRows::active_implementation_indices(target).empty();
                     if (!recurrent_) {
-                        throw std::invalid_argument("Recurrent MTP requires the Cambricon SelectMtpRows operator");
+                        throw std::invalid_argument("Recurrent MTP requires the SelectMtpRows operator");
                     }
+                }
+                if (const auto *pairs = std::getenv("INFINILM_DSV4_SINGLE_DRAFT"); pairs && std::string(pairs) == "1") {
+                    if (recurrent_) {
+                        throw std::invalid_argument("Single-draft and recurrent MTP are mutually exclusive");
+                    }
+                    single_draft_ = true;
                 }
                 draft_ = bind_child("mtp.0", std::make_shared<Block>(runtime, config, layers, rank, rotary, 0));
                 auto norm = [&](const std::string &name) {
@@ -385,16 +408,50 @@ public:
                     continue;
                 }
                 auto &metadata = compressed_batches[ratio == 4 ? 1 : 2];
-                // MTP may extend the learned proposal with two history tokens.
-                // Ordinary decode needs at most two aligned rows per request.
-                if (draft_ && runtime.device().type() == runtime::Device::Type::kCambricon) {
-                    metadata.speculative_tokens = recurrent_ ? 2 : 3;
+                // Keep all writes for one request on the same task. When the
+                // scheduler guarantees aligned pairs, independent requests can
+                // update the compressor state concurrently.
+                if (draft_) {
+                    metadata.speculative_tokens = single_draft_ ? 1 : (recurrent_ ? 2 : 3);
                 }
                 // Below the indexer's capacity every emitted C4 row is selected.
                 const size_t index_capacity = 4 * 512;
                 metadata.use_all_compressed_rows = ratio == 4 && (decode ? input.logical_kv_upper_bound != 0 && input.logical_kv_upper_bound <= index_capacity : std::all_of(requests.begin(), requests.end(), [index_capacity](const auto &request) {
                                                        return request.past + request.length <= index_capacity;
                                                    }));
+                // Every indexed decode layer sees the same logical page layout
+                // and visible lengths. Regenerate them once per graph replay.
+                if (decode && ratio == 4 && !metadata.use_all_compressed_rows && page_size == 256 && !infini::ops::PagedIndexerMetadata::active_implementation_indices(runtime.device().type()).empty()) {
+                    metadata.index_pages = empty(runtime, {rows, tables->size(1)}, DataType::kInt32);
+                    metadata.index_contexts = empty(runtime, {rows}, DataType::kInt32);
+                    run<infini::ops::PagedIndexerMetadata>(runtime, positions,
+                                                           *metadata.index_pages, *metadata.index_contexts);
+                }
+                // With one query per owner the per-row tables can be partitioned
+                // along with Q. Every rank still updates its full replica of KV.
+                if (decode && metadata.index_pages && tp_size_ > 1 && rows >= 2 * tp_size_ && rows % tp_size_ == 0 && std::getenv("INFINILM_V4_SHARD_DECODE_INDEX")) {
+                    metadata.index_rows = rows / tp_size_;
+                    metadata.index_first = tp_rank_ * metadata.index_rows;
+                    metadata.index_pages = (*metadata.index_pages)->narrow({{0, metadata.index_first, metadata.index_rows}});
+                    metadata.index_contexts = (*metadata.index_contexts)->narrow({{0, metadata.index_first, metadata.index_rows}});
+                }
+                // The C4 indexer has identical weights and cache on every rank.
+                // Partition only query rows. Keep the full block table and cap
+                // the packed offsets at both ends of this rank's interval.
+                if (ratio == 4 && !decode && !metadata.use_all_compressed_rows && rows % tp_size_ == 0 && rows / tp_size_ >= 128 && rows <= static_cast<size_t>(INT32_MAX) && std::getenv("INFINILM_V4_SHARD_PREFILL_INDEX")) {
+                    metadata.index_rows = rows / tp_size_;
+                    metadata.index_first = tp_rank_ * metadata.index_rows;
+                    std::vector<int32_t> local(batch + 1);
+                    const auto lo = metadata.index_first;
+                    const auto hi = lo + metadata.index_rows;
+                    for (size_t i = 0; i < batch; ++i) {
+                        const auto end = requests[i].token + requests[i].length;
+                        local[i + 1] = static_cast<int32_t>(std::clamp(end, lo, hi) - lo);
+                    }
+                    metadata.local_index_offsets = empty(runtime, {batch + 1}, DataType::kInt32);
+                    runtime.memcpyH2D(metadata.local_index_offsets->data(), local.data(),
+                                      metadata.local_index_offsets->nbytes(), false);
+                }
                 metadata.slots = empty(runtime, {rows}, DataType::kInt32);
                 metadata.state_blocks = empty(runtime, {batch, tables->size(1) * page_size / ratio}, DataType::kInt32);
                 run<infini::ops::BuildCompressedSlotMapping>(
@@ -419,16 +476,16 @@ public:
         for (size_t hc = 0; hc < 4; ++hc) {
             stream->narrow({{2, hc, 1}})->copy_from(runtime, embeddings);
         }
-        const bool fused_mhc = (decode || std::getenv("INFINILM_DSV4_PREFILL_MHC")) && std::getenv("INFINILM_DSV4_FUSED_MHC") && runtime.device().type() == infinilm::runtime::Device::Type::kCambricon;
+        const bool fused_mhc = (decode || std::getenv("INFINILM_DSV4_PREFILL_MHC")) && std::getenv("INFINILM_DSV4_FUSED_MHC");
         HcState state{std::move(stream), {}, {}, {}};
-        for (size_t i = 0; i < blocks_.size(); ++i) {
-            state = blocks_[i]->forward(runtime, state, tokens, positions, slots,
-                                        *input.block_tables, ctx.kv_cache_vec[i],
-                                        *input.input_offsets,
-                                        compressed_batches[active_ratios_[i] == 4 ? 1 : active_ratios_[i] == 128 ? 2
-                                                                                                                 : 0],
-                                        input.total_sequence_lengths, requests, fused_mhc);
-        }
+        state = forward_decoder_layers(state, blocks_.size(), [&](size_t i, const HcState &hidden) {
+            return blocks_[i]->forward(runtime, hidden, tokens, positions, slots,
+                                       *input.block_tables, ctx.kv_cache_vec[i],
+                                       *input.input_offsets,
+                                       compressed_batches[active_ratios_[i] == 4 ? 1 : active_ratios_[i] == 128 ? 2
+                                                                                                                : 0],
+                                       input.total_sequence_lengths, requests, fused_mhc);
+        });
 
         stream = state.materialize(runtime);
         auto last_rows = [&](Tensor stream) {
@@ -451,20 +508,40 @@ public:
             auto logits = gathered->permute({1, 0, 2})->contiguous(runtime)->view({1, logit_rows, vocab_});
             return logits;
         };
-        auto logits = project(norm_->forward(runtime, head_mix_->head(runtime, last_rows(stream))));
+        const bool shard_draft = single_draft_ && std::getenv("INFINILM_DSV4_SHARD_DRAFT")
+                              && !infini::ops::VocabParallelArgmaxInfinilm::active_implementation_indices(runtime.device().type()).empty();
+        const auto select_sharded = [&](const Tensor &local) {
+            // Only exchange the winning score and ID per vocabulary shard.
+            const auto width = vocab_ / tp_size_;
+            const auto count = local->numel() / width;
+            auto scores = local->view({count, width});
+            auto ids = empty(runtime, {count}, DataType::kInt64);
+            run<infini::ops::Argmax>(runtime, scores, std::optional<int64_t>{-1}, false, ids);
+            auto pairs = empty(runtime, {count, tp_size_, 2}, DataType::kFloat32);
+            using Select = infini::ops::VocabParallelArgmaxInfinilm;
+            run<Select>(runtime, scores, ids, static_cast<int64_t>(tp_rank_), pairs);
+            engine::distributed::allreduce_(runtime, pairs, pairs, infinicclSum, tp_comm_);
+            run<Select>(runtime, pairs, static_cast<int64_t>(width), ids);
+            return ids;
+        };
+        const bool target_only = draft_ && shard_draft && decode && runtime.isGraphRecording()
+                              && std::getenv("INFINILM_DSV4_SHARD_TARGET");
+        auto head = norm_->forward(runtime, head_mix_->head(runtime, last_rows(stream)));
+        auto logits = target_only ? layers::linear::dense_projection(runtime, head, lm_head_, std::nullopt)
+                                  : project(head);
         if (!draft_) {
             return {logits, {}};
         }
         if (input.sample_all_positions) {
             throw std::invalid_argument("V4 MTP expects greedy last-row sampling");
         }
-        auto greedy = [&](const Tensor &scores) {
+        auto select_ids = [&](const Tensor &scores) {
             const size_t count = scores->numel() / vocab_;
             auto ids = empty(runtime, {count}, DataType::kInt64);
             run<infini::ops::Argmax>(runtime, scores->view({count, vocab_}), std::optional<int64_t>{-1}, false, ids);
             return ids;
         };
-        auto next = greedy(logits);
+        auto next = target_only ? select_sharded(logits) : select_ids(logits);
         if (!decode) {
             auto shifted = empty(runtime, {rows}, DataType::kInt64);
             for (size_t i = 0; i < batch; ++i) {
@@ -502,14 +579,22 @@ public:
             return draft.materialize(runtime);
         };
         auto predict = [&](const Tensor &h) {
-            return greedy(project(draft_norm_->forward(runtime, draft_mix_->head(runtime, h))));
+            auto norm = draft_norm_->forward(runtime, draft_mix_->head(runtime, h));
+            if (!shard_draft) {
+                return select_ids(project(norm));
+            }
+            return select_sharded(layers::linear::dense_projection(runtime, norm, lm_head_, std::nullopt));
         };
         auto hidden = advance(next, stream, positions, slots, tables, *input.input_offsets, input.total_sequence_lengths, draft_cache_);
         auto first = predict(last_rows(hidden));
         if (!decode || !recurrent_ || batch < 3 || batch > 64 || batch % 3 || !input.total_sequence_lengths) {
-            return {logits, first};
+            Output output{logits, first};
+            if (decode && shard_draft && runtime.isGraphRecording()) {
+                // This exact target argmax has already seeded the draft.
+                output.model_sampled_ids = next;
+            }
+            return output;
         }
-#ifdef INFINILM_HAS_MTP_ROW_SELECTION
         // Each triple contains one request followed by any private padding.
         // The speculative KV write is one position past the accepted prefix.
         // It is overwritten by the next ordinary draft step.
@@ -527,12 +612,15 @@ public:
                          std::optional<Tensor>{lengths}, draft_cache_);
         auto second = predict(h);
         auto result = empty(runtime, {batch + count}, DataType::kInt64);
-        result->narrow({{0, 0, batch}})->copy_from(runtime, first);
-        result->narrow({{0, batch, count}})->copy_from(runtime, second);
+        result->narrow({{0,
+                         0,
+                         batch}})
+            ->copy_from(runtime, first);
+        result->narrow({{0,
+                         batch,
+                         count}})
+            ->copy_from(runtime, second);
         return {logits, result};
-#else
-        return {logits, first};
-#endif
     }
 
 private:
@@ -542,7 +630,8 @@ private:
     std::optional<HcMixer> draft_mix_;
     Tensor draft_cache_;
     bool recurrent_ = false;
-    size_t hidden_{}, dim_{}, vocab_{}, tp_size_{}, window_{};
+    bool single_draft_ = false;
+    size_t hidden_{}, dim_{}, vocab_{}, tp_size_{}, tp_rank_{}, window_{};
     infinicclComm_t tp_comm_{};
     std::shared_ptr<layers::Embedding> embed_;
     std::shared_ptr<layers::RMSNorm> norm_;
@@ -559,7 +648,7 @@ std::shared_ptr<config::ModelConfig> deepseek_v4_config(std::shared_ptr<config::
     const auto quant = json.at("quantization_config");
     const bool compressed = quant.value("quant_method", "") == "compressed-tensors"
                          && quant.value("format", "") == "int-quantized"
-                         && quant.at("config_groups").contains("W8A8");
+                         && cfg->uses_int8_experts_and_projection();
     if (!compressed && (quant.value("quant_method", "") != "smoothquant" || quant.value("bits", 0) != 8 || quant.value("input_quant_method", "") != "per_token")) {
         throw std::invalid_argument("DeepSeek V4 requires an INT8 SmoothQuant checkpoint");
     }
@@ -581,9 +670,16 @@ std::shared_ptr<config::ModelConfig> deepseek_v4_config(std::shared_ptr<config::
     return cfg;
 }
 
-INFINILM_REGISTER_EXPLICIT_CAUSAL_LM_MODEL(
-    deepseek_v4, DeepseekV4ForCausalLM, deepseek_v4_config);
-
 } // namespace
+
+std::shared_ptr<config::ModelConfig> configure_quantized_attention(std::shared_ptr<config::ModelConfig> config) {
+    return deepseek_v4_config(std::move(config));
+}
+
+std::shared_ptr<InfinilmModel> create_quantized_attention(std::shared_ptr<config::ModelConfig> config, runtime::Runtime &runtime,
+                                                          engine::distributed::RankInfo rank, backends::AttentionBackend backend,
+                                                          layers::moe::EPConfig ep, bool /*use_mla*/) {
+    return std::make_shared<DeepseekV4ForCausalLM>(runtime, std::move(config), rank, backend, ep);
+}
+
 } // namespace infinilm::models::deepseek_v4
-#endif

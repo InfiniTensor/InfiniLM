@@ -1,10 +1,10 @@
-#if defined(INFINILM_V4_BLOCK_FP8)
 #include "deepseek_v4_decode_graph.hpp"
 #include "../../global_state/forward_context.hpp"
+#include <infini/ops.h>
 
 #include <cstring>
 
-namespace infinilm::models::deepseek_v4 {
+namespace infinilm::models::deepseek_v4::fp8 {
 namespace {
 void pack_metadata(std::byte *destination, const std::vector<runtime::Tensor> &sources) {
     for (const auto &source : sources) {
@@ -71,7 +71,7 @@ DecodeGraphPlan::DecodeGraphPlan(runtime::Runtime &runtime, std::shared_ptr<cach
         m.lengths = Tensor::empty(runtime, {batch * count}, DataType::kInt32);
         m.extra_lengths = Tensor::empty(runtime, {batch * count}, DataType::kInt32);
         m.write_slots = Tensor::empty(runtime, {batch * count}, DataType::kInt64);
-        m.metadata = Tensor::empty(runtime, {mla_schedule_parts(runtime.device().type()), 8}, DataType::kInt32);
+        m.metadata = Tensor::empty(runtime, {kMlaScheduleParts, 8}, DataType::kInt32);
         m.splits = Tensor::empty(runtime, {batch * count + 1}, DataType::kInt32);
     }
     if (learned) {
@@ -148,5 +148,4 @@ void DecodeGraphPlan::publish(const std::vector<cache::DeepseekV4Cache *> &state
         }
     }
 }
-} // namespace infinilm::models::deepseek_v4
-#endif
+} // namespace infinilm::models::deepseek_v4::fp8

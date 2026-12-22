@@ -5,6 +5,8 @@ import os
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 
+from infinilm._v4_profile import PROFILE
+
 from .deepseek_v4_mtp_sampling import accept_or_resample, host_logit_rows, sample
 from .deepseek_v4_mtp_verify import (
     GreedyCommitIntent,
@@ -55,6 +57,27 @@ class _HiddenSpan:
 
     def __getitem__(self, index):
         return _slice_hidden(self.bank.wrapped, self.start, self.length)[index]
+
+
+def _complete_hidden_bank(segments, offsets):
+    """Return an immutable rank-local bank only for its full ordered layout."""
+    if not segments or len(offsets) != len(segments) + 1 or offsets[0] != 0:
+        return None
+    first = segments[0].hidden
+    if type(first) is not _HiddenSpan or offsets[-1] != first.bank.rows:
+        return None
+    bank = first.bank
+    for i, segment in enumerate(segments):
+        span = segment.hidden
+        if (
+            type(span) is not _HiddenSpan
+            or span.bank is not bank
+            or span.start != offsets[i]
+            or span.length != offsets[i + 1] - offsets[i]
+            or span.length != len(segment.tokens)
+        ):
+            return None
+    return bank.wrapped
 
 
 def _rank_segments(segments):
@@ -402,8 +425,19 @@ class _TargetTransaction:
     def _commit_draft_batch_with_seed(self, decisions, *, keep_seed_hidden=False):
         updates, segments, seed_owners = {}, [], []
         bank = None
+        # K=1 can discard the Draft seed HC, but still needs both the
+        # retained Target row and the segment passed to the Draft worker.
+        # Keep those as bounds on the same immutable Target tensor bank.
         if (
-            keep_seed_hidden
+            (
+                keep_seed_hidden
+                or (
+                    self.batch_draft_seed
+                    and PROFILE == "packed_int4"
+                    and os.getenv("INFINILM_DSV4_NATIVE_K1_SPANS") == "1"
+                    and all(len(req.draft_tokens) == 1 for req in self.batch.requests)
+                )
+            )
             and self.transport.graph_packed_draft
             and self.verify_hidden is not None
             and len(decisions) > 1
@@ -1042,7 +1076,22 @@ class _V4Transport:
         input_offsets, block_tables = self._packed_layout(tables, offsets)
         if worker_join:
             # The C3 optimizations join rank-local HC on the Draft worker.
-            hidden_input = {"target_hidden_segments_by_rank": _rank_segments(segments)}
+            # An entirely retained Target batch is already in Draft row
+            # order. The worker can copy it directly into its graph inputs.
+            whole = (
+                _complete_hidden_bank(segments, offsets)
+                if not cache_only
+                and not return_hidden
+                and PROFILE == "packed_int4"
+                and os.getenv("INFINILM_DSV4_REUSE_TARGET_BANK") == "1"
+                else None
+            )
+            if whole is not None:
+                hidden_input = {"target_hidden_states_by_rank": whole}
+            else:
+                hidden_input = {
+                    "target_hidden_segments_by_rank": _rank_segments(segments)
+                }
         else:
             hidden_input = {
                 "target_hidden_states_by_rank": self._join_draft_hidden(segments)
@@ -1060,6 +1109,15 @@ class _V4Transport:
             sample_all_positions=fresh_cache,
             top_k=1,
             return_draft_hidden_states=return_hidden,
+            **(
+                {"_draft_tokens_only": True}
+                if not fresh_cache
+                and not cache_only
+                and PROFILE == "packed_int4"
+                and os.getenv("INFINILM_DSV4_SHARD_GREEDY") == "1"
+                and os.getenv("INFINILM_DSV4_DRAFT_SHARD_GREEDY") == "1"
+                else {}
+            ),
             **hidden_input,
             **({"mtp_graph_fresh_prefill": True} if fresh_cache else {}),
             **({"mtp_draft_cache_only": True} if cache_only else {}),
@@ -1112,6 +1170,14 @@ class _V4Transport:
             rollback_v4_cache=rollback,
             **({} if eager_direct_commit else self._host_metadata_options()),
             **({"mtp_scratch_step": True} if scratch_step else {}),
+            **(
+                {"_greedy_tokens_only": True}
+                if graph_direct_commit
+                and not return_logits
+                and PROFILE == "packed_int4"
+                and os.getenv("INFINILM_DSV4_SHARD_GREEDY") == "1"
+                else {}
+            ),
             **({"mtp_graph_direct_commit": True} if graph_direct_commit else {}),
             **({"mtp_eager_packed_direct_commit": True} if eager_direct_commit else {}),
         )
@@ -1219,6 +1285,11 @@ class _V4Transport:
                 "Classic NextN Target prefill did not select each owner's last logits row"
             )
         anchors, hidden = self._decode(result, count)
+        seeds = result.get("mtp_prefill_seeds_by_rank")
+        if seeds is not None and (
+            len(seeds) != len(hidden) or any(t.shape[0] != count for t in seeds)
+        ):
+            raise RuntimeError("Invalid compact NextN prefill seed layout")
         anchors = list(anchors)
         packed_write = (
             graph_cache_only
@@ -1268,7 +1339,11 @@ class _V4Transport:
                     **({"graph_fresh_prefill": True} if graph_cache_only else {}),
                 )
             self.states[owner] = _DraftState(
-                _slice_hidden(hidden, end - 1, 1), anchors[index], end - start
+                _slice_hidden(seeds, index, 1)
+                if seeds is not None
+                else _slice_hidden(hidden, end - 1, 1),
+                anchors[index],
+                end - start,
             )
         return tuple(anchors)
 

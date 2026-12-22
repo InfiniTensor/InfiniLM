@@ -11,6 +11,14 @@ class QuantConfig {
     // QuantConfig is used to store and parse the "quantization" field from config.json.
     // This is currently a basic version and will be extended in the future.
 public:
+    // Storage metadata can differ from the activation quantization scheme.
+    struct WeightLayout {
+        int expert_bits = 0;
+        bool quantized_wo_a = false;
+    };
+
+    static WeightLayout weight_layout(const nlohmann::json &config);
+
     QuantConfig() = default;
     QuantConfig(const nlohmann::json &json);
 
@@ -44,6 +52,8 @@ public:
     }
 
 private:
+    std::shared_ptr<infinilm::quantization::BaseQuantization> create_quantization_method() const;
+
     nlohmann::json quantization_config;
     std::shared_ptr<infinilm::quantization::BaseQuantization> quantization_method;
 

@@ -1,11 +1,11 @@
-#if defined(INFINILM_V4_BLOCK_FP8)
 #include "deepseek_v4_moe.hpp"
 #include "../../layers/moe/dispatcher/dispatcher_factory.hpp"
 #include "deepseek_v4_ops.hpp"
+#include <infini/ops.h>
 
 #include <numeric>
 
-namespace infinilm::models::deepseek_v4 {
+namespace infinilm::models::deepseek_v4::fp8 {
 DeepseekV4Expert::DeepseekV4Expert(Runtime &runtime, const config::ModelConfig &config, int tp_rank, int tp_size)
     : limit_(config.get<double>("swiglu_limit")) {
     const auto hidden = config.get<size_t>("hidden_size"), mid = config.get<size_t>("moe_intermediate_size");
@@ -85,8 +85,8 @@ Tensor DeepseekV4PackedExperts::forward(Runtime &runtime, const Tensor &x, const
                               static_cast<float>(limit_), projections);
         auto out = Tensor::empty(runtime, x->shape(), DataType::kBFloat16);
         execution::submit<infini::ops::MoeUnpermuteFp8>(runtime, infini::ops::MoeUnpermuteFp8::DefaultConfig(type),
-                                                     projections->narrow({{0, 0, routes}}), route_indices_->narrow({{0, 0, routes}})->view(ids->shape()),
-                                                     std::optional<Tensor>{projections->narrow({{0, routes, tokens}})}, out);
+                                                        projections->narrow({{0, 0, routes}}), route_indices_->narrow({{0, 0, routes}})->view(ids->shape()),
+                                                        std::optional<Tensor>{projections->narrow({{0, routes, tokens}})}, out);
         return out;
     }
     auto residual = shared ? shared->forward(runtime, x) : Tensor{};
@@ -110,8 +110,8 @@ Tensor DeepseekV4PackedExperts::forward(Runtime &runtime, const Tensor &x, const
                                                    intermediate, w2_, intermediate_scales, w2_scale_, ids, down);
         auto out = Tensor::empty(runtime, x->shape(), residual ? DataType::kBFloat16 : DataType::kFloat32);
         execution::submit<infini::ops::MoeUnpermuteFp8>(runtime, infini::ops::MoeUnpermuteFp8::DefaultConfig(type),
-                                                     down, order->view(ids->shape()),
-                                                     residual ? std::optional<Tensor>{residual} : std::nullopt, out);
+                                                        down, order->view(ids->shape()),
+                                                        residual ? std::optional<Tensor>{residual} : std::nullopt, out);
         return out;
     }
     const auto rows = (std::min(routes + w2_->size(0) * (block - 1), routes * block) + block - 1) / block * block;
@@ -128,8 +128,8 @@ Tensor DeepseekV4PackedExperts::forward(Runtime &runtime, const Tensor &x, const
     auto inverse = Tensor::empty(runtime, ids->shape(), DataType::kInt32);
     fill(runtime, inverse, -1);
     execution::submit<infini::ops::MoePermuteFp8>(runtime, infini::ops::MoePermuteFp8::DefaultConfig(type),
-                                               bytes, scales, ids, weights, sorted, experts, total, int64_t{128},
-                                               packed, packed_scales, packed_weights, expert_rows, inverse);
+                                                  bytes, scales, ids, weights, sorted, experts, total, int64_t{128},
+                                                  packed, packed_scales, packed_weights, expert_rows, inverse);
     auto gate_up = Tensor::empty(runtime, {rows, 2 * mid}, DataType::kBFloat16);
     execution::submit<infini::ops::Fp8GroupedGemm>(runtime, infini::ops::Fp8GroupedGemm::DefaultConfig(type),
                                                    packed, w13_, packed_scales, w13_scale_, expert_rows, gate_up);
@@ -143,7 +143,7 @@ Tensor DeepseekV4PackedExperts::forward(Runtime &runtime, const Tensor &x, const
                                                    down_bytes, w2_, down_scales, w2_scale_, expert_rows, down);
     auto out = Tensor::empty(runtime, x->shape(), residual ? DataType::kBFloat16 : DataType::kFloat32);
     execution::submit<infini::ops::MoeUnpermuteFp8>(runtime, infini::ops::MoeUnpermuteFp8::DefaultConfig(type), down, inverse,
-                                                 residual ? std::optional<Tensor>{residual} : std::nullopt, out);
+                                                    residual ? std::optional<Tensor>{residual} : std::nullopt, out);
     return out;
 }
 
@@ -173,8 +173,8 @@ Tensor DeepseekV4MoE::forward(Runtime &runtime, const Tensor &x, const Tensor &i
     auto weights = Tensor::empty(runtime, {tokens, topk_}, DataType::kFloat32);
     auto selected = Tensor::empty(runtime, {tokens, topk_}, DataType::kInt32);
     Tensor bytes, scales;
-#if defined(INFINI_OPS_BASE_ROUTE_QUANT_INFINILM_H_)
-    if (expert_tp_ && type == runtime::Device::Type::kMoore && bias_ && !table_
+    if (expert_tp_ && bias_ && !table_
+        && execution::has_implementation<infini::ops::RouteQuantInfinilm>(type)
         && tokens >= 4 && tokens <= 80 && topk_ == 6 && experts_ == 256
         && x->size(1) == 4096 && x->dtype() == DataType::kBFloat16 && x->is_contiguous()) {
         // Gate selection and input conversion are independent once logits are ready.
@@ -183,13 +183,11 @@ Tensor DeepseekV4MoE::forward(Runtime &runtime, const Tensor &x, const Tensor &i
         scales = Tensor::empty(runtime, {tokens, x->size(1) / 128}, DataType::kFloat32);
         execution::submit<Op>(runtime, Op::DefaultConfig(type), logits, bias_, x, static_cast<float>(scale_),
                               weights, selected, bytes, scales);
-    } else
-#endif
-    {
+    } else {
         execution::submit<infini::ops::TopkSoftplusSqrtFp8>(runtime, infini::ops::TopkSoftplusSqrtFp8::DefaultConfig(type),
-                                                         logits, bias_ ? std::optional<Tensor>{bias_} : std::nullopt,
-                                                         table_ ? std::optional<Tensor>{ids} : std::nullopt, table_ ? std::optional<Tensor>{table_} : std::nullopt,
-                                                         scale_, weights, selected);
+                                                            logits, bias_ ? std::optional<Tensor>{bias_} : std::nullopt,
+                                                            table_ ? std::optional<Tensor>{ids} : std::nullopt, table_ ? std::optional<Tensor>{table_} : std::nullopt,
+                                                            scale_, weights, selected);
     }
     Tensor out;
     const auto dispatched = dispatcher_->dispatch(runtime, x, layers::moe::TopKOutput{weights, selected, logits}, workspace_);
@@ -210,16 +208,17 @@ Tensor DeepseekV4MoE::forward(Runtime &runtime, const Tensor &x, const Tensor &i
     }
     return cast(runtime, out, DataType::kBFloat16);
 }
-} // namespace infinilm::models::deepseek_v4
-#endif
-#if defined(INFINILM_V4_FULL_INT8)
+} // namespace infinilm::models::deepseek_v4::fp8
 #include "deepseek_v4_moe.hpp"
+#include <cstdlib>
 
 #include "layers/linear/dense.hpp"
 #include <algorithm>
 #include <base/add.h>
 #include <base/moe_permute.h>
+#include <base/moe_permute_quant.h>
 #include <base/moe_unpermute.h>
+#include <base/moe_unpermute_add.h>
 #include <base/topk_softplus_sqrt.h>
 #include <cstring>
 
@@ -296,6 +295,9 @@ void Moe::process_weights_after_loading(Runtime &runtime, bool) {
             }
         }
     }
+    const auto down_smooth = down_.smooth->to(runtime, cpu);
+    runtime.syncStream();
+    down_.unit = unit_smoothing(down_smooth);
     routed_gate_up_.prepare(runtime);
     shared_gate_up_.prepare(runtime);
 }
@@ -311,6 +313,7 @@ void Moe::GateUpProjection::prepare(Runtime &runtime) {
     const auto up = up_smooth->to(runtime, cpu);
     runtime.syncStream();
     if (std::memcmp(gate->data(), up->data(), gate->nbytes()) == 0) {
+        packed.unit = unit_smoothing(gate);
         separate.reset();
         return;
     }
@@ -342,40 +345,68 @@ Tensor Moe::GateUpProjection::forward(
 
 Tensor Moe::forward_chunk(Runtime &runtime, const Tensor &input, const Tensor &ids) const {
     const auto rows = input->size(0), pairs = rows * topk_;
-    auto weights = empty(runtime, {rows, topk_}, kScale);
-    auto experts = empty(runtime, {rows, topk_}, DataType::kInt32);
-    const std::optional<Tensor> none;
-    if (table_) {
-        run<infini::ops::TopkSoftplusSqrt>(
-            runtime, input, renormalize_, routing_scale_, none,
-            std::optional<Tensor>{ids}, std::optional<Tensor>{table_}, none,
-            std::optional<Tensor>{router_}, weights, experts, none);
-    } else {
-        const auto logits = layers::linear::dense_projection(runtime, input, router_, std::nullopt);
-        run<infini::ops::TopkSoftplusSqrt>(
-            runtime, logits, renormalize_, routing_scale_, std::optional<Tensor>{bias_},
-            none, none, none, none, weights, experts, none);
-    }
-    auto gathered = empty(runtime, {pairs, hidden_});
-    auto gathered_weights = empty(runtime, {pairs});
-    auto offsets = empty(runtime, {local_ + 1}, DataType::kInt32);
+    Tensor routed, shared;
     auto row_map = empty(runtime, {rows, topk_}, DataType::kInt32);
-    run<infini::ops::MoePermute>(
-        runtime, input, experts, none, static_cast<int64_t>(first_),
-        std::optional<Tensor>{weights}, gathered, offsets, row_map, none,
-        std::optional<Tensor>{gathered_weights});
-
-    const auto max_m = static_cast<int64_t>(rows * max_routes_per_expert_);
-    const auto both = routed_gate_up_.forward(runtime, gathered, std::optional<Tensor>{offsets}, max_m);
-    auto routed = down_.forward(runtime, both, offsets, max_m, swiglu_limit_, gathered_weights);
-    auto reduced = empty(runtime, {rows, hidden_});
-    run<infini::ops::MoeUnpermute>(runtime, routed, none, row_map, none, reduced);
-
-    const auto shared_both = shared_gate_up_.forward(
-        runtime, input, std::nullopt, static_cast<int64_t>(rows));
-    auto shared = shared_down_->forward(runtime, shared_both, swiglu_limit_);
+    const auto routed_branch = [&] {
+        auto weights = empty(runtime, {rows, topk_}, kScale);
+        auto experts = empty(runtime, {rows, topk_}, DataType::kInt32);
+        const std::optional<Tensor> none;
+        if (table_) {
+            run<infini::ops::TopkSoftplusSqrt>(
+                runtime, input, renormalize_, routing_scale_, none,
+                std::optional<Tensor>{ids}, std::optional<Tensor>{table_}, none,
+                std::optional<Tensor>{router_}, weights, experts, none);
+        } else {
+            const auto logits = layers::linear::dense_projection(runtime, input, router_, std::nullopt);
+            run<infini::ops::TopkSoftplusSqrt>(
+                runtime, logits, renormalize_, routing_scale_, std::optional<Tensor>{bias_},
+                none, none, none, none, weights, experts, none);
+        }
+        auto gathered_weights = empty(runtime, {pairs});
+        auto offsets = empty(runtime, {local_ + 1}, DataType::kInt32);
+        const auto max_m = static_cast<int64_t>(rows * max_routes_per_expert_);
+        const auto &projection = routed_gate_up_.packed;
+        Tensor both;
+        if (!routed_gate_up_.separate && projection.unit && hidden_ == 4096 && local_ == 32 && first_ <= 224 && topk_ <= 32 && pairs <= 2048 && !infini::ops::MoePermuteQuant::active_implementation_indices(runtime.device().type()).empty()) {
+            auto packed = empty(runtime, {pairs, hidden_}, DataType::kInt8);
+            auto scales = empty(runtime, {pairs}, kScale);
+            run<infini::ops::MoePermuteQuant>(
+                runtime, input, experts, weights, static_cast<int64_t>(first_),
+                packed, scales, offsets, row_map, gathered_weights);
+            both = empty(runtime, {pairs, projection.data->size(1)});
+            run<infini::ops::GroupedInt8ScaledMm>(
+                runtime, packed, projection.data, scales, projection.scale,
+                std::optional<Tensor>{offsets}, std::optional<int64_t>{max_m}, both);
+        } else {
+            auto gathered = empty(runtime, {pairs, hidden_});
+            run<infini::ops::MoePermute>(
+                runtime, input, experts, none, static_cast<int64_t>(first_),
+                std::optional<Tensor>{weights}, gathered, offsets, row_map, none,
+                std::optional<Tensor>{gathered_weights});
+            both = routed_gate_up_.forward(runtime, gathered, std::optional<Tensor>{offsets}, max_m);
+        }
+        routed = down_.forward(runtime, both, offsets, max_m, swiglu_limit_, gathered_weights);
+    };
+    const auto shared_branch = [&] {
+        const auto shared_both = shared_gate_up_.forward(
+            runtime, input, std::nullopt, static_cast<int64_t>(rows));
+        shared = shared_down_->forward(runtime, shared_both, swiglu_limit_);
+    };
+    if (runtime.isGraphRecording() && std::getenv("INFINILM_V4_PARALLEL_EXPERTS")) {
+        runtime.recordGraphParallelBranches(shared_branch, routed_branch);
+    } else {
+        routed_branch();
+        shared_branch();
+    }
     auto out = empty(runtime, {rows, hidden_});
-    run<infini::ops::Add>(runtime, reduced, shared, out);
+    if (hidden_ <= 4096 && hidden_ % 128 == 0 && topk_ <= 32 && !infini::ops::MoeUnpermuteAdd::active_implementation_indices(runtime.device().type()).empty()) {
+        run<infini::ops::MoeUnpermuteAdd>(runtime, routed, row_map, shared, out);
+    } else {
+        const std::optional<Tensor> none;
+        auto reduced = empty(runtime, {rows, hidden_});
+        run<infini::ops::MoeUnpermute>(runtime, routed, none, row_map, none, reduced);
+        run<infini::ops::Add>(runtime, reduced, shared, out);
+    }
     if (comm_) {
         engine::distributed::allreduce_(runtime, out, out, infinicclSum, comm_);
     }
@@ -398,4 +429,3 @@ Tensor Moe::forward(Runtime &runtime, const Tensor &input, const Tensor &ids) co
 }
 
 } // namespace infinilm::models::deepseek_v4
-#endif

@@ -1,4 +1,3 @@
-#if defined(INFINILM_V4_CHANNEL_INT8)
 #pragma once
 
 #include "runtime/tensor.hpp"
@@ -55,4 +54,3 @@ runtime::Tensor project_requests(runtime::Runtime &rt, const std::vector<size_t>
 }
 
 } // namespace infinilm::models::deepseek_v4
-#endif

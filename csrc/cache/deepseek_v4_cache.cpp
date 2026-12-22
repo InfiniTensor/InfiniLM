@@ -1,6 +1,7 @@
-#if defined(INFINILM_V4_BLOCK_FP8)
-#include "deepseek_v4_cache.hpp"
+#include <infini/ops.h>
+
 #include "../execution/submit.hpp"
+#include "deepseek_v4_cache.hpp"
 
 #include <algorithm>
 #include <numeric>
@@ -285,4 +286,3 @@ DeepseekV4Cache::~DeepseekV4Cache() {
 }
 
 } // namespace infinilm::cache
-#endif

@@ -1,34 +1,26 @@
-#if defined(INFINILM_V4_CHANNEL_INT8)
-#include <cstring>
-#endif
 #include "infer_engine.hpp"
 #include "../cache/kv_cache.hpp"
 #include "../config/config_factory.hpp"
-#if defined(INFINILM_V4_CHANNEL_INT8)
 #include "../models/deepseek_v4/paged_cache.hpp"
-#include "deepseek_v4_metadata.hpp"
-#endif
 #include "../weights/weights.hpp"
+#include "deepseek_v4_metadata.hpp"
 #include "runtime/runtime.hpp"
 #include "spdlog/spdlog.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
-#if defined(INFINILM_V4_CHANNEL_INT8)
 #include <cstdlib>
-#endif
+#include <cstring>
 #include <future>
 #include <limits>
 #include <stdexcept>
-#if defined(INFINILM_V4_CHANNEL_INT8)
 #include <string_view>
-#endif
 #include <unordered_set>
 
 namespace infinilm::engine {
 namespace {
-#if defined(INFINILM_V4_CHANNEL_INT8)
 
 void validate_packed_direct_metadata(const RankWorker::Input &input,
                                      const cache::PagedKVCacheConfig &cache, size_t vocab_size,
@@ -110,7 +102,6 @@ void validate_packed_direct_metadata(const RankWorker::Input &input,
         }
     }
 }
-#endif
 
 // Checked value issuer only: no identities/leases/requests stored globally.
 // Unique across live engines/resets in this native process; never wraps.
@@ -215,15 +206,12 @@ InferEngine::InferEngine(
     bool use_mla,
     const std::string &weight_load_mode,
     bool pre_transpose)
-    : communication_group_(distributed_config, device_type),
+    : model_config_(infinilm::config::ConfigFactory::createConfig(config_str)),
+      communication_group_(distributed_config, device_type, model_config_->uses_int8_experts_and_projection()),
       attention_backend_(attention_backend),
       weight_load_mode_(weight_load_mode),
-#if defined(INFINILM_V4_CHANNEL_INT8)
       use_mla_(use_mla),
       enable_graph_compiling_(enable_graph_compiling) {
-#else
-      use_mla_(use_mla) {
-#endif
     if (weight_load_mode_ != "async" && weight_load_mode_ != "sync") {
         throw std::invalid_argument("weight_load_mode must be either 'async' or 'sync'");
     }
@@ -246,11 +234,7 @@ InferEngine::InferEngine(
     }
 
     // Load model config if model_path is provided, model_path must be valid, and config.json exists
-    this->model_config_ = infinilm::config::ConfigFactory::createConfig(config_str);
-#if defined(INFINILM_V4_CHANNEL_INT8)
-    classic_mtp_target_ = model_config_->get<std::string>("model_type") == "deepseek_v4" &&
-        model_config_->get_or<bool>(models::deepseek_v4::kClassicMtpTargetKey, false);
-#endif
+    classic_mtp_target_ = model_config_->get<std::string>("model_type") == "deepseek_v4" && model_config_->get_or<bool>(models::deepseek_v4::kClassicMtpTargetKey, false);
     auto infinilm_config = std::make_shared<infinilm::global_state::InfinilmConfig>(
         attention_backend,
         this->model_config_,
@@ -269,6 +253,10 @@ InferEngine::InferEngine(
     }
     // Create one RankWorker per rank
     int local_tp_size = communication_group_.tp_size();
+    retire_before_graphs_ = enable_graph_compiling && local_tp_size > 1
+                         && device_type == infinilm::runtime::Device::Type::kAscend
+                         && communication_group_.get_rank_info(0).pp_size == 1
+                         && model_config_->is_dynamic_w8a8();
     barrier_ = std::make_unique<RankBarrier>((size_t)local_tp_size);
     workers_.reserve(local_tp_size);
     try {
@@ -467,6 +455,8 @@ std::vector<std::string> InferEngine::state_dict_keys() {
 }
 
 //------------------------------------------------------
+// Block-table signatures were removed from the stable replay path.
+
 // forward
 //------------------------------------------------------
 infinilm::InfinilmModel::Input
@@ -476,22 +466,37 @@ InferEngine::Input::to_model_input(
     bool snapshot_static_sequence_lengths,
     bool preserve_target_hidden_device,
     size_t logical_kv_upper_bound,
-    std::shared_ptr<const nsa::Proof> nsa_owner) const {
+    std::shared_ptr<const nsa::Proof> nsa_owner,
+    bool retain_host_graph_inputs) const {
 
     forward_context.nsa_owner = std::move(nsa_owner);
     auto &runtime = forward_context.require_runtime();
     if (device.type() != infinilm::runtime::Device::Type::kCpu && runtime.device() != device) {
         throw std::invalid_argument("input transfer Runtime and target device differ");
     }
+    const bool batch_host_upload = device.type() == infinilm::runtime::Device::Type::kAscend
+                                && snapshot_static_sequence_lengths
+                                && !runtime.isGraphRecording()
+                                && std::getenv("INFINILM_DSV4_BATCH_METADATA_UPLOAD") != nullptr;
+    std::vector<infinilm::runtime::Runtime::HostUpload> uploads;
+    if (batch_host_upload) {
+        uploads.reserve(12);
+    }
     auto to_device = [&](const std::optional<infinilm::runtime::Tensor> &t)
         -> std::optional<infinilm::runtime::Tensor> {
-        if (!t.has_value() || t.value()->device() == device) {
+        if (!t.has_value() || t.value()->device() == device
+            || (retain_host_graph_inputs
+                && t.value()->device().type() == infinilm::runtime::Device::Type::kCpu)) {
             return t;
         }
         if (t.value()->device().type() == infinilm::runtime::Device::Type::kCpu
             && device.type() != infinilm::runtime::Device::Type::kCpu) {
             auto result = infinilm::runtime::Tensor::empty(runtime, t.value()->shape(), t.value()->dtype());
-            result->copy_from(runtime, t.value());
+            if (batch_host_upload && t.value()->is_contiguous() && result->nbytes() != 0) {
+                uploads.push_back({result->data(), t.value()->data(), result->nbytes()});
+            } else {
+                result->copy_from(runtime, t.value());
+            }
             return result;
         }
         auto source = t.value()->allocation_owner();
@@ -539,6 +544,10 @@ InferEngine::Input::to_model_input(
         to_device(input_offsets),
         to_device(cu_seqlens),
         to_device(block_tables),
+        to_device(ratio4_block_tables),
+        to_device(ratio128_block_tables),
+        to_device(state4_block_tables),
+        to_device(state128_block_tables),
         to_device(slot_mapping),
         to_device(mamba_init_state_indices),
         to_device(mamba_final_state_indices),
@@ -552,7 +561,9 @@ InferEngine::Input::to_model_input(
             ? target_hidden_states
             : to_device(target_hidden_states),
         sample_all_positions};
-#if defined(INFINILM_V4_CHANNEL_INT8)
+    // Input owns every destination. The original request owns all source
+    // buffers until the stream has consumed the entire batch.
+    runtime.memcpyH2DBatch(uploads);
     if (!target_hidden_segments.empty()) {
         // The producer fence completed before this RUN. Keep the source views
         // and enqueue all copies on this Draft worker's stream before forward.
@@ -567,11 +578,9 @@ InferEngine::Input::to_model_input(
         }
         input.target_hidden_states = std::move(packed);
     }
-#endif
     input.logical_kv_upper_bound = logical_kv_upper_bound;
-#if defined(INFINILM_V4_BLOCK_FP8)
     input.speculative_round = speculative_round;
-#elif defined(INFINILM_V4_CHANNEL_INT8)
+    // Graph inputs are refreshed by PagedCompiler on replay.
     input.return_draft_hidden_states = return_draft_hidden_states;
     input.rollback_v4_cache = rollback_v4_cache;
     input.mtp_draft_cache_only = mtp_draft_cache_only;
@@ -584,7 +593,6 @@ InferEngine::Input::to_model_input(
     input.mtp_graph_draft_seed = mtp_graph_draft_seed;
     input.mtp_eager_packed_direct_commit = mtp_eager_packed_direct_commit;
     input.mtp_eager_target_modes = mtp_eager_target_modes;
-#endif
     input.diffusion_preview = diffusion_preview;
     input.diffusion_expert_budget = diffusion_expert_budget;
 
@@ -598,15 +606,33 @@ InferEngine::Input::to_model_input(
         input.slot_mapping,
         max_query_length,
         max_sequence_length};
+    attn_metadata.ratio4_block_tables = input.ratio4_block_tables;
+    attn_metadata.ratio128_block_tables = input.ratio128_block_tables;
+    attn_metadata.state4_block_tables = input.state4_block_tables;
+    attn_metadata.state128_block_tables = input.state128_block_tables;
     attn_metadata.first_past_sequence_length = first_past_sequence_length;
     attn_metadata.first_total_sequence_length = first_total_sequence_length;
-#if defined(INFINILM_V4_BLOCK_FP8)
     if (snapshot_static_sequence_lengths) {
         attn_metadata.static_host_inputs = global_state::StaticHostInputs{
             position_ids, past_sequence_lengths, total_sequence_lengths, block_tables};
     }
-#endif
     attn_metadata.logical_kv_upper_bound = logical_kv_upper_bound;
+    if (is_prefill && snapshot_static_sequence_lengths) {
+        const auto borrow_cpu_vector = [](const std::optional<infinilm::runtime::Tensor> &source) {
+            using infinilm::runtime::DataType;
+            using infinilm::runtime::Device;
+            using infinilm::runtime::Tensor;
+            if (source && source.value()
+                && source.value()->device().type() == Device::Type::kCpu
+                && source.value()->dtype() == DataType::kInt32
+                && source.value()->ndim() == 1 && source.value()->is_contiguous()) {
+                return source.value();
+            }
+            return Tensor{};
+        };
+        attn_metadata.host_input_offsets = borrow_cpu_vector(input_offsets);
+        attn_metadata.host_total_sequence_lengths = borrow_cpu_vector(total_sequence_lengths);
+    }
 
     forward_context.mamba_metadata = {
         input.input_offsets,
@@ -620,17 +646,12 @@ InferEngine::Input::to_model_input(
     return input;
 }
 
-#if defined(INFINILM_V4_CHANNEL_INT8)
 InferEngine::Output InferEngine::forward(const InferEngine::Input &original) {
-#else
-InferEngine::Output InferEngine::forward(const InferEngine::Input &input) {
-#endif
     std::lock_guard<std::mutex> submission_lock(submission_mutex_);
     if (weight_state_ == WeightState::Failed
         || weight_state_ == WeightState::Finalizing
         || (weight_state_ == WeightState::Loading && weight_load_started_)) {
         throw std::logic_error("cannot execute an incomplete or failed weight load");
-#if defined(INFINILM_V4_CHANNEL_INT8)
     }
     std::shared_ptr<const DeepSeekV4HostBatch> v4_host_batch;
     std::optional<Input> frozen_dispatch;
@@ -714,7 +735,6 @@ InferEngine::Output InferEngine::forward(const InferEngine::Input &input) {
         if (eager_direct_plan && (!v4_host_batch || !v4_host_batch->plans())) {
             throw std::invalid_argument("Packed eager direct MTP requires the requested shared Target plan");
         }
-#endif
     }
     if (input.random_values.has_value()) {
         if (input.sample_all_positions || !input.input_offsets.has_value()
@@ -746,26 +766,24 @@ InferEngine::Output InferEngine::forward(const InferEngine::Input &input) {
             }
         }
     }
-#if defined(INFINILM_V4_CHANNEL_INT8)
     const auto &rank_hidden = input.target_hidden_states_by_rank;
     const auto &rank_segments = input.target_hidden_segments_by_rank;
     const bool c3_draft_repair_cache_only = input.mtp_draft_cache_only && rank_segments.has_value();
     const bool packed_fresh_write = input.mtp_graph_fresh_prefill && input.mtp_draft_cache_only
-        && !input.mtp_eager_c3_draft_repair_cache_only && !rank_segments && rank_hidden
-        && workers_.size()==8 && env_enabled("IND03_DRAFT_SWA_ONLY")
-        && env_enabled("IND03_DRAFT_PREFILL_PACK");
+                                 && !input.mtp_eager_c3_draft_repair_cache_only && !rank_segments && rank_hidden
+                                 && workers_.size() == 8 && env_enabled("IND03_DRAFT_SWA_ONLY")
+                                 && env_enabled("IND03_DRAFT_PREFILL_PACK");
     if (input.mtp_graph_direct_commit) {
         const auto capacity = paged ? paged->max_batch_size() : 0;
         const bool packed_graph = (capacity == 3 || ((capacity == 8 || capacity == 16) && env_enabled("INFINILM_MTP_GRAPH_C8")))
-            && env_enabled("INFINILM_MTP_GRAPH_C3_DRAFT_PACKED");
+                               && env_enabled("INFINILM_MTP_GRAPH_C3_DRAFT_PACKED");
         size_t owners = capacity;
         if (packed_graph && input.input_offsets && *input.input_offsets
             && (*input.input_offsets)->numel() > 0) {
             owners = (*input.input_offsets)->numel() - 1;
         }
-        const auto *enabled = std::getenv(packed_graph ? "INFINILM_MTP_GRAPH_C3_DRAFT_PACKED" : capacity == 1
-                                              ? "INFINILM_MTP_GRAPH_K3_DIRECT_COMMIT"
-                                              : "INFINILM_MTP_GRAPH_C3_DIRECT_COMMIT");
+        const auto *enabled = std::getenv(packed_graph ? "INFINILM_MTP_GRAPH_C3_DRAFT_PACKED" : capacity == 1 ? "INFINILM_MTP_GRAPH_K3_DIRECT_COMMIT"
+                                                                                                              : "INFINILM_MTP_GRAPH_C3_DIRECT_COMMIT");
         const auto [c4_ring, c128_ring] = deepseek_v4_raw_ring_rows();
         if (!enabled || std::string_view(enabled) != "1" || !enable_graph_compiling_
             || !classic_mtp_target_ || nsa_pool_epoch_ || dist.pp_size != 1
@@ -836,9 +854,8 @@ InferEngine::Output InferEngine::forward(const InferEngine::Input &input) {
         const auto *paged = dynamic_cast<const cache::PagedKVCacheConfig *>(cache_config_.get());
         const auto capacity = paged ? paged->max_batch_size() : 0;
         const bool packed_graph = (capacity == 3 || ((capacity == 8 || capacity == 16) && env_enabled("INFINILM_MTP_GRAPH_C8")))
-            && env_enabled("INFINILM_MTP_GRAPH_C3_DRAFT_PACKED");
-        const auto max_owners = packed_graph && (input.mtp_last_logits ||
-            (packed_fresh_write && (capacity==8 || capacity==16))) ? capacity : 1u;
+                               && env_enabled("INFINILM_MTP_GRAPH_C3_DRAFT_PACKED");
+        const auto max_owners = packed_graph && (input.mtp_last_logits || (packed_fresh_write && (capacity == 8 || capacity == 16))) ? capacity : 1u;
         if (!enable_graph_compiling_ || communication_group_.get_dist_config().pp_size != 1
             || !paged || (capacity != 1 && !packed_graph)
             || (input.mtp_last_logits && !classic_mtp_target_)
@@ -885,8 +902,8 @@ InferEngine::Output InferEngine::forward(const InferEngine::Input &input) {
             }
             for (int32_t row = begin; row < end; ++row) {
                 const auto position = positions_i64
-                    ? reinterpret_cast<const int64_t *>((*positions)->data())[row]
-                    : reinterpret_cast<const int32_t *>((*positions)->data())[row];
+                                        ? reinterpret_cast<const int64_t *>((*positions)->data())[row]
+                                        : reinterpret_cast<const int32_t *>((*positions)->data())[row];
                 if (position != row - begin) {
                     throw std::invalid_argument("Classic NextN Graph prefill positions must begin at zero and be contiguous");
                 }
@@ -934,8 +951,8 @@ InferEngine::Output InferEngine::forward(const InferEngine::Input &input) {
                 throw std::invalid_argument("Classic NextN last logits require nonempty packed spans");
             }
             const auto position = positions_i64
-                ? reinterpret_cast<const int64_t *>((*positions)->data())[begin]
-                : reinterpret_cast<const int32_t *>((*positions)->data())[begin];
+                                    ? reinterpret_cast<const int64_t *>((*positions)->data())[begin]
+                                    : reinterpret_cast<const int32_t *>((*positions)->data())[begin];
             if (past_lengths[request] < 0 || position != past_lengths[request]
                 || (target && past_lengths[request] != 0)) {
                 throw std::invalid_argument("Classic NextN last logits require matching positions and fresh Target prefill");
@@ -952,21 +969,20 @@ InferEngine::Output InferEngine::forward(const InferEngine::Input &input) {
         }
         using namespace infinilm::runtime;
         const auto &offsets = input.input_offsets;
-        if (!input.input_ids || !*input.input_ids || !offsets || !*offsets ||
-            (*offsets)->device().type() != Device::Type::kCpu ||
-            (*offsets)->dtype() != DataType::kInt32 || !(*offsets)->is_contiguous() ||
-            (*offsets)->ndim() != 1 || (*offsets)->size(0)<2 ||
-            ((*offsets)->size(0)!=2 && !packed_fresh_write)) {
+        if (!input.input_ids || !*input.input_ids || !offsets || !*offsets || (*offsets)->device().type() != Device::Type::kCpu || (*offsets)->dtype() != DataType::kInt32 || !(*offsets)->is_contiguous() || (*offsets)->ndim() != 1 || (*offsets)->size(0) < 2 || ((*offsets)->size(0) != 2 && !packed_fresh_write)) {
             throw std::invalid_argument("Classic NextN cache-only requires validated CPU int32 offsets");
         }
         const auto *bounds = reinterpret_cast<const int32_t *>((*offsets)->data());
-        const auto nspans = (*offsets)->size(0)-1;
-        if (nspans>1) {
-            if ((*input.input_ids)->numel()>8192)
+        const auto nspans = (*offsets)->size(0) - 1;
+        if (nspans > 1) {
+            if ((*input.input_ids)->numel() > 8192) {
                 throw std::invalid_argument("Packed fresh Draft exceeds its row budget");
-            for (size_t i=0;i<nspans;++i)
-                if (bounds[i+1]-bounds[i]<64 || bounds[i+1]-bounds[i]>1023)
+            }
+            for (size_t i = 0; i < nspans; ++i) {
+                if (bounds[i + 1] - bounds[i] < 64 || bounds[i + 1] - bounds[i] > 1023) {
                     throw std::invalid_argument("Packed fresh Draft span is outside the supported range");
+                }
+            }
         }
         if (bounds[0] != 0 || bounds[nspans] <= 0 || static_cast<size_t>(bounds[nspans]) != (*input.input_ids)->numel()
             || (input.mtp_eager_c3_draft_repair_cache_only && bounds[1] != 1)) {
@@ -992,15 +1008,12 @@ InferEngine::Output InferEngine::forward(const InferEngine::Input &input) {
         const auto &positions = input.position_ids;
         const auto &tables = input.block_tables;
         const auto &slots = input.slot_mapping;
-        if (!cpu_tensor(ids, DataType::kInt64, 2) || (*ids)->size(0) != 1 ||
-            !cpu_tensor(offsets, DataType::kInt32, 1) || !cpu_tensor(positions, DataType::kInt64, 1) ||
-            !cpu_tensor(tables, DataType::kInt32, 2) || !cpu_tensor(slots, DataType::kInt64, 1)) {
+        if (!cpu_tensor(ids, DataType::kInt64, 2) || (*ids)->size(0) != 1 || !cpu_tensor(offsets, DataType::kInt32, 1) || !cpu_tensor(positions, DataType::kInt64, 1) || !cpu_tensor(tables, DataType::kInt32, 2) || !cpu_tensor(slots, DataType::kInt64, 1)) {
             throw std::invalid_argument("Classic NextN scratch step requires contiguous CPU input metadata");
         }
         const auto rows = (*ids)->numel();
         const auto width = (*tables)->size(1);
-        if (rows < 1 || rows > 3 || (*offsets)->numel() != rows + 1 ||
-            (*positions)->numel() != rows || (*tables)->size(0) != rows || (*slots)->numel() != rows) {
+        if (rows < 1 || rows > 3 || (*offsets)->numel() != rows + 1 || (*positions)->numel() != rows || (*tables)->size(0) != rows || (*slots)->numel() != rows) {
             throw std::invalid_argument("Classic NextN scratch step requires 1-3 q1 siblings");
         }
         const auto *bounds = reinterpret_cast<const int32_t *>((*offsets)->data());
@@ -1008,8 +1021,7 @@ InferEngine::Output InferEngine::forward(const InferEngine::Input &input) {
         const auto *pages = reinterpret_cast<const int32_t *>((*tables)->data());
         const auto *slot = reinterpret_cast<const int64_t *>((*slots)->data());
         const auto page_size = paged->block_size();
-        if (pos[0] <= 0 || pos[0] >= std::numeric_limits<int32_t>::max() ||
-            static_cast<size_t>(pos[0]) / page_size >= width || bounds[0] != 0) {
+        if (pos[0] <= 0 || pos[0] >= std::numeric_limits<int32_t>::max() || static_cast<size_t>(pos[0]) / page_size >= width || bounds[0] != 0) {
             throw std::invalid_argument("Classic NextN scratch position exceeds its private table");
         }
         const auto page_index = static_cast<size_t>(pos[0]) / page_size;
@@ -1026,13 +1038,11 @@ InferEngine::Output InferEngine::forward(const InferEngine::Input &input) {
                     padding = true;
                     continue;
                 }
-                if (page < 0 || padding || static_cast<size_t>(page) >= paged->num_blocks() ||
-                    !private_pages.insert(page).second) {
+                if (page < 0 || padding || static_cast<size_t>(page) >= paged->num_blocks() || !private_pages.insert(page).second) {
                     throw std::invalid_argument("Classic NextN scratch pages must be distinct and valid");
                 }
             }
-            if (slot[row] != static_cast<int64_t>(block_table[page_index]) * static_cast<int64_t>(page_size)
-                                + pos[0] % static_cast<int64_t>(page_size)) {
+            if (slot[row] != static_cast<int64_t>(block_table[page_index]) * static_cast<int64_t>(page_size) + pos[0] % static_cast<int64_t>(page_size)) {
                 throw std::invalid_argument("Classic NextN scratch slot differs from its private page");
             }
         }
@@ -1062,9 +1072,7 @@ InferEngine::Output InferEngine::forward(const InferEngine::Input &input) {
             throw std::invalid_argument("Classic V4 MTP input requires a single-stage V4 model");
         }
     }
-    if (rank_hidden && (rank_hidden->size() != workers_.size() || input.target_hidden_states
-                        || std::any_of(rank_hidden->begin(), rank_hidden->end(),
-                                       [](const auto &tensor) { return !tensor; }))) {
+    if (rank_hidden && (rank_hidden->size() != workers_.size() || input.target_hidden_states || std::any_of(rank_hidden->begin(), rank_hidden->end(), [](const auto &tensor) { return !tensor; }))) {
         throw std::invalid_argument("MTP requires one non-null hidden-state tensor per rank");
     }
     if (rank_hidden) {
@@ -1099,11 +1107,6 @@ InferEngine::Output InferEngine::forward(const InferEngine::Input &input) {
         for (auto &worker : workers_) {
             worker->run(input, v4_host_batch);
         }
-#else
-    // Trigger each worker to run inference
-    for (auto &worker : workers_) {
-        worker->run(input);
-#endif
     }
     // Wait for all workers
     for (auto &worker : workers_) {
@@ -1111,7 +1114,6 @@ InferEngine::Output InferEngine::forward(const InferEngine::Input &input) {
     }
 
     auto output = workers_[0]->get_output();
-#if defined(INFINILM_V4_CHANNEL_INT8)
     if (c3_draft_repair_cache_only || input.mtp_eager_c3_draft_repair_cache_only) {
         for (const auto &worker : workers_) {
             if (!worker->get_output().mtp_draft_cache_only_used) {
@@ -1121,7 +1123,6 @@ InferEngine::Output InferEngine::forward(const InferEngine::Input &input) {
     }
     output.mtp_cpu_metadata_shadow_used = bool(v4_host_batch);
     output.mtp_shared_compression_plan_used = v4_host_batch && bool(v4_host_batch->plans());
-#endif
     // Completed worker output remains a mutable borrowed view, not a snapshot.
     const auto completed_view = [](infinilm::runtime::Tensor tensor) {
         if (!tensor) {
@@ -1133,7 +1134,6 @@ InferEngine::Output InferEngine::forward(const InferEngine::Input &input) {
     };
     output.output_ids = completed_view(output.output_ids);
     output.logits = completed_view(output.logits);
-#if defined(INFINILM_V4_CHANNEL_INT8)
     // Direct eager creates fresh HC and all workers have already synchronized it.
     // Export its storage-owning view like other eager outputs so the serving
     // thread can join Draft inputs without running on a Target worker runtime.
@@ -1154,6 +1154,13 @@ InferEngine::Output InferEngine::forward(const InferEngine::Input &input) {
                 throw std::runtime_error("Classic NextN Draft seed did not run a device Graph on every rank");
             }
             auto hidden = std::move(rank_output.hidden_states);
+            if (bool(rank_output.mtp_prefill_seeds) != bool(output.mtp_prefill_seeds)) {
+                throw std::runtime_error("Inconsistent compact prefill seeds across TP ranks");
+            }
+            if (rank_output.mtp_prefill_seeds) {
+                output.mtp_prefill_seeds_by_rank.push_back(
+                    completed_view(std::move(rank_output.mtp_prefill_seeds)));
+            }
             if (!hidden) {
                 throw std::runtime_error("V4 MTP did not return hidden states on every rank");
             }
@@ -1172,9 +1179,7 @@ InferEngine::Output InferEngine::forward(const InferEngine::Input &input) {
                 keep_hc_worker_runtime ? std::move(hidden) : completed_view(std::move(hidden)));
         }
     }
-#else
-    output.hidden_states = completed_view(output.hidden_states);
-#endif
+    output.draft_ids = completed_view(output.draft_ids);
     return output;
 }
 
@@ -1214,6 +1219,11 @@ void InferEngine::compile_workers() {
 // Destructor
 //------------------------------------------------------
 InferEngine::~InferEngine() {
+    if (retire_before_graphs_) {
+        for (auto &worker : workers_) {
+            worker->hold_graphs_for_shutdown();
+        }
+    }
     // Close all workers
     for (auto &worker : workers_) {
         worker->request_stop();
@@ -1221,12 +1231,24 @@ InferEngine::~InferEngine() {
     if (barrier_ != nullptr) {
         barrier_->abort(nullptr);
     }
+    if (retire_before_graphs_) {
+        // HCCL graph destruction can dispatch cleanup on another rank's
+        // stream. Retire the drained group first, with each device selected.
+        bool drained = true;
+        for (auto &worker : workers_) {
+            drained &= worker->wait_for_shutdown_drain();
+        }
+        if (drained) {
+            communication_group_.retire_ascend_communicators();
+        }
+        for (auto &worker : workers_) {
+            worker->release_shutdown_hold();
+        }
+    }
     for (auto &worker : workers_) {
         worker->join();
     }
-    // Workers retain models and recorded calls that can refer to communicators.
-    // Destroy them while communication_group_ is still alive; member destruction
-    // alone would run in the opposite order of these declarations.
+    // Keep the group object alive until all workers have been destroyed.
     workers_.clear();
 }
 
@@ -1279,7 +1301,6 @@ void InferEngine::reset_cache(const cache::CacheConfig *new_config) {
     }
 }
 
-#if defined(INFINILM_V4_CHANNEL_INT8)
 std::pair<size_t, size_t> InferEngine::deepseek_v4_raw_ring_rows() const {
     return {models::deepseek_v4::compressor_ring_rows(4, classic_mtp_target_),
             models::deepseek_v4::compressor_ring_rows(128, classic_mtp_target_)};
@@ -1287,14 +1308,11 @@ std::pair<size_t, size_t> InferEngine::deepseek_v4_raw_ring_rows() const {
 
 void InferEngine::clone_v4_cache_pages(const std::vector<std::pair<size_t, size_t>> &copies) {
     std::lock_guard<std::mutex> submission_lock(submission_mutex_);
-    if (weight_state_ != WeightState::Ready &&
-        (weight_state_ != WeightState::Loading || weight_load_started_)) {
+    if (weight_state_ != WeightState::Ready && (weight_state_ != WeightState::Loading || weight_load_started_)) {
         throw std::logic_error("cannot clone cache pages of an incomplete or failed engine");
     }
     const auto *paged = dynamic_cast<const cache::PagedKVCacheConfig *>(cache_config_.get());
-    if (model_config_->get<std::string>("model_type") != "deepseek_v4" ||
-        communication_group_.get_dist_config().pp_size != 1 || !paged ||
-        paged->block_size() != models::deepseek_v4::kV4PageSize || workers_.empty()) {
+    if (model_config_->get<std::string>("model_type") != "deepseek_v4" || communication_group_.get_dist_config().pp_size != 1 || !paged || paged->block_size() != models::deepseek_v4::kV4PageSize || workers_.empty()) {
         throw std::invalid_argument("V4 cache page clone requires a single-stage paged DeepSeek V4 Target");
     }
     models::deepseek_v4::validate_cache_page_copies(copies, paged->num_blocks());
@@ -1327,7 +1345,6 @@ void InferEngine::clone_v4_cache_pages(const std::vector<std::pair<size_t, size_
     }
 }
 
-#endif
 std::uint64_t InferEngine::get_nsa_pool_epoch() {
     std::lock_guard<std::mutex> submission_lock(submission_mutex_);
     if (!nsa_pool_epoch_ || workers_.empty() || weight_state_ == WeightState::Failed) {

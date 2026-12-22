@@ -86,8 +86,19 @@ public:
     // Compute the actual rotary dimension based on partial rotation factor
     size_t get_rotary_dim() const;
 
+    bool has_dspark_draft() const { return dspark_; }
+    bool packed_experts() const { return weight_layout_.expert_bits == 4; }
+    bool quantized_wo_a() const { return weight_layout_.quantized_wo_a; }
+    bool uses_int8_experts_and_projection() const { return weight_layout_.expert_bits == 8 && quantized_wo_a(); }
+    bool uses_channel_experts() const { return weight_layout_.expert_bits != 0 && !uses_int8_experts_and_projection(); }
+
+    bool is_dynamic_w8a8() const {
+        return dynamic_w8a8_;
+    }
+
     QuantConfig get_quant_config() const {
-        QuantConfig config(config_json.value("quantization_config", nlohmann::json{}));
+        QuantConfig config = checkpoint_quant_ ? *checkpoint_quant_
+                                               : QuantConfig(config_json.value("quantization_config", nlohmann::json{}));
         if (kv_cache_dtype_) {
             config.set_kv_quant_scheme(*kv_cache_dtype_);
         }
@@ -95,6 +106,9 @@ public:
     }
 
     std::shared_ptr<infinilm::quantization::BaseQuantization> get_quantization_method() const {
+        if (checkpoint_quant_) {
+            return checkpoint_quant_->get_quantization_method();
+        }
         return get_quant_config().get_quantization_method();
     }
 
@@ -153,7 +167,12 @@ private:
         std::mutex mutex;
         std::unordered_map<std::string, std::shared_ptr<infinilm::layers::RoPE>> entries;
     };
+    void initialize_checkpoint_quantization();
     nlohmann::json config_json;
+    std::optional<QuantConfig> checkpoint_quant_;
+    bool dynamic_w8a8_{false};
+    bool dspark_{false};
+    QuantConfig::WeightLayout weight_layout_;
     std::optional<infinilm::runtime::DataType> kv_cache_dtype_;
 
     infinilm::layers::RoPE::Algo rope_algo_ = infinilm::layers::RoPE::Algo::GPT_NEOX;

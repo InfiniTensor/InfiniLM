@@ -1,12 +1,14 @@
 """Opt-in host phase scopes that share the native InfiniRT capture session."""
 
 import ctypes
+import os
 from contextlib import contextmanager
 from pathlib import Path
 
-
 _runtime = None
 _recording = False
+_report_modes = os.getenv("INFINILM_LOG_EXECUTION") == "1"
+_seen_modes = set()
 
 
 def enabled():
@@ -96,7 +98,23 @@ def phase(name, count=0):
 def native_forward(forward, model_input):
     """Observe the actual native forward and its reported execution mode."""
     if not enabled():
-        return forward(model_input)
+        result = forward(model_input)
+        if _report_modes:
+            report = getattr(result, "execution_report", None) or {}
+            key = (
+                report.get("mode"),
+                report.get("device_graph_segments"),
+                report.get("host_segments"),
+                report.get("fallback_reason"),
+            )
+            if key not in _seen_modes:
+                _seen_modes.add(key)
+                print(
+                    "Native forward mode, device segments, host segments, fallback",
+                    key,
+                    flush=True,
+                )
+        return result
     ids = model_input.input_ids
     tokens = int(ids.numel()) if ids is not None else 0
     with phase("dynamic_shape", tokens) as set_variant:

@@ -1,4 +1,3 @@
-#if defined(INFINILM_V4_CHANNEL_INT8)
 #pragma once
 
 #include "weights/weights.hpp"
@@ -10,7 +9,9 @@ namespace infinilm::models::deepseek_v4 {
 class W8A8ExpertWeights final : public weights::ModelWeights {
 public:
     W8A8ExpertWeights(runtime::Runtime &runtime, size_t experts, size_t hidden_size,
-                      size_t intermediate_size, size_t tp_rank, size_t tp_size, bool shared = false);
+                      size_t intermediate_size, size_t tp_rank, size_t tp_size, bool shared = false, bool packed_int4 = false);
+
+    void process_weights_after_loading(runtime::Runtime &, bool) override;
 
     const runtime::Tensor &gate_up() const noexcept { return gate_up_; }
     const runtime::Tensor &gate_up_scale() const noexcept { return gate_up_scale_; }
@@ -18,6 +19,7 @@ public:
     const runtime::Tensor &down_scale() const noexcept { return down_scale_; }
 
 private:
+    bool packed_int4_;
     runtime::Tensor gate_up_;
     runtime::Tensor gate_up_scale_;
     runtime::Tensor down_;
@@ -25,4 +27,3 @@ private:
 };
 
 } // namespace infinilm::models::deepseek_v4
-#endif

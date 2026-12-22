@@ -1,8 +1,8 @@
-#if defined(INFINILM_V4_BLOCK_FP8)
 #include "deepseek_v4_compressor.hpp"
 #include "deepseek_v4_ops.hpp"
+#include <infini/ops.h>
 
-namespace infinilm::models::deepseek_v4 {
+namespace infinilm::models::deepseek_v4::fp8 {
 DeepseekV4Compressor::DeepseekV4Compressor(Runtime &runtime, const config::ModelConfig &config, size_t ratio, size_t dim,
                                            const Tensor &projection, bool indexer)
     : ratio_(ratio), dim_(dim), eps_(config.get<double>("rms_norm_eps")), indexer_(indexer) {
@@ -70,9 +70,9 @@ bool DeepseekV4Compressor::store_decode(Runtime &runtime, const Tensor &projecte
                                         const Tensor &table, const DeepseekV4Compressor *indexer,
                                         const Tensor &index, size_t index_capacity,
                                         const std::vector<Tensor> &queries, const std::vector<Tensor> &outputs) const {
-#if defined(INFINI_OPS_BASE_POOL_STORE_INFINILM_H_)
     const auto type = runtime.device().type();
-    if (type != runtime::Device::Type::kMoore || indexer_ || dim_ != 512 || table->size(1) != 64
+    if (!execution::has_implementation<infini::ops::PoolStoreInfinilm>(type)
+        || indexer_ || dim_ != 512 || table->size(1) != 64
         || !table->is_contiguous() || projected->size(0) > 2 * starts->numel()) {
         return false;
     }
@@ -87,15 +87,11 @@ bool DeepseekV4Compressor::store_decode(Runtime &runtime, const Tensor &projecte
     if (ratio_ == 4 && indexer && indexer->indexer_ && indexer->dim_ == 128 && indexer->ratio_ == 4
         && indexer->eps_ == eps_ && indexer->norm_fp32_ && index_capacity && index_capacity <= table->size(0) / 4) {
         if (!queries.empty()) {
-#if defined(INFINI_OPS_MOORE_POOL_QUERY)
             execution::submit<Store>(runtime, Store::DefaultConfig(type), projected, ape_, norm_, starts, slots, table,
                                      static_cast<float>(eps_), stride, page_size, pages.pool_kv, pages.pool_score, pages.compressed,
                                      index, indexer->ape_, indexer->norm_fp32_, static_cast<int64_t>(index_capacity),
                                      pages.index_pool_kv, pages.index_pool_score, pages.index_keys, pages.index_scales, queries, outputs);
             return true;
-#else
-            return false;
-#endif
         }
         execution::submit<Store>(runtime, Store::DefaultConfig(type), projected, ape_, norm_, starts, slots, table,
                                  static_cast<float>(eps_), stride, page_size, pages.pool_kv, pages.pool_score, pages.compressed,
@@ -103,7 +99,6 @@ bool DeepseekV4Compressor::store_decode(Runtime &runtime, const Tensor &projecte
                                  pages.index_pool_kv, pages.index_pool_score, pages.index_keys, pages.index_scales);
         return true;
     }
-#endif
     return false;
 }
 
@@ -129,8 +124,8 @@ void DeepseekV4Compressor::store_prepared(Runtime &runtime, const Tensor &projec
     auto indices = write_slots->view({batch * maximum});
     const auto &weight = indexer_ ? norm_fp32_ : norm_;
     const auto page_size = static_cast<int64_t>(pages.compressed_page_size);
-#if defined(INFINI_OPS_BASE_ROTARY_CACHE_STORE_INFINILM_H_)
-    if (type == runtime::Device::Type::kMoore && table->size(1) == 64 && table->is_contiguous()
+    if (execution::has_implementation<infini::ops::RotaryCacheStoreInfinilm>(type)
+        && table->size(1) == 64 && table->is_contiguous()
         && ((indexer_ && dim_ == 128) || (!indexer_ && dim_ == 512))) {
         using Store = infini::ops::RotaryCacheStoreInfinilm;
         if (indexer_) {
@@ -142,7 +137,6 @@ void DeepseekV4Compressor::store_prepared(Runtime &runtime, const Tensor &projec
         }
         return;
     }
-#endif
     using Op = infini::ops::RmsNormRotaryInfinilm;
     auto values = Tensor::empty(runtime, rows->shape(), DataType::kBFloat16);
     execution::submit<Op>(runtime, Op::DefaultConfig(type), rows, weight, positions, table, static_cast<float>(eps_), values);
@@ -159,5 +153,4 @@ void DeepseekV4Compressor::store_prepared(Runtime &runtime, const Tensor &projec
         execution::submit<CacheStore>(runtime, CacheStore::DefaultConfig(type), values, indices, page_size, pages.compressed);
     }
 }
-} // namespace infinilm::models::deepseek_v4
-#endif
+} // namespace infinilm::models::deepseek_v4::fp8

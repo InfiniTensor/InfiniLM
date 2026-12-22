@@ -1,4 +1,3 @@
-#if defined(INFINILM_V4_CHANNEL_INT8)
 #include "hyper_connection.hpp"
 
 #include "execution/submit.hpp"
@@ -187,4 +186,3 @@ Tensor hyper_connection_head(Runtime &rt, const Tensor &residual, const Tensor &
 }
 
 } // namespace infinilm::models::deepseek_v4
-#endif

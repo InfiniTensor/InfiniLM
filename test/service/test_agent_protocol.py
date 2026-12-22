@@ -700,6 +700,8 @@ class FakeEngine:
         request.finish_reason = self.finish_reason
         return request
 
+    add_request = add_chat_request
+
     async def stream_request(self, *args, **kwargs):
         for char in self.text:
             yield types.SimpleNamespace(
@@ -721,6 +723,7 @@ def make_client(text=XML, parser="qwen3_coder"):
         "infinilm.server",
     ]:
         stubs[name] = types.ModuleType(name)
+    stubs["infinilm._v4_profile"] = types.SimpleNamespace(PROFILE="")
     stubs["infinilm.base_config"].BaseConfig = object
     stubs["infinilm.config"].KVTransferConfig = object
     stubs["infinilm.llm"].AsyncLLMEngine = object
@@ -1189,6 +1192,7 @@ def test_deepseek_processor_supplies_native_encoder_contract():
         {
             "infinilm": types.ModuleType("infinilm"),
             "infinilm.processors": types.ModuleType("infinilm.processors"),
+            "infinilm._v4_profile": types.SimpleNamespace(PROFILE=""),
             "infinilm.processors.basic_llm_processor": base,
             "infinilm.processors.history_encoding": history_encoding,
         },
@@ -1363,3 +1367,64 @@ def test_turn_constraints_reach_model_without_changing_caller_history(parser):
         assert (
             "requires at least one real tool call" in required["messages"][0]["content"]
         )
+
+
+def test_streamed_text_completions():
+    client, server = make_client(text="AB")
+    response = client.post(
+        "/v1/completions",
+        json={
+            "prompt": "Q",
+            "stream": True,
+            "echo": True,
+            "stream_options": {"include_usage": True},
+        },
+    )
+    assert response.status_code == 200
+    lines = [line for line in response.iter_lines() if line]
+    assert lines.pop() == "data: [DONE]"
+    chunks = [json.loads(line.removeprefix("data: ")) for line in lines]
+    usage = chunks.pop()
+    assert usage["choices"] == []
+    assert usage["usage"] == {
+        "prompt_tokens": 12,
+        "completion_tokens": 5,
+        "total_tokens": 17,
+    }
+    assert [c["choices"][0]["text"] for c in chunks] == ["Q", "A", "B", ""]
+    assert chunks[-1]["choices"][0]["finish_reason"] == "stop"
+
+
+@pytest.mark.parametrize("options", [[], {"include_usage": "false"}])
+def test_invalid_stream_options_do_not_submit(options):
+    client, server = make_client()
+    result = client.post(
+        "/v1/completions",
+        json={"prompt": "Q", "stream": True, "stream_options": options},
+    )
+    assert result.status_code == 400
+    assert not server.engine.requests
+
+
+@pytest.mark.parametrize("reason", [FinishReason.TIMEOUT, FinishReason.CANCELED, None])
+def test_text_stream_abort(reason):
+    _, server = make_client(text="AB")
+    request = FakeRequest()
+    request.is_finished = lambda: False
+    aborted = []
+    server.engine.add_aborted_req = lambda req, why: aborted.append(why)
+
+    async def consume():
+        stream = server._stream_completion(
+            "test", request, echo=None, include_usage=False
+        )
+        if reason is None:
+            await stream.__anext__()
+            await stream.aclose()
+        else:
+            server.engine.finish_reason = reason
+            events = [chunk async for chunk in stream]
+            assert "error" in json.loads(events[-2].removeprefix("data: "))
+
+    asyncio.run(consume())
+    assert aborted == [reason or FinishReason.CANCELED]

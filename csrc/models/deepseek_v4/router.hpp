@@ -1,4 +1,3 @@
-#if defined(INFINILM_V4_CHANNEL_INT8)
 #pragma once
 
 #include "runtime/tensor.hpp"
@@ -23,4 +22,3 @@ RoutedExperts route_experts(
     const runtime::Tensor &token_ids = {}, const runtime::Tensor &token_to_expert = {});
 
 } // namespace infinilm::models::deepseek_v4
-#endif

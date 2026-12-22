@@ -155,7 +155,9 @@ void StaticBatchingCompiler::compile() {
 }
 
 StaticBatchingCompiler::Compiled StaticBatchingCompiler::get_compiled(
-    const InfinilmModel::Input &input) {
+    const InfinilmModel::Input &input,
+    const infinilm::runtime::Tensor &,
+    InfinilmModel::Input *captured_inputs) {
     if (model_->get_cache_config() != nullptr && dynamic_cast<const cache::StaticKVCacheConfig *>(model_->get_cache_config())) {
         if (!input.input_ids || input.input_ids.value()->ndim() != 2) {
             throw std::invalid_argument("static decode graph requires input_ids[batch,1]");
@@ -229,6 +231,9 @@ StaticBatchingCompiler::Compiled StaticBatchingCompiler::get_compiled(
             auto graph = std::get<0>(result->second.compiled);
             const auto &compiled_output = std::get<1>(result->second.compiled);
             auto shared_output = resume_output(*compiled_output);
+            if (captured_inputs) {
+                *captured_inputs = graph_input;
+            }
             return std::make_tuple(graph, shared_output);
         }
     } else {
