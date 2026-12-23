@@ -335,6 +335,9 @@ void Qwen4MoeTextModel::reset_cache(
     infinilm::global_state::ForwardContext &forward_context,
     backends::AttentionBackend attention_backend,
     const engine::distributed::RankInfo &rank_info) {
+    if (dynamic_cast<const cache::StaticKVCacheConfig *>(cache_config)) {
+        throw std::invalid_argument("Qwen4 requires paged cache for recurrent state indices.");
+    }
     cache::validate_backend_cache_config(cache_config, attention_backend);
     for (size_t i = 0; i < layers_.size(); ++i) {
         if (layers_[i]->ple()) {

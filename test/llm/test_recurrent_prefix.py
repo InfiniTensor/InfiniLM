@@ -1,18 +1,20 @@
 """Run with INFINILM_QWEN4_MODEL or INFINILM_MAMBA_MODEL on two NVIDIA GPUs."""
 
+import gc
 import os
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
 import pytest
 from infinilm import _core
 from infinilm.infer_engine import InferEngine
-from infinilm.llm.llm import LLM
+from infinilm.llm.llm import LLM, LLMEngine
 from infinilm.llm.sampling_params import SamplingParams
 from infinilm.moe_config import configure_moe_ep_backend
 
 
-def _load(variable, *, static=False):
+def _load(variable, *, static=False, graph=False):
     path = os.getenv(variable)
     if not path:
         pytest.skip(f"Set {variable} to run the full-model regression.")
@@ -32,7 +34,7 @@ def _load(variable, *, static=False):
         chunked_prefill_size=0 if static else 256,
         attn_backend="default" if static else "flash-attn",
         enable_prefix_caching=True,
-        enable_graph=not static,
+        enable_graph=graph,
     )
 
 
@@ -104,10 +106,21 @@ def test_mamba_static_prefix_isolation():
         llm.close()
 
 
-def test_qwen4_snapshot_and_graph_batch_reordering():
-    llm = _load("INFINILM_QWEN4_MODEL")
+def test_qwen4_static_rejected_before_model_loading(tmp_path):
+    (tmp_path / "config.json").write_text('{"model_type":"qwen4_moe"}')
+    config = SimpleNamespace(model_path=str(tmp_path), cache_type="static")
+    with patch("infinilm.llm.llm.ModelRunner") as runner:
+        with pytest.raises(ValueError, match="--enable-paged-attn"):
+            LLMEngine(config)
+        runner.assert_not_called()
+
+
+def _qwen4_batches(*, graph):
+    llm = _load("INFINILM_QWEN4_MODEL", graph=graph)
+    batches = {}
     try:
-        _check_prefix(llm, False)
+        if graph:
+            _check_prefix(llm, False)
         native = InferEngine.__bases__[0]
         forward = native.forward
         reports = []
@@ -127,8 +140,20 @@ def test_qwen4_snapshot_and_graph_batch_reordering():
                     assert len(ids) == size
                     assert all(len(row) == 8 for row in ids)
                     assert len(reports) == 8
-                    assert all(r["device_graph_segments"] for r in reports[1:])
+                    if graph:
+                        assert all(r["device_graph_segments"] for r in reports[1:])
+                    else:
+                        assert all(r["mode"] == "eager" for r in reports)
                     results.append(ids)
                 assert results[0] == results[1][::-1]
+                batches[size] = results[0]
+        return batches
     finally:
         llm.close()
+
+
+def test_qwen4_snapshot_and_graph_batch_reordering():
+    eager = _qwen4_batches(graph=False)
+    # Release scheduler callbacks holding the eager engine before loading another copy.
+    gc.collect()
+    assert _qwen4_batches(graph=True) == eager
