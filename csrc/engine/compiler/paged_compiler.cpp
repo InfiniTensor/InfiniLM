@@ -570,43 +570,41 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
         std::copy_n(lengths, batch_size, selected_result->host_sequence_lengths->begin());
     }
 
-    graph_input.input_ids.value()->copy_from(runtime_, input.input_ids.value(), /*async=*/true);
-    graph_input.position_ids.value()->copy_from(runtime_, input.position_ids.value(), /*async=*/true);
-    graph_input.total_sequence_lengths.value()->copy_from(runtime_, input.total_sequence_lengths.value(), /*async=*/true);
-    graph_input.input_offsets.value()->copy_from(runtime_, input.input_offsets.value(), /*async=*/true);
-    graph_input.cu_seqlens.value()->copy_from(runtime_, input.cu_seqlens.value(), /*async=*/true);
+    copy_paged_graph_inputs(runtime_, [&] {
+        graph_input.input_ids.value()->copy_from(runtime_, input.input_ids.value(), /*async=*/true);
+        graph_input.position_ids.value()->copy_from(runtime_, input.position_ids.value(), /*async=*/true);
+        graph_input.total_sequence_lengths.value()->copy_from(runtime_, input.total_sequence_lengths.value(), /*async=*/true);
+        graph_input.input_offsets.value()->copy_from(runtime_, input.input_offsets.value(), /*async=*/true);
+        graph_input.cu_seqlens.value()->copy_from(runtime_, input.cu_seqlens.value(), /*async=*/true);
 
-    auto &graph_block_tables = graph_input.block_tables.value();
-    if (use_short_decode_graph) {
-        runtime_.setDeviceMemoryAsync(graph_block_tables->data(), 0xFF,
-                                      graph_block_tables->nbytes(), runtime_.stream());
-        runtime_.memcpyH2D(
-            graph_block_tables->data(),
-            runtime_block_tables->data(),
-            required_pages * sizeof(int32_t),
-            true);
-    } else {
-        // Initialize only the active graph rows to -1, then overwrite the
-        // runtime logical region. Avoid clearing the full preallocated holder
-        // on every decode token.
-        runtime_.setDeviceMemoryAsync(graph_block_tables->data(), 0xFF,
-                                      graph_block_tables->nbytes(), runtime_.stream());
-        graph_block_tables->narrow({{1, 0, block_per_req}})
-            ->copy_from(runtime_, runtime_block_tables, /*async=*/true);
-    }
-    graph_input.slot_mapping.value()->copy_from(runtime_, input.slot_mapping.value(), /*async=*/true);
-    if (graph_input.mamba_init_state_indices && input.mamba_init_state_indices) {
-        graph_input.mamba_init_state_indices.value()->copy_from(
-            runtime_, input.mamba_init_state_indices.value(), /*async=*/true);
-    }
-    if (graph_input.mamba_final_state_indices && input.mamba_final_state_indices) {
-        graph_input.mamba_final_state_indices.value()->copy_from(
-            runtime_, input.mamba_final_state_indices.value(), /*async=*/true);
-    }
-
-    // The graph launch is stream-ordered after the copies, but the host
-    // sources die with the caller's input; drain once for all of them.
-    runtime_.syncStream();
+        auto &graph_block_tables = graph_input.block_tables.value();
+        if (use_short_decode_graph) {
+            runtime_.setDeviceMemoryAsync(graph_block_tables->data(), 0xFF,
+                                          graph_block_tables->nbytes(), runtime_.stream());
+            runtime_.memcpyH2D(
+                graph_block_tables->data(),
+                runtime_block_tables->data(),
+                required_pages * sizeof(int32_t),
+                true);
+        } else {
+            // Initialize only the active graph rows to -1, then overwrite the
+            // runtime logical region. Avoid clearing the full preallocated holder
+            // on every decode token.
+            runtime_.setDeviceMemoryAsync(graph_block_tables->data(), 0xFF,
+                                          graph_block_tables->nbytes(), runtime_.stream());
+            graph_block_tables->narrow({{1, 0, block_per_req}})
+                ->copy_from(runtime_, runtime_block_tables, /*async=*/true);
+        }
+        graph_input.slot_mapping.value()->copy_from(runtime_, input.slot_mapping.value(), /*async=*/true);
+        if (graph_input.mamba_init_state_indices && input.mamba_init_state_indices) {
+            graph_input.mamba_init_state_indices.value()->copy_from(
+                runtime_, input.mamba_init_state_indices.value(), /*async=*/true);
+        }
+        if (graph_input.mamba_final_state_indices && input.mamba_final_state_indices) {
+            graph_input.mamba_final_state_indices.value()->copy_from(
+                runtime_, input.mamba_final_state_indices.value(), /*async=*/true);
+        }
+    });
 
     const auto &compiled_output = std::get<1>(selected_result->compiled);
     auto shared_output = resume_output(*compiled_output);
