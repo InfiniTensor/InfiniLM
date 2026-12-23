@@ -88,7 +88,9 @@ Qwen3NextSparseMoeBlock::Qwen3NextSparseMoeBlock(
         // are plain dense, every expert is local, and its intermediate size
         // matches the routed experts' (the runner has one shape for all).
         const auto quantization = model_config->get_quantization_method();
+        // Reserve packed weights only if the unfused routing fallback is available.
         fuse_shared_expert_ = model_config->get_or<bool>("fuse_shared_expert_into_routed", false)
+                           && !infini::ops::MoeAppendSharedRoute::active_implementation_indices(runtime.device().type()).empty()
                            && ep_config.backend == layers::moe::EPBackend::Disabled
                            && model_config->get<size_t>("shared_expert_intermediate_size")
                                   == model_config->get<size_t>("moe_intermediate_size")

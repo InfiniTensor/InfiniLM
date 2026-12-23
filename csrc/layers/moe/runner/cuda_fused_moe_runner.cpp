@@ -41,6 +41,7 @@ bool CudaFusedMoeRunner::can_fuse_decode(const DispatchOutput &dispatch_output,
     return fused_decode_ && weights.has_packed_dense_weights()
         && !weights.packed_b13 && !weights.packed_b2 && !dispatch_output.expert_map
         && hidden_states && ids && topk_weights && hidden_states->ndim() == 2
+        && !infini::ops::MoeDecodeDense::active_implementation_indices(hidden_states->device().type()).empty()
         && hidden_states->size(0) > 0 && hidden_states->size(0) <= 16
         && hidden_states->size(1) == hidden_size_ && hidden_size_ % 256 == 0
         && intermediate_size_per_partition_ % 256 == 0
