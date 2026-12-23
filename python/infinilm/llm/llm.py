@@ -124,7 +124,8 @@ class LLMEngine:
         hf_config = read_hf_config(config.model_path)
         has_mamba_cache = model_uses_mamba_cache(hf_config)
         if (
-            has_mamba_cache
+            config.cache_type == "paged"
+            and has_mamba_cache
             and config.enable_prefix_caching
             and not model_supports_state_snapshots(hf_config)
         ):
@@ -171,7 +172,9 @@ class LLMEngine:
                 )
             self.scheduler = StaticScheduler(
                 max_cache_len=config.max_cache_len,
-                enable_prefix_caching=config.enable_prefix_caching,
+                # A static row holds the final recurrent state and cannot rewind.
+                enable_prefix_caching=config.enable_prefix_caching
+                and not has_mamba_cache,
                 cache_capacity=config.static_cache_capacity,
                 on_aborted_request=self._on_static_scheduler_abort,
             )

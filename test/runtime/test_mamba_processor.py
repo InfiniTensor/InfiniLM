@@ -11,6 +11,37 @@ from infinilm.processors.mamba_processor import MambaProcessor
 
 
 class TestMambaProcessor(unittest.TestCase):
+    def test_static_prefix_policy(self):
+        from infinilm.llm.llm import LLMEngine
+
+        config = SimpleNamespace(
+            model_path="fixture",
+            device="cpu",
+            pipeline_parallel_size=1,
+            draft_model_path=None,
+            cache_type="static",
+            chunked_prefill_size=0,
+            max_cache_len=128,
+            static_cache_capacity=1,
+            enable_prefix_caching=True,
+            enable_graph=False,
+        )
+        for model_type, expected in (("mamba", False), ("llama", True)):
+            with (
+                self.subTest(model_type=model_type),
+                mock.patch(
+                    "infinilm.llm.llm.read_hf_config",
+                    return_value={"model_type": model_type},
+                ),
+                mock.patch("infinilm.llm.llm.ModelRunner"),
+            ):
+                engine = LLMEngine(config)
+                try:
+                    self.assertEqual(engine.scheduler.enable_prefix_caching, expected)
+                    self.assertTrue(config.enable_prefix_caching)
+                finally:
+                    engine.close()
+
     def test_paged_state_reuse(self):
         processor = MambaProcessor.__new__(MambaProcessor)
         requests = [
