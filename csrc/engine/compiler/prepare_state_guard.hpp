@@ -14,9 +14,7 @@ namespace infinilm::engine {
 
 namespace detail {
 
-// A prepare may either have no recurrent state, or a uniform pool whose last
-// row is reserved as the isolated warmup row (all warmup requests read and
-// write it). The caller must back up and restore that row.
+// Validate the layout before constructing the warmup views.
 inline void validate_recurrent_prepare_state(const global_state::ForwardContext &context) {
     for (const auto &state : context.conv_state_vec) {
         if (!state) {
@@ -36,42 +34,38 @@ inline void validate_recurrent_prepare_state(const global_state::ForwardContext 
     }
 }
 
-// The row every recurrent pool reserves for decode warmups: its last row.
-inline size_t recurrent_warmup_row(const global_state::ForwardContext &context) {
-    size_t depth = 0;
-    for (const auto *pools : {&context.conv_state_vec, &context.ssm_state_vec}) {
-        for (const auto &state : *pools) {
-            if (!state) {
+// Row zero is the initial state of a new request. Each warmup lane owns
+// a distinct writable row, including in model-specific pools such as PLE.
+inline size_t recurrent_warmup_capacity(
+    const global_state::ForwardContext &context,
+    const std::vector<infinilm::runtime::Tensor> &model_pools) {
+    size_t capacity = 0;
+    const auto check = [&](const auto &pools) {
+        for (const auto &pool : pools) {
+            if (!pool) {
                 continue;
             }
-            // One index tensor drives every pool, so they must share a depth.
-            if (depth == 0) {
-                depth = state->size(0);
-            } else if (state->size(0) != depth) {
-                throw std::invalid_argument(
-                    "Paged preparation requires uniform recurrent pool depth.");
+            if (pool->ndim() == 0 || pool->size(0) < 2
+                || (capacity && capacity != pool->size(0) - 1)) {
+                throw std::invalid_argument("Paged preparation requires uniform recurrent pool depth and a writable row.");
             }
+            capacity = pool->size(0) - 1;
         }
-    }
-    return depth == 0 ? 0 : depth - 1;
+    };
+    check(context.conv_state_vec);
+    check(context.ssm_state_vec);
+    check(model_pools);
+    return capacity;
 }
 
-// The warmup row of every recurrent state pool: its last row.
-inline std::vector<infinilm::runtime::Tensor> recurrent_prepare_views(
-    infinilm::runtime::Runtime &runtime, const global_state::ForwardContext &context) {
-    runtime.assertOwnerThread();
-    std::vector<infinilm::runtime::Tensor> views;
-    for (const auto &state : context.conv_state_vec) {
-        if (state) {
-            views.push_back(state->narrow({{0, state->size(0) - 1, 1}}));
+inline void append_recurrent_prepare_views(
+    std::vector<infinilm::runtime::Tensor> &views,
+    const std::vector<infinilm::runtime::Tensor> &pools, size_t batch_size) {
+    for (const auto &pool : pools) {
+        if (pool) {
+            views.push_back(pool->narrow({{0, 1, batch_size}}));
         }
     }
-    for (const auto &state : context.ssm_state_vec) {
-        if (state) {
-            views.push_back(state->narrow({{0, state->size(0) - 1, 1}}));
-        }
-    }
-    return views;
 }
 
 } // namespace detail

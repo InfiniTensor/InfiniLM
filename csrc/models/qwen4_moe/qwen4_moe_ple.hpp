@@ -41,17 +41,8 @@ public:
         const infinilm::global_state::ForwardContext &forward_context,
         infinilm::runtime::DataType dtype);
 
-    // Rows a decode warmup writes through this layer. The graph compiler
-    // backs them up and restores them after capture.
-    std::vector<infinilm::runtime::Tensor> graph_prepare_views(size_t warmup_row) const {
-        std::vector<infinilm::runtime::Tensor> views;
-        if (history_pool_ && warmup_row < history_pool_->size(0)) {
-            views.push_back(history_pool_->narrow({{0, warmup_row, 1}}));
-        }
-        if (conv_state_pool_ && warmup_row < conv_state_pool_->size(0)) {
-            views.push_back(conv_state_pool_->narrow({{0, warmup_row, 1}}));
-        }
-        return views;
+    std::vector<infinilm::runtime::Tensor> recurrent_state_pools() const {
+        return {history_pool_, conv_state_pool_};
     }
 
 protected:

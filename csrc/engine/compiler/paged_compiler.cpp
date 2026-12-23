@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <initializer_list>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -217,26 +218,27 @@ void PagedCompiler::compile() {
             throw std::runtime_error("PagedCompiler: position_id_axes must be positive");
         }
 
-        const size_t max_batch_size = *std::max_element(decode_batch_sizes_.begin(), decode_batch_sizes_.end());
+        const auto model_pools = model_->recurrent_state_pools();
+        const size_t capacity = detail::recurrent_warmup_capacity(forward_context, model_pools);
+        auto batches = decode_batch_sizes_;
+        if (has_mamba_state) {
+            batches.erase(std::remove_if(batches.begin(), batches.end(),
+                                         [capacity](size_t b) { return b > capacity; }),
+                          batches.end());
+            if (batches.empty()) {
+                return;
+            }
+        }
+        const size_t max_batch_size = *std::max_element(batches.begin(), batches.end());
         if (nblocks > static_cast<size_t>(std::numeric_limits<int32_t>::max())
             || nblocks > static_cast<size_t>(std::numeric_limits<ptrdiff_t>::max()) / max_batch_size) {
             throw std::invalid_argument("paged prepare block table size overflows");
         }
         auto write_views = paged_prepare_views(
             runtime_, forward_context, nblocks, paged_config->block_size(), max_batch_size, 1);
-        // Recurrent warmup requests all read/write the reserved last pool row;
-        // back it up together with the KV write region and restore afterwards.
-        auto recurrent_views = detail::recurrent_prepare_views(runtime_, forward_context);
-        write_views.insert(
-            write_views.end(), recurrent_views.begin(), recurrent_views.end());
-        // Model-owned per-layer state reached through the same warmup row
-        // (for example the Qwen4 PLE pools) joins the backup set.
-        const size_t warmup_row = has_mamba_state
-                                    ? detail::recurrent_warmup_row(forward_context)
-                                    : 0;
-        auto model_views = model_->graph_prepare_state_views(warmup_row);
-        write_views.insert(
-            write_views.end(), model_views.begin(), model_views.end());
+        detail::append_recurrent_prepare_views(write_views, forward_context.conv_state_vec, max_batch_size);
+        detail::append_recurrent_prepare_views(write_views, forward_context.ssm_state_vec, max_batch_size);
+        detail::append_recurrent_prepare_views(write_views, model_pools, max_batch_size);
         PrepareStateGuard prepare_state{runtime_, forward_context, std::move(write_views)};
         decltype(compiled_map_decode_) candidate_decode;
         decltype(compiled_short_decode_b1_) candidate_short_decode;
@@ -279,7 +281,6 @@ void PagedCompiler::compile() {
                 runtime_, input.block_tables.value(), input.slot_mapping.value(),
                 nblocks, paged_config->block_size());
 
-            // Only ordinary KV state is qualified by this prepare contract.
             forward_context.attn_metadata = {
                 input.past_sequence_lengths,
                 input.total_sequence_lengths,
@@ -290,14 +291,12 @@ void PagedCompiler::compile() {
             };
             forward_context.attn_metadata.logical_kv_upper_bound = logical_bound;
             if (has_mamba_state) {
-                // Isolated warmup row: last row of each recurrent state pool.
-                // Pools may differ in depth across layers; validate uniformity.
-                const size_t pool_depth = warmup_row + 1;
                 input.mamba_init_state_indices = infinilm::runtime::Tensor::empty(
                     runtime_, {b}, infinilm::runtime::DataType::kInt32);
                 input.mamba_final_state_indices = infinilm::runtime::Tensor::empty(
                     runtime_, {b}, infinilm::runtime::DataType::kInt32);
-                std::vector<int32_t> warmup_rows(b, static_cast<int32_t>(pool_depth - 1));
+                std::vector<int32_t> warmup_rows(b);
+                std::iota(warmup_rows.begin(), warmup_rows.end(), 1);
                 runtime_.memcpyH2D(
                     input.mamba_init_state_indices.value()->data(),
                     warmup_rows.data(), b * sizeof(int32_t), false);
@@ -365,7 +364,7 @@ void PagedCompiler::compile() {
                                  && model_config->get_or<std::string>("model_type", "") == "qwen4_moe"
                                  && model_config->get_kv_quant_scheme() == quantization::KVQuantAlgo::NONE
                                  && !std::getenv("INFINILM_GRAPH_MAX_BLOCKS_PER_REQUEST");
-        for (size_t b : decode_batch_sizes_) {
+        for (size_t b : batches) {
             candidate_decode.emplace(
                 std::make_pair(b, size_t{0}),
                 capture_decode(b, graph_blocks_per_request, candidate_holder, 0));

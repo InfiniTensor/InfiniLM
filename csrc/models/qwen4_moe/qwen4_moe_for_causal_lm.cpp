@@ -200,12 +200,11 @@ void Qwen4MoeTextModel::replace_image_embeddings(
     }
 }
 
-std::vector<infinilm::runtime::Tensor> Qwen4MoeTextModel::graph_prepare_state_views(
-    size_t warmup_row) const {
+std::vector<infinilm::runtime::Tensor> Qwen4MoeTextModel::recurrent_state_pools() const {
     std::vector<infinilm::runtime::Tensor> views;
     for (const auto &layer : layers_) {
         if (layer->ple()) {
-            auto layer_views = layer->ple()->graph_prepare_views(warmup_row);
+            auto layer_views = layer->ple()->recurrent_state_pools();
             views.insert(views.end(), layer_views.begin(), layer_views.end());
         }
     }

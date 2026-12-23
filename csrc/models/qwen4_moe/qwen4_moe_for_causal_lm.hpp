@@ -24,10 +24,10 @@ public:
         const layers::moe::EPConfig &ep_config);
 
     // Paged graph prepare backs up and restores the KV write region and the
-    // isolated recurrent warmup row, so decode graphs may be captured.
+    // isolated recurrent warmup rows, so decode graphs may be captured.
     static constexpr bool kv_only_prepare = true;
 
-    std::vector<infinilm::runtime::Tensor> graph_prepare_state_views(size_t warmup_row) const;
+    std::vector<infinilm::runtime::Tensor> recurrent_state_pools() const;
 
     infinilm::runtime::Tensor forward(
         const infinilm::InfinilmModel::Input &input,
@@ -78,9 +78,8 @@ public:
         const layers::moe::EPConfig &ep_config)
         : Base(runtime, model_config, rank_info, attention_backend, ep_config) {}
 
-    std::vector<infinilm::runtime::Tensor> graph_prepare_state_views(
-        size_t warmup_row) const override {
-        return this->model().graph_prepare_state_views(warmup_row);
+    std::vector<infinilm::runtime::Tensor> recurrent_state_pools() const override {
+        return this->model().recurrent_state_pools();
     }
 
     void reset_cache(
