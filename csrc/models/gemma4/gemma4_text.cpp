@@ -148,21 +148,34 @@ infinilm::runtime::Tensor Gemma4DecoderLayer::forward(
         auto expert_branch = experts_->forward(runtime, expert_input, topk_weights, topk_ids);
         expert_branch = expert_branch->view(shape);
         expert_branch = post_feedforward_layernorm_2_->forward(runtime, expert_branch);
-        ffn = gemma4_add(runtime, dense_branch, expert_branch);
-        ffn = post_feedforward_layernorm_->forward(runtime, ffn);
+        // Fused: expert_branch += dense_branch; dense_branch = post_feedforward_layernorm(expert_branch).
+        post_feedforward_layernorm_->forward_inplace(runtime, dense_branch, expert_branch);
+        ffn = dense_branch;
     } else {
         ffn = post_feedforward_layernorm_->forward(runtime, ffn);
     }
-    auto hidden = gemma4_add(runtime, residual, ffn);
 
     if (use_ple_) {
+        auto hidden = gemma4_add(runtime, residual, ffn);
         residual = hidden;
         auto gate = per_layer_input_gate_->forward(runtime, residual);
         auto gated = gemma4_gelu_tanh_and_mul(runtime, gate, per_layer_input);
         auto projected = per_layer_projection_->forward(runtime, gated);
         projected = post_per_layer_input_norm_->forward(runtime, projected);
+        if (layer_scalar_folded_) {
+            // post_per_layer_input_norm_ weight already includes layer_scalar_value_:
+            // out = projected * layer_scalar + layer_scalar * residual.
+            return gemma4_add_alpha(runtime, projected, residual, layer_scalar_value_);
+        }
         hidden = gemma4_add(runtime, residual, projected);
+        return gemma4_mul_scalar(runtime, hidden, layer_scalar_value_);
     }
+    if (layer_scalar_folded_) {
+        // post_feedforward_layernorm_ weight already includes layer_scalar_value_:
+        // out = ffn * layer_scalar + layer_scalar * residual.
+        return gemma4_add_alpha(runtime, ffn, residual, layer_scalar_value_);
+    }
+    auto hidden = gemma4_add(runtime, residual, ffn);
     return gemma4_mul_scalar(runtime, hidden, layer_scalar_value_);
 }
 
@@ -185,6 +198,22 @@ void Gemma4DecoderLayer::process_weights_after_loading(
             throw std::runtime_error("Gemma4 layer_scalar must be bf16 or fp32");
         }
         layer_scalar_loaded_ = true;
+    }
+    if (!layer_scalar_folded_) {
+        // Fold layer_scalar into the final layer RMSNorm weight so the
+        // layer epilogue `(residual + norm(x)) * layer_scalar` executes as a
+        // single fused `Add(norm_scaled(x), residual, alpha=layer_scalar)` op
+        // without a trailing MulScalar kernel launch.
+        auto final_norm = use_ple_ ? post_per_layer_input_norm_ : post_feedforward_layernorm_;
+        if (final_norm && final_norm->weight()) {
+            auto w = final_norm->weight();
+            auto scaled_w = gemma4_mul_scalar(runtime, w, layer_scalar_value_);
+            w->copy_from(runtime, scaled_w);
+            if (runtime.device().type() != infinilm::runtime::Device::Type::kCpu) {
+                runtime.syncStream();
+            }
+            layer_scalar_folded_ = true;
+        }
     }
     if (!use_moe_ || moe_scaled_) {
         return;
