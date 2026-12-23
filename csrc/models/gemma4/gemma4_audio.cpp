@@ -92,13 +92,22 @@ std::pair<infinilm::runtime::Tensor, std::vector<bool>> Gemma4AudioSubSample::fo
     if (input_mask.size() != time) {
         throw std::invalid_argument("Gemma4 audio mask length mismatch");
     }
-    std::vector<float> mask_values(time);
-    for (size_t i = 0; i < time; ++i) {
-        mask_values[i] = input_mask[i] ? 1.0f : 0.0f;
-    }
-    auto mask_tensor = upload_bf16(runtime, mask_values, {1, 1, time, 1});
     auto x = input_features->view({1, 1, time, 128});
-    x = gemma4_mul_tensor(runtime, x, mask_tensor);
+    bool all_input_valid = true;
+    for (size_t i = 0; i < time; ++i) {
+        if (!input_mask[i]) {
+            all_input_valid = false;
+            break;
+        }
+    }
+    if (!all_input_valid) {
+        std::vector<float> mask_values(time);
+        for (size_t i = 0; i < time; ++i) {
+            mask_values[i] = input_mask[i] ? 1.0f : 0.0f;
+        }
+        auto mask_tensor = upload_bf16(runtime, mask_values, {1, 1, time, 1});
+        x = gemma4_mul_tensor(runtime, x, mask_tensor);
+    }
 
     // Layer0: Conv2d(k=3,s=2,p=1) -> LayerNorm(C) -> ReLU.
     auto conv0 = gemma4_conv2d(runtime, x, layer0_conv_weight_);
@@ -113,14 +122,22 @@ std::pair<infinilm::runtime::Tensor, std::vector<bool>> Gemma4AudioSubSample::fo
                   ->contiguous(runtime);
 
     std::vector<bool> mask0(t0, false);
-    std::vector<float> mask0_values(t0, 0.0f);
+    bool all_mask0_valid = true;
     for (size_t i = 0; i < t0; ++i) {
         const size_t src = i * 2;
         mask0[i] = src < time ? input_mask[src] : false;
-        mask0_values[i] = mask0[i] ? 1.0f : 0.0f;
+        if (!mask0[i]) {
+            all_mask0_valid = false;
+        }
     }
-    auto mask0_tensor = upload_bf16(runtime, mask0_values, {1, 1, t0, 1});
-    h0 = gemma4_mul_tensor(runtime, h0, mask0_tensor);
+    if (!all_mask0_valid) {
+        std::vector<float> mask0_values(t0, 0.0f);
+        for (size_t i = 0; i < t0; ++i) {
+            mask0_values[i] = mask0[i] ? 1.0f : 0.0f;
+        }
+        auto mask0_tensor = upload_bf16(runtime, mask0_values, {1, 1, t0, 1});
+        h0 = gemma4_mul_tensor(runtime, h0, mask0_tensor);
+    }
 
     // Layer1.
     auto conv1 = gemma4_conv2d(runtime, h0, layer1_conv_weight_);
@@ -294,7 +311,8 @@ infinilm::runtime::Tensor Gemma4AudioAttention::forward(
     const infinilm::runtime::Tensor &hidden_states,
     const infinilm::runtime::Tensor &pos_embed,
     const infinilm::runtime::Tensor &rel_index,
-    const infinilm::runtime::Tensor &attn_mask) const {
+    const infinilm::runtime::Tensor &attn_mask,
+    const infinilm::runtime::Tensor &zero_col) const {
     const size_t time = hidden_states->size(0);
     infinilm::runtime::Tensor q, k, v;
     if (qkv_weight_) {
@@ -342,8 +360,6 @@ infinilm::runtime::Tensor Gemma4AudioAttention::forward(
         rel_keys_ready_ = true;
     }
     auto rel_scores = gemma4_gemm(runtime, q_h, rel_keys_cache_, inv_cap)->view({num_heads_, time, pos_embed->size(0)});
-    auto zero_col = gemma4_make_zeros(
-        runtime, {num_heads_, time, 1}, scores->dtype());
     auto rel_padded = gemma4_cat(runtime, {rel_scores, zero_col}, 2);
     // Single batched 3D gather across all heads (replaces per-head narrow+copy+gather loop).
     auto bias = gemma4_gather(runtime, rel_padded, rel_index, 2);
@@ -387,6 +403,8 @@ Gemma4AudioLightConv::Gemma4AudioLightConv(
             "depthwise_conv1d.weight",
             infinilm::weights::Weight(
                 runtime, {spec.hidden_size, 1, spec.conv_kernel_size}, dtype));
+        causal_pad_zeros_ = gemma4_make_zeros(
+            runtime, {1, spec.hidden_size, spec.conv_kernel_size - 1}, dtype);
         if (runtime.device().type() != infinilm::runtime::Device::Type::kCpu) {
             runtime.syncStream();
         }
@@ -409,9 +427,7 @@ infinilm::runtime::Tensor Gemma4AudioLightConv::forward(
     auto x3 = x->view({1, time, hidden_size_})
                   ->permute({0, 2, 1})
                   ->contiguous(runtime);
-    const size_t pad = depthwise_conv_weight_->size(2) - 1;
-    auto zeros = gemma4_make_zeros(runtime, {1, hidden_size_, pad}, x3->dtype());
-    auto padded = gemma4_cat(runtime, {zeros, x3}, 2);
+    auto padded = gemma4_cat(runtime, {causal_pad_zeros_, x3}, 2);
     auto conv = gemma4_conv1d(
         runtime, padded, depthwise_conv_weight_,
         static_cast<int64_t>(hidden_size_));
@@ -473,7 +489,8 @@ infinilm::runtime::Tensor Gemma4AudioLayer::forward(
     const infinilm::runtime::Tensor &hidden_states,
     const infinilm::runtime::Tensor &pos_embed,
     const infinilm::runtime::Tensor &rel_index,
-    const infinilm::runtime::Tensor &attn_mask) const {
+    const infinilm::runtime::Tensor &attn_mask,
+    const infinilm::runtime::Tensor &zero_col) const {
     const double clip = std::min(
         gradient_clipping_,
         static_cast<double>(std::numeric_limits<float>::max()));
@@ -481,7 +498,7 @@ infinilm::runtime::Tensor Gemma4AudioLayer::forward(
     auto residual = x;
     x = gemma4_clamp_scalar(runtime, x, -clip, clip);
     x = norm_pre_attn_->forward(runtime, x);
-    x = self_attn_->forward(runtime, x, pos_embed, rel_index, attn_mask);
+    x = self_attn_->forward(runtime, x, pos_embed, rel_index, attn_mask, zero_col);
     x = gemma4_clamp_scalar(runtime, x, -clip, clip);
     x = norm_post_attn_->forward(runtime, x);
     x = gemma4_add(runtime, x, residual);
@@ -553,36 +570,50 @@ infinilm::runtime::Tensor Gemma4AudioTower::forward(
     auto mask_host = mask_tensor_to_host(runtime, input_mask);
     auto [hidden, mask_out] = subsample_->forward(runtime, input_features, mask_host);
     const size_t time = hidden->size(0);
-    const size_t num_pos = pos_embed_->size(0);
-    const int64_t left_window = spec_.attention_context_left > 0
-                                  ? static_cast<int64_t>(spec_.attention_context_left - 1)
-                                  : 0;
-    const int64_t right_window = static_cast<int64_t>(spec_.attention_context_right);
+    const auto hidden_dtype = hidden->dtype();
+    if (!cached_rel_index_ || !cached_attn_mask_ || !cached_zero_col_
+        || cached_dtype_ != hidden_dtype || cached_mask_ != mask_out) {
+        const size_t num_pos = pos_embed_->size(0);
+        const int64_t left_window = spec_.attention_context_left > 0
+                                      ? static_cast<int64_t>(spec_.attention_context_left - 1)
+                                      : 0;
+        const int64_t right_window = static_cast<int64_t>(spec_.attention_context_right);
 
-    std::vector<int64_t> rel_idx(time * time, static_cast<int64_t>(num_pos));
-    std::vector<float> mask_vals(time * time, -1e9f);
-    for (size_t p = 0; p < time; ++p) {
-        for (size_t k = 0; k < time; ++k) {
-            const int64_t dist = static_cast<int64_t>(p) - static_cast<int64_t>(k);
-            const bool in_window = (dist >= 0 && dist < left_window)
-                                || (dist < 0 && -dist < right_window);
-            const bool valid = mask_out[p] && mask_out[k] && in_window;
-            if (valid) {
-                rel_idx[p * time + k] = left_window - dist;
-                mask_vals[p * time + k] = 0.0f;
+        std::vector<int64_t> rel_idx(time * time, static_cast<int64_t>(num_pos));
+        std::vector<float> mask_vals(time * time, -1e9f);
+        for (size_t p = 0; p < time; ++p) {
+            if (!mask_out[p]) {
+                continue;
+            }
+            const size_t k_lo = p >= static_cast<size_t>(left_window > 0 ? left_window - 1 : 0)
+                                  ? p - static_cast<size_t>(left_window > 0 ? left_window - 1 : 0)
+                                  : 0;
+            const size_t k_hi = std::min<size_t>(
+                time, p + static_cast<size_t>(right_window > 0 ? right_window : 1));
+            for (size_t k = k_lo; k < k_hi; ++k) {
+                const int64_t dist = static_cast<int64_t>(p) - static_cast<int64_t>(k);
+                const bool in_window = (dist >= 0 && dist < left_window)
+                                    || (dist < 0 && -dist < right_window);
+                if (mask_out[k] && in_window) {
+                    rel_idx[p * time + k] = left_window - dist;
+                    mask_vals[p * time + k] = 0.0f;
+                }
             }
         }
+        std::vector<int64_t> rel_idx_3d(spec_.num_heads * time * time);
+        for (size_t h = 0; h < spec_.num_heads; ++h) {
+            std::memcpy(rel_idx_3d.data() + h * time * time, rel_idx.data(), time * time * sizeof(int64_t));
+        }
+        cached_rel_index_ = upload_i64(runtime, rel_idx_3d, {spec_.num_heads, time, time});
+        cached_attn_mask_ = upload_bf16(runtime, mask_vals, {time, time});
+        cached_zero_col_ = gemma4_make_zeros(runtime, {spec_.num_heads, time, 1}, hidden_dtype);
+        cached_mask_ = mask_out;
+        cached_dtype_ = hidden_dtype;
     }
-    std::vector<int64_t> rel_idx_3d(spec_.num_heads * time * time);
-    for (size_t h = 0; h < spec_.num_heads; ++h) {
-        std::memcpy(rel_idx_3d.data() + h * time * time, rel_idx.data(), time * time * sizeof(int64_t));
-    }
-    auto rel_index_dev = upload_i64(runtime, rel_idx_3d, {spec_.num_heads, time, time});
-    // Broadcast the same [T, T] mask across all heads inside Add.
-    auto attn_mask_dev = upload_bf16(runtime, mask_vals, {time, time});
 
     for (const auto &layer : layers_) {
-        hidden = layer->forward(runtime, hidden, pos_embed_, rel_index_dev, attn_mask_dev);
+        hidden = layer->forward(
+            runtime, hidden, pos_embed_, cached_rel_index_, cached_attn_mask_, cached_zero_col_);
     }
     auto output = output_proj_->forward(runtime, hidden);
     std::vector<int64_t> valid_rows;

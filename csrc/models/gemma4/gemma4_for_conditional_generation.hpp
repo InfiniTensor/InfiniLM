@@ -25,7 +25,7 @@ public:
                      const engine::distributed::RankInfo &rank_info) override;
 
     bool supports_kv_only_prepare() const override {
-        return model_ && !model_->uses_moe();
+        return static_cast<bool>(model_);
     }
 
 private:

@@ -72,35 +72,51 @@ std::pair<infinilm::runtime::Tensor, infinilm::runtime::Tensor> Gemma4Router::fo
     }
     const size_t tokens = hidden_flat->size(0);
     auto normed = gemma4_rms_norm_raw(runtime, hidden_flat, norm_weight_, static_cast<float>(rms_norm_eps_));
-    if (!logits_workspace_ || logits_workspace_->size(0) < tokens) {
-        logits_workspace_ = infinilm::runtime::Tensor::empty(
+    infinilm::runtime::Tensor logits;
+    if (runtime.isGraphRecording()) {
+        logits = infinilm::runtime::Tensor::empty(
             runtime, {tokens, num_experts_}, normed->dtype());
+    } else {
+        if (!logits_workspace_ || logits_workspace_->size(0) < tokens) {
+            logits_workspace_ = infinilm::runtime::Tensor::empty(
+                runtime, {tokens, num_experts_}, normed->dtype());
+        }
+        logits = logits_workspace_->size(0) == tokens
+                   ? logits_workspace_
+                   : logits_workspace_->narrow({{0, 0, tokens}});
     }
-    auto logits = logits_workspace_->size(0) == tokens
-                    ? logits_workspace_
-                    : logits_workspace_->narrow({{0, 0, tokens}});
     infinilm::layers::linear::dense_projection(
         runtime, normed, proj_->weight(),
         std::optional<infinilm::runtime::Tensor>{}, 1.0f,
         std::optional<infinilm::runtime::DataType>{}, false, logits);
-    if (workspace_tokens_ < tokens) {
-        workspace_tokens_ = tokens;
-        scores_workspace_ = infinilm::runtime::Tensor::empty(
+    infinilm::runtime::Tensor scores, indices, scratch;
+    if (runtime.isGraphRecording()) {
+        scores = infinilm::runtime::Tensor::empty(
             runtime, {tokens, top_k_experts_}, infinilm::runtime::DataType::kFloat32);
-        indices_workspace_ = infinilm::runtime::Tensor::empty(
+        indices = infinilm::runtime::Tensor::empty(
             runtime, {tokens, top_k_experts_}, infinilm::runtime::DataType::kInt32);
-        scratch_workspace_ = infinilm::runtime::Tensor::empty(
+        scratch = infinilm::runtime::Tensor::empty(
             runtime, {tokens, top_k_experts_}, infinilm::runtime::DataType::kInt32);
+    } else {
+        if (workspace_tokens_ < tokens) {
+            workspace_tokens_ = tokens;
+            scores_workspace_ = infinilm::runtime::Tensor::empty(
+                runtime, {tokens, top_k_experts_}, infinilm::runtime::DataType::kFloat32);
+            indices_workspace_ = infinilm::runtime::Tensor::empty(
+                runtime, {tokens, top_k_experts_}, infinilm::runtime::DataType::kInt32);
+            scratch_workspace_ = infinilm::runtime::Tensor::empty(
+                runtime, {tokens, top_k_experts_}, infinilm::runtime::DataType::kInt32);
+        }
+        scores = workspace_tokens_ == tokens
+                   ? scores_workspace_
+                   : scores_workspace_->narrow({{0, 0, tokens}});
+        indices = workspace_tokens_ == tokens
+                    ? indices_workspace_
+                    : indices_workspace_->narrow({{0, 0, tokens}});
+        scratch = workspace_tokens_ == tokens
+                    ? scratch_workspace_
+                    : scratch_workspace_->narrow({{0, 0, tokens}});
     }
-    auto scores = workspace_tokens_ == tokens
-                    ? scores_workspace_
-                    : scores_workspace_->narrow({{0, 0, tokens}});
-    auto indices = workspace_tokens_ == tokens
-                     ? indices_workspace_
-                     : indices_workspace_->narrow({{0, 0, tokens}});
-    auto scratch = workspace_tokens_ == tokens
-                     ? scratch_workspace_
-                     : scratch_workspace_->narrow({{0, 0, tokens}});
     infini::ops::TopkSoftmaxConfig topk_config{0.0f, 0.0f};
     topk_config.set_implementation_index(
         infini::ops::TopkSoftmax::DefaultConfig(runtime.device().type()).implementation_index());
@@ -166,44 +182,59 @@ infinilm::runtime::Tensor Gemma4Experts::forward(
                                 : pairs + align_experts * (block_size_ - 1);
     const size_t sorted_cap = ((max_padded + 3) / 4) * 4;
     const size_t blocks_cap = (max_padded + block_size_ - 1) / block_size_;
-    if (!sorted_token_ids_ || sorted_token_ids_capacity_ < sorted_cap) {
-        sorted_token_ids_ = infinilm::runtime::Tensor::empty(
+    infinilm::runtime::Tensor sorted_token_ids, expert_ids, num_tokens_post_padded, output;
+    if (runtime.isGraphRecording()) {
+        sorted_token_ids = infinilm::runtime::Tensor::empty(
             runtime, {sorted_cap}, infinilm::runtime::DataType::kInt32);
-        sorted_token_ids_capacity_ = sorted_cap;
-    }
-    if (!expert_ids_ || expert_ids_capacity_ < blocks_cap) {
-        expert_ids_ = infinilm::runtime::Tensor::empty(
+        expert_ids = infinilm::runtime::Tensor::empty(
             runtime, {blocks_cap}, infinilm::runtime::DataType::kInt32);
-        expert_ids_capacity_ = blocks_cap;
-    }
-    if (!num_tokens_post_padded_) {
-        num_tokens_post_padded_ = infinilm::runtime::Tensor::empty(
+        num_tokens_post_padded = infinilm::runtime::Tensor::empty(
             runtime, {1}, infinilm::runtime::DataType::kInt32);
-    }
-    if (!output_workspace_ || output_tokens_capacity_ < tokens) {
-        output_workspace_ = infinilm::runtime::Tensor::empty(
+        output = infinilm::runtime::Tensor::empty(
             runtime, {tokens, hidden_size_}, hidden_flat->dtype());
-        output_tokens_capacity_ = tokens;
+    } else {
+        if (!sorted_token_ids_ || sorted_token_ids_capacity_ < sorted_cap) {
+            sorted_token_ids_ = infinilm::runtime::Tensor::empty(
+                runtime, {sorted_cap}, infinilm::runtime::DataType::kInt32);
+            sorted_token_ids_capacity_ = sorted_cap;
+        }
+        if (!expert_ids_ || expert_ids_capacity_ < blocks_cap) {
+            expert_ids_ = infinilm::runtime::Tensor::empty(
+                runtime, {blocks_cap}, infinilm::runtime::DataType::kInt32);
+            expert_ids_capacity_ = blocks_cap;
+        }
+        if (!num_tokens_post_padded_) {
+            num_tokens_post_padded_ = infinilm::runtime::Tensor::empty(
+                runtime, {1}, infinilm::runtime::DataType::kInt32);
+        }
+        if (!output_workspace_ || output_tokens_capacity_ < tokens) {
+            output_workspace_ = infinilm::runtime::Tensor::empty(
+                runtime, {tokens, hidden_size_}, hidden_flat->dtype());
+            output_tokens_capacity_ = tokens;
+        }
+        sorted_token_ids = sorted_token_ids_;
+        expert_ids = expert_ids_;
+        num_tokens_post_padded = num_tokens_post_padded_;
+        output = output_tokens_capacity_ == tokens
+                   ? output_workspace_
+                   : output_workspace_->narrow({{0, 0, tokens}});
     }
-    auto output = output_tokens_capacity_ == tokens
-                    ? output_workspace_
-                    : output_workspace_->narrow({{0, 0, tokens}});
     // The MoeFusedDenseGelu small-token fast path directly reads topk ids and
-    // does not consume alignment metadata; skip its launch for decode.
-    const bool decode_fast_path = tokens <= 2 && hidden_flat->dtype() == infinilm::runtime::DataType::kBFloat16 && topk_weights->dtype() == infinilm::runtime::DataType::kFloat32 && topk_ids->dtype() == infinilm::runtime::DataType::kInt32;
+    // does not consume alignment metadata; skip its launch for decode batches.
+    const bool decode_fast_path = tokens <= 16 && hidden_flat->dtype() == infinilm::runtime::DataType::kBFloat16 && topk_weights->dtype() == infinilm::runtime::DataType::kFloat32 && topk_ids->dtype() == infinilm::runtime::DataType::kInt32;
     if (!decode_fast_path) {
         infinilm::execution::submit<infini::ops::MoeAlignBlockSize>(
             runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
             infini::ops::MoeAlignBlockSize::DefaultConfig(runtime.device().type()),
             topk_ids, std::optional<infinilm::runtime::Tensor>{},
             static_cast<int64_t>(num_experts_), static_cast<int64_t>(block_size_),
-            sorted_token_ids_, expert_ids_, num_tokens_post_padded_);
+            sorted_token_ids, expert_ids, num_tokens_post_padded);
     }
     infinilm::execution::submit<infini::ops::MoeFusedDenseGelu>(
         runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
         infini::ops::MoeFusedDenseGelu::DefaultConfig(runtime.device().type()),
         output, hidden_flat, gate_up_proj_, down_proj_, topk_weights, topk_ids,
-        sorted_token_ids_, expert_ids_, num_tokens_post_padded_, block_size_,
+        sorted_token_ids, expert_ids, num_tokens_post_padded, block_size_,
         std::optional<infinilm::runtime::Tensor>{},
         std::optional<infinilm::runtime::Tensor>{});
     return output;

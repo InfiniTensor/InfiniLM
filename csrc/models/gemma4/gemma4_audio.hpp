@@ -64,7 +64,8 @@ public:
         const infinilm::runtime::Tensor &hidden_states,
         const infinilm::runtime::Tensor &pos_embed,
         const infinilm::runtime::Tensor &rel_index,
-        const infinilm::runtime::Tensor &attn_mask) const;
+        const infinilm::runtime::Tensor &attn_mask,
+        const infinilm::runtime::Tensor &zero_col) const;
 
     void process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
 
@@ -104,6 +105,7 @@ private:
     std::shared_ptr<infinilm::layers::RMSNorm> pre_layer_norm_;
     std::shared_ptr<infinilm::layers::RMSNorm> conv_norm_;
     infinilm::runtime::Tensor depthwise_conv_weight_;
+    infinilm::runtime::Tensor causal_pad_zeros_;
 };
 
 class Gemma4AudioLayer : public infinilm::weights::ModelWeights {
@@ -117,7 +119,8 @@ public:
         const infinilm::runtime::Tensor &hidden_states,
         const infinilm::runtime::Tensor &pos_embed,
         const infinilm::runtime::Tensor &rel_index,
-        const infinilm::runtime::Tensor &attn_mask) const;
+        const infinilm::runtime::Tensor &attn_mask,
+        const infinilm::runtime::Tensor &zero_col) const;
 
 private:
     double gradient_clipping_;
@@ -148,6 +151,11 @@ private:
     std::vector<std::shared_ptr<Gemma4AudioLayer>> layers_;
     std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> output_proj_;
     infinilm::runtime::Tensor pos_embed_;
+    mutable std::vector<bool> cached_mask_;
+    mutable infinilm::runtime::Tensor cached_rel_index_;
+    mutable infinilm::runtime::Tensor cached_attn_mask_;
+    mutable infinilm::runtime::Tensor cached_zero_col_;
+    mutable infinilm::runtime::DataType cached_dtype_{infinilm::runtime::DataType::kBFloat16};
 };
 
 } // namespace infinilm::models::gemma4
