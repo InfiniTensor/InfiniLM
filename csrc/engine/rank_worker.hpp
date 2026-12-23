@@ -23,8 +23,10 @@
 #include <thread>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
+#include "models/deepseek_v4/deepseek_v4_dspark.hpp"
 namespace infinilm::engine {
 
 using ForwardContext = infinilm::global_state::ForwardContext;
@@ -39,6 +41,7 @@ class RankWorker {
         PREPARE_W4,
         COMMIT_W4,
         RUN,
+        CLONE_V4_CACHE_PAGES,
         RESET_CACHE,
         COPY_MAMBA_STATE,
         COMPILE,
@@ -61,6 +64,11 @@ public:
         std::optional<infinilm::runtime::Tensor> cu_seqlens;
         /// Block ids for each request `[batch, max_block_table_length]`. Used for paged cache.
         std::optional<infinilm::runtime::Tensor> block_tables;
+        std::optional<infinilm::runtime::Tensor> ratio4_block_tables;
+        // Table signatures are not needed by the stable replay path.
+        std::optional<infinilm::runtime::Tensor> ratio128_block_tables;
+        std::optional<infinilm::runtime::Tensor> state4_block_tables;
+        std::optional<infinilm::runtime::Tensor> state128_block_tables;
         /// Slot ids for each token `[seq]`. Used for paged cache.
         std::optional<infinilm::runtime::Tensor> slot_mapping;
         /// Mamba state cache indices read at the start of each request forward.
@@ -83,6 +91,18 @@ public:
         std::optional<infinilm::runtime::Tensor> target_hidden_states;
         /// Sample logits at every packed input position instead of one token per request.
         bool sample_all_positions{false};
+        /// Run the checkpoint MTP layer on this forward's hidden states with the
+        /// just-sampled tokens and return the greedy draft in Output::draft_ids.
+        bool fuse_mtp_draft{false};
+        std::optional<std::vector<int64_t>> mtp_prefill_next_tokens;
+        /// After sampling, write the MTP KV for this forward's positions by
+        /// running the MTP layer on the shifted sampled tokens.
+        bool fuse_mtp_refresh{false};
+        /// Verify one pending token per request and run the next greedy draft
+        /// in the same rank submission with device-resident sampled IDs.
+        bool fuse_packed_mtp_proposal{false};
+        /// Single-token draft rows bound to the same speculative reservation.
+        std::shared_ptr<const Input> packed_proposal_input;
 
         float temperature{1};
 
@@ -99,6 +119,30 @@ public:
         std::optional<std::vector<std::tuple<float, float, int>>> sampling_rows;
 
         std::optional<nsa::Snapshot> nsa_owner_snapshot;
+        bool return_draft_hidden_states{false};
+        bool rollback_v4_cache{false};
+        std::optional<std::vector<infinilm::runtime::Tensor>> target_hidden_states_by_rank;
+        std::optional<std::vector<std::vector<infinilm::runtime::Tensor>>> target_hidden_segments_by_rank;
+        // Populated by InferEngine for a single worker, in packed request order.
+        std::vector<infinilm::runtime::Tensor> target_hidden_segments;
+        bool mtp_draft_cache_only{false};
+        bool mtp_eager_c3_draft_repair_cache_only{false};
+        bool mtp_cpu_metadata_shadow{false};
+        bool mtp_shared_compression_plan{false};
+        bool mtp_scratch_step{false};
+        bool mtp_last_logits{false};
+        // Token-only callers need logits only at the sampled positions.
+        bool sampled_logits_only{false};
+        bool mtp_graph_direct_commit{false};
+        bool mtp_share_flashmla_schedule{false};
+        bool mtp_graph_fresh_prefill{false};
+        bool mtp_graph_draft_seed{false};
+        bool mtp_eager_packed_direct_commit{false};
+        // Resolved once by InferEngine for the whole dispatch, not a public input.
+        InfinilmModel::EagerPackedTargetModes mtp_eager_target_modes{};
+
+        std::optional<InfinilmModel::SpeculativeRound> speculative_round;
+
         bool diffusion_preview{false};
         bool diffusion_expert_budget{false};
 
@@ -108,16 +152,32 @@ public:
             bool snapshot_static_sequence_lengths = false,
             bool preserve_target_hidden_device = false,
             size_t logical_kv_upper_bound = 0,
-            std::shared_ptr<const nsa::Proof> nsa_owner = {}) const;
+            std::shared_ptr<const nsa::Proof> nsa_owner = {},
+            bool retain_host_graph_inputs = false) const;
+        DSparkRequest dspark;
     };
 
     struct Output {
         infinilm::runtime::Tensor output_ids;
         infinilm::runtime::Tensor logits;
         infinilm::runtime::Tensor hidden_states;
+        infinilm::runtime::Tensor draft_ids;
         // Present only after this forward actually submitted the selected plan.
         std::optional<infinilm::execution::graph::Graph::ExecutionReport> graph_execution;
         const char *eager_reason = "graphs_disabled";
+        // One target token plus the optional bonus, decided by the device.
+        std::vector<int32_t> mtp_valid_counts{};
+        InfinilmModel::SpeculativeCounts speculative_counts;
+        std::vector<infinilm::runtime::Tensor> hidden_states_by_rank;
+        bool mtp_draft_cache_only_used{false};
+        bool mtp_cpu_metadata_shadow_used{false};
+        bool mtp_shared_compression_plan_used{false};
+        bool mtp_last_logits_used{false};
+        std::vector<infinilm::execution::graph::Graph::ExecutionReport> mtp_graph_direct_rank_reports;
+        std::optional<InfinilmModel::EagerPackedTargetModes> mtp_eager_target_receipt{};
+        infinilm::runtime::Tensor mtp_prefill_seeds{};
+        std::vector<infinilm::runtime::Tensor> mtp_prefill_seeds_by_rank{};
+        DSparkRows dspark_rows;
     };
 
     RankWorker(std::shared_ptr<infinilm::global_state::InfinilmConfig> infinilm_config,
@@ -150,7 +210,9 @@ public:
     std::vector<std::string> state_required_keys();
 
     // Submit a run (forward + sampling) job.
-    void run(const Input &args);
+    void run(const Input &args, std::shared_ptr<const DeepSeekV4HostBatch> v4_host_batch = {});
+
+    void clone_v4_cache_pages(std::shared_ptr<const std::vector<std::pair<size_t, size_t>>> copies);
 
     // Reset the internal cache with a new configuration
     void reset_cache(const cache::CacheConfig *new_config, std::uint64_t nsa_pool_epoch = 0);
@@ -173,6 +235,9 @@ public:
     // Request worker shutdown and join the thread.
     void close();
     void request_stop() noexcept;
+    void hold_graphs_for_shutdown() noexcept;
+    bool wait_for_shutdown_drain() noexcept;
+    void release_shutdown_hold() noexcept;
     void join() noexcept;
 
     // Thread-safe accessor for last output produced by RUN.
@@ -218,8 +283,10 @@ private:
     Command job_cmd_;
 
     // State flags (protected by mutex_)
-    bool has_job_ = false;       // a job is pending
-    bool job_done_ = false;      // last job completed
+    bool has_job_ = false;  // a job is pending
+    bool job_done_ = false; // last job completed
+    bool hold_shutdown_graphs_ = false;
+    bool shutdown_drained_ = false;
     bool should_exit_ = false;   // request to stop
     bool init_done_ = false;     // initialization finished
     std::exception_ptr failure_; // first worker failure, protected by mutex_
@@ -230,6 +297,8 @@ private:
     std::unordered_map<std::string, infinilm::runtime::Tensor> pending_params_;
     bool pending_params_strict_ = true;
     Input pending_args_;
+    std::shared_ptr<const DeepSeekV4HostBatch> pending_v4_host_batch_;
+    std::shared_ptr<const std::vector<std::pair<size_t, size_t>>> pending_v4_page_copies_;
     std::unique_ptr<cache::CacheConfig> pending_cache_config_;
     std::pair<size_t, size_t> pending_mamba_copy_;
 

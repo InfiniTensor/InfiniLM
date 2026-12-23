@@ -28,6 +28,7 @@ local MUSA_ROOT =
     or os.getenv("MUSA_HOME")
     or os.getenv("MUSA_PATH")
     or "/usr/local/musa"
+local HPCC_ROOT = os.getenv("HPCC_PATH")
 local TORCH_LIB = os.getenv("TORCH_LIB")
 set_toolchains("gcc")
 
@@ -78,7 +79,10 @@ if os.isdir(ASCEND_ROOT .. "/include") then
 end
 if os.isdir(MUSA_ROOT .. "/include") then
     add_includedirs(MUSA_ROOT .. "/include")
-    add_linkdirs(MUSA_ROOT .. "/lib", MUSA_ROOT .. "/lib64")
+end
+if HPCC_ROOT and os.isdir(HPCC_ROOT .. "/include") then
+    add_includedirs(HPCC_ROOT .. "/include", HPCC_ROOT .. "/tools/cu-bridge/include")
+    add_linkdirs(HPCC_ROOT .. "/lib", HPCC_ROOT .. "/htgpu_llvm/lib")
 end
 
 target("infinilm_runtime")
@@ -167,7 +171,7 @@ target("test_rank_barrier")
     end
 target_end()
 
-for _, name in ipairs({"operator_tuning", "tensor_empty_view"}) do
+for _, name in ipairs({"operator_tuning", "tensor_empty_view", "ascend_parameter_blocks"}) do
     target("test_" .. name)
         set_default(false)
         set_kind("binary")

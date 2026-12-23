@@ -2,12 +2,40 @@
 #include <stdexcept>
 
 namespace infinilm::config {
+QuantConfig::WeightLayout QuantConfig::weight_layout(const nlohmann::json &config) {
+    const auto quant = config.value("quantization_config", nlohmann::json{});
+    if (!quant.is_object()) {
+        return {};
+    }
+    const auto method = quant.value("quant_method", "");
+    if (method == "smoothquant" && quant.value("bits", 0) == 8) {
+        return {8, true};
+    }
+    if (method != "compressed-tensors") {
+        return {};
+    }
+    if (config.contains("expert_weight_bits") && config.contains("wo_a_weight_dtype")) {
+        const auto bits = config.at("expert_weight_bits").get<int>();
+        const auto dtype = config.at("wo_a_weight_dtype").get<std::string>();
+        if ((bits != 4 && bits != 8) || (dtype != "BF16" && dtype != "I8")) {
+            throw std::invalid_argument("Unsupported DeepSeek V4 expert or wo_a storage");
+        }
+        return {bits, dtype == "I8"};
+    }
+    throw std::invalid_argument("DeepSeek V4 needs expert weight width and wo_a dtype from checkpoint metadata");
+}
+
 QuantConfig::QuantConfig(const nlohmann::json &json) : quantization_config(json) {
-    this->quantization_method = get_quantization_method();
+    this->quantization_method = create_quantization_method();
 }
 
 std::shared_ptr<infinilm::quantization::BaseQuantization>
 QuantConfig::get_quantization_method() const {
+    return quantization_method ? quantization_method : create_quantization_method();
+}
+
+std::shared_ptr<infinilm::quantization::BaseQuantization>
+QuantConfig::create_quantization_method() const {
     if (quantization_config.is_null()) {
         return std::make_shared<infinilm::quantization::NoneQuantization>(quantization_config); // Default case if no matching scheme
     }
@@ -74,6 +102,8 @@ QuantConfig::get_quantization_method() const {
             return std::make_shared<infinilm::quantization::AWQ>(quantization_config);
         }
         return std::make_shared<infinilm::quantization::GPTQ>(quantization_config);
+    } else if (quant_method == "fp8") {
+        return std::make_shared<infinilm::quantization::BlockFp8>(quantization_config);
     } else if (quant_method == "quark") {
         throw std::runtime_error(
             "MXFP4 quantization is unsupported because InfiniLM has no InfiniOps-backed MXFP4 execution path.");

@@ -1,5 +1,6 @@
 #include "infinilm_model.hpp"
 #include "../cache/kv_cache.hpp"
+#include "../engine/compiler/prepare_state_guard.hpp"
 #include "../global_state/global_state.hpp"
 #include "../layers/embedding/embedding.hpp"
 #include "../layers/normalization/rmsnorm.hpp"
@@ -15,11 +16,27 @@
 
 namespace infinilm {
 
+std::vector<runtime::Tensor> InfinilmModel::paged_prepare_write_views(
+    const global_state::ForwardContext &context, size_t prepare_blocks) const {
+    const auto *config = dynamic_cast<const cache::PagedKVCacheConfig *>(get_cache_config());
+    if (!config) {
+        throw std::invalid_argument("model has no paged cache for graph preparation");
+    }
+    return engine::paged_prepare_views(context.require_runtime(), context,
+                                       config->num_blocks(), config->block_size(), prepare_blocks, 1);
+}
+
 void InfinilmModel::reset_cache(const cache::CacheConfig *cache_config,
                                 global_state::ForwardContext &forward_context,
                                 backends::AttentionBackend attention_backend,
                                 const engine::distributed::RankInfo &rank) {
     reset_default_cache(cache_config, forward_context, attention_backend, rank);
+}
+
+void InfinilmModel::clone_v4_cache_pages(
+    const std::vector<std::pair<size_t, size_t>> &,
+    global_state::ForwardContext &, engine::RankBarrier &) const {
+    throw std::invalid_argument("V4 cache page cloning requires a DeepSeek V4 Target");
 }
 
 void InfinilmModel::reset_default_cache(

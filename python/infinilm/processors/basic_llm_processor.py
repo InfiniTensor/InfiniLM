@@ -1,4 +1,8 @@
+from itertools import accumulate
+
 from typing_extensions import override
+
+from infinilm._v4_profile import PROFILE as _v4_profile
 
 from ..llm.scheduler import SchedulerOutput
 from ..llm.static_scheduler import StaticSchedulerOutput
@@ -12,6 +16,13 @@ class BasicLLMProcessor(InfinilmProcessor):
         self.tokenizer = AutoTokenizer.from_pretrained(
             model_dir_path, trust_remote_code=True
         )
+
+    if _v4_profile == "dynamic_offset":
+
+        def _tensor_from_list(self, data, dtype):
+            from .. import _core as infinicore
+
+            return infinicore.from_list(data, dtype=dtype)
 
     @override
     def __call__(self, prompt: str, return_tensors: str = None, **kwargs) -> dict:
@@ -118,8 +129,11 @@ class BasicLLMProcessor(InfinilmProcessor):
 
         """Build model input from static scheduler output."""
         if scheduler_output.num_requests > 1:
-            if scheduler_output.is_prefill:
-                raise ValueError("static multi-row forward only supports decode")
+            if _v4_profile == "block_fp8":
+                pass
+            else:
+                if scheduler_output.is_prefill:
+                    raise ValueError("static multi-row forward only supports decode")
             rows = scheduler_output.physical_rows
             count = scheduler_output.num_requests
             if (
@@ -131,7 +145,12 @@ class BasicLLMProcessor(InfinilmProcessor):
                 )
                 or scheduler_output.cache_row_length <= 0
             ):
-                raise ValueError("static decode requires two distinct physical rows")
+                if _v4_profile == "block_fp8":
+                    raise ValueError("static batch requires distinct physical rows")
+                else:
+                    raise ValueError(
+                        "static decode requires two distinct physical rows"
+                    )
             input_ids = []
             position_ids = []
             past_lengths = []
@@ -149,46 +168,130 @@ class BasicLLMProcessor(InfinilmProcessor):
                     raise ValueError(
                         "static decode length or token exceeds its cache row"
                     )
-                last_token = (
-                    req.generated_token_ids[-1]
-                    if req.generated_token_ids
-                    else req.prompt_token_ids[-1]
-                )
-                input_ids.append([last_token])
-                position_ids.append([past])
+                if _v4_profile == "block_fp8":
+                    if scheduler_output.is_prefill:
+                        tokens = req.get_input_tokens()[
+                            scheduler_output.prefix_hit_len :
+                        ]
+                        past = scheduler_output.prefix_hit_len
+                        position_ids.append(list(range(past, total)))
+                        base = row * scheduler_output.cache_row_length
+                        slots.extend(range(base + past, base + total))
+                    else:
+                        tokens = [
+                            req.generated_token_ids[-1]
+                            if req.generated_token_ids
+                            else req.prompt_token_ids[-1]
+                        ]
+                        position_ids.append([past])
+                        slots.append(row * scheduler_output.cache_row_length + past)
+                    input_ids.append(tokens)
+                else:
+                    last_token = (
+                        req.generated_token_ids[-1]
+                        if req.generated_token_ids
+                        else req.prompt_token_ids[-1]
+                    )
+                    input_ids.append([last_token])
+                    position_ids.append([past])
                 past_lengths.append(past)
                 total_lengths.append(total)
-                slots.append(row * scheduler_output.cache_row_length + past)
+                if _v4_profile != "block_fp8":
+                    slots.append(row * scheduler_output.cache_row_length + past)
             if sum(total_lengths) > 2**31 - 1:
                 raise ValueError(
                     "static decode cumulative sequence length overflows int32"
                 )
-            return {
-                "input_ids": infinicore.from_list(input_ids, dtype=infinicore.int64),
-                "position_ids": infinicore.from_list(
-                    position_ids, dtype=infinicore.int64
-                ),
-                "past_kv_lengths": infinicore.from_list(
-                    past_lengths, dtype=infinicore.int32
-                ),
-                "total_kv_lengths": infinicore.from_list(
-                    total_lengths, dtype=infinicore.int32
-                ),
-                "input_offsets": infinicore.from_list(
-                    list(range(count + 1)), dtype=infinicore.int32
-                ),
-                "cu_seqlens": infinicore.from_list(
-                    [0] + [sum(total_lengths[:i]) for i in range(1, count + 1)],
-                    dtype=infinicore.int32,
-                ),
-                "block_tables": infinicore.from_list(
-                    [[row] for row in rows], dtype=infinicore.int32
-                ),
-                "slot_mapping": infinicore.from_list(slots, dtype=infinicore.int64),
-                "temperature": temperature,
-                "top_k": top_k,
-                "top_p": top_p,
-            }
+            if _v4_profile == "block_fp8":
+                return {
+                    "input_ids": infinicore.from_list(
+                        input_ids, dtype=infinicore.int64
+                    ),
+                    "position_ids": infinicore.from_list(
+                        position_ids, dtype=infinicore.int64
+                    ),
+                    "past_kv_lengths": infinicore.from_list(
+                        past_lengths, dtype=infinicore.int32
+                    ),
+                    "total_kv_lengths": infinicore.from_list(
+                        total_lengths, dtype=infinicore.int32
+                    ),
+                    "input_offsets": infinicore.from_list(
+                        [i * len(input_ids[0]) for i in range(count + 1)],
+                        dtype=infinicore.int32,
+                    ),
+                    "cu_seqlens": infinicore.from_list(
+                        list(accumulate(total_lengths, initial=0)),
+                        dtype=infinicore.int32,
+                    ),
+                    "block_tables": infinicore.from_list(
+                        [[row] for row in rows], dtype=infinicore.int32
+                    ),
+                    "slot_mapping": infinicore.from_list(slots, dtype=infinicore.int64),
+                    "temperature": temperature,
+                    "top_k": top_k,
+                    "top_p": top_p,
+                }
+            elif _v4_profile == "dynamic_offset":
+                return {
+                    "input_ids": self._tensor_from_list(
+                        input_ids, dtype=infinicore.int64
+                    ),
+                    "position_ids": self._tensor_from_list(
+                        position_ids, dtype=infinicore.int64
+                    ),
+                    "past_kv_lengths": self._tensor_from_list(
+                        past_lengths, dtype=infinicore.int32
+                    ),
+                    "total_kv_lengths": self._tensor_from_list(
+                        total_lengths, dtype=infinicore.int32
+                    ),
+                    "input_offsets": self._tensor_from_list(
+                        list(range(count + 1)), dtype=infinicore.int32
+                    ),
+                    "cu_seqlens": self._tensor_from_list(
+                        [0] + [sum(total_lengths[:i]) for i in range(1, count + 1)],
+                        dtype=infinicore.int32,
+                    ),
+                    "block_tables": self._tensor_from_list(
+                        [[row] for row in rows], dtype=infinicore.int32
+                    ),
+                    "slot_mapping": self._tensor_from_list(
+                        slots, dtype=infinicore.int64
+                    ),
+                    "temperature": temperature,
+                    "top_k": top_k,
+                    "top_p": top_p,
+                }
+            else:
+                return {
+                    "input_ids": infinicore.from_list(
+                        input_ids, dtype=infinicore.int64
+                    ),
+                    "position_ids": infinicore.from_list(
+                        position_ids, dtype=infinicore.int64
+                    ),
+                    "past_kv_lengths": infinicore.from_list(
+                        past_lengths, dtype=infinicore.int32
+                    ),
+                    "total_kv_lengths": infinicore.from_list(
+                        total_lengths, dtype=infinicore.int32
+                    ),
+                    "input_offsets": infinicore.from_list(
+                        list(range(count + 1)), dtype=infinicore.int32
+                    ),
+                    "cu_seqlens": infinicore.from_list(
+                        [0] + [sum(total_lengths[:i]) for i in range(1, count + 1)],
+                        dtype=infinicore.int32,
+                    ),
+                    "block_tables": infinicore.from_list(
+                        [[row] for row in rows], dtype=infinicore.int32
+                    ),
+                    "slot_mapping": infinicore.from_list(slots, dtype=infinicore.int64),
+                    "temperature": temperature,
+                    "top_k": top_k,
+                    "top_p": top_p,
+                }
         if scheduler_output.num_requests != 1:
             raise ValueError("static scheduler output requires one or two requests")
         req = scheduler_output.scheduled_requests[0]
@@ -232,36 +335,70 @@ class BasicLLMProcessor(InfinilmProcessor):
             row * scheduler_output.cache_row_length + past_kv_len + token
             for token in range(len(input_ids[0]))
         ]
-
-        return {
-            "input_ids": infinicore.from_list(input_ids, dtype=infinicore.int64),
-            "position_ids": infinicore.from_list(position_ids, dtype=infinicore.int64),
-            "past_kv_lengths": infinicore.from_list(
-                [past_kv_len], dtype=infinicore.int32
-            ),
-            "total_kv_lengths": infinicore.from_list(
-                [total_kv_len], dtype=infinicore.int32
-            ),
-            "input_offsets": infinicore.from_list(
-                input_offsets, dtype=infinicore.int32
-            ),
-            "cu_seqlens": infinicore.from_list(
-                [0, total_kv_len], dtype=infinicore.int32
-            ),
-            "block_tables": (
-                infinicore.from_list([[row]], dtype=infinicore.int32)
-                if scheduler_output.cache_capacity > 1
-                else None
-            ),
-            "slot_mapping": (
-                infinicore.from_list(slot_mapping, dtype=infinicore.int64)
-                if scheduler_output.cache_capacity > 1
-                else None
-            ),
-            "temperature": temperature,
-            "top_k": top_k,
-            "top_p": top_p,
-        }
+        if _v4_profile == "dynamic_offset":
+            return {
+                "input_ids": self._tensor_from_list(input_ids, dtype=infinicore.int64),
+                "position_ids": self._tensor_from_list(
+                    position_ids, dtype=infinicore.int64
+                ),
+                "past_kv_lengths": self._tensor_from_list(
+                    [past_kv_len], dtype=infinicore.int32
+                ),
+                "total_kv_lengths": self._tensor_from_list(
+                    [total_kv_len], dtype=infinicore.int32
+                ),
+                "input_offsets": self._tensor_from_list(
+                    input_offsets, dtype=infinicore.int32
+                ),
+                "cu_seqlens": self._tensor_from_list(
+                    [0, total_kv_len], dtype=infinicore.int32
+                ),
+                "block_tables": (
+                    self._tensor_from_list([[row]], dtype=infinicore.int32)
+                    if scheduler_output.cache_capacity > 1
+                    else None
+                ),
+                "slot_mapping": (
+                    self._tensor_from_list(slot_mapping, dtype=infinicore.int64)
+                    if scheduler_output.cache_capacity > 1
+                    else None
+                ),
+                "temperature": temperature,
+                "top_k": top_k,
+                "top_p": top_p,
+            }
+        else:
+            return {
+                "input_ids": infinicore.from_list(input_ids, dtype=infinicore.int64),
+                "position_ids": infinicore.from_list(
+                    position_ids, dtype=infinicore.int64
+                ),
+                "past_kv_lengths": infinicore.from_list(
+                    [past_kv_len], dtype=infinicore.int32
+                ),
+                "total_kv_lengths": infinicore.from_list(
+                    [total_kv_len], dtype=infinicore.int32
+                ),
+                "input_offsets": infinicore.from_list(
+                    input_offsets, dtype=infinicore.int32
+                ),
+                "cu_seqlens": infinicore.from_list(
+                    [0, total_kv_len], dtype=infinicore.int32
+                ),
+                "block_tables": (
+                    infinicore.from_list([[row]], dtype=infinicore.int32)
+                    if scheduler_output.cache_capacity > 1
+                    else None
+                ),
+                "slot_mapping": (
+                    infinicore.from_list(slot_mapping, dtype=infinicore.int64)
+                    if scheduler_output.cache_capacity > 1
+                    else None
+                ),
+                "temperature": temperature,
+                "top_k": top_k,
+                "top_p": top_p,
+            }
 
     def _build_model_input_from_batch_scheduler_output(
         self, scheduler_output: SchedulerOutput, temperature, top_p, top_k
@@ -297,6 +434,13 @@ class BasicLLMProcessor(InfinilmProcessor):
         seq_lens = []
         seq_offsets = [0]
         block_tables = []
+        if _v4_profile == "dynamic_offset":
+            deepseek_v4_block_tables = {
+                "ratio4_block_tables": [],
+                "ratio128_block_tables": [],
+                "state4_block_tables": [],
+                "state128_block_tables": [],
+            }
         slot_mapping = []
         cached_lens = []
         position_ids = []
@@ -309,72 +453,199 @@ class BasicLLMProcessor(InfinilmProcessor):
 
         for row, req in enumerate(scheduler_output.scheduled_requests):
             num_cached = req.num_local_cached_tokens
-            if row >= scheduler_output.num_decode_requests:
-                # Prefill phase
-                req_tokens = req.get_input_tokens()
-                # A chunked prefill schedules only part of the
-                # remaining prompt; past KV covers num_cached.
-                compute_end = num_cached + (
-                    req.num_scheduled_tokens
-                    if req.num_scheduled_tokens is not None
-                    else len(req_tokens) - num_cached
-                )
-                tokens_to_compute = req_tokens[num_cached:compute_end]
-                tokens.extend(tokens_to_compute)
+            if _v4_profile == "dynamic_offset":
+                if row >= scheduler_output.num_decode_requests:
+                    # Prefill phase
+                    req_tokens = req.get_prefill_tokens()
+                    # A chunked prefill schedules only part of the
+                    # remaining prompt; past KV covers num_cached.
+                    compute_end = num_cached + (
+                        req.num_scheduled_tokens
+                        if req.num_scheduled_tokens is not None
+                        else len(req_tokens) - num_cached
+                    )
+                    tokens_to_compute = req_tokens[num_cached:compute_end]
+                    tokens.extend(tokens_to_compute)
 
-                compute_len = len(tokens_to_compute)
-                # KV total length: cached prefix plus this step's
-                # tokens (equals the full prompt for whole prefills).
-                seq_len = num_cached + compute_len
-                seq_lens.append(seq_len)
+                    compute_len = len(tokens_to_compute)
+                    # KV total length: cached prefix plus this step's
+                    # tokens (equals the full prompt for whole prefills).
+                    seq_len = num_cached + compute_len
+                    seq_lens.append(seq_len)
 
-                current_offset += compute_len
-                seq_offsets.append(current_offset)
+                    current_offset += compute_len
+                    seq_offsets.append(current_offset)
 
-                slot_mapping.extend(req.slot_mapping)
-                cached_lens.append(num_cached)
-                position_ids.extend(range(num_cached, num_cached + compute_len))
+                    slot_mapping.extend(req.slot_mapping)
+                    cached_lens.append(num_cached)
+                    position_ids.extend(range(num_cached, num_cached + compute_len))
 
+                else:
+                    # Decode phase
+                    seq_len = req.get_total_length()
+                    last_token = (
+                        req.generated_token_ids[-1]
+                        if req.generated_token_ids
+                        else req.prompt_token_ids[-1]
+                    )
+                    tokens.append(last_token)
+                    seq_lens.append(seq_len)
+
+                    current_offset += 1
+                    seq_offsets.append(current_offset)
+
+                    slot_mapping.extend(req.slot_mapping)
+                    cached_lens.append(num_cached)
+                    position_ids.append(seq_len - 1)
             else:
-                # Decode phase
-                seq_len = req.get_total_length()
-                last_token = (
-                    req.generated_token_ids[-1]
-                    if req.generated_token_ids
-                    else req.prompt_token_ids[-1]
-                )
-                tokens.append(last_token)
-                seq_lens.append(seq_len)
+                if row >= scheduler_output.num_decode_requests:
+                    # Prefill phase
+                    req_tokens = req.get_input_tokens()
+                    # A chunked prefill schedules only part of the
+                    # remaining prompt; past KV covers num_cached.
+                    compute_end = num_cached + (
+                        req.num_scheduled_tokens
+                        if req.num_scheduled_tokens is not None
+                        else len(req_tokens) - num_cached
+                    )
+                    tokens_to_compute = req_tokens[num_cached:compute_end]
+                    tokens.extend(tokens_to_compute)
 
-                current_offset += 1
-                seq_offsets.append(current_offset)
+                    compute_len = len(tokens_to_compute)
+                    # KV total length: cached prefix plus this step's
+                    # tokens (equals the full prompt for whole prefills).
+                    seq_len = num_cached + compute_len
+                    seq_lens.append(seq_len)
 
-                slot_mapping.extend(req.slot_mapping)
-                cached_lens.append(num_cached)
-                position_ids.append(seq_len - 1)
+                    current_offset += compute_len
+                    seq_offsets.append(current_offset)
+
+                    slot_mapping.extend(req.slot_mapping)
+                    cached_lens.append(num_cached)
+                    position_ids.extend(range(num_cached, num_cached + compute_len))
+
+                else:
+                    # Decode phase
+                    seq_len = req.get_total_length()
+                    last_token = (
+                        req.generated_token_ids[-1]
+                        if req.generated_token_ids
+                        else req.prompt_token_ids[-1]
+                    )
+                    tokens.append(last_token)
+                    seq_lens.append(seq_len)
+
+                    current_offset += 1
+                    seq_offsets.append(current_offset)
+
+                    slot_mapping.extend(req.slot_mapping)
+                    cached_lens.append(num_cached)
+                    position_ids.append(seq_len - 1)
 
             # Pad block_table to same length
             padded_block_table = req.block_table + [-1] * (
                 max_block_table_len - len(req.block_table)
             )
             block_tables.append(padded_block_table)
+            if _v4_profile == "dynamic_offset":
+                for field_name, tables in deepseek_v4_block_tables.items():
+                    tables.append(getattr(req, field_name[:-1]))
             cu_seqlens.append(cu_seqlens[-1] + seq_len)
+        if _v4_profile == "dynamic_offset":
+            # Decode block IDs change only on allocation or recycling. Compare
+            # every entry, including padding and recycled (-1) slots, on reuse.
+            cache_tables = scheduler_output.num_decode_requests == len(
+                scheduler_output.scheduled_requests
+            ) and bool(deepseek_v4_block_tables["ratio4_block_tables"][0])
 
-        return {
-            "input_ids": infinicore.from_list([tokens], dtype=infinicore.int64),
-            "position_ids": infinicore.from_list(position_ids, dtype=infinicore.int64),
-            "past_kv_lengths": infinicore.from_list(
-                cached_lens, dtype=infinicore.int32
-            ),
-            "total_kv_lengths": infinicore.from_list(seq_lens, dtype=infinicore.int32),
-            "input_offsets": infinicore.from_list(seq_offsets, dtype=infinicore.int32),
-            "cu_seqlens": infinicore.from_list(cu_seqlens, dtype=infinicore.int32),
-            "block_tables": infinicore.from_list(block_tables, dtype=infinicore.int32),
-            "slot_mapping": infinicore.from_list(slot_mapping, dtype=infinicore.int64),
-            "temperature": temperature,
-            "top_k": top_k,
-            "top_p": top_p,
-        }
+            def table_tensor(name, rows):
+                if not cache_tables:
+                    return self._tensor_from_list(rows, dtype=infinicore.int32)
+                if not hasattr(self, "_v4_page_snapshots"):
+                    self._v4_page_snapshots = {}
+                previous = self._v4_page_snapshots.get(name)
+                if previous is not None and previous[0] == rows:
+                    return previous[1]
+                tensor = self._tensor_from_list(rows, dtype=infinicore.int32)
+                self._v4_page_snapshots[name] = ([row[:] for row in rows], tensor)
+                return tensor
+
+            def padded_deepseek_v4_table(field_name):
+                tables = deepseek_v4_block_tables[field_name]
+                if not tables:
+                    return None
+                width = max(len(table) for table in tables)
+                if width == 0:
+                    return None
+                return table_tensor(
+                    field_name,
+                    [
+                        table
+                        if len(table) == width
+                        else table + [-1] * (width - len(table))
+                        for table in tables
+                    ],
+                )
+
+            return {
+                "input_ids": self._tensor_from_list([tokens], dtype=infinicore.int64),
+                "position_ids": self._tensor_from_list(
+                    position_ids, dtype=infinicore.int64
+                ),
+                "past_kv_lengths": self._tensor_from_list(
+                    cached_lens, dtype=infinicore.int32
+                ),
+                "total_kv_lengths": self._tensor_from_list(
+                    seq_lens, dtype=infinicore.int32
+                ),
+                "input_offsets": self._tensor_from_list(
+                    seq_offsets, dtype=infinicore.int32
+                ),
+                "cu_seqlens": self._tensor_from_list(
+                    cu_seqlens, dtype=infinicore.int32
+                ),
+                "block_tables": table_tensor("block_tables", block_tables),
+                "ratio4_block_tables": padded_deepseek_v4_table("ratio4_block_tables"),
+                "ratio128_block_tables": padded_deepseek_v4_table(
+                    "ratio128_block_tables"
+                ),
+                "state4_block_tables": padded_deepseek_v4_table("state4_block_tables"),
+                "state128_block_tables": padded_deepseek_v4_table(
+                    "state128_block_tables"
+                ),
+                "slot_mapping": self._tensor_from_list(
+                    slot_mapping, dtype=infinicore.int64
+                ),
+                "temperature": temperature,
+                "top_k": top_k,
+                "top_p": top_p,
+            }
+        else:
+            return {
+                "input_ids": infinicore.from_list([tokens], dtype=infinicore.int64),
+                "position_ids": infinicore.from_list(
+                    position_ids, dtype=infinicore.int64
+                ),
+                "past_kv_lengths": infinicore.from_list(
+                    cached_lens, dtype=infinicore.int32
+                ),
+                "total_kv_lengths": infinicore.from_list(
+                    seq_lens, dtype=infinicore.int32
+                ),
+                "input_offsets": infinicore.from_list(
+                    seq_offsets, dtype=infinicore.int32
+                ),
+                "cu_seqlens": infinicore.from_list(cu_seqlens, dtype=infinicore.int32),
+                "block_tables": infinicore.from_list(
+                    block_tables, dtype=infinicore.int32
+                ),
+                "slot_mapping": infinicore.from_list(
+                    slot_mapping, dtype=infinicore.int64
+                ),
+                "temperature": temperature,
+                "top_k": top_k,
+                "top_p": top_p,
+            }
 
     @override
     def get_tokenizer(self):

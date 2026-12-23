@@ -41,6 +41,11 @@ bool uses_short_decode_graph(
     infinilm::runtime::Device::Type device_type,
     const PagedGraphConfig &graph_config);
 
+// The packed draft reuses the target's two-query sliding-window metadata.
+bool supports_packed_v4_draft(const config::ModelConfig &config);
+
+struct VerifyStaging;
+
 class PagedCompiler : public GraphCompiler {
 public:
     PagedCompiler(const std::shared_ptr<InfinilmModel> &model,
@@ -51,7 +56,10 @@ public:
 
     void compile() override;
 
-    Compiled get_compiled(const InfinilmModel::Input &input) override;
+    Compiled get_compiled(
+        const InfinilmModel::Input &input,
+        const infinilm::runtime::Tensor &host_input_offsets = {},
+        InfinilmModel::Input *captured_inputs = nullptr) override;
 
 private:
     const PagedGraphConfig graph_config_;
@@ -59,17 +67,28 @@ private:
 
     infinilm::runtime::Tensor block_tables_holder_;
     infinilm::runtime::Tensor short_block_tables_holder_;
+    infinilm::runtime::Tensor ratio4_block_tables_holder_;
+    infinilm::runtime::Tensor ratio128_block_tables_holder_;
+    infinilm::runtime::Tensor state4_block_tables_holder_;
+    infinilm::runtime::Tensor state128_block_tables_holder_;
 
+    // Captured graph inputs are refreshed on every replay.
     struct CompiledResult {
+        // Captured graph inputs are refreshed on every replay.
         InfinilmModel::Input input;
         Compiled compiled;
         std::shared_ptr<std::vector<int32_t>> host_sequence_lengths;
+        std::shared_ptr<global_state::DeepseekV4QliMetadataState> packed_qli;
+        infinilm::runtime::Tensor exhaustive_indices;
     };
 
     std::optional<CompiledResult> compiled_short_decode_b1_;
     std::map<
         std::pair<size_t, size_t>, // (num_requests, logical KV bound; 0=legacy full width)
         CompiledResult>
-        compiled_map_decode_;
+        compiled_map_decode_, compiled_map_draft_, compiled_map_selected_draft_, compiled_map_packed_draft_, compiled_map_verify_;
+    // Drain the upload event and retire pinned inputs before destroying
+    // graphs that own the destination tensors and communication resources.
+    std::shared_ptr<VerifyStaging> verify_input_staging_;
 };
 } // namespace infinilm::engine

@@ -4,17 +4,25 @@
 #include "../backends/attention_backends.hpp"
 #include "../cache/cache.hpp"
 #include "../config/model_config.hpp"
+#include "../execution/graph/graph.hpp"
 #include "../layers/quantization/w4_model_plan.hpp"
 #include "../weights/weights.hpp"
+#include "execution/graph/graph.hpp"
 #include "runtime/tensor.hpp"
 
 #include <optional>
+#include <utility>
 #include <vector>
 
+#include "models/deepseek_v4/deepseek_v4_dspark.hpp"
 namespace infinilm {
 namespace engine::distributed {
 struct RankInfo;
 }
+namespace engine {
+class RankBarrier;
+class DeepSeekV4HostBatch;
+} // namespace engine
 namespace global_state {
 struct ForwardContext;
 }
@@ -24,6 +32,32 @@ public:
     struct Config {
         std::string model_type;
         virtual ~Config() = default;
+    };
+
+    struct SpeculativeRequest {
+        int64_t remaining_tokens;
+        std::vector<int64_t> eos_token_ids;
+    };
+
+    struct SpeculativeRound {
+        size_t draft_tokens;
+        std::vector<SpeculativeRequest> requests;
+    };
+
+    struct SpeculativeCounts {
+        size_t accepted{0};
+        size_t proposed{0};
+    };
+
+    struct EagerPackedTargetModes {
+        bool packed_collectives{false};
+        bool shared_plan{false};
+        bool packed_mhc_pre{false};
+        bool short_c4_index{false};
+        bool operator==(const EagerPackedTargetModes &other) const {
+            return packed_collectives == other.packed_collectives && shared_plan == other.shared_plan
+                && packed_mhc_pre == other.packed_mhc_pre && short_c4_index == other.short_c4_index;
+        }
     };
 
     struct Input {
@@ -41,6 +75,10 @@ public:
         std::optional<infinilm::runtime::Tensor> cu_seqlens;
         /// Block ids for each request `[batch, max_block_table_length]`. Used for paged cache.
         std::optional<infinilm::runtime::Tensor> block_tables;
+        std::optional<infinilm::runtime::Tensor> ratio4_block_tables;
+        std::optional<infinilm::runtime::Tensor> ratio128_block_tables;
+        std::optional<infinilm::runtime::Tensor> state4_block_tables;
+        std::optional<infinilm::runtime::Tensor> state128_block_tables;
         /// Slot ids for each token `[seq]`. Used for paged cache.
         std::optional<infinilm::runtime::Tensor> slot_mapping;
         /// Mamba state cache indices read at the start of each request forward, of shape `[num_requests]`.
@@ -67,6 +105,27 @@ public:
         /// Preserve logits for every packed position for speculative/MTP callers.
         bool sample_all_positions{false};
         size_t logical_kv_upper_bound{0};
+        /// Optional round executed by a model that manages its own speculative state.
+        std::optional<SpeculativeRound> speculative_round;
+        bool greedy_tokens_only{false};
+        /// Optional device indices of draft tokens that need vocabulary logits.
+        std::optional<infinilm::runtime::Tensor> draft_logits_indices;
+        bool return_all_hidden_states{false};
+        bool return_draft_hidden_states{false};
+        bool rollback_v4_cache{false};
+        bool mtp_draft_cache_only{false};
+        bool mtp_eager_c3_draft_repair_cache_only{false};
+        std::shared_ptr<const engine::DeepSeekV4HostBatch> deepseek_v4_host_batch;
+        bool mtp_scratch_step{false};
+        bool mtp_last_logits{false};
+        // Token-only callers need logits only at the sampled positions.
+        bool sampled_logits_only{false};
+        bool mtp_graph_direct_commit{false};
+        bool mtp_share_flashmla_schedule{false};
+        bool mtp_graph_draft_seed{false};
+        bool mtp_eager_packed_direct_commit{false};
+        EagerPackedTargetModes mtp_eager_target_modes{};
+        DSparkRequest dspark;
         bool diffusion_preview{false};
         bool diffusion_expert_budget{false};
     };
@@ -74,8 +133,20 @@ public:
     struct Output {
         /// Logits.
         infinilm::runtime::Tensor logits;
-        /// Optional final hidden states, used by MTP/Eagle draft models.
+        /// Optional final hidden states, used for MTP/Eagle draft models.
         infinilm::runtime::Tensor hidden_states;
+        /// Completed tokens for models that execute their own speculative round.
+        infinilm::runtime::Tensor output_ids;
+        SpeculativeCounts speculative_counts;
+        std::optional<execution::graph::Graph::ExecutionReport> graph_execution;
+        std::optional<execution::graph::Graph::ExecutionReport> model_graph_execution;
+        // Rank 0 may produce greedy token IDs in its model-owned decode graph.
+        infinilm::runtime::Tensor model_sampled_ids{};
+        bool mtp_draft_cache_only_used{false};
+        bool mtp_last_logits_used{false};
+        infinilm::runtime::Tensor mtp_prefill_seeds{};
+        std::optional<EagerPackedTargetModes> mtp_eager_target_receipt{};
+        DSparkRows dspark_rows;
     };
 
     virtual ~InfinilmModel() = default;
@@ -86,6 +157,10 @@ public:
                              global_state::ForwardContext &forward_context,
                              backends::AttentionBackend attention_backend,
                              const engine::distributed::RankInfo &rank);
+    virtual void clone_v4_cache_pages(
+        const std::vector<std::pair<size_t, size_t>> &copies,
+        global_state::ForwardContext &forward_context,
+        engine::RankBarrier &barrier) const;
     virtual const cache::CacheConfig *get_cache_config() const {
         return cache_config_.get();
     }
@@ -97,6 +172,18 @@ public:
     // ordinary ForwardContext KV caches. Recurrent/vision/MLA models must
     // provide their own write-set contract before graph preparation is enabled.
     virtual bool supports_kv_only_prepare() const { return false; }
+
+    // Model-managed preparation runs on all rank owners after weights/cache
+    // are ready. Return true when it owns graph preparation and dispatch.
+    virtual bool prepare_graphs(global_state::ForwardContext &) { return false; }
+    // Stateful models can own their decode plans and retain their full write set.
+    virtual bool owns_paged_decode_graph() const { return false; }
+
+    // Return the cache views overwritten by synthetic paged decode preparation.
+    // The default layout stores separate key/value tensors in a 5D view.
+    virtual std::vector<infinilm::runtime::Tensor> paged_prepare_write_views(
+        const global_state::ForwardContext &forward_context,
+        size_t prepare_blocks) const;
 
     void process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
     // Validation consumes worker-owned values; no implicit rank/config snapshot.
