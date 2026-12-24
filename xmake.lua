@@ -6,10 +6,10 @@
 local PYBIND11_INCLUDE = os.getenv("PYBIND11_INCLUDE")
 local PYTHON_INCLUDE_DIR = os.getenv("PYTHON_INCLUDE_DIR")
 if PYBIND11_INCLUDE and not os.isdir(PYBIND11_INCLUDE) then
-    raise("PYBIND11_INCLUDE does not exist: " .. PYBIND11_INCLUDE)
+    error("PYBIND11_INCLUDE does not exist: " .. PYBIND11_INCLUDE)
 end
 if PYTHON_INCLUDE_DIR and not os.isdir(PYTHON_INCLUDE_DIR) then
-    raise("PYTHON_INCLUDE_DIR does not exist: " .. PYTHON_INCLUDE_DIR)
+    error("PYTHON_INCLUDE_DIR does not exist: " .. PYTHON_INCLUDE_DIR)
 end
 if not PYBIND11_INCLUDE then
     add_requires("pybind11 3.0.4", {system = false})
@@ -18,7 +18,7 @@ end
 -- Core owns SDK builds; LM consumes an explicitly installed prefix.
 local INFINI_ROOT = os.getenv("INFINI_ROOT")
 if not INFINI_ROOT or INFINI_ROOT == "" then
-    raise("INFINI_ROOT is required. Build the pinned stack using third_party/InfiniCore/README.md, then set INFINI_ROOT to its installed prefix.")
+    error("INFINI_ROOT is required. Build the pinned stack using third_party/InfiniCore/README.md, then set INFINI_ROOT to its installed prefix.")
 end
 local CUDA_ROOT = os.getenv("CUDA_HOME") or os.getenv("CUDA_PATH") or "/usr/local/cuda"
 local NEUWARE_ROOT = os.getenv("NEUWARE_HOME") or "/usr/local/neuware"
@@ -29,6 +29,8 @@ local MUSA_ROOT =
     or os.getenv("MUSA_PATH")
     or "/usr/local/musa"
 local TORCH_LIB = os.getenv("TORCH_LIB")
+local HPCC_ROOT = os.getenv("HPCC_PATH") or "/opt/hpcc"
+if os.getenv("HPCC_PATH") then add_defines("INFINILM_MARS") end
 set_toolchains("gcc")
 
 -- A build configured with `-m release` does not gain optimization unless the
@@ -57,7 +59,7 @@ if not cxx11_abi or cxx11_abi == "" then
 end
 if cxx11_abi and cxx11_abi ~= "" then
     if cxx11_abi ~= "0" and cxx11_abi ~= "1" then
-        raise("INFINILM_CXX11_ABI must be 0 or 1")
+        error("INFINILM_CXX11_ABI must be 0 or 1")
     end
     add_defines("_GLIBCXX_USE_CXX11_ABI=" .. cxx11_abi)
 end
@@ -65,6 +67,10 @@ end
 -- Add spdlog from third_party directory
 add_includedirs("third_party/spdlog/include")
 add_includedirs("third_party/json/single_include/")
+if os.isdir(HPCC_ROOT .. "/include") then
+    add_includedirs(HPCC_ROOT .. "/include")
+    add_defines("INFINI_OPS_USE_OPERATOR_CALL_INSTANTIATIONS=1")
+end
 if os.isdir(CUDA_ROOT .. "/include") then
     add_includedirs(CUDA_ROOT .. "/include")
 end
@@ -128,7 +134,8 @@ target("_infinilm")
         add_packages("pybind11")
     end
     set_default(false)
-    add_rules("python.module", {soabi = true})
+    set_filename("_infinilm.so")
+    add_cxflags("-fPIC")
     set_languages("cxx17")
     set_kind("shared")
 
@@ -146,6 +153,9 @@ target("_infinilm")
 
     add_files("csrc/**.cpp|runtime/**.cpp")
     add_files("csrc/**.cc|runtime/**.cc|execution/graph/graph.cc|execution/trace/op_trace.cc")
+    if os.getenv("HPCC_PATH") then
+        add_files("csrc/models/infinilm_model.cpp", "csrc/models/models_registry.cpp", "csrc/models/model_factory.cpp", "csrc/models/qwen4_moe/qwen4_moe_decoder_layer.cpp", "csrc/models/qwen4_moe/qwen4_moe_for_causal_lm.cpp", "csrc/models/qwen4_moe/qwen4_moe_ple.cpp")
+    end
 
     set_installdir("python")
     on_install(function (target)
@@ -190,7 +200,7 @@ target("test_post_load_traversal")
     add_files("test/native/post_load_traversal_test.cpp")
     add_files("csrc/weights/weights.cpp", "csrc/layers/embedding/embedding.cpp")
     add_files("csrc/layers/normalization/*.cpp")
-    add_files("csrc/models/infinilm_model.cpp", "csrc/models/models_registry.cpp", "csrc/models/model_factory.cpp")
+        add_files("csrc/models/infinilm_model.cpp", "csrc/models/models_registry.cpp", "csrc/models/model_factory.cpp", "csrc/models/qwen4_moe/qwen4_moe_decoder_layer.cpp", "csrc/models/qwen4_moe/qwen4_moe_for_causal_lm.cpp", "csrc/models/qwen4_moe/qwen4_moe_ple.cpp")
     add_files("csrc/models/minicpm4/minicpm4_for_causal_lm.cpp")
     add_files("csrc/cache/kv_cache.cpp")
     add_files("csrc/layers/linear/*.cpp", "csrc/layers/mlp/mlp.cpp")

@@ -248,6 +248,11 @@ infinilm::runtime::Tensor Qwen4MoePLELayer::forward(
     auto value = value_proj_->forward(runtime, embeddings)->view({tokens, hidden_size_});
     auto hidden_flat_gpu = hidden_states->view({tokens, hc_hidden_size_});
 
+    // --skip-load bypasses the checkpoint hook that packs the three norms.
+    if (!packed_norm_key_ || !packed_norm_query_ || !packed_norm_conv_) {
+        process_weights_after_loading(runtime, false);
+    }
+
     auto gated = infinilm::runtime::Tensor::empty(
         runtime, hidden_flat_gpu->shape(), hidden_states->dtype());
     auto normed = infinilm::runtime::Tensor::empty(

@@ -206,6 +206,7 @@ class ModelRunner:
             "metax",
             "mlu",
             "musa",
+            "mars",
             "npu",
         ]
         device_str = self.config.device

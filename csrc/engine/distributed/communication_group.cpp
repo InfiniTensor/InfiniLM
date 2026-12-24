@@ -443,7 +443,10 @@ CommunicationGroup::CommunicationGroup(const DistConfig &dist_config,
       world_communicators_(dist_config.tp_device_ids.size(), nullptr) {
     const size_t tp_size = static_cast<size_t>(topology_.tp_size());
 
-    if (!backendEnabled(device_type_, infini::rt::AllDeviceTypes{})) {
+    // A single-device engine never creates an InfiniCCL communicator.  Mars
+    // deployments may omit the optional CCL backend while still supporting
+    // all local model operators.
+    if (tp_size > 1 && !backendEnabled(device_type_, infini::rt::AllDeviceTypes{})) {
         throw std::invalid_argument("communication device backend is not enabled in InfiniRT");
     }
     // Bootstrap and teardown only need the native device; neither creates an LM Runtime.

@@ -1,4 +1,5 @@
 #include "layer_norm.hpp"
+#include <base/layer_norm.h>
 #include "../../execution/submit.hpp"
 #include "../../weights/weights.hpp"
 #include "checks.hpp"

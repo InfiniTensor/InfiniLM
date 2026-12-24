@@ -41,8 +41,6 @@ void sample_request_token(
     if (greedy) {
         INFINILM_ASSERT((logits->ndim() == 1 || batched) && logits->numel() > 0);
         INFINILM_ASSERT(indices->numel() == num_rows);
-        // Provider Argmax supports the common one-dimensional reduction. Keep
-        // each result scalar (including B=1), matching a full-row reduction.
         auto flat_indices = indices->view({num_rows});
         for (size_t row = 0; row < num_rows; ++row) {
             auto row_logits = batched
@@ -56,7 +54,9 @@ void sample_request_token(
         }
         return;
     }
-
+    if (device_type == Device::Type::kMars) {
+        throw std::invalid_argument("non-greedy sampling is not implemented for Mars");
+    }
     // Validate request scalars and the LM single-row/output-scalar layout.
     INFINILM_ASSERT(logits->ndim() == 1 && logits->numel() > 0 && logits->is_contiguous());
     INFINILM_ASSERT(indices->numel() == 1 && indices->is_contiguous());

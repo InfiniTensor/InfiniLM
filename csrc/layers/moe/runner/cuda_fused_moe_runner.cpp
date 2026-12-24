@@ -1,4 +1,6 @@
 #include "cuda_fused_moe_runner.hpp"
+#include <base/moe_align_block_size.h>
+#include <base/moe_fused_dense.h>
 
 #include "../../../execution/submit.hpp"
 #include "runtime/runtime.hpp"

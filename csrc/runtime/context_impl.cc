@@ -16,6 +16,7 @@ constexpr std::array<Device::Type, static_cast<size_t>(Device::Type::kCount)> kD
     Device::Type::kMoore,
     Device::Type::kIluvatar,
     Device::Type::kHygon,
+    Device::Type::kMars,
     Device::Type::kCpu,
 };
 
@@ -94,6 +95,9 @@ void ContextImpl::initializeDeviceTypeLocked(Device::Type type) {
         break;
     case Device::Type::kHygon:
         initializeDeviceType<Device::Type::kHygon>();
+        break;
+    case Device::Type::kMars:
+        initializeDeviceType<Device::Type::kMars>();
         break;
     default:
         break;

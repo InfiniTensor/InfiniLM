@@ -1,3 +1,4 @@
+#define INFINILM_MARS 1
 #include "rope.hpp"
 #include "../../execution/submit.hpp"
 #include "runtime/custom_types.h"
@@ -323,7 +324,7 @@ std::pair<Tensor, Tensor> RoPE::forward(Runtime &runtime, const Tensor &q, const
     auto k_out = Tensor::empty(runtime, k_flat->shape(), k_flat->dtype());
     const auto &section = mrope_section_.value();
     execution::submit<infini::ops::Mrope>(
-        runtime,
+        runtime, execution::RecordingPolicy::HostOnly,
         infini::ops::Mrope::DefaultConfig(runtime.device().type()),
         q_flat, k_flat, cos_cache_, sin_cache_, positions,
         static_cast<int>(head_dim_), static_cast<int>(rotary_dim_),
@@ -389,9 +390,9 @@ std::pair<Tensor, Tensor> RoPE::forward(Runtime &runtime, Tensor q_out,
     auto k_out_flat = mrope_flatten_output(k_out, head_dim_, "k_out");
     const auto &section = mrope_section_.value();
     execution::submit<infini::ops::Mrope>(
-        runtime,
+        runtime, execution::RecordingPolicy::HostOnly,
         infini::ops::Mrope::DefaultConfig(runtime.device().type()),
-        q_flat, k_flat, cos_cache_, sin_cache_, positions,
+        q_out_flat, k_out_flat, cos_cache_, sin_cache_, positions,
         static_cast<int>(head_dim_), static_cast<int>(rotary_dim_),
         section[0], section[1], section[2], mrope_interleaved_, q_out_flat, k_out_flat);
     INFINILM_TRACE_OP(MRoPE, q_out_flat);

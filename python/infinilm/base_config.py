@@ -579,6 +579,7 @@ class BaseConfig:
             "moore": "musa",
             "iluvatar": "iluvatar",
             "hygon": "hygon",
+            "mars": "mars",
         }
         device = device.lower()
         if device == "auto":
