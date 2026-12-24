@@ -1,0 +1,339 @@
+// Metric 5 aligned arithmetic, 2026-10-16. Isolated TAG v26m5ssu5.
+// Prototype SHA256 1466ee3d96ce09489e147046f52af467bce58a17a3721baa8c81b83a21cc0b8c
+// Arithmetic mode fixed to 2; vectorized B*dt, multiply x, FMA, sumpool.
+// ==== BEGIN SHARED KERNELS ====
+#include <bang.h>
+#include <cnrt.h>
+#include <stdint.h>
+
+#ifndef SSUV_ARITH_MODE
+#define SSUV_ARITH_MODE 2
+#endif
+// 2026-10-16 isolated arithmetic probe. Never installed into an InfiniOps TAG.
+#define SSUV_N 16
+#define SSUV_MAX_CB 512
+#define SSUV_MAX_T (SSUV_N * SSUV_MAX_CB)
+#define SSUV_MAX_G 8
+#define SSUV_MAX_GCB (SSUV_MAX_G * SSUV_MAX_CB)
+#define SSUV_MAX_BATCH 1024
+
+__nram__ float ssuv_aT[SSUV_MAX_T];                 // A^T of the current block, [16][CB]
+__nram__ float ssuv_ald[SSUV_MAX_T];                // A as loaded, [CB][16]
+__nram__ float ssuv_s[SSUV_MAX_T];                  // one row's state, transposed, float32
+__nram__ float ssuv_w1[SSUV_MAX_T];
+__nram__ float ssuv_w0[SSUV_MAX_T];                 // scratch tile
+__nram__ half ssuv_h16[SSUV_MAX_G * SSUV_MAX_T];    // the group's state tiles (in, then out)
+__nram__ half ssuv_h16t[SSUV_MAX_T];                // one row's state tile transposed, fp16
+__nram__ half ssuv_x16[SSUV_MAX_GCB];
+__nram__ half ssuv_dt16[SSUV_MAX_GCB];
+__nram__ half ssuv_z16[SSUV_MAX_GCB];
+__nram__ half ssuv_o16[SSUV_MAX_GCB];
+__nram__ float ssuv_x[SSUV_MAX_GCB];
+__nram__ float ssuv_dt[SSUV_MAX_GCB];
+__nram__ float ssuv_dtx[SSUV_MAX_GCB];
+__nram__ float ssuv_gate[SSUV_MAX_GCB];
+__nram__ float ssuv_y[SSUV_MAX_GCB];
+__nram__ float ssuv_twenty[SSUV_MAX_GCB];
+__nram__ float ssuv_d[SSUV_MAX_CB];
+__nram__ float ssuv_dtb[SSUV_MAX_CB];
+__nram__ half ssuv_d16[SSUV_MAX_CB];
+__nram__ half ssuv_bc16[SSUV_MAX_G * 2 * SSUV_N];   // per row: B[16], C[16]
+__nram__ float ssuv_bc[SSUV_MAX_G * 2 * SSUV_N];
+__nram__ int32_t ssuv_src[SSUV_MAX_BATCH];
+__nram__ int32_t ssuv_dst[SSUV_MAX_BATCH];
+
+__mlu_func__ void SsuvTo32(float* dst, const half* src, int n) { __bang_half2float(dst, (half*)src, n); }
+__mlu_func__ void SsuvTo32(float* dst, const bfloat16_t* src, int n) { __bang_bfloat162float(dst, src, n); }
+__mlu_func__ void SsuvFrom32(half* dst, const float* src, int n) { __bang_float2half_rn(dst, (float*)src, n); }
+__mlu_func__ void SsuvFrom32(bfloat16_t* dst, const float* src, int n) { __bang_float2bfloat16_rn(dst, src, n); }
+
+// Diagnostic017 changes only the FP16 projection reduction layout/opcode.
+// The existing BF16 specialization keeps its original pool arithmetic.
+template <typename E> struct SsuvSegmentProjection017 { static constexpr bool value = false; };
+template <> struct SsuvSegmentProjection017<half> { static constexpr bool value = true; };
+
+template <typename E, int CB>
+__mlu_global__ void SsuVllmKernel(E* state, int64_t sst0, const E* x, int64_t sx, const E* dt,
+                                  int64_t sdt, const float* a, const E* b, int64_t sb, const E* c,
+                                  int64_t sc, const void* d, int d_kind, const E* z, int64_t sz,
+                                  const float* dt_bias, int softplus, const int32_t* src_idx,
+                                  int64_t s_src, const int32_t* dst_idx, int64_t s_dst, int null_id,
+                                  E* out, int64_t so, int batch, int dim) {
+  if (__is_mpu()) return;
+  constexpr int T = SSUV_N * CB;
+  // the 16-bit NRAM buffers, typed as the element type
+  E* const e_h16 = (E*)ssuv_h16;
+  E* const e_h16t = (E*)ssuv_h16t;
+  E* const e_x16 = (E*)ssuv_x16;
+  E* const e_dt16 = (E*)ssuv_dt16;
+  E* const e_z16 = (E*)ssuv_z16;
+  E* const e_o16 = (E*)ssuv_o16;
+  E* const e_d16 = (E*)ssuv_d16;
+  E* const e_bc16 = (E*)ssuv_bc16;
+  const int nblk = dim / CB;
+  const int items = nblk * batch;
+  const int per = (items + (int)taskDim - 1) / (int)taskDim;
+  const int it0 = (int)taskId * per;
+  const int it1 = it0 + per < items ? it0 + per : items;
+  if (it0 >= it1) return;
+  if (s_src == 1) {
+    __memcpy(ssuv_src, src_idx, batch * sizeof(int32_t), GDRAM2NRAM);
+  } else {
+    __memcpy(ssuv_src, src_idx, sizeof(int32_t), GDRAM2NRAM, sizeof(int32_t), (int)(s_src * sizeof(int32_t)),
+             batch - 1);
+  }
+  if (s_dst == 1) {
+    __memcpy(ssuv_dst, dst_idx, batch * sizeof(int32_t), GDRAM2NRAM);
+  } else {
+    __memcpy(ssuv_dst, dst_idx, sizeof(int32_t), GDRAM2NRAM, sizeof(int32_t), (int)(s_dst * sizeof(int32_t)),
+             batch - 1);
+  }
+  __bang_write_value(ssuv_twenty, (per < SSUV_MAX_G ? per : SSUV_MAX_G) * CB, 20.0f);
+  int cur_blk = -1;
+  int it = it0;
+  while (it < it1) {
+    const int k = it / batch;
+    const int r0 = it - k * batch;
+    int g = it1 - it;
+    if (g > batch - r0) g = batch - r0;  // stay inside block k
+    if (g > SSUV_MAX_G) g = SSUV_MAX_G;
+    const int c0 = k * CB;
+    const int gcb = g * CB;
+    // ---- loads (asynchronous, one wait)
+    const bool new_blk = k != cur_blk;
+    if (new_blk) {
+      __memcpy_async(ssuv_ald, a + (int64_t)c0 * SSUV_N, T * sizeof(float), GDRAM2NRAM);
+      if (d_kind == 0) {
+        __memcpy_async(e_d16, (const E*)d + c0, CB * sizeof(E), GDRAM2NRAM);
+      } else if (d_kind == 1) {
+        __memcpy_async(ssuv_d, (const float*)d + c0, CB * sizeof(float), GDRAM2NRAM);
+      }
+      if (dt_bias != nullptr) __memcpy_async(ssuv_dtb, dt_bias + c0, CB * sizeof(float), GDRAM2NRAM);
+    }
+    __memcpy_async(e_x16, x + (int64_t)r0 * sx + c0, CB * sizeof(E), GDRAM2NRAM, CB * sizeof(E),
+                   (int)(sx * sizeof(E)), g - 1);
+    __memcpy_async(e_dt16, dt + (int64_t)r0 * sdt + c0, CB * sizeof(E), GDRAM2NRAM, CB * sizeof(E),
+                   (int)(sdt * sizeof(E)), g - 1);
+    if (z != nullptr) {
+      __memcpy_async(e_z16, z + (int64_t)r0 * sz + c0, CB * sizeof(E), GDRAM2NRAM, CB * sizeof(E),
+                     (int)(sz * sizeof(E)), g - 1);
+    }
+    __memcpy_async(e_bc16, b + (int64_t)r0 * sb, SSUV_N * sizeof(E), GDRAM2NRAM, 2 * SSUV_N * sizeof(E),
+                   (int)(sb * sizeof(E)), g - 1);
+    __memcpy_async(e_bc16 + SSUV_N, c + (int64_t)r0 * sc, SSUV_N * sizeof(E), GDRAM2NRAM,
+                   2 * SSUV_N * sizeof(E), (int)(sc * sizeof(E)), g - 1);
+    __sync_io();                                             // also completes the previous group's stores
+    for (int i = 0; i < g; ++i) {
+      const int slot = ssuv_src[r0 + i];
+      if (slot != null_id) {
+        __memcpy_async(e_h16 + i * T, state + (int64_t)slot * sst0 + (int64_t)c0 * SSUV_N, T * sizeof(E),
+                       GDRAM2NRAM);
+      }
+    }
+    if (new_blk) {
+      cur_blk = k;
+      __bang_transpose(ssuv_aT, ssuv_ald, CB, SSUV_N);
+      if (d_kind == 0) {
+        SsuvTo32(ssuv_d, e_d16, CB);
+      } else if (d_kind < 0) {
+        __bang_write_value(ssuv_d, CB, 0.0f);
+      }
+      if (dt_bias == nullptr) __bang_write_value(ssuv_dtb, CB, 0.0f);
+    }
+    // ---- per-channel vectors of the group, [g][CB]
+    SsuvTo32(ssuv_x, e_x16, gcb);
+    SsuvTo32(ssuv_dt, e_dt16, gcb);
+    SsuvTo32(ssuv_bc, e_bc16, g * 2 * SSUV_N);
+    __bang_cycle_add(ssuv_dt, ssuv_dt, ssuv_dtb, gcb, CB);
+    if (softplus) {
+      __bang_minimum(ssuv_dtx, ssuv_dt, ssuv_twenty, gcb);  // m = min(dt, 20)
+#if SSUV_ARITH_MODE >= 2
+      __bang_mul_scalar(ssuv_gate, ssuv_dtx, 1.4426950408889634f, gcb);
+      __bang_pow2(ssuv_gate, ssuv_gate, gcb);
+#else
+      __bang_exp(ssuv_gate, ssuv_dtx, gcb);
+#endif
+      __bang_add_scalar(ssuv_gate, ssuv_gate, 1.0f, gcb);
+      __bang_log(ssuv_gate, ssuv_gate, gcb);                 // log(exp(m) + 1)
+      __bang_sub(ssuv_dtx, ssuv_dt, ssuv_dtx, gcb);          // dt - m (> 0 only above 20)
+      __bang_add(ssuv_dt, ssuv_gate, ssuv_dtx, gcb);
+    }
+#if SSUV_ARITH_MODE < 2
+    __bang_mul(ssuv_dtx, ssuv_dt, ssuv_x, gcb);              // dt * x
+#endif
+    __bang_cycle_mul(ssuv_y, ssuv_x, ssuv_d, gcb, CB);       // y starts as D * x
+    if (z != nullptr) {
+#if SSUV_ARITH_MODE >= 2
+      // Preserve x: the state update evaluates (B * dt) * x before its FMA.
+      SsuvTo32(ssuv_dtx, e_z16, gcb);
+      __bang_mul_scalar(ssuv_gate, ssuv_dtx, -1.4426950408889634f, gcb);
+      __bang_pow2(ssuv_gate, ssuv_gate, gcb);
+      __bang_add_scalar(ssuv_gate, ssuv_gate, 1.0f, gcb);
+      // Diagnostic016: vendor MLISA uses divide(1, denominator), then multiply z.
+      __bang_write_value(ssuv_w0, gcb, 1.0f);
+      __bang_div(ssuv_gate, ssuv_w0, ssuv_gate, gcb);
+      __bang_mul(ssuv_gate, ssuv_dtx, ssuv_gate, gcb);
+#else
+      SsuvTo32(ssuv_x, e_z16, gcb);                          // x is no longer needed: it holds z
+      __bang_mul_scalar(ssuv_gate, ssuv_x, -1.0f, gcb);
+      __bang_exp(ssuv_gate, ssuv_gate, gcb);
+      __bang_add_scalar(ssuv_gate, ssuv_gate, 1.0f, gcb);    // 1 + exp(-z)
+      __bang_div(ssuv_gate, ssuv_x, ssuv_gate, gcb);         // z * sigmoid(z)
+#endif
+    }
+    __sync_compute();                                        // B / C are read as scalars below
+    __sync_io();                                             // state tiles of the group
+    // ---- per row: state update and the C projection
+    for (int i = 0; i < g; ++i) {
+      const bool live = ssuv_src[r0 + i] != null_id;
+      E* h16 = e_h16 + i * T;
+      if (live) {
+        __bang_transpose(e_h16t, h16, CB, SSUV_N);
+        SsuvTo32(ssuv_s, e_h16t, T);
+      } else {
+        __bang_write_value(ssuv_s, T, 0.0f);
+      }
+      __bang_cycle_mul(ssuv_w0, ssuv_aT, ssuv_dt + i * CB, T, CB);
+#if SSUV_ARITH_MODE >= 2
+      __bang_mul_scalar(ssuv_w0, ssuv_w0, 1.4426950408889634f, T);
+      __bang_pow2(ssuv_w0, ssuv_w0, T);
+#else
+      __bang_exp(ssuv_w0, ssuv_w0, T);
+      __bang_mul(ssuv_s, ssuv_s, ssuv_w0, T);                // dA * h
+#endif
+      const float* bc = ssuv_bc + i * 2 * SSUV_N;
+      float* yi = ssuv_y + i * CB;
+#if SSUV_ARITH_MODE >= 2
+      for (int n = 0; n < SSUV_N; ++n) {
+        __bang_mul_scalar(ssuv_w1 + n * CB, ssuv_dt + i * CB, bc[n], CB);
+      }
+      // B*dt rounded before multiplying x, as in the unfused scalar-row path.
+      __bang_cycle_mul(ssuv_w1, ssuv_w1, ssuv_x + i * CB, T, CB);
+      __bang_fusion(FUSION_FMA, ssuv_s, ssuv_s, ssuv_w0, ssuv_w1, T, T);
+      for (int n = 0; n < SSUV_N; ++n) {
+        __bang_mul_scalar(ssuv_w1 + n * CB, ssuv_s + n * CB, bc[SSUV_N + n], CB);
+      }
+#else
+      const float* dtxi = ssuv_dtx + i * CB;
+      for (int n = 0; n < SSUV_N; ++n) {
+        float* row = ssuv_s + n * CB;
+        __bang_fusion(FUSION_FMA, row, dtxi, bc[n], row, CB, CB);
+#if SSUV_ARITH_MODE == 0
+        __bang_fusion(FUSION_FMA, yi, row, bc[SSUV_N + n], yi, CB, CB);
+#else
+        __bang_mul_scalar(ssuv_w1 + n * CB, row, bc[SSUV_N + n], CB);
+#endif
+      }
+#endif
+#if SSUV_ARITH_MODE >= 1
+      if constexpr (SsuvSegmentProjection017<E>::value) {
+        // FP32 C*updated-state stays unrounded. w0 is dead after the state FMA.
+        // Installed SDK: __bang_sum(dst, src, high_dim, low_dim).
+        // Actual lowering must prove sum.seg length16/groupsCB before qualification.
+        __bang_sumpool(ssuv_ald, ssuv_w1, CB, SSUV_N, 1, SSUV_N, 1, 1, 1);
+      } else {
+        __bang_sumpool(ssuv_ald, ssuv_w1, CB, SSUV_N, 1, SSUV_N, 1, 1, 1);
+      }
+      __bang_add(yi, ssuv_ald, yi, CB);
+#endif
+      if (live) {
+        SsuvFrom32(e_h16t, ssuv_s, T);
+        __bang_transpose(h16, e_h16t, SSUV_N, CB);
+      }
+    }
+    if (z != nullptr) __bang_mul(ssuv_y, ssuv_y, ssuv_gate, gcb);
+    SsuvFrom32(e_o16, ssuv_y, gcb);
+    __sync_compute();
+    // ---- stores (asynchronous; waited for before the next group's loads reuse the buffers)
+    for (int i = 0; i < g; ++i) {
+      if (ssuv_src[r0 + i] != null_id) {
+        __memcpy_async(state + (int64_t)ssuv_dst[r0 + i] * sst0 + (int64_t)c0 * SSUV_N, e_h16 + i * T,
+                       T * sizeof(E), NRAM2GDRAM);
+      }
+    }
+    __memcpy_async(out + (int64_t)r0 * so + c0, e_o16, CB * sizeof(E), NRAM2GDRAM, (int)(so * sizeof(E)),
+                   CB * sizeof(E), g - 1);
+    it += g;
+  }
+  __sync_io();
+}
+
+static int SsuVllmCores() {
+  static int cores = 0;
+  if (cores == 0) {
+    int dev = 0, clusters = 0, per = 0;
+    cnrtGetDevice(&dev);
+    cnrtDeviceGetAttribute(&clusters, cnrtAttrClusterCount, dev);
+    cnrtDeviceGetAttribute(&per, cnrtAttrMcorePerCluster, dev);
+    cores = clusters * per > 0 ? clusters * per : 16;
+  }
+  return cores;
+}
+
+// Returns 0 on launch, 2 outside the supported family (nothing launched), else the cnrt error.
+static int SsuVllmLaunch(void* queue, void* state, int64_t sst0, const void* x, int64_t sx, const void* dt,
+                         int64_t sdt, const void* a, const void* b, int64_t sb, const void* c, int64_t sc,
+                         const void* d, int d_kind, const void* z, int64_t sz, const void* dt_bias,
+                         int softplus, const void* src_idx, int64_t s_src, const void* dst_idx,
+                         int64_t s_dst, int null_id, void* out, int64_t so, int batch, int dim, int dstate,
+                         int act_kind, int cb_override) {
+  if (dstate != SSUV_N || batch < 1 || batch > SSUV_MAX_BATCH || dim <= 0 || s_src < 1 || s_dst < 1) return 2;
+  if (act_kind != 0 && act_kind != 1) return 2;
+  int cb = cb_override > 0 ? cb_override : (batch == 1 ? 256 : 512);
+  if (cb != 256 && cb != 512) return 2;
+  if (dim % cb != 0) {
+    cb = 256;
+    if (dim % cb != 0) return 2;
+  }
+  const int cores = SsuVllmCores();
+  const int items = (dim / cb) * batch;
+  int tasks = items < cores ? items : cores;
+  tasks = (tasks + 3) / 4 * 4;
+  cnrtDim3_t grid = {(unsigned)tasks, 1, 1};
+  cnrtQueue_t q = (cnrtQueue_t)queue;
+#define SSUV_ARGS(E)                                                                                      \
+  (E*)state, sst0, (const E*)x, sx, (const E*)dt, sdt, (const float*)a, (const E*)b, sb, (const E*)c, sc, \
+      d, d_kind, (const E*)z, sz, (const float*)dt_bias, softplus, (const int32_t*)src_idx, s_src,        \
+      (const int32_t*)dst_idx, s_dst, null_id, (E*)out, so, batch, dim
+  if (act_kind == 0) {
+    if (cb == 256) {
+      SsuVllmKernel<half, 256><<<grid, cnrtFuncTypeUnion1, q>>>(SSUV_ARGS(half));
+    } else {
+      SsuVllmKernel<half, 512><<<grid, cnrtFuncTypeUnion1, q>>>(SSUV_ARGS(half));
+    }
+  } else {
+    if (cb == 256) {
+      SsuVllmKernel<bfloat16_t, 256><<<grid, cnrtFuncTypeUnion1, q>>>(SSUV_ARGS(bfloat16_t));
+    } else {
+      SsuVllmKernel<bfloat16_t, 512><<<grid, cnrtFuncTypeUnion1, q>>>(SSUV_ARGS(bfloat16_t));
+    }
+  }
+#undef SSUV_ARGS
+  return (int)cnrtGetLastError();
+}
+// ==== END SHARED KERNELS ====
+
+namespace infini::ops {
+
+extern "C" int LaunchSsuVllmIndexed(void* queue, void* state, int64_t state_slot_stride,
+                         const void* x, int64_t x_row_stride, const void* dt,
+                         int64_t dt_row_stride, const void* a, const void* b,
+                         int64_t b_row_stride, const void* c,
+                         int64_t c_row_stride, const void* d, int d_kind,
+                         const void* z, int64_t z_row_stride,
+                         const void* dt_bias, int dt_softplus,
+                         const void* state_batch_indices,
+                         int64_t src_row_stride,
+                         const void* dst_state_batch_indices,
+                         int64_t dst_row_stride, int null_block_id, void* out,
+                         int64_t out_row_stride, int batch, int dim,
+                         int dstate, int act_kind) {
+  return SsuVllmLaunch(queue, state, state_slot_stride, x, x_row_stride, dt,
+                       dt_row_stride, a, b, b_row_stride, c, c_row_stride, d,
+                       d_kind, z, z_row_stride, dt_bias, dt_softplus,
+                       state_batch_indices, src_row_stride,
+                       dst_state_batch_indices, dst_row_stride, null_block_id,
+                       out, out_row_stride, batch, dim, dstate, act_kind, 0);
+}
+
+}  // namespace infini::ops

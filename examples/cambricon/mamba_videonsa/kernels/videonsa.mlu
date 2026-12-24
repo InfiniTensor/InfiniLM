@@ -1,0 +1,240 @@
+// Unified mtp_613 BANG C NSA kernel suite linked directly into InfiniLM VideoNSA's libinfiniops.so:
+//   1. pack_query      : fused BF16 -> FP32 conversion & GQA [n, 4, 16, 128] -> [4, n, 16, 128] query layout
+//   2. pack_exact      : vectorized Top-K causal block-table & context-length builder (bit-exact with torch2)
+//   3. mean_pages      : 64-token page FP32-accumulated BF16 mean pooling
+//   4. cambricon_nsa_combine: fused 3-branch gated combine + 64->28 head average (bit-exact FP32 multiply/add)
+#include <bang.h>
+#include <cnrt.h>
+#include <stdint.h>
+
+namespace m4_infinilm_ns {
+
+// Shared 64KB BF16 + 128KB FP32 scratch across mutually-exclusive kernels (total file NRAM ~334 KB << 768 KB)
+__nram__ bfloat16_t shared_bf16[64 * 4 * 128];
+__nram__ float shared_f32[64 * 4 * 128];
+
+// pack_exact NRAM (~19 KB)
+__nram__ int64_t pk_wide[16 * 32];
+__nram__ int32_t pk_low[16 * 32];
+__nram__ int32_t pk_ct[16];
+__nram__ float pk_input[16 * 32];
+__nram__ float pk_ranked[33 * 16];
+__nram__ float pk_mask[16 * 32];
+__nram__ float pk_prefix[16 * 32];
+__nram__ float pk_out[16 * 32];
+__nram__ float pk_tmp[16 * 32];
+__nram__ float pk_maximum[32];
+__nram__ float pk_current[16];
+__nram__ float pk_pos[16];
+__nram__ float pk_work[16];
+
+// pool NRAM (~3 KB beyond shared_bf16/shared_f32)
+__nram__ bfloat16_t pl_out[4 * 128];
+__nram__ float pl_sum[4 * 128];
+
+// combine NRAM (~121 KB)
+__nram__ bfloat16_t cb_inputs[6 * 32 * 128];
+__nram__ bfloat16_t cb_transposed[32 * 128];
+__nram__ bfloat16_t cb_gates16[3 * 64];
+__nram__ float cb_gates32[3 * 64];
+__nram__ float cb_work[32 * 128];
+__nram__ float cb_left_sum[32 * 128];
+__nram__ float cb_right_sum[32 * 128];
+__nram__ float cb_ordered[32 * 128];
+
+__mlu_global__ void m4_qpack_kernel(const bfloat16_t* q, float* out, int first, int n) {
+  if (__is_mpu()) return;
+  constexpr int TILE = 16, H = 16, D = 128, G = 4, ROW = H * D;
+  int tiles = (n + TILE - 1) / TILE;
+  for (int item = taskId; item < G * tiles; item += taskDim) {
+    int group = item % G, begin = (item / G) * TILE;
+    int rows = (n - begin < TILE) ? (n - begin) : TILE;
+    __memcpy(shared_bf16, q + ((int64_t)(first + begin) * G + group) * ROW, ROW * 2, GDRAM2NRAM, ROW * 2, G * ROW * 2, rows - 1);
+    __bang_bfloat162float(shared_f32, shared_bf16, rows * ROW);
+    __sync_compute();
+    __memcpy(out + ((int64_t)group * n + begin) * ROW, shared_f32, rows * ROW * sizeof(float), NRAM2GDRAM);
+  }
+}
+
+__mlu_global__ void m4_pack_vec_kernel(const int64_t* ids, int* table, int* lens, int start, int nr, int tokens) {
+  if (__is_mpu()) return;
+  constexpr int R = 16, S = 32, G = 4, N = R * S;
+  int tiles = (nr + R - 1) / R;
+  for (int item = taskId; item < tiles * G; item += taskDim) {
+    int head = item % G, first = (item / G) * R;
+    int n = (nr - first < R) ? (nr - first) : R;
+    int abs_pos = start + first;
+    int cur = abs_pos / 64;
+    int ksel = (cur + 1 < S) ? (cur + 1) : S;
+    if (n < R) __bang_write_value(pk_low, N, 0);
+    __memcpy(pk_wide, ids + ((int64_t)first * G + head) * S, S * 8, GDRAM2NRAM, S * 8, G * S * 8, n - 1);
+    __memcpy(pk_low, pk_wide, 4, NRAM2NRAM, 4, 8, n * S - 1);
+    __bang_int322float(pk_input, pk_low, N, 0);
+    __bang_transpose(pk_ranked, pk_input, R, S);
+    __bang_argmax(pk_maximum, pk_ranked, ksel * R);
+    __sync_compute();
+    if (pk_maximum[0] <= (float)cur && abs_pos / 64 == (abs_pos + n - 1) / 64) {
+      __bang_write_value(pk_ranked + S * R, R, 0.f);
+      __bang_write_value(pk_current, R, (float)cur);
+      __bang_cycle_eq(pk_mask, pk_ranked, pk_current, N, R);
+      __memcpy(pk_prefix, pk_mask, R * sizeof(float), NRAM2NRAM);
+      for (int j = 1; j < S; j++) __bang_add(pk_prefix + j * R, pk_prefix + (j - 1) * R, pk_mask + j * R, R);
+      __bang_sub(pk_tmp, pk_ranked + R, pk_ranked, N);
+      __bang_mul(pk_out, pk_tmp, pk_prefix, N);
+      __bang_add(pk_out, pk_out, pk_ranked, N);
+      float* found = pk_prefix + (ksel - 1) * R;
+      float* last = pk_out + (ksel - 1) * R;
+      __bang_sub(pk_work, pk_current, last, R);
+      __bang_mul(pk_work, pk_work, found, R);
+      __bang_add(last, last, pk_work, R);
+      if (ksel < S) __bang_write_value(pk_out + ksel * R, (S - ksel) * R, 0.f);
+      for (int i = 0; i < R; i++) pk_pos[i] = (float)((abs_pos + i) % 64 + 1 - 64);
+      __bang_mul(pk_pos, pk_pos, found, R);
+      __bang_add_scalar(pk_pos, pk_pos, (float)(64 * ksel), R);
+      __bang_float2int32(pk_ct, pk_pos, R, 0);
+      __bang_transpose(pk_input, pk_out, S, R);
+      __bang_float2int32(pk_low, pk_input, N, 0);
+      __sync_compute();
+    } else {
+      for (int i = 0; i < n; i++) {
+        int blk = (abs_pos + i) / 64, np = 0, nc = 0;
+        for (int j = 0; j < S; j++) {
+          int v = (int)pk_wide[i * S + j];
+          if (v >= 0 && v < blk) pk_low[i * S + np++] = v;
+          if (v == blk) nc = 1;
+        }
+        pk_ct[i] = np * 64 + nc * ((abs_pos + i) % 64 + 1);
+        if (nc) pk_low[i * S + np++] = blk;
+        for (int j = np; j < S; j++) pk_low[i * S + j] = 0;
+      }
+    }
+    __memcpy(table + ((int64_t)head * tokens + abs_pos) * S, pk_low, n * S * sizeof(int), NRAM2GDRAM);
+    __memcpy(lens + (int64_t)head * tokens + abs_pos, pk_ct, n * sizeof(int), NRAM2GDRAM);
+  }
+}
+
+__mlu_global__ void m4_pool_kernel(const bfloat16_t* values, bfloat16_t* result, int t) {
+  if (__is_mpu()) return;
+  constexpr int BLOCK = 64, LANE = 4 * 128;
+  for (int first = taskId * BLOCK; first < t; first += taskDim * BLOCK) {
+    int n = (t - first < BLOCK) ? (t - first) : BLOCK;
+    __memcpy(shared_bf16, values + (size_t)first * LANE, n * LANE * 2, GDRAM2NRAM);
+    __bang_bfloat162float(shared_f32, shared_bf16, n * LANE);
+    __bang_sumpool(pl_sum, shared_f32, LANE, n, 1, n, 1);
+    __bang_mul_scalar(pl_sum, pl_sum, 1.f / (float)n, LANE);
+    __bang_float2bfloat16_rn(pl_out, pl_sum, LANE);
+    __sync_compute();
+    __memcpy(result + (first / BLOCK) * LANE, pl_out, LANE * 2, NRAM2GDRAM);
+  }
+}
+
+__mlu_func__ void m4_weighted(float* dst, int input_idx, int gate_idx) {
+  constexpr int D = 128, HP = 32, N = HP * D;
+  __bang_transpose(cb_transposed, cb_inputs + input_idx * N, HP, D);
+  __bang_bfloat162float(dst, cb_transposed, N);
+  __bang_cycle_mul(dst, dst, cb_gates32 + gate_idx * 64, N, HP);
+}
+
+template<bool staged_bf16>
+__mlu_func__ inline void round_for_model(float* v) {
+  if (staged_bf16) {
+    __bang_float2bfloat16_rn(cb_transposed, v, 32 * 128);
+    __bang_bfloat162float(v, cb_transposed, 32 * 128);
+  }
+}
+
+template<bool staged_bf16>
+__mlu_global__ void m4_combine_kernel(
+    const bfloat16_t* c, const bfloat16_t* s, const bfloat16_t* w,
+    const bfloat16_t* gc, const bfloat16_t* gs, const bfloat16_t* gw,
+    bfloat16_t* out, int tokens) {
+  if (__is_mpu()) return;
+  constexpr int D = 128, H = 28, HP = 32, N = HP * D;
+  __bang_write_value((half*)cb_gates16, 3 * 64, (half)0.0f);
+  __sync_compute();
+  for (int t = (int)taskId; t < tokens; t += (int)taskDim) {
+    const int64_t offset = (int64_t)t * 64 * D;
+    __memcpy_async(cb_inputs + 0 * N, c + offset, N * 2, GDRAM2NRAM);
+    __memcpy_async(cb_inputs + 1 * N, s + offset, N * 2, GDRAM2NRAM);
+    __memcpy_async(cb_inputs + 2 * N, w + offset, N * 2, GDRAM2NRAM);
+    __memcpy_async(cb_inputs + 3 * N, c + offset + H * D, N * 2, GDRAM2NRAM);
+    __memcpy_async(cb_inputs + 4 * N, s + offset + H * D, N * 2, GDRAM2NRAM);
+    __memcpy_async(cb_inputs + 5 * N, w + offset + H * D, N * 2, GDRAM2NRAM);
+    __memcpy_async(cb_gates16 + 0 * 64, gc + (int64_t)t * H, H * 2, GDRAM2NRAM);
+    __memcpy_async(cb_gates16 + 1 * 64, gs + (int64_t)t * H, H * 2, GDRAM2NRAM);
+    __memcpy_async(cb_gates16 + 2 * 64, gw + (int64_t)t * H, H * 2, GDRAM2NRAM);
+    __sync_io();
+    __bang_bfloat162float(cb_gates32, cb_gates16, 3 * 64);
+    m4_weighted(cb_left_sum, 0, 0);
+    round_for_model<staged_bf16>(cb_left_sum);
+    m4_weighted(cb_work, 1, 1); round_for_model<staged_bf16>(cb_work);
+    __bang_add(cb_left_sum, cb_left_sum, cb_work, N); round_for_model<staged_bf16>(cb_left_sum);
+    m4_weighted(cb_work, 2, 2); round_for_model<staged_bf16>(cb_work);
+    __bang_add(cb_left_sum, cb_left_sum, cb_work, N); round_for_model<staged_bf16>(cb_left_sum);
+    m4_weighted(cb_right_sum, 3, 0);
+    round_for_model<staged_bf16>(cb_right_sum);
+    m4_weighted(cb_work, 4, 1); round_for_model<staged_bf16>(cb_work);
+    __bang_add(cb_right_sum, cb_right_sum, cb_work, N); round_for_model<staged_bf16>(cb_right_sum);
+    m4_weighted(cb_work, 5, 2); round_for_model<staged_bf16>(cb_work);
+    __bang_add(cb_right_sum, cb_right_sum, cb_work, N); round_for_model<staged_bf16>(cb_right_sum);
+    __bang_add(cb_left_sum, cb_left_sum, cb_right_sum, N);
+    round_for_model<staged_bf16>(cb_left_sum);
+    __bang_mul_scalar(cb_left_sum, cb_left_sum, 0.5f, N);
+    __bang_transpose(cb_ordered, cb_left_sum, D, HP);
+    __bang_float2bfloat16_rn(cb_transposed, cb_ordered, N);
+    __sync_compute();
+    __memcpy(out + (int64_t)t * H * D, cb_transposed, H * D * 2, NRAM2GDRAM);
+  }
+}
+
+}  // namespace m4_infinilm_ns
+
+extern "C" int pack_query(void* stream, void* q, void* out, int first, int n) {
+  if (!stream || !q || !out || first < 0 || n < 1) return 1;
+  int jobs = ((n + 15) / 16) * 4;
+  cnrtDim3_t dim = {(unsigned)(jobs < 64 ? jobs : 64), 1, 1};
+  m4_infinilm_ns::m4_qpack_kernel<<<dim, cnrtFuncTypeBlock, (cnrtQueue_t)stream>>>(
+      (const bfloat16_t*)q, (float*)out, first, n);
+  return 0;
+}
+
+extern "C" int pack_exact(void* queue, void* ids, void* table, void* lens, int first, int n, int t) {
+  if (!queue || !ids || !table || !lens || first < 0 || n < 1 || first > t - n) return 1;
+  int items = ((n + 15) / 16) * 4;
+  cnrtDim3_t dim = {(unsigned)(items < 64 ? items : 64), 1, 1};
+  m4_infinilm_ns::m4_pack_vec_kernel<<<dim, cnrtFuncTypeBlock, (cnrtQueue_t)queue>>>(
+      (const int64_t*)ids, (int*)table, (int*)lens, first, n, t);
+  return 0;
+}
+
+extern "C" int mean_pages(void* queue, void* x, void* out, int t) {
+  if (!queue || !x || !out || t < 1 || t > 65536) return 1;
+  cnrtDim3_t dim = {64, 1, 1};
+  m4_infinilm_ns::m4_pool_kernel<<<dim, cnrtFuncTypeBlock, (cnrtQueue_t)queue>>>(
+      (const bfloat16_t*)x, (bfloat16_t*)out, t);
+  return 0;
+}
+
+extern "C" int cambricon_nsa_combine(
+    void* queue, const void* c, const void* s, const void* w,
+    const void* gc, const void* gs, const void* gw, void* out, int tokens, int tasks) {
+  if (!c || !s || !w || !gc || !gs || !gw || !out || tokens < 1 || tasks < 1) return 2;
+  cnrtDim3_t dim = {(unsigned)tasks, 1, 1};
+  m4_infinilm_ns::m4_combine_kernel<false><<<dim, cnrtFuncTypeBlock, (cnrtQueue_t)queue>>>(
+      (const bfloat16_t*)c, (const bfloat16_t*)s, (const bfloat16_t*)w,
+      (const bfloat16_t*)gc, (const bfloat16_t*)gs, (const bfloat16_t*)gw,
+      (bfloat16_t*)out, tokens);
+  return 0;
+}
+
+extern "C" int cambricon_nsa_combine_bf16_staged(
+    void* queue, const void* c, const void* s, const void* w,
+    const void* gc, const void* gs, const void* gw, void* out, int tokens, int tasks) {
+  if (!queue || !c || !s || !w || !gc || !gs || !gw || !out || tokens < 1 || tasks < 1) return 2;
+  cnrtDim3_t dim = {(unsigned)tasks, 1, 1};
+  m4_infinilm_ns::m4_combine_kernel<true><<<dim, cnrtFuncTypeBlock, (cnrtQueue_t)queue>>>(
+      (const bfloat16_t*)c, (const bfloat16_t*)s, (const bfloat16_t*)w,
+      (const bfloat16_t*)gc, (const bfloat16_t*)gs, (const bfloat16_t*)gw,
+      (bfloat16_t*)out, tokens);
+  return (int)cnrtGetLastError();
+}

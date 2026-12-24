@@ -1,0 +1,570 @@
+// Custom MLU580 (mtp_613) BANG C single-kernel operators v2 for Mamba TP2 DeviceGraph decode:
+// 1. mamba_split2_conv1d_decode: fuses split2 (x, gate) + conv1d_decode (24 kernels/layer -> 1 kernel/layer, -1,104 CNRT nodes).
+// 2. mamba_conv1d_decode: standalone exact Actual013 conv1d_decode fallback.
+// 3. mamba_split2_u16 / mamba_split3_u16: bit-exact single-kernel splits.
+// 4. mamba_rms_norm: single-kernel fused Add+RMSNorm (-97 CNRT nodes, zero PyTorch allocator use).
+// 5. mamba_cast_to_f32: single-kernel bit-exact FP16/BF16 -> FP32 conversion.
+#include <bang.h>
+#include <bang_template_functions.h>
+#include <cnrt.h>
+#include <stdint.h>
+
+namespace {
+
+constexpr float LOG2E = 1.4426950408889634f;
+constexpr int CONV_CHUNK = 256;
+constexpr int CAST_CHUNK = 2048;
+
+__nram__ __attribute__((aligned(128))) uint8_t nram_arena[256 * 1024];
+
+__mlu_func__ inline void conv_to_float(float* dst, const half* src, int n) {
+    __bang_half2float(dst, const_cast<half*>(src), n);
+}
+
+__mlu_func__ inline void conv_to_float(float* dst, const bfloat16_t* src, int n) {
+    __bang_bfloat162float(dst, const_cast<bfloat16_t*>(src), n);
+}
+
+__mlu_func__ inline void conv_from_float(half* dst, const float* src, int n) {
+    __bang_float2half(dst, const_cast<float*>(src), n);
+}
+
+__mlu_func__ inline void conv_from_float(bfloat16_t* dst, const float* src, int n) {
+    __bang_float2bfloat16_rn(dst, const_cast<float*>(src), n);
+}
+
+__mlu_func__ inline float exact_rsqrtf(float x) {
+    union {
+        float f;
+        uint32_t u;
+    } conv;
+    conv.f = x;
+    conv.u = 0x5f375a86u - (conv.u >> 1);
+    float y = conv.f;
+    const float half_x = 0.5f * x;
+    y = y * (1.5f - half_x * y * y);
+    y = y * (1.5f - half_x * y * y);
+    y = y * (1.5f - half_x * y * y);
+    y = y * (1.5f - half_x * y * y);
+    return y;
+}
+
+__mlu_func__ inline void mul_round_acc(float* acc_f, const half* a_t, const half* b_t,
+                                       half* tmp_t, float* tmp_f, float* /*tmp_b_f*/, int n) {
+    __bang_mul(tmp_t, const_cast<half*>(a_t), const_cast<half*>(b_t), n);
+    __bang_half2float(tmp_f, tmp_t, n);
+    __bang_add(acc_f, acc_f, tmp_f, n);
+}
+
+__mlu_func__ inline void mul_round_acc(float* acc_f, const bfloat16_t* a_t, const bfloat16_t* b_t,
+                                       bfloat16_t* tmp_t, float* tmp_f, float* tmp_b_f, int n) {
+    __bang_bfloat162float(tmp_f, const_cast<bfloat16_t*>(a_t), n);
+    __bang_bfloat162float(tmp_b_f, const_cast<bfloat16_t*>(b_t), n);
+    __bang_mul(tmp_f, tmp_f, tmp_b_f, n);
+    __bang_float2bfloat16_rn(tmp_t, tmp_f, n);
+    __bang_bfloat162float(tmp_f, tmp_t, n);
+    __bang_add(acc_f, acc_f, tmp_f, n);
+}
+
+template <typename T>
+__mlu_global__ void mamba_split2_conv1d_decode_kernel(
+    const T* projected,
+    const T* weight,
+    const T* bias,
+    T* state,
+    T* conv_out,
+    T* gate_out,
+    int B,
+    int src_stride,
+    int begin0,
+    int begin1,
+    int C
+) {
+    if (__is_mpu()) return;
+    const int chunks_per_row = (C + CONV_CHUNK - 1) / CONV_CHUNK;
+    const int total_jobs = B * chunks_per_row;
+
+    T* x_raw    = reinterpret_cast<T*>(nram_arena + 0);       // 512 B
+    T* b_raw    = reinterpret_cast<T*>(nram_arena + 512);     // 512 B
+    T* w_raw    = reinterpret_cast<T*>(nram_arena + 1024);    // 2048 B
+    T* st_raw   = reinterpret_cast<T*>(nram_arena + 3072);    // 1536 B
+    T* st_new   = reinterpret_cast<T*>(nram_arena + 4608);    // 1536 B
+    T* s0_t     = reinterpret_cast<T*>(nram_arena + 6144);    // 512 B
+    T* s1_t     = reinterpret_cast<T*>(nram_arena + 6656);    // 512 B
+    T* s2_t     = reinterpret_cast<T*>(nram_arena + 7168);    // 512 B
+    T* w0_t     = reinterpret_cast<T*>(nram_arena + 7680);    // 512 B
+    T* w1_t     = reinterpret_cast<T*>(nram_arena + 8192);    // 512 B
+    T* w2_t     = reinterpret_cast<T*>(nram_arena + 8704);    // 512 B
+    T* w3_t     = reinterpret_cast<T*>(nram_arena + 9216);    // 512 B
+    T* tmp_t    = reinterpret_cast<T*>(nram_arena + 9728);    // 512 B
+    T* out_t    = reinterpret_cast<T*>(nram_arena + 10240);   // 512 B
+    T* g_raw    = reinterpret_cast<T*>(nram_arena + 10752);   // 512 B
+    float* acc_f   = reinterpret_cast<float*>(nram_arena + 12288);  // 1024 B
+    float* tmp_f   = reinterpret_cast<float*>(nram_arena + 13312);  // 1024 B
+    float* tmp_b_f = reinterpret_cast<float*>(nram_arena + 14336);  // 1024 B
+    float* exp_f   = reinterpret_cast<float*>(nram_arena + 15360);  // 1024 B
+    float* clamp_f = reinterpret_cast<float*>(nram_arena + 16384);  // 1024 B
+
+    __bang_write_value(clamp_f, CONV_CHUNK, -80.0f);
+    __sync_compute();
+
+    for (int job = taskId; job < total_jobs; job += taskDim) {
+        const int b = job / chunks_per_row;
+        const int c0 = (job % chunks_per_row) * CONV_CHUNK;
+        const int v = (c0 + CONV_CHUNK <= C) ? CONV_CHUNK : (C - c0);
+        const int v_pad = ((v + 63) / 64) * 64;
+
+        if (v < v_pad) {
+            __bang_write_value(reinterpret_cast<half*>(x_raw), CONV_CHUNK, (half)0);
+            __bang_write_value(reinterpret_cast<half*>(b_raw), CONV_CHUNK, (half)0);
+            __bang_write_value(reinterpret_cast<half*>(s0_t), CONV_CHUNK, (half)0);
+            __bang_write_value(reinterpret_cast<half*>(s1_t), CONV_CHUNK, (half)0);
+            __bang_write_value(reinterpret_cast<half*>(s2_t), CONV_CHUNK, (half)0);
+            __bang_write_value(reinterpret_cast<half*>(w0_t), CONV_CHUNK, (half)0);
+            __bang_write_value(reinterpret_cast<half*>(w1_t), CONV_CHUNK, (half)0);
+            __bang_write_value(reinterpret_cast<half*>(w2_t), CONV_CHUNK, (half)0);
+            __bang_write_value(reinterpret_cast<half*>(w3_t), CONV_CHUNK, (half)0);
+            __sync();
+        }
+
+        const size_t src_row = (size_t)b * src_stride;
+        const size_t row_off = (size_t)b * C + c0;
+        __memcpy_async(x_raw, projected + src_row + begin0 + c0, (size_t)v * sizeof(T), GDRAM2NRAM);
+        __memcpy_async(g_raw, projected + src_row + begin1 + c0, (size_t)v * sizeof(T), GDRAM2NRAM);
+        __memcpy_async(w_raw, weight + (size_t)c0 * 4, (size_t)v * 4 * sizeof(T), GDRAM2NRAM);
+        __memcpy_async(st_raw, state + row_off * 3, (size_t)v * 3 * sizeof(T), GDRAM2NRAM);
+        if (bias != nullptr) {
+            __memcpy_async(b_raw, bias + c0, (size_t)v * sizeof(T), GDRAM2NRAM);
+        }
+        __sync();
+
+        __memcpy_async(gate_out + row_off, g_raw, (size_t)v * sizeof(T), NRAM2GDRAM);
+
+        for (int i = 0; i < v; ++i) {
+            const T s0 = st_raw[3 * i + 0];
+            const T s1 = st_raw[3 * i + 1];
+            const T s2 = st_raw[3 * i + 2];
+            const T xv = x_raw[i];
+            s0_t[i] = s0;
+            s1_t[i] = s1;
+            s2_t[i] = s2;
+            st_new[3 * i + 0] = s1;
+            st_new[3 * i + 1] = s2;
+            st_new[3 * i + 2] = xv;
+            w0_t[i] = w_raw[4 * i + 0];
+            w1_t[i] = w_raw[4 * i + 1];
+            w2_t[i] = w_raw[4 * i + 2];
+            w3_t[i] = w_raw[4 * i + 3];
+        }
+        __sync();
+
+        __memcpy_async(state + row_off * 3, st_new, (size_t)v * 3 * sizeof(T), NRAM2GDRAM);
+
+        if (bias != nullptr) {
+            conv_to_float(acc_f, b_raw, v_pad);
+        } else {
+            __bang_write_value(acc_f, v_pad, 0.0f);
+        }
+        mul_round_acc(acc_f, s0_t, w0_t, tmp_t, tmp_f, tmp_b_f, v_pad);
+        mul_round_acc(acc_f, s1_t, w1_t, tmp_t, tmp_f, tmp_b_f, v_pad);
+        mul_round_acc(acc_f, s2_t, w2_t, tmp_t, tmp_f, tmp_b_f, v_pad);
+        mul_round_acc(acc_f, x_raw, w3_t, tmp_t, tmp_f, tmp_b_f, v_pad);
+
+        __bang_mul_scalar(exp_f, acc_f, LOG2E, v_pad);
+        __bang_maximum(exp_f, exp_f, clamp_f, v_pad);
+        __bang_mul_scalar(exp_f, exp_f, -1.0f, v_pad);
+        __bang_pow2(exp_f, exp_f, v_pad);
+        __bang_add_scalar(exp_f, exp_f, 1.0f, v_pad);
+        __bang_div(exp_f, 1.0f, exp_f, v_pad);
+        __bang_mul(acc_f, acc_f, exp_f, v_pad);
+        conv_from_float(out_t, acc_f, v_pad);
+        __sync_compute();
+
+        __memcpy_async(conv_out + row_off, out_t, (size_t)v * sizeof(T), NRAM2GDRAM);
+        __sync();
+    }
+}
+
+template <typename T>
+__mlu_global__ void mamba_conv1d_decode_kernel(
+    const T* x,
+    const T* weight,
+    const T* bias,
+    T* state,
+    T* out,
+    int B,
+    int C
+) {
+    if (__is_mpu()) return;
+    const int chunks_per_row = (C + CONV_CHUNK - 1) / CONV_CHUNK;
+    const int total_jobs = B * chunks_per_row;
+
+    T* x_raw    = reinterpret_cast<T*>(nram_arena + 0);
+    T* b_raw    = reinterpret_cast<T*>(nram_arena + 512);
+    T* w_raw    = reinterpret_cast<T*>(nram_arena + 1024);
+    T* st_raw   = reinterpret_cast<T*>(nram_arena + 3072);
+    T* st_new   = reinterpret_cast<T*>(nram_arena + 4608);
+    T* s0_t     = reinterpret_cast<T*>(nram_arena + 6144);
+    T* s1_t     = reinterpret_cast<T*>(nram_arena + 6656);
+    T* s2_t     = reinterpret_cast<T*>(nram_arena + 7168);
+    T* w0_t     = reinterpret_cast<T*>(nram_arena + 7680);
+    T* w1_t     = reinterpret_cast<T*>(nram_arena + 8192);
+    T* w2_t     = reinterpret_cast<T*>(nram_arena + 8704);
+    T* w3_t     = reinterpret_cast<T*>(nram_arena + 9216);
+    T* tmp_t    = reinterpret_cast<T*>(nram_arena + 9728);
+    T* out_t    = reinterpret_cast<T*>(nram_arena + 10240);
+    float* acc_f   = reinterpret_cast<float*>(nram_arena + 12288);
+    float* tmp_f   = reinterpret_cast<float*>(nram_arena + 13312);
+    float* tmp_b_f = reinterpret_cast<float*>(nram_arena + 14336);
+    float* exp_f   = reinterpret_cast<float*>(nram_arena + 15360);
+    float* clamp_f = reinterpret_cast<float*>(nram_arena + 16384);
+
+    __bang_write_value(clamp_f, CONV_CHUNK, -80.0f);
+    __sync_compute();
+
+    for (int job = taskId; job < total_jobs; job += taskDim) {
+        const int b = job / chunks_per_row;
+        const int c0 = (job % chunks_per_row) * CONV_CHUNK;
+        const int v = (c0 + CONV_CHUNK <= C) ? CONV_CHUNK : (C - c0);
+        const int v_pad = ((v + 63) / 64) * 64;
+
+        if (v < v_pad) {
+            __bang_write_value(reinterpret_cast<half*>(x_raw), CONV_CHUNK, (half)0);
+            __bang_write_value(reinterpret_cast<half*>(b_raw), CONV_CHUNK, (half)0);
+            __bang_write_value(reinterpret_cast<half*>(s0_t), CONV_CHUNK, (half)0);
+            __bang_write_value(reinterpret_cast<half*>(s1_t), CONV_CHUNK, (half)0);
+            __bang_write_value(reinterpret_cast<half*>(s2_t), CONV_CHUNK, (half)0);
+            __bang_write_value(reinterpret_cast<half*>(w0_t), CONV_CHUNK, (half)0);
+            __bang_write_value(reinterpret_cast<half*>(w1_t), CONV_CHUNK, (half)0);
+            __bang_write_value(reinterpret_cast<half*>(w2_t), CONV_CHUNK, (half)0);
+            __bang_write_value(reinterpret_cast<half*>(w3_t), CONV_CHUNK, (half)0);
+            __sync();
+        }
+
+        const size_t row_off = (size_t)b * C + c0;
+        __memcpy_async(x_raw, x + row_off, (size_t)v * sizeof(T), GDRAM2NRAM);
+        __memcpy_async(w_raw, weight + (size_t)c0 * 4, (size_t)v * 4 * sizeof(T), GDRAM2NRAM);
+        __memcpy_async(st_raw, state + row_off * 3, (size_t)v * 3 * sizeof(T), GDRAM2NRAM);
+        if (bias != nullptr) {
+            __memcpy_async(b_raw, bias + c0, (size_t)v * sizeof(T), GDRAM2NRAM);
+        }
+        __sync();
+
+        for (int i = 0; i < v; ++i) {
+            const T s0 = st_raw[3 * i + 0];
+            const T s1 = st_raw[3 * i + 1];
+            const T s2 = st_raw[3 * i + 2];
+            const T xv = x_raw[i];
+            s0_t[i] = s0;
+            s1_t[i] = s1;
+            s2_t[i] = s2;
+            st_new[3 * i + 0] = s1;
+            st_new[3 * i + 1] = s2;
+            st_new[3 * i + 2] = xv;
+            w0_t[i] = w_raw[4 * i + 0];
+            w1_t[i] = w_raw[4 * i + 1];
+            w2_t[i] = w_raw[4 * i + 2];
+            w3_t[i] = w_raw[4 * i + 3];
+        }
+        __sync();
+
+        __memcpy_async(state + row_off * 3, st_new, (size_t)v * 3 * sizeof(T), NRAM2GDRAM);
+
+        if (bias != nullptr) {
+            conv_to_float(acc_f, b_raw, v_pad);
+        } else {
+            __bang_write_value(acc_f, v_pad, 0.0f);
+        }
+        mul_round_acc(acc_f, s0_t, w0_t, tmp_t, tmp_f, tmp_b_f, v_pad);
+        mul_round_acc(acc_f, s1_t, w1_t, tmp_t, tmp_f, tmp_b_f, v_pad);
+        mul_round_acc(acc_f, s2_t, w2_t, tmp_t, tmp_f, tmp_b_f, v_pad);
+        mul_round_acc(acc_f, x_raw, w3_t, tmp_t, tmp_f, tmp_b_f, v_pad);
+
+        __bang_mul_scalar(exp_f, acc_f, LOG2E, v_pad);
+        __bang_maximum(exp_f, exp_f, clamp_f, v_pad);
+        __bang_mul_scalar(exp_f, exp_f, -1.0f, v_pad);
+        __bang_pow2(exp_f, exp_f, v_pad);
+        __bang_add_scalar(exp_f, exp_f, 1.0f, v_pad);
+        __bang_div(exp_f, 1.0f, exp_f, v_pad);
+        __bang_mul(acc_f, acc_f, exp_f, v_pad);
+        conv_from_float(out_t, acc_f, v_pad);
+        __sync_compute();
+
+        __memcpy_async(out + row_off, out_t, (size_t)v * sizeof(T), NRAM2GDRAM);
+        __sync();
+    }
+}
+
+__mlu_global__ void mamba_split2_u16_kernel(
+    const uint16_t* src,
+    uint16_t* dst0,
+    uint16_t* dst1,
+    int B,
+    int src_stride,
+    int begin0,
+    int begin1,
+    int C
+) {
+    if (__is_mpu()) return;
+    constexpr int TILE = 4096;
+    uint16_t* buf0 = reinterpret_cast<uint16_t*>(nram_arena + 0);
+    uint16_t* buf1 = reinterpret_cast<uint16_t*>(nram_arena + 8192);
+    for (int b = taskId; b < B; b += taskDim) {
+        const size_t src_row = (size_t)b * src_stride;
+        const size_t dst_row = (size_t)b * C;
+        for (int off = 0; off < C; off += TILE) {
+            const int len = (off + TILE <= C) ? TILE : (C - off);
+            __memcpy_async(buf0, src + src_row + begin0 + off, (size_t)len * sizeof(uint16_t), GDRAM2NRAM);
+            __memcpy_async(buf1, src + src_row + begin1 + off, (size_t)len * sizeof(uint16_t), GDRAM2NRAM);
+            __sync();
+            __memcpy_async(dst0 + dst_row + off, buf0, (size_t)len * sizeof(uint16_t), NRAM2GDRAM);
+            __memcpy_async(dst1 + dst_row + off, buf1, (size_t)len * sizeof(uint16_t), NRAM2GDRAM);
+            __sync();
+        }
+    }
+}
+
+__mlu_global__ void mamba_split3_u16_kernel(
+    const uint16_t* src,
+    uint16_t* d0,
+    uint16_t* d1,
+    uint16_t* d2,
+    int B,
+    int src_stride,
+    int n0,
+    int n1,
+    int n2
+) {
+    if (__is_mpu()) return;
+    uint16_t* buf = reinterpret_cast<uint16_t*>(nram_arena + 0);
+    const int total = n0 + n1 + n2;
+    for (int b = taskId; b < B; b += taskDim) {
+        const size_t src_row = (size_t)b * src_stride;
+        __memcpy(buf, src + src_row, (size_t)total * sizeof(uint16_t), GDRAM2NRAM);
+        __sync();
+        __memcpy_async(d0 + (size_t)b * n0, buf, (size_t)n0 * sizeof(uint16_t), NRAM2GDRAM);
+        __memcpy_async(d1 + (size_t)b * n1, buf + n0, (size_t)n1 * sizeof(uint16_t), NRAM2GDRAM);
+        __memcpy_async(d2 + (size_t)b * n2, buf + n0 + n1, (size_t)n2 * sizeof(uint16_t), NRAM2GDRAM);
+        __sync();
+    }
+}
+
+template <typename T>
+__mlu_global__ void mamba_rms_norm_kernel(
+    const T* x,
+    const T* residual,
+    const T* weight,
+    T* out,
+    T* res_out,
+    int M,
+    int H,
+    float eps
+) {
+    if (__is_mpu()) return;
+    T* x_raw   = reinterpret_cast<T*>(nram_arena + 0);
+    T* r_raw   = reinterpret_cast<T*>(nram_arena + 16384);
+    T* w_raw   = reinterpret_cast<T*>(nram_arena + 32768);
+    T* out_raw = reinterpret_cast<T*>(nram_arena + 49152);
+    float* x_f  = reinterpret_cast<float*>(nram_arena + 65536);
+    float* r_f  = reinterpret_cast<float*>(nram_arena + 98304);
+    float* w_f  = reinterpret_cast<float*>(nram_arena + 131072);
+    float* sq_f = reinterpret_cast<float*>(nram_arena + 163840);
+    float* red1 = reinterpret_cast<float*>(nram_arena + 196608);
+    float* red2 = reinterpret_cast<float*>(nram_arena + 196864);
+
+    __memcpy(w_raw, weight, (size_t)H * sizeof(T), GDRAM2NRAM);
+    __sync();
+    conv_to_float(w_f, w_raw, H);
+    __sync_compute();
+
+    const int n_rows64 = H / 64;
+    const float inv_h = 1.0f / (float)H;
+
+    for (int m = taskId; m < M; m += taskDim) {
+        const size_t row_off = (size_t)m * H;
+        __memcpy_async(x_raw, x + row_off, (size_t)H * sizeof(T), GDRAM2NRAM);
+        if (residual != nullptr) {
+            __memcpy_async(r_raw, residual + row_off, (size_t)H * sizeof(T), GDRAM2NRAM);
+        }
+        __sync();
+
+        conv_to_float(x_f, x_raw, H);
+        if (residual != nullptr) {
+            conv_to_float(r_f, r_raw, H);
+            __bang_add(x_f, x_f, r_f, H);
+            if (res_out != nullptr) {
+                conv_from_float(r_raw, x_f, H);
+                __sync_compute();
+                __memcpy_async(res_out + row_off, r_raw, (size_t)H * sizeof(T), NRAM2GDRAM);
+            }
+        }
+
+        __bang_mul(sq_f, x_f, x_f, H);
+        __bang_sumpool(red1, sq_f, 64, n_rows64, 1, n_rows64, 1);
+        __bang_sumpool(red2, red1, 1, 64, 1, 64, 1);
+        __sync_compute();
+
+        const float mean_sq = red2[0] * inv_h + eps;
+        const float inv_rms = exact_rsqrtf(mean_sq);
+
+        __bang_mul_scalar(x_f, x_f, inv_rms, H);
+        __bang_mul(x_f, x_f, w_f, H);
+        conv_from_float(out_raw, x_f, H);
+        __sync_compute();
+
+        __memcpy_async(out + row_off, out_raw, (size_t)H * sizeof(T), NRAM2GDRAM);
+        __sync();
+    }
+}
+
+template <typename T>
+__mlu_global__ void mamba_cast_to_f32_kernel(
+    const T* src,
+    float* dst,
+    int64_t N
+) {
+    if (__is_mpu()) return;
+    T* in_raw = reinterpret_cast<T*>(nram_arena + 0);
+    float* out_f = reinterpret_cast<float*>(nram_arena + 4096);
+    const int64_t total_jobs = (N + CAST_CHUNK - 1) / CAST_CHUNK;
+    for (int64_t job = taskId; job < total_jobs; job += taskDim) {
+        const int64_t off = job * CAST_CHUNK;
+        const int v = (int)((off + CAST_CHUNK <= N) ? CAST_CHUNK : (N - off));
+        const int v_pad = ((v + 63) / 64) * 64;
+        if (v < v_pad) {
+            __bang_write_value(reinterpret_cast<half*>(in_raw), CAST_CHUNK, (half)0);
+            __sync();
+        }
+        __memcpy(in_raw, src + off, (size_t)v * sizeof(T), GDRAM2NRAM);
+        __sync();
+        conv_to_float(out_f, in_raw, v_pad);
+        __sync_compute();
+        __memcpy(dst + off, out_f, (size_t)v * sizeof(float), NRAM2GDRAM);
+        __sync();
+    }
+}
+
+int query_total_cores() {
+    static int cached = 0;
+    if (cached > 0) return cached;
+    int dev = 0;
+    (void)cnrtGetDevice(&dev);
+    int cl = 12, mc = 4;
+    if (cnrtDeviceGetAttribute(&cl, cnrtAttrClusterCount, dev) != cnrtSuccess || cl <= 0) cl = 12;
+    if (cnrtDeviceGetAttribute(&mc, cnrtAttrMcorePerCluster, dev) != cnrtSuccess || mc <= 0) mc = 4;
+    cached = cl * mc;
+    return cached;
+}
+
+}  // namespace
+
+extern "C" int run_mamba_split2_conv1d_decode(
+    const void* projected, const void* weight, const void* bias,
+    void* state, void* conv_out, void* gate_out,
+    int B, int src_stride, int begin0, int begin1, int C, int is_bf16, void* queue
+) {
+    if (!projected || !weight || !state || !conv_out || !gate_out || !queue || B < 1 || C < 1) return -1;
+    const int total_cores = query_total_cores();
+    const int chunks_per_row = (C + CONV_CHUNK - 1) / CONV_CHUNK;
+    const int total_jobs = B * chunks_per_row;
+    const unsigned n_tasks = (unsigned)(total_jobs <= total_cores ? total_jobs : total_cores);
+    cnrtDim3_t dim = {n_tasks, 1, 1};
+    if (is_bf16) {
+        mamba_split2_conv1d_decode_kernel<bfloat16_t><<<dim, cnrtFuncTypeBlock, (cnrtQueue_t)queue>>>(
+            (const bfloat16_t*)projected, (const bfloat16_t*)weight, (const bfloat16_t*)bias,
+            (bfloat16_t*)state, (bfloat16_t*)conv_out, (bfloat16_t*)gate_out,
+            B, src_stride, begin0, begin1, C);
+    } else {
+        mamba_split2_conv1d_decode_kernel<half><<<dim, cnrtFuncTypeBlock, (cnrtQueue_t)queue>>>(
+            (const half*)projected, (const half*)weight, (const half*)bias,
+            (half*)state, (half*)conv_out, (half*)gate_out,
+            B, src_stride, begin0, begin1, C);
+    }
+    return 0;
+}
+
+extern "C" int run_mamba_conv1d_decode(
+    const void* x, const void* weight, const void* bias,
+    void* state, void* out, int B, int C, int is_bf16, void* queue
+) {
+    if (!x || !weight || !state || !out || !queue || B < 1 || C < 1) return -1;
+    const int total_cores = query_total_cores();
+    const int chunks_per_row = (C + CONV_CHUNK - 1) / CONV_CHUNK;
+    const int total_jobs = B * chunks_per_row;
+    const unsigned n_tasks = (unsigned)(total_jobs <= total_cores ? total_jobs : total_cores);
+    cnrtDim3_t dim = {n_tasks, 1, 1};
+    if (is_bf16) {
+        mamba_conv1d_decode_kernel<bfloat16_t><<<dim, cnrtFuncTypeBlock, (cnrtQueue_t)queue>>>(
+            (const bfloat16_t*)x, (const bfloat16_t*)weight, (const bfloat16_t*)bias,
+            (bfloat16_t*)state, (bfloat16_t*)out, B, C);
+    } else {
+        mamba_conv1d_decode_kernel<half><<<dim, cnrtFuncTypeBlock, (cnrtQueue_t)queue>>>(
+            (const half*)x, (const half*)weight, (const half*)bias,
+            (half*)state, (half*)out, B, C);
+    }
+    return 0;
+}
+
+extern "C" int run_mamba_split2_u16(
+    const void* src, void* dst0, void* dst1,
+    int B, int src_stride, int begin0, int begin1, int C, void* queue
+) {
+    if (!src || !dst0 || !dst1 || !queue || B < 1 || C < 1) return -1;
+    const int total_cores = query_total_cores();
+    const unsigned n_tasks = (unsigned)(B <= total_cores ? B : total_cores);
+    cnrtDim3_t dim = {n_tasks, 1, 1};
+    mamba_split2_u16_kernel<<<dim, cnrtFuncTypeBlock, (cnrtQueue_t)queue>>>(
+        (const uint16_t*)src, (uint16_t*)dst0, (uint16_t*)dst1, B, src_stride, begin0, begin1, C);
+    return 0;
+}
+
+extern "C" int run_mamba_split3_u16(
+    const void* src, void* d0, void* d1, void* d2,
+    int B, int src_stride, int n0, int n1, int n2, void* queue
+) {
+    if (!src || !d0 || !d1 || !d2 || !queue || B < 1 || n0 < 1 || n1 < 1 || n2 < 1 || (n0 + n1 + n2) > 32768) return -1;
+    const int total_cores = query_total_cores();
+    const unsigned n_tasks = (unsigned)(B <= total_cores ? B : total_cores);
+    cnrtDim3_t dim = {n_tasks, 1, 1};
+    mamba_split3_u16_kernel<<<dim, cnrtFuncTypeBlock, (cnrtQueue_t)queue>>>(
+        (const uint16_t*)src, (uint16_t*)d0, (uint16_t*)d1, (uint16_t*)d2, B, src_stride, n0, n1, n2);
+    return 0;
+}
+
+extern "C" int run_mamba_rms_norm(
+    const void* x, const void* residual, const void* weight,
+    void* out, void* res_out, int M, int H, float eps, int is_bf16, void* queue
+) {
+    if (!x || !weight || !out || !queue || M < 1 || H < 64 || H > 8192 || (H % 64) != 0) return -1;
+    const int total_cores = query_total_cores();
+    const unsigned n_tasks = (unsigned)(M <= total_cores ? M : total_cores);
+    cnrtDim3_t dim = {n_tasks, 1, 1};
+    if (is_bf16) {
+        mamba_rms_norm_kernel<bfloat16_t><<<dim, cnrtFuncTypeBlock, (cnrtQueue_t)queue>>>(
+            (const bfloat16_t*)x, (const bfloat16_t*)residual, (const bfloat16_t*)weight,
+            (bfloat16_t*)out, (bfloat16_t*)res_out, M, H, eps);
+    } else {
+        mamba_rms_norm_kernel<half><<<dim, cnrtFuncTypeBlock, (cnrtQueue_t)queue>>>(
+            (const half*)x, (const half*)residual, (const half*)weight,
+            (half*)out, (half*)res_out, M, H, eps);
+    }
+    return 0;
+}
+
+extern "C" int run_mamba_cast_to_f32(
+    const void* src, void* dst, int64_t N, int is_bf16, void* queue
+) {
+    if (!src || !dst || !queue || N < 1) return -1;
+    const int total_cores = query_total_cores();
+    const int64_t total_jobs = (N + CAST_CHUNK - 1) / CAST_CHUNK;
+    const unsigned n_tasks = (unsigned)(total_jobs <= total_cores ? total_jobs : total_cores);
+    cnrtDim3_t dim = {n_tasks, 1, 1};
+    if (is_bf16) {
+        mamba_cast_to_f32_kernel<bfloat16_t><<<dim, cnrtFuncTypeBlock, (cnrtQueue_t)queue>>>(
+            (const bfloat16_t*)src, (float*)dst, N);
+    } else {
+        mamba_cast_to_f32_kernel<half><<<dim, cnrtFuncTypeBlock, (cnrtQueue_t)queue>>>(
+            (const half*)src, (float*)dst, N);
+    }
+    return 0;
+}
