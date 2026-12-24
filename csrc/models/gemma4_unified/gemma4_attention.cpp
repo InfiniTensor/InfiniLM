@@ -210,7 +210,7 @@ infinilm::runtime::Tensor Gemma4Attention::forward_custom_attention(
     const infinilm::runtime::Tensor &q_reshaped,
     const infinilm::runtime::Tensor &k_reshaped,
     const infinilm::runtime::Tensor &v_reshaped,
-    infinilm::global_state::ForwardContext & /*fc*/) const {
+    infinilm::global_state::ForwardContext &fc) const {
     using namespace infinilm::runtime;
     using infinilm::execution::RecordingPolicy;
     using infinilm::execution::submit;
@@ -222,6 +222,73 @@ infinilm::runtime::Tensor Gemma4Attention::forward_custom_attention(
     const auto dtype = q_reshaped->dtype();
     const auto dev = runtime.device().type();
     constexpr auto pol = RecordingPolicy::DeviceOnly;
+
+    // ---- KV-cache decode (single-token) path ---------------------------------
+    const size_t past = fc.attn_metadata.first_past_sequence_length.value_or(0);
+    const bool has_cache = layer_idx_ < fc.kv_cache_vec.size() && fc.kv_cache_vec[layer_idx_];
+    if (seq == 1 && has_cache && past > 0) {
+        auto kv_cache = fc.kv_cache_vec[layer_idx_];
+        auto k_cache_layer = kv_cache->narrow({{0, 0, 1}})->squeeze(0);
+        auto v_cache_layer = kv_cache->narrow({{0, 1, 1}})->squeeze(0);
+        auto k_dst = k_cache_layer->narrow({{2, past, 1}});
+        auto v_dst = v_cache_layer->narrow({{2, past, 1}});
+        submit<infini::ops::Copy>(runtime, infini::ops::Copy::DefaultConfig(dev),
+                                  k_reshaped->permute({0, 2, 1, 3}), false, k_dst);
+        submit<infini::ops::Copy>(runtime, infini::ops::Copy::DefaultConfig(dev),
+                                  v_reshaped->permute({0, 2, 1, 3}), false, v_dst);
+        runtime.syncStream();
+
+        const size_t total = past + 1;
+        size_t start = 0;
+        if (sliding_ && cfg_sliding_window_ > 0 && total > cfg_sliding_window_) {
+            start = total - cfg_sliding_window_;
+        }
+        const size_t len = total - start;
+        auto K = k_cache_layer->narrow({{2, start, len}})
+                     ->view({batch * nkv, len, hd});
+        auto V = v_cache_layer->narrow({{2, start, len}})
+                     ->view({batch * nkv, len, hd});
+        auto KT = K->permute({0, 2, 1});
+        auto Q = q_reshaped->permute({0, 2, 1, 3})->contiguous(runtime)->view({batch * nkv, ng, hd});
+        auto score = Tensor::empty(runtime, {batch * nkv, ng, len}, dtype);
+        infini::ops::GemmConfig gcfg_dec;
+        gcfg_dec.set_implementation_index(
+            infini::ops::Gemm::DefaultConfig(dev).implementation_index());
+        submit<infini::ops::Gemm>(runtime, pol, gcfg_dec, Q, KT,
+                                  std::optional<Tensor>{}, std::optional<float>{1.0f},
+                                  std::optional<float>{0.0f}, std::optional<int>{},
+                                  std::optional<int>{}, score);
+        runtime.syncStream();
+        auto sc_dec = score->view({batch * nq, size_t{1}, len});
+        submit<infini::ops::Softmax>(runtime, pol, infini::ops::Softmax::DefaultConfig(dev),
+                                     sc_dec, int64_t{-1},
+                                     std::optional<infini::ops::DataType>{}, sc_dec);
+        runtime.syncStream();
+        auto out = Tensor::empty(runtime, {batch * nkv, ng, hd}, dtype);
+        submit<infini::ops::Gemm>(runtime, pol, gcfg_dec, score, V,
+                                  std::optional<Tensor>{}, std::optional<float>{1.0f},
+                                  std::optional<float>{0.0f}, std::optional<int>{},
+                                  std::optional<int>{}, out);
+        runtime.syncStream();
+        return out->view({batch, nkv, ng, size_t{1}, hd})
+            ->permute({0, 3, 1, 2, 4})
+            ->contiguous(runtime)
+            ->view({batch, size_t{1}, nq * hd});
+    }
+
+    // ---- Prefill: also populate the static KV cache for later decode --------
+    if (seq > 1 && has_cache) {
+        auto kv_cache = fc.kv_cache_vec[layer_idx_];
+        auto k_cache_layer = kv_cache->narrow({{0, 0, 1}})->squeeze(0);
+        auto v_cache_layer = kv_cache->narrow({{0, 1, 1}})->squeeze(0);
+        auto k_dst = k_cache_layer->narrow({{2, past, seq}});
+        auto v_dst = v_cache_layer->narrow({{2, past, seq}});
+        submit<infini::ops::Copy>(runtime, infini::ops::Copy::DefaultConfig(dev),
+                                  k_reshaped->permute({0, 2, 1, 3}), false, k_dst);
+        submit<infini::ops::Copy>(runtime, infini::ops::Copy::DefaultConfig(dev),
+                                  v_reshaped->permute({0, 2, 1, 3}), false, v_dst);
+        runtime.syncStream();
+    }
 
     // Q: [batch*nkv, ng*seq, hd]; K/V: [batch*nkv, seq, hd]; KT: [batch*nkv, hd, seq]
     auto Q = q_reshaped->permute({0, 2, 1, 3})->contiguous(runtime)->view({batch * nkv, ng * seq, hd});
