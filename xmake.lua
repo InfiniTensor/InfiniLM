@@ -81,7 +81,7 @@ if os.isdir(ASCEND_ROOT .. "/include") then
     add_linkdirs(ASCEND_ROOT .. "/aarch64-linux/lib64")
     add_linkdirs(ASCEND_ROOT .. "/arm64-linux/lib64")
     add_links("ascendcl", "opapi", "opapi_math", "nnopbase")
-    add_linkdirs(INFINI_ROOT .. "/../InfiniLM-main/third_party/InfiniCore/submodules/InfiniOps/build/build_ascend_custom/output")
+    add_linkdirs("third_party/InfiniCore/submodules/InfiniOps/build/build_ascend_custom/output")
     add_links("ascend_kernel")
 end
 if os.isdir(MUSA_ROOT .. "/include") then

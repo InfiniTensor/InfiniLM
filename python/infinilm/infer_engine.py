@@ -485,37 +485,45 @@ class InferEngine(_infinilm.InferEngine):
             tgt_sizes = convert_tensor_list(tgt_sizes)
             image_grid_thw = convert_tensor_list(image_grid_thw)
 
-            return infinicore.Tensor(
-                super()
-                .forward(
-                    self._build_input(
-                        input_ids,
-                        position_ids=position_ids,
-                        past_kv_lengths=past_kv_lengths,
-                        total_kv_lengths=total_kv_lengths,
-                        input_offsets=input_offsets,
-                        cu_seqlens=cu_seqlens,
-                        block_tables=block_tables,
-                        slot_mapping=slot_mapping,
-                        mamba_init_state_indices=mamba_init_state_indices,
-                        mamba_final_state_indices=mamba_final_state_indices,
-                        pixel_values=pixel_values,
-                        image_bound=image_bound,
-                        tgt_sizes=tgt_sizes,
-                        image_grid_thw=image_grid_thw,
-                        image_req_ids=image_req_ids,
-                        visual_token_ranges=visual_token_ranges,
-                        target_hidden_states=target_hidden_states,
-                        temperature=temperature,
-                        top_k=top_k,
-                        top_p=top_p,
-                        random_values=random_values,
-                        sampling_rows=sampling_rows,
-                        nsa_owner_snapshot=nsa_owner_snapshot,
-                    )
+            output = super().forward(
+                self._build_input(
+                    input_ids,
+                    position_ids=position_ids,
+                    past_kv_lengths=past_kv_lengths,
+                    total_kv_lengths=total_kv_lengths,
+                    input_offsets=input_offsets,
+                    cu_seqlens=cu_seqlens,
+                    block_tables=block_tables,
+                    slot_mapping=slot_mapping,
+                    mamba_init_state_indices=mamba_init_state_indices,
+                    mamba_final_state_indices=mamba_final_state_indices,
+                    pixel_values=pixel_values,
+                    image_bound=image_bound,
+                    tgt_sizes=tgt_sizes,
+                    image_grid_thw=image_grid_thw,
+                    image_req_ids=image_req_ids,
+                    visual_token_ranges=visual_token_ranges,
+                    target_hidden_states=target_hidden_states,
+                    temperature=temperature,
+                    top_k=top_k,
+                    top_p=top_p,
+                    random_values=random_values,
+                    sampling_rows=sampling_rows,
+                    nsa_owner_snapshot=nsa_owner_snapshot,
                 )
-                .output_ids
             )
+            if os.getenv("INFINILM_TRACE_EXECUTION") == "1":
+                report = output.execution_report
+                print(
+                    "GRAPH_RUN",
+                    total_kv_lengths.shape[0] if total_kv_lengths is not None else -1,
+                    input_ids.shape[-1] if input_ids is not None else -1,
+                    report.get("mode"),
+                    report.get("device_graph_segments"),
+                    report.get("host_segments"),
+                    flush=True,
+                )
+            return infinicore.Tensor(output.output_ids)
         except BaseException as e:
             handle_oom_and_exit(e)
             raise
