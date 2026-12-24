@@ -23,6 +23,7 @@
 #include <thread>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace infinilm::engine {
@@ -101,6 +102,14 @@ public:
         std::optional<nsa::Snapshot> nsa_owner_snapshot;
         bool diffusion_preview{false};
         bool diffusion_expert_budget{false};
+
+        /// Pre-projected media feature blocks on the model device, each `[tokens, hidden_size]`.
+        std::optional<std::vector<infinilm::runtime::Tensor>> projected_media_features;
+        /// `(row, start)` offsets within the current input chunk for each projected media block.
+        std::optional<std::vector<std::pair<int64_t, int64_t>>> projected_media_positions;
+        /// Unpadded audio features and their (row, start, end) token spans.
+        std::optional<std::vector<infinilm::runtime::Tensor>> audio_features;
+        std::optional<std::vector<std::tuple<int64_t, int64_t, int64_t>>> audio_positions;
 
         infinilm::InfinilmModel::Input to_model_input(
             infinilm::runtime::Device device,

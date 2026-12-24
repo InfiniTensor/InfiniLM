@@ -446,9 +446,11 @@ class InferenceServer:
 
     def _build_sampling_params(self, data: dict) -> SamplingParams:
         """Build SamplingParams from request data."""
-        # Support both:
-        # - top-level OpenAI-ish fields: temperature/top_p/top_k/max_tokens/stop
-        # - nested dict: sampling_params: { ... }
+        # The OpenAI SDK merges extra_body into the top-level JSON. Also
+        # accept a literal extra_body object from clients posting raw JSON.
+        extra_body = data.get("extra_body")
+        if not isinstance(extra_body, dict):
+            extra_body = {}
         sp = data.get("sampling_params") or {}
         if not isinstance(sp, dict):
             sp = {}
@@ -457,9 +459,8 @@ class InferenceServer:
             """Resolve request fields before falling back to the server default."""
             if isinstance(keys, str):
                 keys = (keys,)
-            # Top-level OpenAI fields take priority over the compatibility
-            # sampling_params object, including when aliases are mixed.
-            for source in (data, sp):
+            # Prefer top-level fields, even when aliases are mixed.
+            for source in (data, extra_body, sp):
                 for key in keys:
                     if key in source and source[key] is not None:
                         return source[key]

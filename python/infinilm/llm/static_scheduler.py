@@ -282,7 +282,9 @@ class StaticScheduler:
                         continue
 
                     def match_count(row: int) -> int:
-                        if not self.enable_prefix_caching:
+                        if not self.enable_prefix_caching or (
+                            req.processed_inputs or {}
+                        ).get("requires_full_prefill", False):
                             return 0
                         cached = self._cached_block_hashes_by_row[row]
                         count = 0

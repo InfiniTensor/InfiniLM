@@ -199,6 +199,8 @@ inline void bind_infer_engine(py::module &m) {
                          std::optional<std::vector<size_t>> visual_token_ranges,
                          std::optional<infinilm::runtime::Tensor> target_hidden_states,
                          bool sample_all_positions,
+                         std::optional<std::vector<infinilm::runtime::Tensor>> audio_features,
+                         std::optional<std::vector<std::tuple<int64_t, int64_t, int64_t>>> audio_positions,
                          py::kwargs kwargs) {
                 InferEngine::Input input{
                     std::move(input_ids),
@@ -225,6 +227,8 @@ inline void bind_infer_engine(py::module &m) {
                 input.temperature = 1.0f;
                 input.top_p = 1.0f;
                 input.top_k = 1;
+                input.audio_features = std::move(audio_features);
+                input.audio_positions = std::move(audio_positions);
 
                 // Allowed keyword arguments
                 static const std::unordered_set<std::string> allowed_kwargs = {
@@ -236,6 +240,8 @@ inline void bind_infer_engine(py::module &m) {
                     "nsa_owner_snapshot",
                     "diffusion_preview",
                     "diffusion_expert_budget",
+                    "projected_media_features",
+                    "projected_media_positions",
                 };
 
                 for (auto &item : kwargs) {
@@ -269,6 +275,14 @@ inline void bind_infer_engine(py::module &m) {
                         if (!item.second.is_none()) {
                             input.sampling_rows = py::cast<std::vector<std::tuple<float, float, int>>>(item.second);
                         }
+                    } else if (key == "projected_media_features") {
+                        if (!item.second.is_none()) {
+                            input.projected_media_features = py::cast<std::vector<infinilm::runtime::Tensor>>(item.second);
+                        }
+                    } else if (key == "projected_media_positions") {
+                        if (!item.second.is_none()) {
+                            input.projected_media_positions = py::cast<std::vector<std::pair<int64_t, int64_t>>>(item.second);
+                        }
                     }
                 }
 
@@ -291,7 +305,9 @@ inline void bind_infer_engine(py::module &m) {
             py::arg("image_req_ids") = std::nullopt,
             py::arg("visual_token_ranges") = std::nullopt,
             py::arg("target_hidden_states") = std::nullopt,
-            py::arg("sample_all_positions") = false)
+            py::arg("sample_all_positions") = false,
+            py::arg("audio_features") = std::nullopt,
+            py::arg("audio_positions") = std::nullopt)
         .def_readwrite("input_ids", &InferEngine::Input::input_ids)
         .def_readwrite("position_ids", &InferEngine::Input::position_ids)
         .def_readwrite("past_sequence_lengths", &InferEngine::Input::past_sequence_lengths)
@@ -316,7 +332,11 @@ inline void bind_infer_engine(py::module &m) {
         .def_readwrite("top_k", &InferEngine::Input::top_k)
         .def_readwrite("top_p", &InferEngine::Input::top_p)
         .def_readwrite("random_values", &InferEngine::Input::random_values)
-        .def_readwrite("sampling_rows", &InferEngine::Input::sampling_rows);
+        .def_readwrite("sampling_rows", &InferEngine::Input::sampling_rows)
+        .def_readwrite("projected_media_features", &InferEngine::Input::projected_media_features)
+        .def_readwrite("projected_media_positions", &InferEngine::Input::projected_media_positions)
+        .def_readwrite("audio_features", &InferEngine::Input::audio_features)
+        .def_readwrite("audio_positions", &InferEngine::Input::audio_positions);
 
     py::class_<InferEngine::Output>(infer_engine, "Output")
         .def_readwrite("output_ids", &InferEngine::Output::output_ids, "Sampled token IDs")

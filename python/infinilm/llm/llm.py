@@ -641,6 +641,23 @@ class LLMEngine:
         **kwargs,
     ) -> dict:
         """Process the input prompt and media into final model inputs."""
+        encode_media_chat = getattr(
+            self.processor, "encode_multimodal_chat_inputs", None
+        )
+        if (
+            chat_messages is not None
+            and encode_media_chat
+            and (images or videos or audios)
+        ):
+            return encode_media_chat(
+                chat_messages,
+                images=images,
+                videos=videos,
+                audios=audios,
+                add_generation_prompt=add_generation_prompt,
+                **(chat_template_kwargs or {}),
+                **kwargs,
+            )
         encode_chat = getattr(self.processor, "encode_chat_inputs", None)
         if (
             chat_messages is not None
@@ -813,7 +830,12 @@ class LLM:
                     content, add_generation_prompt=True
                 )
 
-                mm_inputs = resolve_multimodal_inputs(content)
+                mm_inputs = resolve_multimodal_inputs(
+                    content,
+                    allow_audio=getattr(
+                        self.engine.processor, "supports_audio_chat", False
+                    ),
+                )
 
                 has_multimodal_inputs = any(
                     mm_inputs[key] for key in ("images", "videos", "audios")
@@ -1332,7 +1354,12 @@ class AsyncLLMEngine:
                 chat_template_kwargs=chat_template_kwargs,
             )
 
-            mm_inputs = resolve_multimodal_inputs(messages)
+            mm_inputs = resolve_multimodal_inputs(
+                messages,
+                allow_audio=getattr(
+                    self.engine.processor, "supports_audio_chat", False
+                ),
+            )
 
             has_multimodal_inputs = any(
                 mm_inputs[key] for key in ("images", "videos", "audios")

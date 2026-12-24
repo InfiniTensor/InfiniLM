@@ -11,7 +11,9 @@
 #include <future>
 #include <limits>
 #include <stdexcept>
+#include <tuple>
 #include <unordered_set>
+#include <utility>
 
 namespace infinilm::engine {
 namespace {
@@ -101,6 +103,98 @@ std::optional<size_t> first_sequence_length(
         throw std::invalid_argument(std::string(name) + " must contain nonnegative lengths");
     }
     return static_cast<size_t>(value);
+}
+
+void validate_projected_media_input(
+    const InferEngine::Input &input,
+    infinilm::runtime::Device expected_device,
+    bool check_device_index,
+    const cache::CacheConfig *cache_config) {
+    const bool has_features = input.projected_media_features.has_value();
+    const bool has_positions = input.projected_media_positions.has_value();
+    if (!has_features && !has_positions) {
+        return;
+    }
+    if (!has_features || !has_positions
+        || input.projected_media_features->size() != input.projected_media_positions->size()) {
+        throw std::invalid_argument(
+            "projected_media_features and projected_media_positions must be provided together with matching lengths");
+    }
+    if (!input.input_ids.has_value() || !input.input_ids.value()
+        || input.input_ids.value()->ndim() != 2) {
+        throw std::invalid_argument(
+            "projected_media_features requires 2D input_ids for the current input");
+    }
+    const size_t batch_rows = input.input_ids.value()->size(0);
+    const size_t seq_len = input.input_ids.value()->size(1);
+
+    if (const auto *static_config = dynamic_cast<const cache::StaticKVCacheConfig *>(cache_config);
+        static_config != nullptr && input.total_sequence_lengths.has_value()) {
+        const size_t max_cache_len = static_config->max_cache_len();
+        if (max_cache_len > 0 && max_cache_len != std::numeric_limits<size_t>::max()) {
+            auto cpu_totals = input.total_sequence_lengths.value();
+            if (cpu_totals->device().type() != infinilm::runtime::Device::Type::kCpu) {
+                cpu_totals = cpu_totals->to(
+                    infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
+            }
+            if (cpu_totals->dtype() != infinilm::runtime::DataType::kInt32
+                || cpu_totals->ndim() != 1) {
+                throw std::invalid_argument(
+                    "total_sequence_lengths must be a 1D int32 tensor for static cache validation");
+            }
+            const auto *totals = reinterpret_cast<const int32_t *>(cpu_totals->data());
+            for (size_t i = 0; i < cpu_totals->size(0); ++i) {
+                if (totals[i] < 0 || static_cast<size_t>(totals[i]) > max_cache_len) {
+                    throw std::invalid_argument(
+                        "projected media input exceeds static cache capacity");
+                }
+            }
+        }
+    }
+
+    struct Span {
+        size_t row;
+        size_t start;
+        size_t end;
+    };
+    std::vector<Span> spans;
+    spans.reserve(input.projected_media_features->size());
+
+    for (size_t i = 0; i < input.projected_media_features->size(); ++i) {
+        const auto &feat = input.projected_media_features->at(i);
+        if (!feat || feat->ndim() != 2 || feat->size(0) == 0) {
+            throw std::invalid_argument(
+                "each projected media feature block must be a non-empty 2D tensor");
+        }
+        const bool device_mismatch = check_device_index
+                                       ? (feat->device() != expected_device)
+                                       : (feat->device().type() != expected_device.type());
+        if (device_mismatch) {
+            throw std::invalid_argument(
+                "projected_media_features must be on the same device as the engine");
+        }
+        const auto [row, start] = input.projected_media_positions->at(i);
+        const size_t block_len = feat->size(0);
+        if (row < 0 || start < 0
+            || static_cast<size_t>(row) >= batch_rows
+            || static_cast<size_t>(start) >= seq_len
+            || block_len > seq_len - static_cast<size_t>(start)) {
+            throw std::invalid_argument(
+                "projected media block lies outside the current input sequence");
+        }
+        spans.push_back({static_cast<size_t>(row), static_cast<size_t>(start),
+                         static_cast<size_t>(start) + block_len});
+    }
+
+    std::sort(spans.begin(), spans.end(), [](const Span &a, const Span &b) {
+        return std::tie(a.row, a.start, a.end) < std::tie(b.row, b.start, b.end);
+    });
+    for (size_t i = 1; i < spans.size(); ++i) {
+        if (spans[i].row == spans[i - 1].row && spans[i].start < spans[i - 1].end) {
+            throw std::invalid_argument(
+                "projected media blocks must not overlap within the same row");
+        }
+    }
 }
 
 } // namespace
@@ -450,6 +544,23 @@ InferEngine::Input::to_model_input(
     input.logical_kv_upper_bound = logical_kv_upper_bound;
     input.diffusion_preview = diffusion_preview;
     input.diffusion_expert_budget = diffusion_expert_budget;
+    input.audio_features = to_device_vec(audio_features);
+    input.audio_positions = audio_positions;
+    if (projected_media_features.has_value() || projected_media_positions.has_value()) {
+        if (!projected_media_features.has_value() || !projected_media_positions.has_value()
+            || projected_media_features->size() != projected_media_positions->size()) {
+            throw std::invalid_argument(
+                "projected_media_features and projected_media_positions must be provided together with matching lengths");
+        }
+        for (const auto &feat : *projected_media_features) {
+            if (!feat || feat->device() != device) {
+                throw std::invalid_argument(
+                    "projected_media_features must be on the same device as the model worker");
+            }
+        }
+        input.projected_media_features = projected_media_features;
+        input.projected_media_positions = projected_media_positions;
+    }
 
     auto &attn_metadata = forward_context.attn_metadata;
     attn_metadata = {
@@ -484,6 +595,18 @@ InferEngine::Output InferEngine::forward(const InferEngine::Input &input) {
         || (weight_state_ == WeightState::Loading && weight_load_started_)) {
         throw std::logic_error("cannot execute an incomplete or failed weight load");
     }
+    if (input.audio_features || input.audio_positions) {
+        const auto &config = model_config_->get_config_json();
+        if (!config.contains("audio_config") || config.at("audio_config").is_null()) {
+            throw std::invalid_argument("Audio inputs require a model checkpoint with audio_config");
+        }
+        if (!input.audio_features || !input.audio_positions || input.audio_features->empty()
+            || input.audio_features->size() != input.audio_positions->size()
+            || std::any_of(input.audio_features->begin(), input.audio_features->end(),
+                           [](const auto &clip) { return !clip; })) {
+            throw std::invalid_argument("Audio inputs require one nonnull clip per (row, start, end) token span");
+        }
+    }
     if (input.random_values.has_value()) {
         if (input.sample_all_positions || !input.input_offsets.has_value()
             || input.input_offsets.value()->ndim() != 1
@@ -513,6 +636,13 @@ InferEngine::Output InferEngine::forward(const InferEngine::Input &input) {
                 throw std::invalid_argument("sampling_rows contains invalid parameters");
             }
         }
+    }
+    if (input.projected_media_features.has_value() || input.projected_media_positions.has_value()) {
+        validate_projected_media_input(
+            input,
+            communication_group_.get_rank_info(0).device,
+            workers_.size() == 1,
+            cache_config_.get());
     }
     // Trigger each worker to run inference
     for (auto &worker : workers_) {

@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -24,7 +25,7 @@ size_t require_static_graph_local_cache(
     size_t cache_capacity,
     const infinilm::global_state::ForwardContext &forward_context,
     infinilm::runtime::DataType expected_dtype,
-    size_t expected_head_dim,
+    std::optional<size_t> expected_head_dim,
     size_t expected_page_size) {
     // Model/config eligibility is uniform across ranks. Once eligible, a
     // malformed local cache or recurrent state must fail the worker so its
@@ -40,7 +41,7 @@ size_t require_static_graph_local_cache(
         if (kv_cache->size(1) != cache_capacity
             || kv_cache->size(3) != expected_page_size
             || kv_cache->dtype() != expected_dtype
-            || kv_cache->size(4) != expected_head_dim) {
+            || (expected_head_dim && kv_cache->size(4) != *expected_head_dim)) {
             throw std::invalid_argument("static graph requires matching local KV layouts");
         }
     }
@@ -69,9 +70,14 @@ void StaticBatchingCompiler::compile() {
         skip_unavailable_prepare("static graph prepare cannot restore this model's state");
         return;
     }
+    const size_t configured_head_dim = model_config->get_head_dim();
+    const bool heterogeneous_head_dim = model_config->get_or<size_t>("global_head_dim", configured_head_dim) != configured_head_dim;
+    const auto head_dim = heterogeneous_head_dim
+                            ? std::nullopt
+                            : std::optional<size_t>{configured_head_dim};
     const size_t cache_page_size = require_static_graph_local_cache(
         runtime_, cache_capacity, forward_context_, model_config->get_kv_cache_dtype(),
-        model_config->get_head_dim(),
+        head_dim,
         static_graph_configured_page_size(*static_config, *model_config));
     const bool uses_target_hidden_states = model_config
                                         && model_config->get_or<std::string>("model_type", "") == "minicpm_eagle";
