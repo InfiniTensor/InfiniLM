@@ -92,6 +92,13 @@ class SendBlockMeta:
     sending: int = 0
 
 
+# How long a revoked transfer is remembered on the producer.  A late pull that
+# arrives while the tombstone is alive gets an immediate failure (the receiver
+# then falls back to a local prefill) instead of waiting for the producer to
+# become ready again.
+REVOKED_SEND_TOMBSTONE_SECONDS = 900
+
+
 class MooncakeAgentMetadata(
     msgspec.Struct,
     omit_defaults=True,  # type: ignore[call-arg]
@@ -210,6 +217,10 @@ class MooncakeConnectorWorker:
             self.finished_sending_reqs: set[ReqId] = set()
 
             self.reqs_need_send_timeout: list[TransferId] = []
+
+            # Transfers whose blocks were returned to the allocator:
+            # transfer_id -> perf_counter() deadline of the tombstone.
+            self._revoked_send_transfers: dict[TransferId, float] = {}
 
         if self.is_kv_consumer:
             self.finished_recving_reqs: set[ReqId] = set()
@@ -348,6 +359,7 @@ class MooncakeConnectorWorker:
         self, identity: bytes, sock: zmq.asyncio.Socket, meta: MooncakeXferMetadata
     ):
         pending_reqs: dict[ReqId, SendBlockMeta] = {}
+        revoked_reqs: list[ReqId] = []
         remote_tp_ranks = [0]
         if self.tp_rank not in remote_tp_ranks:
             # This D worker does not pair with the P worker.
@@ -355,6 +367,11 @@ class MooncakeConnectorWorker:
                 f"MooncakeConnectorWorker: This P tp_rank {self.tp_rank} not match with remote D target ranks {remote_tp_ranks}"
             )
         for d_req_id, (transfer_id, _) in meta.req_blocks.items():
+            if transfer_id in self._revoked_send_transfers:
+                # The producer already returned these blocks to its allocator.
+                # Never build transfer addresses for them again.
+                revoked_reqs.append(d_req_id)
+                continue
             if transfer_id not in self.reqs_need_send:
                 # This req is not enqueued in P side yet, create it here.
                 self.reqs_need_send[transfer_id] = SendBlockMeta(
@@ -365,6 +382,13 @@ class MooncakeConnectorWorker:
                 )
             send_meta = self.reqs_need_send[transfer_id]
             pending_reqs[d_req_id] = send_meta
+
+        if revoked_reqs:
+            await self._reply_revoked_reqs(
+                sock, identity, revoked_reqs, more_replies=bool(pending_reqs)
+            )
+            if not pending_reqs:
+                return
 
         async def wait_and_ret(
             d_req_id: ReqId, send_meta: SendBlockMeta
@@ -416,6 +440,7 @@ class MooncakeConnectorWorker:
                 else MooncakeXferResponseStatus.FINISH
             )
             ready_reqs: list[tuple[ReqId, SendBlockMeta]] = []
+            revoked_reqs = []
             for task in done_tasks:
                 d_req_id, send_meta = task.result()
                 del pending_reqs[d_req_id]
@@ -427,14 +452,25 @@ class MooncakeConnectorWorker:
                         self.resolve_need_send(send_meta, remote_tp_ranks)
                     ready_reqs.append((d_req_id, send_meta))
                 else:
-                    # Otherwise (expired, very unlikely), just forget it.
+                    # The entry was revoked while this pull was waiting.  Its
+                    # blocks may already be reallocated, so report a failure
+                    # that lets the receiver fall back to a local prefill.
                     logger.warning(
-                        "Request %s expired before sending on P side.", d_req_id
+                        "Request %s was revoked before sending on P side.", d_req_id
                     )
+                    revoked_reqs.append(d_req_id)
 
-                    raise RuntimeError(
-                        f"MooncakeConnectorWorker: Request {d_req_id} expired before sending on P side."
-                    )
+            if revoked_reqs:
+                await self._reply_revoked_reqs(
+                    sock,
+                    identity,
+                    revoked_reqs,
+                    more_replies=bool(wait_tasks or ready_reqs),
+                )
+                if not ready_reqs:
+                    if not wait_tasks:
+                        return
+                    continue
 
             (
                 src_ptrs,
@@ -514,6 +550,26 @@ class MooncakeConnectorWorker:
                     msg="successfully",
                 )
                 await sock.send_multipart((identity, self._encoder.encode(response)))
+
+    async def _reply_revoked_reqs(
+        self,
+        sock: zmq.asyncio.Socket,
+        identity: bytes,
+        d_req_ids: list[ReqId],
+        more_replies: bool,
+    ) -> None:
+        """Fail pulls whose transfer the producer already revoked."""
+        response = MooncakeXferResponse(
+            status=(
+                MooncakeXferResponseStatus.CONTINUE
+                if more_replies
+                else MooncakeXferResponseStatus.FINISH
+            ),
+            reqs_ids=d_req_ids,
+            reqs_statues=[MooncakeXferReqStatus.XFER_FAIL] * len(d_req_ids),
+            msg="Transfer revoked: the producer released its KV blocks.",
+        )
+        await sock.send_multipart((identity, self._encoder.encode(response)))
 
     def resolve_need_send(self, send_meta: SendBlockMeta, remote_tp_ranks: list[int]):
         # Prepare for heterogeneous TP (one P pairs to multiple D)
@@ -780,23 +836,33 @@ class MooncakeConnectorWorker:
         # Handle timeout to avoid stranding blocks on remote.
         now = time.perf_counter()
 
-        for transfer_id, send_meta in self.reqs_need_send.items():
+        for transfer_id, deadline in list(self._revoked_send_transfers.items()):
+            if deadline <= now:
+                del self._revoked_send_transfers[transfer_id]
+
+        for transfer_id, send_meta in list(self.reqs_need_send.items()):
             if (
                 send_meta.p_req_id
                 and send_meta.expire_time < now
                 and send_meta.sending == 0
             ):
                 logger.warning(
-                    "Request %s timed out after %d seconds without "
-                    "being sent. don't freeing its blocks on the producer side.",
+                    "Request %s timed out after %d seconds without being sent; "
+                    "revoking transfer %s and returning its blocks.",
                     send_meta.p_req_id,
                     480,
+                    transfer_id,
                 )
 
-                # reset time
-                send_meta.expire_time = time.perf_counter() + 480
+                # Revoke before telling the scheduler to free these blocks.
+                # Leaving the entry in reqs_need_send would let a late pull
+                # find a ready entry and build source addresses for released
+                # (and possibly reallocated) blocks.
+                self.reqs_need_send.pop(transfer_id, None)
+                self._revoked_send_transfers[transfer_id] = (
+                    now + REVOKED_SEND_TOMBSTONE_SECONDS
+                )
 
-                # TODO: mv timeout reqs to finished_sending_reqs set
                 finished_sending_reqs.add(send_meta.p_req_id)
 
         return finished_sending_reqs
@@ -1107,7 +1173,16 @@ class MooncakeConnectorWorker:
         for p_req_id, (transfer_id, block_ids) in metadata.reqs_to_send.items():
             if block_ids:
                 # Already gone through request_finished()
-                send_meta = self.reqs_need_send[transfer_id]
+                send_meta = self.reqs_need_send.get(transfer_id)
+                if send_meta is None:
+                    if transfer_id in self._revoked_send_transfers:
+                        logger.warning(
+                            "Ignore send metadata for revoked transfer %s (req %s).",
+                            transfer_id,
+                            p_req_id,
+                        )
+                        continue
+                    raise KeyError(transfer_id)
                 send_meta.p_req_id = p_req_id
                 send_meta.local_block_ids = block_ids
                 send_meta.expire_time = time.perf_counter() + 480
@@ -1117,6 +1192,13 @@ class MooncakeConnectorWorker:
                 # but not reach request_finished() yet
                 # This may be already created by send_kv_to_decode()
                 # when D is sending MooncakeXferMetadata.
+                if transfer_id in self._revoked_send_transfers:
+                    logger.warning(
+                        "Ignore allocation metadata for revoked transfer %s (req %s).",
+                        transfer_id,
+                        p_req_id,
+                    )
+                    continue
                 if transfer_id not in self.reqs_need_send:
                     self.reqs_need_send[transfer_id] = SendBlockMeta(
                         p_req_id=p_req_id,
@@ -1125,7 +1207,7 @@ class MooncakeConnectorWorker:
                         ready=asyncio.Event(),
                     )
         for transfer_id in metadata.reqs_not_processed:
-            send_meta = self.reqs_need_send.pop(transfer_id)
+            send_meta = self.reqs_need_send.pop(transfer_id, None)
             if send_meta:
                 assert not send_meta.ready.is_set()
 
