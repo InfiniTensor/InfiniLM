@@ -70,6 +70,14 @@ protected:
            const infinilm::runtime::Tensor &combine_block = infinilm::runtime::Tensor(),
            const infinilm::runtime::Tensor &combine_inject = infinilm::runtime::Tensor());
 
+    /// Reference implementation used when fused hyper-connection kernels are unavailable.
+    std::tuple<infinilm::runtime::Tensor,
+               infinilm::runtime::Tensor,
+               infinilm::runtime::Tensor>
+    hc_mix_reference(infinilm::runtime::Runtime &runtime,
+                     const infinilm::runtime::Tensor &hyper_input,
+                     bool is_attn);
+
     /// Apply scaling at runtime when it cannot be folded into the weights.
     std::tuple<infinilm::runtime::Tensor,
                infinilm::runtime::Tensor,

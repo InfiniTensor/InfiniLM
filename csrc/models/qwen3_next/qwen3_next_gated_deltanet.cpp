@@ -4,6 +4,7 @@
 #include "../../weights/weights.hpp"
 #include "execution/submit.hpp"
 #include <base/rms_norm_gate_mul.h>
+#include <base/trans_matmul_weight_nz.h>
 
 #include "../../global_state/forward_context.hpp"
 #include "runtime/runtime.hpp"
@@ -11,6 +12,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <limits>
@@ -182,12 +184,14 @@ infinilm::runtime::Tensor Qwen3NextCausalConv1D::forward(const infinilm::runtime
     }
     auto conv_out = infinilm::runtime::Tensor::empty(runtime, qkv->shape(), qkv->dtype());
     const std::optional<infinilm::runtime::Tensor> no_conv_tensor;
+    infini::ops::CausalConv1dConfig conv_config{/*apply_silu=*/true};
+    conv_config.set_implementation_index(infini::ops::CausalConv1d::DefaultConfig(runtime.device().type()).implementation_index());
     infinilm::execution::submit<infini::ops::CausalConv1d>(
         runtime,
-        infini::ops::CausalConv1d::DefaultConfig(runtime.device().type()),
+        conv_config,
         qkv, conv_weight, conv_state, no_conv_tensor,
         std::optional<infinilm::runtime::Tensor>{conv_offsets}, std::optional<infinilm::runtime::Tensor>{conv_initial},
-        std::optional<infinilm::runtime::Tensor>{conv_final}, /*apply_silu=*/true, conv_out, no_conv_tensor);
+        std::optional<infinilm::runtime::Tensor>{conv_final}, conv_out, no_conv_tensor);
     INFINILM_TRACE_OP(CausalConv1d, conv_out);
     return conv_out;
 }
@@ -231,9 +235,8 @@ Qwen3NextGatedDeltaNet::Qwen3NextGatedDeltaNet(
     if (output_gate_type != "silu" && output_gate_type != "swish"
         && output_gate_type != "sigmoid") {
         throw std::invalid_argument(
-            "Qwen3NextGatedDeltaNet: unsupported `output_gate_type` '" + output_gate_type + "'.");
+            "Qwen3NextGatedDeltaNet: unsupported output_gate_type '" + output_gate_type + "'");
     }
-    pack_input_projections_ = model_config->get_or<bool>("pack_gdn_input_projections", false);
     output_gate_sigmoid_ = output_gate_type == "sigmoid";
     auto quantization_method = model_config->get_quantization_method();
     try {
@@ -274,14 +277,43 @@ Qwen3NextGatedDeltaNet::Qwen3NextGatedDeltaNet(
 }
 
 void Qwen3NextGatedDeltaNet::process_weights_after_loading(
-    infinilm::runtime::Runtime &runtime, bool /*pre_transpose*/) {
+    infinilm::runtime::Runtime &runtime, bool pre_transpose) {
     runtime.assertOwnerThread();
-    if (!pack_input_projections_) {
+    // Square TP shards cannot distinguish packed and native layouts by shape.
+    if (pre_transpose) {
+        in_proj_qkvzab_ = {};
+        // Two narrow column-parallel projections remain packed ND when their
+        // individual output widths do not fill an NZ tile. Pack them together.
+        const auto a = in_proj_a_->weight();
+        const auto b = in_proj_b_->weight();
+        const auto k = in_proj_a_->in_features();
+        const auto n = local_num_value_heads_;
+        const auto device = runtime.device().type();
+        if (output_gate_sigmoid_ && a && b && n % 16 != 0 && (2 * n) % 16 == 0
+            && k % 16 == 0 && a->ndim() == 2 && a->size(0) == k && a->size(1) == n
+            && a->shape() == b->shape() && a->dtype() == b->dtype()
+            && a->dtype() == infinilm::runtime::DataType::kBFloat16
+            && !infini::ops::TransMatmulWeightNz::active_implementation_indices(device).empty()
+            && !infini::ops::MatmulWeightNz::active_implementation_indices(device).empty()) {
+            auto ab = infinilm::runtime::Tensor::empty(runtime, {k, 2 * n}, a->dtype());
+            in_proj_ab_nz_ = infinilm::runtime::Tensor::empty(runtime, ab->shape(), ab->dtype());
+            try {
+                ab->narrow({{1, 0, n}})->copy_from(runtime, a);
+                ab->narrow({{1, n, n}})->copy_from(runtime, b);
+                infinilm::execution::submit<infini::ops::TransMatmulWeightNz>(
+                    runtime, infinilm::execution::RecordingPolicy::HostOnly,
+                    infini::ops::TransMatmulWeightNz::DefaultConfig(device), ab, in_proj_ab_nz_);
+                runtime.syncStream();
+            } catch (...) {
+                try { runtime.syncStream(); } catch (...) { std::terminate(); }
+                throw;
+            }
+        }
         return;
     }
-    // Children keep their native [`out_local`, hidden] weights: `weight()` is
+    // Children keep their native [out_local, hidden] weights: `weight()` is
     // the registered parameter, which is also what the projection reads.
-    // Stacking the output rows lets one `Gemm` produce the same per-feature dot
+    // Stacking the output rows lets one Gemm produce the same per-feature dot
     // products as the four separate projections.
     const auto qkv = in_proj_qkv_->weight();
     const auto z = in_proj_z_->weight();
@@ -291,7 +323,7 @@ void Qwen3NextGatedDeltaNet::process_weights_after_loading(
     for (const auto &part : {qkv, z, a, b}) {
         if (!part || part->ndim() != 2 || part->size(1) != hidden
             || part->dtype() != qkv->dtype() || part->device() != runtime.device()) {
-            throw std::invalid_argument("Qwen3NextGatedDeltaNet: unexpected in-projection weight layout.");
+            throw std::invalid_argument("Qwen3NextGatedDeltaNet: unexpected in-projection weight layout");
         }
     }
     in_proj_qkv_dim_ = qkv->size(0);
@@ -330,7 +362,7 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
         const auto merged = infinilm::layers::linear::dense_projection(
             runtime, hidden_states, in_proj_qkvzab_, std::nullopt, 1.0F, std::nullopt, false);
         if (!merged) {
-            throw std::logic_error("Qwen3NextGatedDeltaNet: merged in-projection returned no output.");
+            throw std::logic_error("Qwen3NextGatedDeltaNet: merged in-projection returned no output");
         }
         const size_t last = merged->ndim() - 1;
         qkv = merged->narrow({{last, 0, in_proj_qkv_dim_}});
@@ -340,18 +372,62 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
     } else {
         qkv = in_proj_qkv_->forward(runtime, hidden_states_mutable);
         z = in_proj_z_->forward(runtime, hidden_states_mutable);
-        a = in_proj_a_->forward(runtime, hidden_states_mutable);
-        b = in_proj_b_->forward(runtime, hidden_states_mutable);
+        if (in_proj_ab_nz_) {
+            auto ab = infinilm::layers::linear::dense_projection_nz(
+                runtime, hidden_states_mutable, in_proj_ab_nz_, std::nullopt);
+            const auto n = local_num_value_heads_;
+            a = ab->narrow({{2, 0, n}});
+            b = ab->narrow({{2, n, n}});
+        } else {
+            a = in_proj_a_->forward(runtime, hidden_states_mutable);
+            b = in_proj_b_->forward(runtime, hidden_states_mutable);
+        }
+    }
+
+    if (std::getenv("INFINILM_QWEN4_DEBUG") != nullptr && layer_idx_ == 0) {
+        runtime.syncStream();
+        auto qkv_flat = qkv->view({seq_len, qkv->size(2)});
+        auto z_flat = z->view({seq_len, z->size(2)});
+        auto a_flat = a->view({seq_len, a->size(2)});
+        auto b_flat = b->view({seq_len, b->size(2)});
+        auto qkv_slice = qkv_flat->narrow({{0, 0, 1}, {1, 0, 4}});
+        auto z_slice = z_flat->narrow({{0, 0, 1}, {1, 0, z->size(2)}});
+        auto a_slice = a_flat->narrow({{0, 0, 1}, {1, 0, 4}});
+        auto b_slice = b_flat->narrow({{0, 0, 1}, {1, 0, 4}});
+        std::cerr << "[Qwen3NextLayer0-GDN rank" << runtime.device().index() << "] qkv first8: " << qkv_slice << std::endl;
+        std::cerr << "[Qwen3NextLayer0-GDN rank" << runtime.device().index() << "] z first128: " << z_slice << std::endl;
+        std::cerr << "[Qwen3NextLayer0-GDN rank" << runtime.device().index() << "] a first8: " << a_slice << std::endl;
+        std::cerr << "[Qwen3NextLayer0-GDN rank" << runtime.device().index() << "] b first8: " << b_slice << std::endl;
     }
 
     const auto &mamba_metadata = forward_context.mamba_metadata;
 
     auto conv_qkv = this->conv1d_->forward(qkv, forward_context);
 
+    if (std::getenv("INFINILM_QWEN4_DEBUG") != nullptr && layer_idx_ == 0) {
+        runtime.syncStream();
+        auto qkv_scan = qkv->view({seq_len, qkv->size(2)});
+        auto conv_scan = conv_qkv->view({seq_len, conv_qkv->size(2)});
+        for (const size_t t : {size_t{0}, size_t{11}, size_t{12}, size_t{13}}) {
+            if (t < seq_len) {
+                std::cerr << "[Qwen3NextLayer0-GDN rank" << runtime.device().index() << "] qkv t" << t << ": "
+                          << qkv_scan->narrow({{0, t, 1}, {1, 0, 4}}) << std::endl;
+                std::cerr << "[Qwen3NextLayer0-GDN rank" << runtime.device().index() << "] conv t" << t << ":";
+                for (const size_t off : {size_t{0}, size_t{128}, size_t{256}, size_t{512}, size_t{1024}}) {
+                    if (off + 4 <= conv_qkv->size(2)) {
+                        std::cerr << " off" << off << "="
+                                  << conv_scan->narrow({{0, t, 1}, {1, off, 4}});
+                    }
+                }
+                std::cerr << std::endl;
+            }
+        }
+    }
+
     auto q = conv_qkv->narrow({{2, 0, local_key_dim_}});
     auto k = conv_qkv->narrow({{2, local_key_dim_, local_key_dim_}});
     auto v = conv_qkv->narrow({{2, local_key_dim_ * 2, local_value_dim_}});
-    bool is_decode = mamba_metadata.input_offsets.value()->shape()[0] - 1 == seq_len;
+    bool is_decode = (mamba_metadata.input_offsets.value()->shape()[0] - 1 == seq_len) || (seq_len == 1);
     infinilm::runtime::Tensor delta_out;
     if (is_decode) {
         auto ssm_state = forward_context.ssm_state_vec[layer_idx_];
@@ -407,8 +483,8 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
             infini::ops::RecurrentGatedDeltaRule::DefaultConfig(runtime.device().type()),
             q_delta, k_delta, v_delta, g, beta, ssm_state,
             std::optional<infinilm::runtime::Tensor>{delta_initial_indices},
-            std::optional<infinilm::runtime::Tensor>{delta_final_indices}, /*use_qk_l2norm=*/true, delta_out,
-            std::optional<infinilm::runtime::Tensor>{});
+            std::optional<infinilm::runtime::Tensor>{delta_final_indices}, delta_out,
+            std::optional<infinilm::runtime::Tensor>{}, true);
         INFINILM_TRACE_OP(RecurrentGatedDeltaRule, delta_out);
         delta_out = delta_out->as_strided(
             {seq_len, local_num_value_heads_, value_head_dim_},
@@ -483,6 +559,24 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
             {delta_out->stride(1), delta_out->stride(2), delta_out->stride(3)});
     }
 
+    if (std::getenv("INFINILM_QWEN4_DEBUG") != nullptr && layer_idx_ == 0 && runtime.device().index() == 0) {
+        runtime.syncStream();
+        std::cerr << "[Qwen3NextLayer0-GDN] core heads8:";
+        for (size_t h = 0; h < local_num_value_heads_; ++h) {
+            auto head = delta_out->narrow({{0, 0, 1}, {1, h, 1}, {2, 0, 8}});
+            std::cerr << " h" << h << ":" << head;
+        }
+        auto last_head = delta_out->narrow({{0, seq_len - 1, 1}, {1, 0, 1}, {2, 0, 8}});
+        std::cerr << " last:" << last_head << std::endl;
+    }
+
+    if (std::getenv("INFINILM_QWEN4_DEBUG") != nullptr && layer_idx_ == 0 && runtime.device().index() == 0) {
+        runtime.syncStream();
+        auto norm_weight = norm_->weight();
+        auto norm_weight_slice = norm_weight->narrow({{0, 0, 16}});
+        std::cerr << "[Qwen3NextLayer0-GDN] norm_weight first16: " << norm_weight_slice << std::endl;
+    }
+
     auto delta_out_2d = delta_out->as_strided(
         {batch_size * seq_len * local_num_value_heads_, value_head_dim_},
         {delta_out->stride(1), delta_out->stride(2)});
@@ -494,7 +588,7 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
                            && z->shape().back() == local_num_value_heads_ * value_head_dim_
                            && (batch_size == 1
                                || z->stride(0) == static_cast<infinilm::runtime::Stride>(seq_len) * z->stride(1));
-    if (!infini::ops::RmsNormGateMul::active_implementation_indices(runtime.device().type()).empty()
+    if (runtime.device().type() == infinilm::runtime::Device::Type::kNvidia
         && strided_gate && delta_out_2d->size(1) == value_head_dim_
         && delta_out_2d->stride(1) == 1
         && delta_out_2d->numel() == z->numel()) {
@@ -530,7 +624,41 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
             runtime, infini::ops::Mul::DefaultConfig(runtime.device().type()), v_norm, activated, gated);
     }
     INFINILM_TRACE_OP(Mul, gated);
-    return out_proj_->forward(runtime, gated);
+    if (std::getenv("INFINILM_QWEN4_DEBUG") != nullptr && layer_idx_ == 0 && runtime.device().index() == 0) {
+        runtime.syncStream();
+        auto gated_flat = gated->view({seq_len, local_value_dim_});
+        auto gated_first = gated_flat->narrow({{0, 0, 1}, {1, 0, 128}});
+        auto gated_last = gated_flat->narrow({{0, 0, 1}, {1, local_value_dim_ - 128, 128}});
+        std::cerr << "[Qwen3NextLayer0-GDN] normed first128: " << gated_first << std::endl;
+        std::cerr << "[Qwen3NextLayer0-GDN] normed last128: " << gated_last << std::endl;
+        auto gated_last_token = gated->narrow({{0, 0, 1}, {1, seq_len - 1, 1}, {2, 0, 8}});
+        std::cerr << "[Qwen3NextLayer0-GDN] gated last token: " << gated_last_token << std::endl;
+    }
+    if (std::getenv("INFINILM_QWEN4_PROJ_SCAN") != nullptr && layer_idx_ == 0) {
+        runtime.syncStream();
+        auto ow = out_proj_->weight();
+        std::cerr << "[Qwen3NextLayer0-GDN] out_weight device=" << runtime.device().index()
+                  << " shape=" << ow->shape().at(0) << "," << ow->shape().at(1)
+                  << " stride=" << ow->strides().at(0) << "," << ow->strides().at(1)
+                  << " first=" << ow->narrow({{0, 0, 1}, {1, 0, 8}}) << std::endl;
+    }
+    auto projected = out_proj_->forward(runtime, gated);
+    if (std::getenv("INFINILM_QWEN4_DEBUG") != nullptr && layer_idx_ == 0 && runtime.device().index() == 0) {
+        runtime.syncStream();
+        auto gated_flat = gated->view({seq_len, local_value_dim_});
+        std::cerr << "[Qwen3NextLayer0-GDN] gated slices:";
+        for (const size_t off : {size_t{0}, size_t{128}, size_t{512}, size_t{1024}, size_t{1536}}) {
+            if (off + 8 <= local_value_dim_) {
+                std::cerr << " off" << off << "="
+                          << gated_flat->narrow({{0, 0, 1}, {1, off, 8}});
+            }
+        }
+        std::cerr << std::endl;
+        auto projected_flat = projected->view({seq_len, projected->size(2)});
+        std::cerr << "[Qwen3NextLayer0-GDN] projected first8: "
+                  << projected_flat->narrow({{0, 0, 1}, {1, 0, 8}}) << std::endl;
+    }
+    return projected;
 }
 
 } // namespace infinilm::models::qwen3_next

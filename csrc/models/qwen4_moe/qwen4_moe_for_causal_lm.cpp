@@ -3,6 +3,7 @@
 #include "../../execution/submit.hpp"
 #include "../models_registry.hpp"
 #include "../qwen3_5/qwen3_5_for_causal_lm.hpp"
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -226,6 +227,10 @@ infinilm::runtime::Tensor Qwen4MoeTextModel::forward(
         replace_image_embeddings(embeddings, input, forward_context);
     }
     auto hyper_states = tile_embeddings(runtime, embeddings);
+    static const bool single_graph = [] {
+        const char *value = std::getenv("INFINILM_QWEN4_SINGLE_GRAPH");
+        return value && std::strcmp(value, "1") == 0;
+    }();
     infinilm::runtime::Tensor block_output;
     infinilm::runtime::Tensor injection;
     for (size_t li = 0; li < layers_.size(); ++li) {
@@ -239,7 +244,7 @@ infinilm::runtime::Tensor Qwen4MoeTextModel::forward(
         // Chunk the captured decode graph: the driver submits a graph's
         // nodes at launch, so later chunks overlap the execution of earlier
         // ones instead of stalling the GPU for the whole graph's submission.
-        if (runtime.isGraphRecording() && (li + 1) % 10 == 0 && li + 1 < layers_.size()) {
+        if (!single_graph && runtime.isGraphRecording() && (li + 1) % 10 == 0 && li + 1 < layers_.size()) {
             runtime.addGraphOperator(std::make_shared<infinilm::execution::graph::RecordedCall>(
                 [] {}, false));
         }

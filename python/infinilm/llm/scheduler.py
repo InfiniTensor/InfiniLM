@@ -3,6 +3,7 @@ Scheduler - Request scheduling and batch management with Paged Attention KV Cach
 """
 
 import logging
+import os
 import queue
 import threading
 from contextlib import ExitStack, contextmanager
@@ -207,7 +208,14 @@ class Scheduler:
             raise ValueError("NSA owner slice excludes connectors and recurrent cache")
         self.waiting_queue = janus.Queue()
         self.running_queue = janus.Queue()
+        self.chunk_images = os.environ.get("INFINILM_QWEN4_CHUNK_IMAGES") == "1"
         self.max_batch_size = max_batch_size
+        # Keep the request admission window independent of the execution batch.
+        self.step_batch_size = int(
+            os.environ.get("INFINILM_MAX_STEP_BATCH_SIZE", max_batch_size)
+        )
+        if not 1 <= self.step_batch_size <= max_batch_size:
+            raise ValueError("Step batch size must be in [1, max_batch_size]")
 
         self.finished_receiving_kv_req_ids: set[str] = set()
         self.failed_receiving_kv_req_ids: set[str] = set()
@@ -500,7 +508,7 @@ class Scheduler:
             self._schedule_running(
                 scheduled_requests,
                 seen_request_objects,
-                min(self.max_batch_size, self.max_num_batched_tokens),
+                min(self.step_batch_size, self.max_num_batched_tokens),
             )
         num_decode_requests = len(scheduled_requests)
         current_num_batched_tokens = num_decode_requests
@@ -528,7 +536,7 @@ class Scheduler:
             waiting_to_inspect += 1
         while (
             waiting_to_inspect > 0
-            and len(scheduled_requests) < self.max_batch_size
+            and len(scheduled_requests) < self.step_batch_size
             and current_num_batched_tokens < self.max_num_batched_tokens
         ):
             waiting_to_inspect -= 1
@@ -666,10 +674,19 @@ class Scheduler:
                 # stay referenced by the request, so a resumed chunk
                 # attends to the KV of earlier chunks.
                 num_scheduled_tokens = None
-                if not load_kv_async and not req.has_multimodal_inputs:
+                if not load_kv_async and (
+                    not req.has_multimodal_inputs
+                    or (
+                        self.chunk_images
+                        and req.processed_inputs is not None
+                        and "image_bound" in req.processed_inputs
+                        and "video_grid_thw" not in req.processed_inputs
+                    )
+                ):
                     size = self._prefill_step_size(
                         num_new_tokens, current_num_batched_tokens
                     )
+                    size = self._align_image_step(req, num_computed_tokens, size)
                     if size < num_new_tokens:
                         num_scheduled_tokens = size
                 # Early token budget check: skip can_accept_request and allocate_slots
@@ -779,6 +796,7 @@ class Scheduler:
                 num_scheduled = self._prefill_step_size(
                     remaining, current_num_batched_tokens
                 )
+                num_scheduled = self._align_image_step(req, computed_start, num_scheduled)
                 if self._exceeds_token_budget(
                     current_num_batched_tokens,
                     num_scheduled,
@@ -872,7 +890,7 @@ class Scheduler:
         # token is counted exactly once.
         if not scheduled_requests and (not self.enable_mixed_batching or retry_whole):
             self._schedule_running(
-                scheduled_requests, seen_request_objects, self.max_batch_size
+                scheduled_requests, seen_request_objects, self.step_batch_size
             )
 
         # Promote completed remote KV transfers (lower priority than running queue).
@@ -941,6 +959,23 @@ class Scheduler:
         self._maybe_log_stats()
         return None
 
+    def _align_image_step(self, req, start: int, size: int) -> int:
+        if not self.chunk_images or not req.has_multimodal_inputs:
+            return size
+        # Keep each visual span wholly in one chunk and resume on a page.
+        spans = req.processed_inputs["image_bound"].reshape(-1, 2).tolist()
+        end = start + size
+        for left, right in reversed(spans):
+            if left < end < right:
+                end = left // self.block_size * self.block_size
+        if end <= start:
+            # The first image exceeds the remaining step budget.
+            end = start + size
+            for left, right in spans:
+                if left < end < right:
+                    end = (right + self.block_size - 1) // self.block_size * self.block_size
+        return min(end, req.get_prompt_length()) - start
+
     def _prefill_step_size(self, remaining: int, used: int) -> int:
         if self.chunked_prefill_size is None:
             return remaining
@@ -961,9 +996,11 @@ class Scheduler:
                 running_requests.append(self.running_queue.sync_q.get_nowait())
             except queue.Empty:
                 break
-        running_requests.sort(
-            key=lambda req: self._decode_priority.get(req.request_id, float("inf"))
-        )
+        # Rotate through admitted requests when decoding in smaller groups.
+        if self.step_batch_size == self.max_batch_size:
+            running_requests.sort(
+                key=lambda req: self._decode_priority.get(req.request_id, float("inf"))
+            )
         for running_request in running_requests:
             self.running_queue.sync_q.put_nowait(running_request)
 

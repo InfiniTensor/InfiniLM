@@ -14,6 +14,7 @@ class Qwen35Processor(BasicLLMProcessor):
     def __init__(self, model_dir_path: str):
         self.pixel_values_dtype = None
         self.image_min_pixels = 3136
+        self.image_max_pixels = 2000000
         is_qwen4 = False
         config_path = os.path.join(model_dir_path, "config.json")
         if os.path.exists(config_path):
@@ -67,6 +68,11 @@ class Qwen35Processor(BasicLLMProcessor):
             self.image_min_pixels = int(
                 size.get("shortest_edge", self.image_min_pixels)
             )
+            self.image_max_pixels = int(
+                os.environ.get("INFINILM_QWEN4_MAX_PIXELS", self.image_max_pixels)
+            )
+            if not self.image_min_pixels <= self.image_max_pixels <= 2000000:
+                raise ValueError("Invalid Qwen4 image pixel budget.")
             if not 0 < self.image_min_pixels <= 2000000:
                 raise ValueError("Qwen4 image `shortest_edge` must be in [1, 2000000].")
 
@@ -94,7 +100,7 @@ class Qwen35Processor(BasicLLMProcessor):
             images_kwargs = dict(kwargs.pop("images_kwargs", {}) or {})
             image_size = dict(images_kwargs.get("size", {}) or {})
             image_size.setdefault("shortest_edge", self.image_min_pixels)
-            image_size.setdefault("longest_edge", 2000000)
+            image_size.setdefault("longest_edge", self.image_max_pixels)
             images_kwargs["size"] = image_size
             kwargs["images_kwargs"] = images_kwargs
         if videos:
@@ -502,6 +508,12 @@ class Qwen35Processor(BasicLLMProcessor):
             for image_idx, (pixel, grid) in enumerate(zip(pixels, grids)):
                 if bounds[image_idx, 1].item() <= num_cached:
                     continue
+                if req.num_scheduled_tokens is not None:
+                    end = num_cached + req.num_scheduled_tokens
+                    if bounds[image_idx, 0].item() >= end:
+                        continue
+                    if bounds[image_idx, 1].item() > end:
+                        raise RuntimeError("Image crosses a prefill chunk boundary")
                 pixel_values.append(pixel)
                 image_grid_thw.append(grid)
                 image_bound.append((bounds[image_idx] - num_cached).to(torch.int64))

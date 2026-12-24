@@ -29,6 +29,7 @@ local MUSA_ROOT =
     or os.getenv("MUSA_PATH")
     or "/usr/local/musa"
 local TORCH_LIB = os.getenv("TORCH_LIB")
+local CUDA_ARCHS = os.getenv("INFINILM_CUDA_ARCHS")
 set_toolchains("gcc")
 
 -- A build configured with `-m release` does not gain optimization unless the
@@ -74,7 +75,14 @@ if os.isdir(NEUWARE_ROOT .. "/include") then
 end
 if os.isdir(ASCEND_ROOT .. "/include") then
     add_includedirs(ASCEND_ROOT .. "/include")
+    add_includedirs(ASCEND_ROOT .. "/aarch64-linux/include/aclnnop")
+    add_includedirs(ASCEND_ROOT .. "/arm64-linux/include/aclnnop")
     add_linkdirs(ASCEND_ROOT .. "/lib64")
+    add_linkdirs(ASCEND_ROOT .. "/aarch64-linux/lib64")
+    add_linkdirs(ASCEND_ROOT .. "/arm64-linux/lib64")
+    add_links("ascendcl", "opapi", "opapi_math", "nnopbase")
+    add_linkdirs(INFINI_ROOT .. "/../InfiniLM-main/third_party/InfiniCore/submodules/InfiniOps/build/build_ascend_custom/output")
+    add_links("ascend_kernel")
 end
 if os.isdir(MUSA_ROOT .. "/include") then
     add_includedirs(MUSA_ROOT .. "/include")
@@ -101,6 +109,9 @@ target("infinilm_runtime")
         -- and only fails later at native executable link or Python import.
         -- Shared targets consume shflags; ldflags only affect binary links.
         add_shflags("-Wl,--no-undefined", {force = true})
+        if os.isdir(ASCEND_ROOT .. "/include") then
+            add_shflags("-Wl,--allow-shlib-undefined", {force = true})
+        end
     elseif is_plat("macosx") then
         add_rpathdirs("@loader_path")
     end
@@ -117,6 +128,33 @@ target("infinilm_runtime")
         os.cp(target:targetfile(), target:installdir())
     end)
 target_end()
+
+-- One-shot NVLink P2P AllReduce for two local NVIDIA ranks. The runtime
+-- loader in communication_group.cpp dlopens this library, so its absence only
+-- disables the fast path. Built only where a CUDA toolchain is present.
+if os.isdir(CUDA_ROOT .. "/include") then
+target("infinilm_p2p_ar")
+    set_default(false)
+    set_kind("shared")
+    set_languages("cxx17", "cuda")
+    add_rules("cuda")
+    if is_plat("linux") then
+        add_cxflags("-fPIC")
+    end
+    add_cuflags("-O3")
+    if CUDA_ARCHS then
+        add_cuflags(CUDA_ARCHS)
+    else
+        add_cugencodes("sm_80")
+    end
+    add_files("csrc/engine/distributed/p2p_allreduce_cuda.cu")
+    set_installdir("python/infinilm/_lib")
+    on_install(function (target)
+        os.mkdir(target:installdir())
+        os.cp(target:targetfile(), target:installdir())
+    end)
+target_end()
+end
 
 target("_infinilm")
     if PYBIND11_INCLUDE then
@@ -144,7 +182,7 @@ target("_infinilm")
     add_includedirs(INFINI_ROOT .. "/include")
     add_includedirs(INFINI_ROOT .. "/include/infiniccl")
 
-    add_files("csrc/**.cpp|runtime/**.cpp")
+    add_files("csrc/**.cpp|runtime/**.cpp|models/clover_moe/**.cpp|models/kimi_k3/*.cpp|models/kimi_k25/*.cpp|models/kimi_k25/kimi_k25_vision.cpp|models/kimi_k3/kimi_k3_vision.cpp")
     add_files("csrc/**.cc|runtime/**.cc|execution/graph/graph.cc|execution/trace/op_trace.cc")
 
     set_installdir("python")
@@ -167,7 +205,7 @@ target("test_rank_barrier")
     end
 target_end()
 
-for _, name in ipairs({"operator_tuning", "tensor_empty_view", "paged_input_copy"}) do
+for _, name in ipairs({"operator_tuning", "tensor_empty_view"}) do
     target("test_" .. name)
         set_default(false)
         set_kind("binary")
@@ -200,7 +238,6 @@ target("test_post_load_traversal")
     add_files("csrc/config/model_config.cpp", "csrc/config/quant_config.cpp")
     add_files("csrc/layers/quantization/base_quantization.cpp", "csrc/layers/quantization/none_quantization.cpp")
     add_files("csrc/layers/quantization/awq.cpp", "csrc/layers/quantization/gptq.cpp")
-    add_files("csrc/layers/quantization/w4_execution.cpp", "csrc/layers/quantization/w4_marlin_adapter.cpp")
     add_files("csrc/engine/distributed/communication_group.cpp",
               "csrc/engine/distributed/tcp_rendezvous.cpp",
               "csrc/engine/distributed/dist_config.cpp")

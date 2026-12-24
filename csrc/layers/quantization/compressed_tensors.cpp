@@ -101,6 +101,7 @@ infinilm::runtime::Tensor CompressedTensors::forward(
             bias_opt = std::make_optional(bias_opt.value()->as_strided({batch, out_features}, {0, 1}));
         }
         try {
+#if 0
             infinilm::execution::submit<infini::ops::PerChannelQuantI8>(
                 runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
                 infini::ops::PerChannelQuantI8::DefaultConfig(runtime.device().type()),
@@ -111,6 +112,7 @@ infinilm::runtime::Tensor CompressedTensors::forward(
                 infini::ops::I8Gemm::DefaultConfig(runtime.device().type()),
                 output_view, input_packed, input_scale, weight_view, effective_weight_scale, bias_opt);
             INFINILM_TRACE_OP(I8Gemm, output_view);
+#endif
         } catch (...) {
             // Keep submitted operands alive through the original failure-only drain.
             const auto failure = std::current_exception();

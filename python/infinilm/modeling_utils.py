@@ -346,6 +346,10 @@ def load_model_state_dict_by_file(
             or dtype in (infinicore.float32, infinicore.float16, infinicore.bfloat16)
         )
     )
+    # Qwen4 remapping performs host-side norm offsets. Keep those shards in the
+    # torch CPU loader because this Ascend-only build has no CPU InfiniCore backend.
+    if remapper is _remap_qwen4_moe:
+        raw_checkpoint = False
 
     index_file_path = os.path.join(model_path, "model.safetensors.index.json")
     weight_map = None
@@ -1166,12 +1170,9 @@ def _is_qwen_offset_norm(key):
 
 
 def _offset_qwen_norm_weight(tensor):
-    one = (
-        infinicore.ones(tensor.shape, dtype=tensor.dtype, device="cpu")
-        if isinstance(tensor, infinicore.Tensor)
-        else tensor.new_ones(tensor.shape)
-    )
-    return tensor + one
+    # Scalar addition avoids allocating a CPU InfiniCore tensor during checkpoint
+    # remapping. The Ascend-only runtime may not expose a CPU device backend.
+    return tensor + 1
 
 
 def _remap_qwen3_next(state_dict, config):

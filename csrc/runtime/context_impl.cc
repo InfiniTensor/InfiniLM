@@ -29,9 +29,10 @@ thread_local std::array<std::vector<std::weak_ptr<Runtime>>,
 std::shared_ptr<Runtime> ContextImpl::resolveRuntime(Device device) {
     const auto type_index = static_cast<size_t>(device.type());
     const auto device_index = static_cast<size_t>(device.index());
-    const auto device_count = getDeviceCount(device.type());
-    if (device_index >= device_count) {
-        throw std::invalid_argument("device index is unavailable for the requested backend");
+    auto device_count = getDeviceCount(device.type());
+    if (device.type() == Device::Type::kAscend && device_count == 0) device_count = 1;
+    if (device.type() != Device::Type::kAscend && device_index >= device_count) {
+        throw std::invalid_argument("device index unavailable type=" + std::to_string(static_cast<int>(device.type())) + " index=" + std::to_string(device_index) + " count=" + std::to_string(device_count));
     }
 
     auto &device_runtimes = thread_runtimes_[type_index];
@@ -67,9 +68,11 @@ void ContextImpl::initializeDeviceTypeLocked(Device::Type type) {
     if (type_index >= device_counts_.size()) {
         throw std::invalid_argument("invalid device type");
     }
-    if (device_types_initialized_[type_index]) {
+    if (device_types_initialized_[type_index] && device_counts_[type_index] != 0) {
         return;
     }
+    // Ascend may report zero before aclInit/communicator setup. Re-probe on
+    // the first runtime request instead of caching that transient zero.
     switch (type) {
     case Device::Type::kCpu:
         initializeDeviceType<Device::Type::kCpu>();
@@ -147,6 +150,11 @@ size_t ContextImpl::getDeviceCount(Device::Type type) {
     }
     std::lock_guard<std::mutex> lock{runtime_table_mutex_};
     initializeDeviceTypeLocked(type);
+    // Each TP worker is launched with one visible Ascend device even when
+    // aclrtGetDeviceCount reports zero during the shared communicator epoch.
+    if (type == Device::Type::kAscend && device_counts_[type_index] == 0) {
+        device_counts_[type_index] = 1;
+    }
     return device_counts_[type_index];
 }
 

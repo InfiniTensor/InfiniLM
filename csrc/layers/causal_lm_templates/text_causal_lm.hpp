@@ -149,6 +149,12 @@ public:
         }
 
         auto logits = compute_logits(*forward_context.runtime, lm_head_input);
+        if (std::getenv("INFINILM_DEBUG_LOGITS") != nullptr && forward_context.runtime->device().index() == 0) {
+            forward_context.runtime->syncStream();
+            auto cpu_logits = logits->to(*forward_context.runtime, infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
+            auto first = cpu_logits->narrow({{cpu_logits->ndim() - 1, 0, 16}});
+            std::cerr << "[Qwen4 logits first16] " << first << std::endl;
+        }
         return {logits, hidden_states};
     }
 

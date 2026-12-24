@@ -241,13 +241,29 @@ infinilm::runtime::Tensor Qwen35Attention::forward_paged_(const infinilm::runtim
     size_t seq_len = shape[1];
 
     auto [q, gate, k, v] = qkv_proj_->forward_split(runtime, hidden_states_mutable);
+    if (std::getenv("INFINILM_ATTN_SCAN") != nullptr && layer_idx_ == 3 && runtime.device().index() == 0) {
+        runtime.syncStream();
+        std::cerr << "[ATTN3 qkv-q] " << q->narrow({{0, 0, 1}, {1, 0, 1}, {2, 0, 1}, {3, 0, 8}}) << std::endl;
+        std::cerr << "[ATTN3 qkv-k] " << k->narrow({{0, 0, 1}, {1, 0, 1}, {2, 0, 8}}) << std::endl;
+        std::cerr << "[ATTN3 qkv-v] " << v->narrow({{0, 0, 1}, {1, 0, 1}, {2, 0, 8}}) << std::endl;
+    }
 
     auto q_reshaped = q->view({seq_len, num_attention_heads_, head_dim_});
     auto k_reshaped = k->view({seq_len, num_key_value_heads_, head_dim_});
     auto v_reshaped = v->view({seq_len, num_key_value_heads_, head_dim_});
     std::tie(q_reshaped, k_reshaped) = qk_rms_norm(runtime, *q_norm_, *k_norm_, q_reshaped, k_reshaped);
+    if (std::getenv("INFINILM_ATTN_SCAN") != nullptr && layer_idx_ == 3 && runtime.device().index() == 0) {
+        runtime.syncStream();
+        std::cerr << "[ATTN3 norm-q] " << q_reshaped->narrow({{0, 0, 1}, {1, 0, 1}, {2, 0, 8}}) << std::endl;
+        std::cerr << "[ATTN3 norm-k] " << k_reshaped->narrow({{0, 0, 1}, {1, 0, 1}, {2, 0, 8}}) << std::endl;
+    }
 
     std::tie(q_reshaped, k_reshaped) = mrope_->forward(runtime, q_reshaped, k_reshaped, position_ids);
+    if (std::getenv("INFINILM_ATTN_SCAN") != nullptr && layer_idx_ == 3 && runtime.device().index() == 0) {
+        runtime.syncStream();
+        std::cerr << "[ATTN3 rope-q] " << q_reshaped->narrow({{0, 0, 1}, {1, 0, 1}, {2, 0, 8}}) << std::endl;
+        std::cerr << "[ATTN3 rope-k] " << k_reshaped->narrow({{0, 0, 1}, {1, 0, 1}, {2, 0, 8}}) << std::endl;
+    }
 
     auto attn_output = attn_->forward(q_reshaped, k_reshaped, v_reshaped, forward_context);
     infinilm::layers::attention::detail::apply_output_gate(runtime, attn_output, gate, true);

@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <condition_variable>
 #include <cstdlib>
+#include <cstdio>
 #include <limits>
 #include <memory>
 #include <mutex>

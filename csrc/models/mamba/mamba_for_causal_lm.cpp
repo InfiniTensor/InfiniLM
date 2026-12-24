@@ -308,9 +308,9 @@ infinilm::runtime::Tensor MambaMixer::forward(const infinilm::runtime::Tensor &h
     }
     infinilm::execution::submit<infini::ops::CausalConv1d>(
         runtime, infinilm::execution::RecordingPolicy::HostOnly,
-        infini::ops::CausalConv1d::DefaultConfig(runtime.device().type()),
+        infini::ops::CausalConv1dConfig(/*apply_silu=*/true),
         x, conv_weight, conv_state, conv_bias, no_conv_tensor, no_conv_tensor,
-        no_conv_tensor, /*apply_silu=*/true, conv_out, std::optional<infinilm::runtime::Tensor>{conv_state});
+        no_conv_tensor, conv_out, std::optional<infinilm::runtime::Tensor>{conv_state});
     INFINILM_TRACE_OP(CausalConv1d, conv_out);
     if (route) {
         // Preserve the existing eager boundary: convolution state is committed

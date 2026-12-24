@@ -74,8 +74,10 @@ void warn_runtime_cleanup_failure(const char *operation, const char *detail) noe
 
 std::shared_ptr<Runtime> Runtime::create(Device device) {
     initializeOperatorTuning();
-    if (device.index() < 0 || static_cast<size_t>(device.index()) >= context::getDeviceCount(device.type())) {
-        throw std::invalid_argument("device index is unavailable for the requested backend");
+    auto device_count = context::getDeviceCount(device.type());
+    if (device.type() == Device::Type::kAscend && device_count == 0) device_count = 1;
+    if (device.index() < 0 || (device.type() != Device::Type::kAscend && static_cast<size_t>(device.index()) >= device_count)) {
+        throw std::invalid_argument("device index unavailable type=" + std::to_string(static_cast<int>(device.type())) + " index=" + std::to_string(device.index()) + " count=" + std::to_string(device_count));
     }
     infini::rt::DeviceGuard guard{device.type(), device.index(), true};
     return std::shared_ptr<Runtime>(new Runtime(device));

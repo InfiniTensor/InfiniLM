@@ -133,6 +133,21 @@ def from_torch(torch_tensor, *, device=None):
     from .utils import to_infinicore_dtype
 
     owner = torch_tensor.detach().contiguous()
+    # Promote host tensors directly to the active Ascend device when the
+    # caller did not request a CPU target. This keeps processor metadata off
+    # the unavailable CPU InfiniCore backend.
+    if owner.device.type == "cpu" and (device is None or str(device).startswith("ascend")):
+        import torch_npu  # noqa: F401
+        from .utils import to_infinicore_dtype
+        from .context import get_device
+        target = get_device() if device is None else Device(device)
+        index = target.index
+        torch.npu.set_device(index)
+        owner = owner.to(f"npu:{index}")
+        infini_dtype = to_infinicore_dtype(owner.dtype)
+        return Tensor(_infinicore.from_blob(
+            owner.data_ptr(), list(owner.shape), infini_dtype._underlying,
+            target._underlying, owner), owner=owner)
     if owner.device.type not in ("cpu", "cuda"):
         raise ValueError(
             "from_torch() currently supports CPU and CUDA-compatible tensors"
@@ -204,7 +219,13 @@ def from_numpy(array, *, dtype=None, device=None):
     return result if target == cpu else result.to(target)
 
 
-def from_list(data, *, dtype):
+def from_list(data, *, dtype, device=None):
     if dtype is None:
         raise TypeError("from_list() requires dtype")
-    return Tensor(_infinicore.from_list(data, dtype._underlying))
+    # Paged graph lookup consumes host metadata. Avoid a device round trip
+    # for every field on each tensor-parallel rank.
+    result = Tensor(_infinicore.from_list(data, dtype._underlying))
+    if device is None:
+        return result
+    target = Device(device)
+    return result if target == result.device else result.to(target)

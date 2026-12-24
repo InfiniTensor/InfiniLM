@@ -149,8 +149,14 @@ PagedCompiler::PagedCompiler(const std::shared_ptr<InfinilmModel> &model,
         return;
     }
 
-    for (size_t b = 1; b < 64; ++b) {
-        append_batch_size(b);
+    if (runtime_.device().type() == infinilm::runtime::Device::Type::kAscend) {
+        for (size_t b : {1UL, 2UL, 4UL, 8UL, 16UL, 24UL, 32UL, 48UL}) {
+            append_batch_size(b);
+        }
+    } else {
+        for (size_t b = 1; b < 64; ++b) {
+            append_batch_size(b);
+        }
     }
     for (size_t b = 64; b < 128; b += 16) {
         append_batch_size(b);

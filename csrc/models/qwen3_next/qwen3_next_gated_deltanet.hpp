@@ -70,6 +70,7 @@ protected:
     // Stacked [qkv + z + a + b, hidden] projection; built from the four native
     // weights after loading so one `Gemm` replaces four per layer.
     infinilm::runtime::Tensor in_proj_qkvzab_;
+    infinilm::runtime::Tensor in_proj_ab_nz_;
     size_t in_proj_qkv_dim_{0};
     size_t in_proj_z_dim_{0};
     size_t in_proj_a_dim_{0};

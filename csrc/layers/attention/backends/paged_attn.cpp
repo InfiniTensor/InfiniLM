@@ -47,6 +47,13 @@ infinilm::runtime::Tensor PagedAttentionImpl::forward(const AttentionLayer &laye
 
     // 1. update paged kv cache
     auto [k_total, v_total] = do_kv_cache_update(layer, key, value, kv_cache, slot_mapping.value(), runtime);
+    if (std::getenv("INFINILM_KV_SCAN") != nullptr && runtime.device().index() == 0) {
+        runtime.syncStream();
+        std::cerr << "[KV layer3 key] " << key->narrow({{0, 0, 1}, {1, 0, 1}, {2, 0, 8}}) << std::endl;
+        std::cerr << "[KV layer3 cacheK] " << k_total->narrow({{0, 0, 1}, {1, 0, 1}, {2, 0, 1}, {3, 0, 8}}) << std::endl;
+        std::cerr << "[KV layer3 value] " << value->narrow({{0, 0, 1}, {1, 0, 1}, {2, 0, 8}}) << std::endl;
+        std::cerr << "[KV layer3 cacheV] " << v_total->narrow({{0, 0, 1}, {1, 0, 1}, {2, 0, 1}, {3, 0, 8}}) << std::endl;
+    }
 
     size_t seq_len = query->shape()[0];
     bool is_prefill = (seq_len != total_sequence_lengths.value()->shape()[0]);
@@ -75,8 +82,8 @@ infinilm::runtime::Tensor PagedAttentionImpl::forward(const AttentionLayer &laye
         INFINILM_TRACE_OP(MultiheadAttentionVarlen, attn_output);
     } else {
         ASSERT(query->ndim() == 3 && attn_output->shape() == query->shape());
-        const auto kv_query = query->unsqueeze(1);
-        const auto kv_output = attn_output->unsqueeze(1);
+        const auto kv_query = query->unsqueeze(1)->contiguous(runtime);
+        const auto kv_output = attn_output->unsqueeze(1)->contiguous(runtime);
         const auto kv_window = layer.window_size();
         const auto kv_bound = infinilm::layers::attention::detail::check_kvcache(
             runtime, kv_output, kv_query, k_total, v_total, total_sequence_lengths.value(), block_tables.value(),
@@ -91,7 +98,8 @@ infinilm::runtime::Tensor PagedAttentionImpl::forward(const AttentionLayer &laye
             std::optional<infinilm::runtime::Tensor>{block_tables.value()}, kv_none,
             std::optional<double>{scale_}, true, kv_window, double{0.0}, true,
             int64_t{0}, false, kv_output, kv_none);
-        INFINILM_TRACE_OP(MhaKVCache, kv_output);
+        attn_output->copy_from(runtime, kv_output->squeeze(1));
+        INFINILM_TRACE_OP(MhaKVCache, attn_output);
     }
     attn_output = attn_output->view({1, seq_len, num_heads_ * value_head_dim});
     return attn_output;
