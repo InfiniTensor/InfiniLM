@@ -183,8 +183,9 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
     } else {
         throw std::runtime_error("Gemma4Attention: unexpected position_ids shape");
     }
-    rotary_emb_->forward(runtime, q_reshaped, pos_ids, true);
-    rotary_emb_->forward(runtime, k_reshaped, pos_ids, true);
+    // Apply RoPE to Q and K with a single fused RotaryEmbedding call (in
+    // place: q_out/k_out alias q_reshaped/k_reshaped, so no copies are issued).
+    rotary_emb_->forward(runtime, q_reshaped, k_reshaped, q_reshaped, k_reshaped, pos_ids);
 
 #if defined(GEMMA4_CUSTOM_ATTN)
     // Use the explicit Gemm/Softmax attention for every layer (sliding gets
@@ -251,7 +252,10 @@ infinilm::runtime::Tensor Gemma4Attention::forward_custom_attention(
         auto V = v_cache_layer->narrow({{2, start, len}})
                      ->view({batch * nkv, len, hd});
         auto KT = K->permute({0, 2, 1});
-        auto Q = q_reshaped->permute({0, 2, 1, 3})->contiguous(runtime)->view({batch * nkv, ng, hd});
+        // batch==1 decode: the [1,1,nq,hd] view is memory-identical to the
+        // permuted+contiguous [1,nq,1,hd] layout, so skip that copy.
+        auto Q = batch == 1 ? q_reshaped->view({nkv, ng, hd})
+                            : q_reshaped->permute({0, 2, 1, 3})->contiguous(runtime)->view({batch * nkv, ng, hd});
         auto score = Tensor::empty(runtime, {batch * nkv, ng, len}, dtype);
         infini::ops::GemmConfig gcfg_dec;
         gcfg_dec.set_implementation_index(
@@ -269,6 +273,11 @@ infinilm::runtime::Tensor Gemma4Attention::forward_custom_attention(
                                   std::optional<Tensor>{}, std::optional<float>{1.0f},
                                   std::optional<float>{0.0f}, std::optional<int>{},
                                   std::optional<int>{}, out);
+        if (batch == 1) {
+            // [nkv, ng, hd] already flattens to the q-head order; skip the
+            // permute+contiguous copy as well.
+            return out->view({size_t{1}, size_t{1}, nq * hd});
+        }
         return out->view({batch, nkv, ng, size_t{1}, hd})
             ->permute({0, 3, 1, 2, 4})
             ->contiguous(runtime)
