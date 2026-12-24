@@ -171,6 +171,8 @@ def attention(x, j, global_kv, tp=2):
         return ref.cpu(base + name + ".weight").cuda()
 
     def project(t, name):
+        if ref.channel:
+            return ref.channel_linear(t, base + name)
         return (ref.qdq(t) @ ref.dense(base + name).T).bfloat16()
 
     def rope(t, inv=False):
@@ -203,7 +205,12 @@ def attention(x, j, global_kv, tp=2):
         gi = gi.masked_fill(gi >= (pos[:, None] + 1) // ratio, -1)
         sources.append(ref.csr(global_kv, gi[:, None].int()))
     out = ref.reference(q, sources, ref.cpu(base + "attn_sink").cuda())
-    heads = ref.qdq(rope(out.bfloat16(), True)).bfloat16().view(n, c["o_groups"], -1)
+    rotated = rope(out.bfloat16(), True)
+    if ref.channel:
+        a = w("wo_a").view(c["o_groups"], c["o_lora_rank"], -1)
+        z = torch.einsum("tgd,grd->tgr", rotated.view(n, c["o_groups"], -1), a)
+        return ref.channel_linear(z.flatten(1), base + "wo_b", tp), global_kv
+    heads = ref.qdq(rotated).bfloat16().view(n, c["o_groups"], -1)
     a = ref.dense(base + "wo_a").bfloat16().view(c["o_groups"], c["o_lora_rank"], -1)
     z = torch.einsum("tgd,grd->tgr", heads, a)
     # RowParallelLinear rounds each local result to BF16 before summing.
@@ -234,10 +241,46 @@ def route(x, base):
     )
 
 
+def channel_experts(x, base, weights, ids):
+    from contextlib import ExitStack
+
+    from safetensors import safe_open
+
+    with ExitStack() as stack:
+        files = {}
+
+        def get(key):
+            path = ref.root / ref.idx[key]
+            if path not in files:
+                files[path] = stack.enter_context(
+                    safe_open(path, framework="pt", device="cpu")
+                )
+            return files[path].get_tensor(key)
+
+        def expert(rows, prefix):
+            g, u = [
+                ref.channel_linear(rows, prefix + name, get=get).float()
+                for name in ("w1", "w3")
+            ]
+            limit = c["swiglu_limit"]
+            z = torch.nn.functional.silu(g.clamp_max(limit)) * u.clamp(-limit, limit)
+            return ref.channel_linear(z, prefix + "w2", get=get).float()
+
+        output = expert(x, base + "shared_experts.")
+        for e in ids.unique().tolist():
+            row, k = torch.where(ids == e)
+            output[row] += (
+                expert(x[row], base + f"experts.{e}.") * weights[row, k, None]
+            )
+        return output.bfloat16(), ids
+
+
 def experts(x, base):
     from safetensors import safe_open
 
     weights, ids = route(x, base)
+    if ref.channel:
+        return channel_experts(x, base, weights, ids)
     table = torch.tensor(
         [0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6], device="cuda"
     )

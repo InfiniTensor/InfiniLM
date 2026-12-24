@@ -26,7 +26,12 @@ p.add_argument(
     "--model",
     type=Path,
     required=True,
-    help="Trusted 1214 checkpoint including inference/model.py",
+    help="Trusted DeepSeek-V4.1 checkpoint",
+)
+p.add_argument(
+    "--rope-source",
+    type=Path,
+    help="Trusted inference/model.py if omitted by the quantized checkpoint",
 )
 p.add_argument(
     "--trust-source",
@@ -70,11 +75,30 @@ def read_functions(path, names, namespace=None, cls=None):
 
 
 idx = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
+channel = "layers.0.attn.wq_a.weight_scale" in idx
 
 
 def cpu(key, rows=None):
     with safe_open(root / idx[key], framework="pt", device="cpu") as f:
         return f.get_slice(key)[:rows] if rows else f.get_tensor(key)
+
+
+def channel_linear(x, name, tp=1, get=cpu):
+    """Independent, unpacked PyTorch oracle; no HIPC packing or vendor GEMMs."""
+    if name + ".weight_packed" in idx:
+        packed = get(name + ".weight_packed").cuda()
+        w = ((packed[..., None] >> (4 * torch.arange(8, device="cuda"))) & 15).flatten(
+            1
+        ) - 8
+    else:
+        w = get(name + ".weight").cuda()
+    scales = get(name + ".weight_scale").cuda().flatten()
+    parts = []
+    for a, b in zip(x.float().chunk(tp, -1), w.chunk(tp, -1)):
+        step = a.abs().amax(-1, keepdim=True).clamp_min(1e-7) / 127
+        result = (a / step).round() @ b.float().T
+        parts.append((result * step * scales).bfloat16().float())
+    return sum(parts).bfloat16()
 
 
 def qdq(x):
@@ -116,7 +140,7 @@ def csr(kv, ids):
 src = sg.parent / "kernels/ops"
 quant = runpy.run_path(str(src / "quantization/fp4_fake_quant.py"))
 rot = read_functions(
-    root / "inference/model.py",
+    args.rope_source or root / "inference/model.py",
     ["precompute_freqs_cis", "apply_rotary_emb"],
     {"math": math},
 )

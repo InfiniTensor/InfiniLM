@@ -15,6 +15,7 @@ struct DecoderLayer {
     runtime::Tensor attn_norm, ffn_norm, gate, bias, packed, scales;
     std::optional<runtime::Tensor> shared;
     std::optional<EngramLayer> engram;
+    std::optional<ChannelQuant::Experts> channel;
 };
 
 // Residual streams and delayed coefficients outlive the per-layer scratch.
@@ -114,11 +115,16 @@ public:
         run<infini::ops::Gemm>(rt, fp32_, layer.gate, std::optional<T>{}, std::optional<float>{1.f},
                                std::optional<float>{0.f}, std::optional<int>{0}, std::optional<int>{1}, logits_);
         router_.select(rt, logits_, layer.bias, weights_, ids_);
-        run<infini::ops::BlockFakeQuant>(rt, norm_, int64_t{8}, collapsed_);
         // Shared expert is contributed by rank zero only, so both paths
         // use a single FP32 reduction prior to the residual update.
-        run<infini::ops::Mxfp4Moe>(rt, collapsed_, ids_, weights_, layer.packed, layer.scales,
-                                   layer.shared, int64_t(local_ * rank_.tp_rank), limit_, scratch_, sum_);
+        if (layer.channel) {
+            ChannelQuant::experts(rt, norm_, ids_, weights_, layer.packed, layer.scales, *layer.channel,
+                                  layer.shared, local_ * rank_.tp_rank, rank_.tp_size, limit_, scratch_->size(2), sum_);
+        } else {
+            run<infini::ops::BlockFakeQuant>(rt, norm_, int64_t{8}, collapsed_);
+            run<infini::ops::Mxfp4Moe>(rt, collapsed_, ids_, weights_, layer.packed, layer.scales,
+                                       layer.shared, int64_t(local_ * rank_.tp_rank), limit_, scratch_, sum_);
+        }
         reduce(rt, sum_);
         run<infini::ops::Cast>(rt, sum_, ffn_);
         HyperConnections::finish(rt, intermediate_.streams, out.mixes, ffn_, out.streams);

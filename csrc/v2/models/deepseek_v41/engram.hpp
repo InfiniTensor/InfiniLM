@@ -1,6 +1,7 @@
 #pragma once
 #include "../../../engine/distributed/communication_group.hpp"
 #include "../../engine/window_workspace.hpp"
+#include "channel_quant.hpp"
 #include "execution/submit.hpp"
 #include <base/block_fake_quant.h>
 #include <base/engram_gate.h>
@@ -11,7 +12,7 @@
 
 namespace infinilm::v2::deepseek_v41 {
 struct EngramLayer {
-    runtime::Tensor table, scales, wkv, gate;
+    runtime::Tensor table, scales, wkv, gate, wkv_scale;
 };
 
 // One set per rank, shared by every bucket. History belongs to the
@@ -98,9 +99,13 @@ public:
             ::infinilm::engine::distributed::allreduce_(rt, vectors_, vectors_, infinicclSum, rank.comm);
         }
         auto x = vectors_->view({rows_, cols_ * width_});
-        run<infini::ops::BlockFakeQuant>(rt, x, int64_t{8}, x);
-        run<infini::ops::Gemm>(rt, x, w.wkv, std::optional<T>{}, std::optional<float>{1.f},
-                               std::optional<float>{0.f}, std::optional<int>{0}, std::optional<int>{1}, kv_);
+        if (w.wkv_scale) {
+            ChannelQuant::linear(rt, x, w.wkv, w.wkv_scale, kv_);
+        } else {
+            run<infini::ops::BlockFakeQuant>(rt, x, int64_t{8}, x);
+            run<infini::ops::Gemm>(rt, x, w.wkv, std::optional<T>{}, std::optional<float>{1.f},
+                                   std::optional<float>{0.f}, std::optional<int>{0}, std::optional<int>{1}, kv_);
+        }
         run<infini::ops::EngramGate>(rt, streams, kv_, w.gate, eps_, injected_);
         return injected_;
     }

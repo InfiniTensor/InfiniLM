@@ -124,7 +124,10 @@ class EngramProbe:
         vals = read("weight").view(torch.float8_e4m3fn).float()
         scales = torch.exp2(read("scale").float() - 127).repeat_interleave(32, dim=1)
         features = (vals * scales).reshape(self.tokens.numel(), -1).bfloat16().cuda()
-        kv = (ref.qdq(features) @ ref.dense(self.key + "wkv").T).bfloat16()
+        if ref.channel:
+            kv = ref.channel_linear(features, self.key + "wkv")
+        else:
+            kv = (ref.qdq(features) @ ref.dense(self.key + "wkv").T).bfloat16()
         q, k = [ref.cpu(self.key + kind + "_weight").cuda() for kind in ("q", "k")]
         return kv, q, k
 

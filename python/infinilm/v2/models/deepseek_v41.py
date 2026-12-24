@@ -1,4 +1,4 @@
-"""Rank-local attention weights for DeepSeek-V4.1-Flash-1214."""
+"""Rank-local DeepSeek-V4.1-Flash weights, MXFP4 or channel INT4."""
 
 import json
 import math
@@ -22,7 +22,33 @@ class AttentionCheckpoint:
         self.engram_placement = engram_placement
         self.root = Path(root)
         self.device = device
-        self.config = json.loads((self.root / "config.json").read_text())["text_config"]
+        model = json.loads((self.root / "config.json").read_text())
+        self.config = model["text_config"]
+        quant = model.get("quantization_config") or {}
+        self.w4a8 = quant.get("quant_method") == "compressed-tensors"
+        if self.w4a8:
+            groups = quant["config_groups"]
+            for key in (
+                "int4_routed_experts",
+                "int8_shared_experts",
+                "int8_attn_input",
+                "int8_attn_output",
+                "int8_indexer_wq_b",
+                "int8_engram_wkv",
+            ):
+                group = groups["group_" + key]
+                w, a = group["weights"], group["input_activations"]
+                bits = 4 if key.startswith("int4") else 8
+                if (
+                    w["num_bits"] != bits
+                    or w["strategy"] != "channel"
+                    or not w["symmetric"]
+                    or a["num_bits"] != 8
+                    or not a["dynamic"]
+                    or a["strategy"] != "token"
+                    or not a["symmetric"]
+                ):
+                    raise ValueError(f"Unsupported channel quantization: {key}")
         self.index = json.loads(
             (self.root / "model.safetensors.index.json").read_text()
         )["weight_map"]
@@ -59,6 +85,10 @@ class AttentionCheckpoint:
             data[axis] = slice(lo, lo + length)
             scales[axis] = slice(lo // 32, (lo + length) // 32)
         x = self._slice(name + ".weight", *data)
+        if self.w4a8:
+            if not name.endswith(".wo_a") or x.dtype != torch.bfloat16:
+                raise ValueError(f"Expected unquantized BF16 wo_a: {name}")
+            return x.contiguous().to(self.device)
         s = self._slice(name + ".scale", *scales)
         m, n = x.shape
         if (
@@ -71,6 +101,30 @@ class AttentionCheckpoint:
         factors = torch.exp2(s.view(torch.uint8).to(self.device).float() - 127)
         values.view(m // 32, 32, n // 32, 32).mul_(factors[:, None, :, None])
         return values.bfloat16()
+
+    def _int8(self, name, axis=None, length=None):
+        rows = cols = slice(None)
+        if axis is not None:
+            chunk = slice(self.rank * length, (self.rank + 1) * length)
+            if axis == 0:
+                rows = chunk
+            else:
+                cols = chunk
+        w = self._slice(name + ".weight", rows, cols)
+        s = self._slice(name + ".weight_scale", rows)
+        if (
+            w.dtype != torch.int8
+            or s.shape != (w.shape[0], 1)
+            or s.dtype != torch.float32
+        ):
+            raise ValueError(f"Expected channel INT8 weights and FP32 scales: {name}")
+        return w.contiguous().to(self.device), s.flatten().to(self.device)
+
+    def _projection(self, key, name, axis=None, length=None):
+        if not self.w4a8:
+            return {key: self._matrix(name, axis, length)}
+        w, s = self._int8(name, axis, length)
+        return {key: w, key + "_scale": s}
 
     def load(self, layer):
         c = self.config
@@ -87,16 +141,16 @@ class AttentionCheckpoint:
             "sink": self._slice(prefix + "attn_sink", slice(first, first + self.heads))
             .float()
             .to(self.device),
-            "wq_a": self._matrix(prefix + "wq_a"),
+            **self._projection("wq_a", prefix + "wq_a"),
             "q_norm": weight("q_norm"),
-            "wq_b": self._matrix(prefix + "wq_b", 0, self.heads * c["head_dim"]),
-            "wkv": self._matrix(prefix + "wkv"),
+            **self._projection("wq_b", prefix + "wq_b", 0, self.heads * c["head_dim"]),
+            **self._projection("wkv", prefix + "wkv"),
             "kv_norm": weight("kv_norm"),
             "wo_a": self._matrix(prefix + "wo_a", 0, out),
-            "wo_b": self._matrix(prefix + "wo_b", 1, out),
+            **self._projection("wo_b", prefix + "wo_b", 1, out),
         }
         if layer in c["index_source_layer_ids"]:
-            tensors["index_q"] = self._matrix(prefix + "indexer.wq_b")
+            tensors.update(self._projection("index_q", prefix + "indexer.wq_b"))
             tensors["index_weights"] = weight("indexer.weights_proj")
         if layer in c["kv_source_layer_ids"]:
             tensors.update(
@@ -214,7 +268,7 @@ class AttentionCheckpoint:
         ]
         return dict(
             engram_gate=q * k,
-            engram_wkv=self._matrix(key + "wkv"),
+            **self._projection("engram_wkv", key + "wkv"),
             engram_table=self._engram_shard(
                 key + "embed.weight", first, end, (rows, d)
             ),
@@ -236,6 +290,66 @@ class AttentionCheckpoint:
             head=self._slice("head.weight", rows).to(self.device, torch.float32),
         )
 
+    def _channel_experts(self, prefix, local, h, i):
+        import deepgemm
+
+        # Group by file to avoid reopening a large safetensors index for
+        # every projection. Pack once; no BF16 expert expansion.
+        files = {}
+        for j in range(local):
+            for part, n, k in (("w1", i, h), ("w3", i, h), ("w2", h, i)):
+                key = f"{prefix}experts.{self.rank * local + j}.{part}."
+                files.setdefault(self.index[key + "weight_packed"], []).append(
+                    (key, j, part, n, k)
+                )
+        result = {}
+        matrices, scales = {}, {}
+        for key, n, k in (("up", 2 * i, h), ("down", h, i)):
+            matrices[key] = torch.empty(
+                (local, n, k // 2), dtype=torch.int8, device=self.device
+            )
+            # HIPC may vector-read past the logical end of its channel scales.
+            backing = torch.zeros(
+                local * n + (2 << 20) // 4, dtype=torch.float32, device=self.device
+            )
+            scales[key] = backing[: local * n].view(local, n, 1)
+        for filename, entries in files.items():
+            with safe_open(self.root / filename, framework="pt", device="cpu") as f:
+                for key, j, part, n, k in entries:
+
+                    def get(suffix):
+                        if self.index[key + suffix] == filename:
+                            return f.get_tensor(key + suffix)
+                        return self._slice(key + suffix)
+
+                    w, s = get("weight_packed"), get("weight_scale")
+                    if (
+                        w.dtype != torch.int32
+                        or w.shape != (n, k // 8)
+                        or s.dtype != torch.bfloat16
+                        or s.shape != (n, 1)
+                        or get("weight_shape").tolist() != [n, k]
+                    ):
+                        raise ValueError(f"Invalid packed expert: {key}")
+                    side = "down" if part == "w2" else "up"
+                    start = i if part == "w3" else 0
+                    matrices[side][j, start : start + n].copy_(w.view(torch.int8))
+                    scales[side][j, start : start + n].copy_(s)
+        for side, w in matrices.items():
+            # CT offset binary, low nibble first -> signed high nibble first.
+            b = w.view(torch.uint8)
+            hi = b >> 4
+            b.bitwise_left_shift_(4).bitwise_or_(hi).bitwise_xor_(0x88)
+            result["expert_" + side] = deepgemm.pack_w4a8_moe_hipc_weight(w)
+            result["expert_" + side + "_scale"] = scales[side].div_(16)
+        if self.rank == 0:
+            shared = [
+                self._int8(prefix + "shared_experts." + w) for w in ("w1", "w3", "w2")
+            ]
+            result["shared"] = torch.stack([w.flatten() for w, _ in shared])
+            result["shared_scale"] = torch.cat([s for _, s in shared])
+        return result
+
     def load_block(self, layer):
         """Load one text block. Expert shards follow the attention TP group."""
         c = self.config
@@ -256,6 +370,18 @@ class AttentionCheckpoint:
             tensors["gate_" + name] = self._slice(prefix + "gate." + name).to(
                 self.device, torch.float32
             )
+        if self.w4a8:
+            tensors.update(
+                self._channel_experts(
+                    prefix,
+                    c["n_routed_experts"] // self.tp,
+                    c["hidden_size"],
+                    c["moe_intermediate_size"],
+                )
+            )
+            if layer in c.get("engram_layer_ids", ()):
+                tensors.update(self.load_engram(layer))
+            return tensors
         order = ("w1", "w3", "w2")
         if self.rank == 0:
             tensors["shared"] = torch.stack(

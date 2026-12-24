@@ -1,6 +1,7 @@
 #pragma once
 
 #include "attention_ops.hpp"
+#include "channel_quant.hpp"
 #include <base/block_fake_quant.h>
 #include <base/gemm.h>
 #include <base/rms_norm.h>
@@ -14,6 +15,7 @@ namespace infinilm::v2::deepseek_v41 {
 struct AttentionWeights {
     runtime::Tensor q_a, q_norm, q_b, kv, kv_norm, o_a, o_b, sink;
     runtime::Tensor index_q, index_weights;
+    runtime::Tensor q_a_scale, q_b_scale, kv_scale, o_b_scale, index_q_scale;
 };
 
 // Scratch for one rank and one packed token bucket, reused across layers.
@@ -45,6 +47,14 @@ class AttentionProjection {
     void rotate(runtime::Runtime &rt, const T &positions, const T &rope, T &x, size_t d, bool inverse = false) const {
         run<infini::ops::RotaryEmbedding>(rt, positions, x, std::optional<T>{}, rope, int64_t(d),
                                           false, int64_t(d - rotary_), inverse);
+    }
+
+    static void project(runtime::Runtime &rt, const T &x, const T &w, const T &scale, T &out) {
+        if (scale) {
+            ChannelQuant::linear(rt, x, w, scale, out);
+        } else {
+            mm(rt, x, w, out);
+        }
     }
 
 public:
@@ -85,27 +95,33 @@ public:
         }
         check(rope, {rope->size(0), rotary_}, D::kFloat32);
         check(current, {rows_, 1, dim_});
-        check(w.q_a, {q_rank_, hidden_});
-        check(w.q_b, {heads_ * dim_, q_rank_});
+        auto type = w.q_a_scale ? D::kInt8 : D::kBFloat16;
+        check(w.q_a, {q_rank_, hidden_}, type);
+        check(w.q_b, {heads_ * dim_, q_rank_}, type);
         check(w.q_norm, {q_rank_});
-        check(w.kv, {dim_, hidden_});
+        check(w.kv, {dim_, hidden_}, type);
         check(w.kv_norm, {dim_});
         check(w.sink, {heads_}, D::kFloat32);
-        run<infini::ops::BlockFakeQuant>(rt, x, int64_t{8}, rounded_);
-        mm(rt, rounded_, w.q_a, lr_);
+        if (!w.q_a_scale) {
+            run<infini::ops::BlockFakeQuant>(rt, x, int64_t{8}, rounded_);
+        }
+        const auto &input = w.q_a_scale ? x : rounded_;
+        project(rt, input, w.q_a, w.q_a_scale, lr_);
         run<infini::ops::RmsNorm>(rt, lr_, w.q_norm, eps_, norm_);
-        run<infini::ops::BlockFakeQuant>(rt, norm_, int64_t{8}, norm_);
-        mm(rt, norm_, w.q_b, q_);
+        if (!w.q_b_scale) {
+            run<infini::ops::BlockFakeQuant>(rt, norm_, int64_t{8}, norm_);
+        }
+        project(rt, norm_, w.q_b, w.q_b_scale, q_);
         rotate(rt, positions, rope, q_, dim_);
-        mm(rt, rounded_, w.kv, kv_);
+        project(rt, input, w.kv, w.kv_scale, kv_);
         auto local = current->view({rows_, dim_});
         run<infini::ops::RmsNorm>(rt, kv_, w.kv_norm, eps_, local);
         rotate(rt, positions, rope, local, dim_);
         run<infini::ops::BlockFakeQuant>(rt, local, int64_t{8}, local);
         if (select) {
-            check(w.index_q, {index_heads_ * index_dim_, q_rank_});
+            check(w.index_q, {index_heads_ * index_dim_, q_rank_}, type);
             check(w.index_weights, {index_heads_, hidden_});
-            mm(rt, norm_, w.index_q, iq_);
+            project(rt, norm_, w.index_q, w.index_q_scale, iq_);
             rotate(rt, positions, rope, iq_, index_dim_);
             run<infini::ops::BlockFakeQuant>(rt, iq_, int64_t{4}, iq_);
             mm(rt, x, w.index_weights, weights_, 1.f / std::sqrt(float(index_heads_ * index_dim_)));
@@ -121,15 +137,19 @@ public:
         check(attention, {rows_, heads_, dim_});
         check(contribution, {rows_, hidden_});
         check(w.o_a, {groups_ * o_rank_, width});
-        check(w.o_b, {hidden_, groups_ * o_rank_});
+        check(w.o_b, {hidden_, groups_ * o_rank_}, w.o_b_scale ? D::kInt8 : D::kBFloat16);
         auto flat = attention->view({rows_, heads_ * dim_});
         rotate(rt, positions, rope, flat, dim_, true);
-        run<infini::ops::BlockFakeQuant>(rt, flat, int64_t{8}, flat);
+        if (!w.o_b_scale) {
+            run<infini::ops::BlockFakeQuant>(rt, flat, int64_t{8}, flat);
+        }
         auto input = flat->view({rows_, groups_, width})->permute({1, 0, 2});
         auto output = grouped_->view({rows_, groups_, o_rank_})->permute({1, 0, 2});
         mm(rt, input, w.o_a->view({groups_, o_rank_, width}), output);
-        run<infini::ops::BlockFakeQuant>(rt, grouped_, int64_t{8}, grouped_);
-        mm(rt, grouped_, w.o_b, contribution);
+        if (!w.o_b_scale) {
+            run<infini::ops::BlockFakeQuant>(rt, grouped_, int64_t{8}, grouped_);
+        }
+        project(rt, grouped_, w.o_b, w.o_b_scale, contribution);
     }
 };
 } // namespace infinilm::v2::deepseek_v41

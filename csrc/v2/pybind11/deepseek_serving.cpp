@@ -14,7 +14,7 @@ using T = runtime::Tensor;
 using D = runtime::DataType;
 
 RankWeights borrow_rank(const nlohmann::json &c, int rank, py::dict tensors) {
-    static const std::map<std::string, D> types = {{"torch.bfloat16", D::kBFloat16}, {"torch.uint8", D::kUInt8}, {"torch.int32", D::kInt32}, {"torch.int64", D::kInt64}, {"torch.float32", D::kFloat32}};
+    static const std::map<std::string, D> types = {{"torch.bfloat16", D::kBFloat16}, {"torch.int8", D::kInt8}, {"torch.uint8", D::kUInt8}, {"torch.int32", D::kInt32}, {"torch.int64", D::kInt64}, {"torch.float32", D::kFloat32}};
     auto get = [&](py::dict source, const std::string &key) {
         auto x = source[key.c_str()];
         const runtime::Device device{runtime::Device::Type::kHygon, rank};
@@ -50,12 +50,24 @@ RankWeights borrow_rank(const nlohmann::json &c, int rank, py::dict tensors) {
                                     c.at("rms_norm_eps"), c.at("hc_eps"), c.at("hc_sinkhorn_iters")};
         };
         AttentionLayer a;
+        bool channel = block.contains("expert_up");
         a.weights = {w("wq_a"), w("q_norm"), w("wq_b"), w("wkv"), w("kv_norm"), w("wo_a"), w("wo_b"), w("sink"), opt("index_q"), opt("index_weights")};
+        if (channel) {
+            ChannelQuant::initialize();
+            a.weights.q_a_scale = w("wq_a_scale");
+            a.weights.q_b_scale = w("wq_b_scale");
+            a.weights.kv_scale = w("wkv_scale");
+            a.weights.o_b_scale = w("wo_b_scale");
+            a.weights.index_q_scale = opt("index_q_scale");
+        }
         a.compression = {opt("kw"), opt("gw"), opt("norm"), opt("iw"), opt("knorm")};
         weights.blocks.push_back({int(weights.blocks.size()), a, hc("hc_attn"), hc("hc_ffn"), w("attn_norm"), w("ffn_norm"),
-                                  w("gate_weight"), w("gate_bias"), w("expert_weight"), w("expert_scale"), rank == 0 ? std::make_optional(w("shared")) : std::nullopt, std::nullopt});
+                                  w("gate_weight"), w("gate_bias"), w(channel ? "expert_up" : "expert_weight"), w(channel ? "expert_up_scale" : "expert_scale"), rank == 0 ? std::make_optional(w("shared")) : std::nullopt, std::nullopt});
+        if (channel) {
+            weights.blocks.back().channel = ChannelQuant::Experts{w("expert_down"), w("expert_down_scale"), opt("shared_scale")};
+        }
         if (block.contains("engram_table")) {
-            weights.blocks.back().engram = EngramLayer{w("engram_table"), w("engram_scales"), w("engram_wkv"), w("engram_gate")};
+            weights.blocks.back().engram = EngramLayer{w("engram_table"), w("engram_scales"), w("engram_wkv"), w("engram_gate"), opt("engram_wkv_scale")};
         }
     }
     return weights;
