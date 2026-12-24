@@ -525,6 +525,12 @@ def load_model_state_dict_by_file(
                     ),
                     float(scale_emb),
                 )
+        if remapper is _remap_qwen4_moe:
+            model_param = {
+                key: tensor
+                for key, tensor in model_param.items()
+                if ".indexer." not in key or key in model_key_set
+            }
         if is_pipeline_parallel:
             model_param = {
                 key: tensor
@@ -1352,7 +1358,7 @@ def _remap_qwen4_moe(state_dict, config, *, defer_tie=False):
     for key, tensor in state_dict.items():
         if key.startswith("model.language_model."):
             key = "model." + key[len("model.language_model.") :]
-        if key.startswith("mtp.") or ".indexer." in key:
+        if key.startswith("mtp."):
             continue
 
         # PLE keeps checkpoint deltas because its gate adds one in FP32.

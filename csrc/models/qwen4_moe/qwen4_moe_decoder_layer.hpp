@@ -3,7 +3,7 @@
 #include "../../layers/linear/linear.hpp"
 #include "../../layers/normalization/rmsnorm.hpp"
 #include "../../weights/weights.hpp"
-#include "../qwen3_5/qwen3_5_attention.hpp"
+#include "qwen4_attention.hpp"
 #include "../qwen3_next/qwen3_next_gated_deltanet.hpp"
 #include "../qwen3_next/qwen3_next_sparse_moe_block.hpp"
 #include "qwen4_moe_ple.hpp"
@@ -51,7 +51,7 @@ public:
     size_t layer_idx() const { return layer_idx_; }
     bool has_full_attention() const { return self_attn_ != nullptr; }
     bool has_linear_attention() const { return linear_attn_ != nullptr; }
-    std::shared_ptr<qwen3_5::Qwen35Attention> self_attn() { return self_attn_; }
+    std::shared_ptr<Qwen4Attention> self_attn() { return self_attn_; }
     std::shared_ptr<qwen3_next::Qwen3NextGatedDeltaNet> linear_attn() { return linear_attn_; }
     std::shared_ptr<Qwen4MoePLELayer> ple() { return ple_; }
 
@@ -115,7 +115,7 @@ protected:
     std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> input_mix_up_mlp_;
     std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> block_inject_mlp_;
 
-    std::shared_ptr<qwen3_5::Qwen35Attention> self_attn_;
+    std::shared_ptr<Qwen4Attention> self_attn_;
     std::shared_ptr<qwen3_next::Qwen3NextGatedDeltaNet> linear_attn_;
     std::shared_ptr<qwen3_next::Qwen3NextSparseMoeBlock> mlp_;
     std::shared_ptr<Qwen4MoePLELayer> ple_;

@@ -85,7 +85,7 @@ Qwen4MoeDecoderLayer::Qwen4MoeDecoderLayer(
     } else {
         self_attn_ = this->bind_child(
             "self_attn",
-            std::make_shared<qwen3_5::Qwen35Attention>(
+            std::make_shared<Qwen4Attention>(
                 runtime, model_config, layer_idx, rank_info, attention_backend));
     }
 

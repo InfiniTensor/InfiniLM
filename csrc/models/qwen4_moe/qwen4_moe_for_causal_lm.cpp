@@ -363,6 +363,9 @@ void Qwen4MoeTextModel::reset_cache(
     // PLE state shares the recurrent pool depth, so its pools must exist
     // before a graph warmup can touch them.
     for (size_t i = 0; i < layers_.size(); ++i) {
+        if (auto attention = layers_[i]->self_attn()) {
+            attention->reset_index_cache(forward_context.require_runtime(), forward_context.kv_cache_vec.at(i));
+        }
         if (layers_[i]->ple()) {
             layers_[i]->ple()->ensure_state_pools(
                 forward_context.require_runtime(), forward_context,

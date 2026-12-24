@@ -67,7 +67,7 @@ end
 -- Add spdlog from third_party directory
 add_includedirs("third_party/spdlog/include")
 add_includedirs("third_party/json/single_include/")
-if os.isdir(HPCC_ROOT .. "/include") then
+if os.getenv("HPCC_PATH") and os.isdir(HPCC_ROOT .. "/include") then
     add_includedirs(HPCC_ROOT .. "/include")
     add_defines("INFINI_OPS_USE_OPERATOR_CALL_INSTANTIATIONS=1")
 end
@@ -134,8 +134,12 @@ target("_infinilm")
         add_packages("pybind11")
     end
     set_default(false)
-    set_filename("_infinilm.so")
-    add_cxflags("-fPIC")
+    if os.getenv("HPCC_PATH") then
+        set_filename("_infinilm.so")
+        add_cxflags("-fPIC")
+    else
+        add_rules("python.module", {soabi = true})
+    end
     set_languages("cxx17")
     set_kind("shared")
 
@@ -154,7 +158,7 @@ target("_infinilm")
     add_files("csrc/**.cpp|runtime/**.cpp")
     add_files("csrc/**.cc|runtime/**.cc|execution/graph/graph.cc|execution/trace/op_trace.cc")
     if os.getenv("HPCC_PATH") then
-        add_files("csrc/models/infinilm_model.cpp", "csrc/models/models_registry.cpp", "csrc/models/model_factory.cpp", "csrc/models/qwen4_moe/qwen4_moe_decoder_layer.cpp", "csrc/models/qwen4_moe/qwen4_moe_for_causal_lm.cpp", "csrc/models/qwen4_moe/qwen4_moe_ple.cpp")
+        add_files("csrc/models/infinilm_model.cpp", "csrc/models/models_registry.cpp", "csrc/models/model_factory.cpp", "csrc/models/qwen4_moe/qwen4_attention.cpp", "csrc/models/qwen4_moe/qwen4_moe_decoder_layer.cpp", "csrc/models/qwen4_moe/qwen4_moe_for_causal_lm.cpp", "csrc/models/qwen4_moe/qwen4_moe_ple.cpp")
     end
 
     set_installdir("python")
@@ -200,7 +204,7 @@ target("test_post_load_traversal")
     add_files("test/native/post_load_traversal_test.cpp")
     add_files("csrc/weights/weights.cpp", "csrc/layers/embedding/embedding.cpp")
     add_files("csrc/layers/normalization/*.cpp")
-        add_files("csrc/models/infinilm_model.cpp", "csrc/models/models_registry.cpp", "csrc/models/model_factory.cpp", "csrc/models/qwen4_moe/qwen4_moe_decoder_layer.cpp", "csrc/models/qwen4_moe/qwen4_moe_for_causal_lm.cpp", "csrc/models/qwen4_moe/qwen4_moe_ple.cpp")
+    add_files("csrc/models/infinilm_model.cpp", "csrc/models/models_registry.cpp", "csrc/models/model_factory.cpp")
     add_files("csrc/models/minicpm4/minicpm4_for_causal_lm.cpp")
     add_files("csrc/cache/kv_cache.cpp")
     add_files("csrc/layers/linear/*.cpp", "csrc/layers/mlp/mlp.cpp")

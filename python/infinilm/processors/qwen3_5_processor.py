@@ -502,6 +502,12 @@ class Qwen35Processor(BasicLLMProcessor):
             for image_idx, (pixel, grid) in enumerate(zip(pixels, grids)):
                 if bounds[image_idx, 1].item() <= num_cached:
                     continue
+                count = getattr(req, "num_scheduled_tokens", None)
+                if count is not None:
+                    if bounds[image_idx, 0].item() >= num_cached + count:
+                        continue
+                    if bounds[image_idx, 1].item() > num_cached + count:
+                        raise RuntimeError("Prefill chunk splits an image span")
                 pixel_values.append(pixel)
                 image_grid_thw.append(grid)
                 image_bound.append((bounds[image_idx] - num_cached).to(torch.int64))

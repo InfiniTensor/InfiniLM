@@ -200,6 +200,7 @@ class Scheduler:
         chunked_prefill_size: int = 0,
         enable_mixed_batching: bool = False,
         require_uniform_prefill: bool = False,
+        chunk_image_prefill: bool = False,
     ):
         if nsa_owner_pool_epoch is not None and (
             connector is not None or has_mamba_cache
@@ -238,6 +239,7 @@ class Scheduler:
         )
         self.has_mamba_cache = has_mamba_cache
         self.require_uniform_prefill = require_uniform_prefill
+        self.chunk_image_prefill = chunk_image_prefill
         # Linear-attention state snapshots keyed by prefix block hash: a
         # Sizing, reservation, capability gating, slot -> tail-row
         # conversion, warn-once and stats all live in the mamba module's
@@ -666,9 +668,9 @@ class Scheduler:
                 # stay referenced by the request, so a resumed chunk
                 # attends to the KV of earlier chunks.
                 num_scheduled_tokens = None
-                if not load_kv_async and not req.has_multimodal_inputs:
-                    size = self._prefill_step_size(
-                        num_new_tokens, current_num_batched_tokens
+                if not load_kv_async:
+                    size = self._request_prefill_size(
+                        req, num_computed_tokens, num_new_tokens, current_num_batched_tokens
                     )
                     if size < num_new_tokens:
                         num_scheduled_tokens = size
@@ -776,8 +778,8 @@ class Scheduler:
                 load_kv_async = False
                 computed_start = req.num_computed_tokens
                 remaining = req.get_prompt_length() - computed_start
-                num_scheduled = self._prefill_step_size(
-                    remaining, current_num_batched_tokens
+                num_scheduled = self._request_prefill_size(
+                    req, computed_start, remaining, current_num_batched_tokens
                 )
                 if self._exceeds_token_budget(
                     current_num_batched_tokens,
@@ -940,6 +942,25 @@ class Scheduler:
         self._last_batch_was_prefill = False
         self._maybe_log_stats()
         return None
+
+    def _request_prefill_size(self, req, start, remaining, used):
+        size = self._prefill_step_size(remaining, used)
+        if not req.has_multimodal_inputs or size == remaining:
+            return size
+        bounds = (req.processed_inputs or {}).get("image_bound")
+        if not self.chunk_image_prefill or bounds is None:
+            return remaining
+
+        # Keep every image in one chunk. A resumed chunk starts on a KV page.
+        end = start + size
+        for left, right in bounds:
+            left, right = int(left), int(right)
+            if left < end < right:
+                before = left // self.block_size * self.block_size
+                if before > start and end <= start + size:
+                    return before - start
+                end = (right + self.block_size - 1) // self.block_size * self.block_size
+        return min(remaining, end - start)
 
     def _prefill_step_size(self, remaining: int, used: int) -> int:
         if self.chunked_prefill_size is None:
