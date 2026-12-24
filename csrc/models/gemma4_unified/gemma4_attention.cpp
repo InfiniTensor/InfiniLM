@@ -322,9 +322,7 @@ infinilm::runtime::Tensor Gemma4Attention::forward_custom_attention(
     // The arithmetic is unchanged: both masks only ever write -inf, so adding
     // them together equals adding them one at a time (-inf + -inf = -inf,
     // -inf + 0 = -inf, 0 + 0 = 0).
-    const bool use_window =
-        sliding_ && seq > 1 &&
-        static_cast<int64_t>(seq) > static_cast<int64_t>(cfg_sliding_window_);
+    const bool use_window = sliding_ && seq > 1 && static_cast<int64_t>(seq) > static_cast<int64_t>(cfg_sliding_window_);
 
     auto mask = Tensor::empty(runtime, {seq, seq}, dtype);
     submit<infini::ops::Fill>(runtime, pol, infini::ops::Fill::DefaultConfig(dev),

@@ -1,7 +1,7 @@
-#include <cstdio>
 #include "linear.hpp"
 #include "dense.hpp"
 #include "runtime/runtime.hpp"
+#include <cstdio>
 #include <stdexcept>
 
 namespace infinilm::nn {
@@ -28,7 +28,7 @@ Linear::Linear(infinilm::runtime::Runtime &runtime, size_t in_features, size_t o
 }
 
 Linear::Linear(TiedTag, infinilm::runtime::Runtime &runtime, size_t in_features,
-                 size_t out_features, bool bias, const infinilm::runtime::DataType &dtype)
+               size_t out_features, bool bias, const infinilm::runtime::DataType &dtype)
     : BaseLinear(runtime, in_features, out_features,
                  std::make_shared<infinilm::quantization::NoneQuantization>(nullptr),
                  bias, dtype, -1, 0, 1, /*skip_weight=*/true) {

@@ -1,12 +1,12 @@
-#include <algorithm>
-#include <cstdio>
 #include "base_linear.hpp"
 #include "../../weights/weights.hpp"
 #include "../quantization/w4_marlin_adapter.hpp"
 #include "dense.hpp"
 #include "execution/submit.hpp"
 #include "runtime/runtime.hpp"
+#include <algorithm>
 #include <climits>
+#include <cstdio>
 #include <exception>
 #include <spdlog/spdlog.h>
 
@@ -43,7 +43,7 @@ BaseLinear::BaseLinear(infinilm::runtime::Runtime &runtime, size_t in_features, 
       output_dtype_(dense_output_dtype(quantization, runtime.device(), dtype, bias)),
       split_dim_(split_dim), loading_tp_rank_(tp_rank), loading_tp_size_(tp_size),
       quantization_(std::move(quantization)) {
-    skip_next_weight() = false;  // one-shot
+    skip_next_weight() = false; // one-shot
     runtime.assertOwnerThread();
     if (runtime.isGraphRecording()) {
         throw std::logic_error("Linear construction requires eager Runtime");

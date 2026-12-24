@@ -1,5 +1,5 @@
-#include <cstdio>
 #include "gemma4_for_conditional_generation.hpp"
+#include <cstdio>
 
 #include "../../cache/kv_cache.hpp"
 #include "../../execution/submit.hpp"
