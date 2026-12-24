@@ -527,7 +527,54 @@ class LLMEngine:
                 token_ids = [token_ids]
 
             num_appended_tokens = 0
+            defer_decode_and_queue = (
+                not req.stream
+                and req._output_queue is not None
+                and (req.sampling_params.ignore_eos or not req.sampling_params.stop)
+            )
             for token_id in token_ids:
+                if defer_decode_and_queue:
+                    with req._terminal_lock:
+                        if req.is_finished() or req.is_aborted():
+                            logger.info(
+                                "Request %s aborted before publishing token",
+                                req.request_id,
+                            )
+                            break
+                        req.append_generated_token_id(token_id)
+                        num_appended_tokens += 1
+                        is_finished = self._check_request_finished(req, token_id)
+                        if not is_finished:
+                            continue
+                        tokens_to_decode = (
+                            list(req.generated_token_ids[:-1])
+                            if req.finish_reason == FinishReason.EOS_TOKEN
+                            else list(req.generated_token_ids)
+                        )
+                    # Decode the full non-streaming sequence once outside the lock.
+                    full_text = (
+                        self.tokenizer.decode(tokens_to_decode)
+                        if tokens_to_decode
+                        else ""
+                    )
+                    with req._terminal_lock:
+                        if req.is_finished() or req.is_aborted():
+                            break
+                        req.generated_text = full_text
+                        req._token_decode_offset = len(req.generated_token_ids)
+                        req._text_output_offset = len(full_text)
+                        output = TokenOutput(
+                            request_id=req.request_id,
+                            token_id=token_id,
+                            token_text=full_text,
+                            finished=True,
+                            finish_reason=req.finish_reason,
+                            generated_text=full_text,
+                        )
+                        req.output_queue.sync_q.put_nowait(output)
+                        req.mark_finished(req.finish_reason)
+                    continue
+
                 # Decode a prospective token without changing request state.
                 # Abort finalization may run while tokenizer.decode executes.
                 with req._terminal_lock:
@@ -1028,6 +1075,7 @@ class AsyncLLMEngine:
         self._abort_queue: Optional[janus.Queue] = None
         self._stopped = False
         self._stop_lock = threading.Lock()
+        self._work_event = threading.Event()
         self._stop_requested = False
         self._stop_drain_complete = False
         self._stop_drain_error: Optional[str] = None
@@ -1085,6 +1133,7 @@ class AsyncLLMEngine:
             # The step thread owns scheduler resources. Keep it running until
             # it drains requests; stop() only requests that transition.
             self._stop_requested = True
+            self._work_event.set()
             step_thread = self._step_thread
 
         if step_thread:
@@ -1126,6 +1175,7 @@ class AsyncLLMEngine:
                     "AsyncLLMEngine is not running or stopping; request not submitted"
                 )
             self.engine.add_request(request)
+            self._work_event.set()
 
     def add_aborted_req(
         self,
@@ -1152,6 +1202,7 @@ class AsyncLLMEngine:
                 req.abort()
                 self._abort_queue.sync_q.put_nowait((req, reason))
                 req._abort_enqueued = True
+                self._work_event.set()
 
     def _drain_abort_queue(self):
         """Process all pending abort requests before each schedule() call.
@@ -1185,9 +1236,10 @@ class AsyncLLMEngine:
                     self._stop_drain_complete = True
                     self._running = False
                     break
+                self._work_event.clear()
                 did_work = self.engine.step()
                 if not did_work:
-                    time.sleep(0.003)
+                    self._work_event.wait(timeout=0.003)
             except Exception as e:
                 notification_errors = []
                 with self._stop_lock:
@@ -1259,6 +1311,7 @@ class AsyncLLMEngine:
         # For server use
         request_data: Optional[dict] = None,
         chat_template_kwargs: Optional[dict] = None,
+        stream: bool = True,
     ) -> InferenceRequest:
         """Add a request to the engine.
 
@@ -1381,6 +1434,7 @@ class AsyncLLMEngine:
             sampling_params=sampling_params,
             eos_token_ids=self.engine.eos_token_ids,
             request_data=request_data,
+            stream=stream,
         )
 
         if request_data and "kv_transfer_params" in request_data:
@@ -1406,6 +1460,7 @@ class AsyncLLMEngine:
         request_id: Optional[str] = None,
         request_data: Optional[dict] = None,
         add_generation_prompt: bool = True,
+        stream: bool = True,
         **kwargs,
     ) -> InferenceRequest:
         """Add a chat request to the engine.
@@ -1428,6 +1483,7 @@ class AsyncLLMEngine:
             request_id=request_id,
             request_data=request_data,
             chat_template_kwargs=kwargs.get("chat_template_kwargs"),
+            stream=stream,
         )
 
     async def stream_request(

@@ -1,9 +1,11 @@
 #include "paged_compiler.hpp"
+#include "../../execution/submit.hpp"
 #include "../../utils.hpp"
 #include "paged_decode_bucket.hpp"
 #include "paged_prepare_inputs.hpp"
 #include "prepare_state_guard.hpp"
 #include "runtime/utils.hpp"
+#include <base/argmax.h>
 #include <cstring>
 
 #include <algorithm>
@@ -239,20 +241,32 @@ void PagedCompiler::compile() {
         auto make_decode_input = [&](const std::vector<int32_t> &total_sequence_lengths_vec,
                                      size_t block_per_req,
                                      const infinilm::runtime::Tensor &block_tables_holder,
-                                     size_t logical_bound) {
+                                     size_t logical_bound,
+                                     infinilm::runtime::Tensor &packed_i64_out) {
             const size_t b = total_sequence_lengths_vec.size();
             InfinilmModel::Input input;
             input.logical_kv_upper_bound = logical_bound;
-            input.input_ids = infinilm::runtime::Tensor::empty(runtime_, {1, b}, infinilm::runtime::DataType::kInt64);
-            input.position_ids = infinilm::runtime::Tensor::empty(
-                runtime_,
-                position_id_axes > 1
-                    ? std::vector<size_t>{position_id_axes, b}
-                    : std::vector<size_t>{b},
-                infinilm::runtime::DataType::kInt64);
+            packed_i64_out.reset();
+            if (b == 1 && position_id_axes == 1) {
+                packed_i64_out = infinilm::runtime::Tensor::empty(
+                    runtime_, {3}, infinilm::runtime::DataType::kInt64);
+                runtime_.setDeviceMemory(packed_i64_out->data(), 0, packed_i64_out->nbytes());
+                input.input_ids = packed_i64_out->narrow({{0, 0, 1}})->view({1, 1});
+                input.position_ids = packed_i64_out->narrow({{0, 1, 1}});
+                input.slot_mapping = packed_i64_out->narrow({{0, 2, 1}});
+            } else {
+                input.input_ids = infinilm::runtime::Tensor::empty(runtime_, {1, b}, infinilm::runtime::DataType::kInt64);
+                input.position_ids = infinilm::runtime::Tensor::empty(
+                    runtime_,
+                    position_id_axes > 1
+                        ? std::vector<size_t>{position_id_axes, b}
+                        : std::vector<size_t>{b},
+                    infinilm::runtime::DataType::kInt64);
+                runtime_.setDeviceMemory(input.input_ids.value()->data(), 0, input.input_ids.value()->nbytes());
+                runtime_.setDeviceMemory(input.position_ids.value()->data(), 0, input.position_ids.value()->nbytes());
+                input.slot_mapping = infinilm::runtime::Tensor::empty(runtime_, {b}, infinilm::runtime::DataType::kInt64);
+            }
             input.total_sequence_lengths = infinilm::runtime::Tensor::empty(runtime_, {b}, infinilm::runtime::DataType::kInt32);
-            runtime_.setDeviceMemory(input.input_ids.value()->data(), 0, input.input_ids.value()->nbytes());
-            runtime_.setDeviceMemory(input.position_ids.value()->data(), 0, input.position_ids.value()->nbytes());
             runtime_.setDeviceMemory(input.total_sequence_lengths.value()->data(), 0, input.total_sequence_lengths.value()->nbytes());
             runtime_.memcpyH2D(input.total_sequence_lengths.value()->data(), total_sequence_lengths_vec.data(), b * sizeof(int32_t), false);
             input.input_offsets = infinilm::runtime::Tensor::empty(runtime_, {b + 1}, infinilm::runtime::DataType::kInt32);
@@ -266,7 +280,6 @@ void PagedCompiler::compile() {
             input.block_tables = block_tables_holder->as_strided(
                 {b, block_per_req},
                 {static_cast<ptrdiff_t>(block_per_req), 1});
-            input.slot_mapping = infinilm::runtime::Tensor::empty(runtime_, {b}, infinilm::runtime::DataType::kInt64);
             initialize_paged_prepare_metadata(
                 runtime_, input.block_tables.value(), input.slot_mapping.value(),
                 nblocks, paged_config->block_size());
@@ -294,15 +307,43 @@ void PagedCompiler::compile() {
                                   const infinilm::runtime::Tensor &block_tables_holder,
                                   size_t logical_bound) {
             auto lengths = std::make_shared<std::vector<int32_t>>(b, 1);
+            infinilm::runtime::Tensor packed_i64_dev;
             auto input = make_decode_input(*lengths, block_per_req,
-                                           block_tables_holder, logical_bound);
+                                           block_tables_holder, logical_bound,
+                                           packed_i64_dev);
+
+            const auto dev_type = runtime_.device().type();
+            const bool can_capture_greedy_argmax = (b == 1 && graph_config_.tp_rank == 0 && graph_config_.pp_size == 1
+                                                    && (dev_type == infinilm::runtime::Device::Type::kMars
+                                                        || dev_type == infinilm::runtime::Device::Type::kMetax
+                                                        || dev_type == infinilm::runtime::Device::Type::kNvidia
+                                                        || dev_type == infinilm::runtime::Device::Type::kHygon));
+
+            auto run_with_optional_argmax = [&]() {
+                auto out = model_->forward(input, forward_context_);
+                if (can_capture_greedy_argmax && out.logits && out.logits->is_contiguous()
+                    && out.logits->ndim() == 3 && out.logits->size(0) == 1
+                    && out.logits->size(1) == 1 && out.logits->size(2) > 0) {
+                    auto greedy_id = infinilm::runtime::Tensor::empty(
+                        runtime_, {1}, infinilm::runtime::DataType::kInt64);
+                    auto row_logits = out.logits->view({out.logits->size(2)});
+                    auto scalar_idx = greedy_id->view({});
+                    infinilm::execution::submit<infini::ops::Argmax>(
+                        runtime_,
+                        infinilm::execution::RecordingPolicy::AllowHostReplay,
+                        infini::ops::Argmax::DefaultConfig(dev_type),
+                        row_logits, std::optional<int64_t>{}, false, scalar_idx);
+                    out.greedy_token_id = std::move(greedy_id);
+                }
+                return out;
+            };
 
             try {
                 barrier_->wait();
-                (void)model_->forward(input, forward_context_);
+                (void)run_with_optional_argmax();
                 runtime_.syncStream();
                 GraphRecordingGuard recording{runtime_};
-                auto output = model_->forward(input, forward_context_);
+                auto output = run_with_optional_argmax();
                 const auto device_lengths = input.total_sequence_lengths.value()->view();
                 std::shared_ptr<std::vector<int32_t>> bound_lengths;
                 auto graph = recording.finish([&](const infini::ops::Tensor &tensor) -> std::shared_ptr<const void> {
@@ -317,7 +358,7 @@ void PagedCompiler::compile() {
                 barrier_->wait();
 
                 return CompiledResult{std::move(input), std::make_tuple(std::move(graph), snapshot_output(output)),
-                                      std::move(bound_lengths)};
+                                      std::move(bound_lengths), std::move(packed_i64_dev)};
             } catch (...) {
                 try {
                     runtime_.syncStream();
@@ -563,10 +604,34 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
         }
     };
 
-    async_h2d(graph_input.input_ids.value(), input.input_ids.value(),
-              selected_result->pinned_input_ids);
-    async_h2d(graph_input.position_ids.value(), input.position_ids.value(),
-              selected_result->pinned_position_ids);
+    const bool use_packed_i64 = selected_result->packed_i64_dev
+                             && input.input_ids.value()->device().type() == infinilm::runtime::Device::Type::kCpu
+                             && input.position_ids.value()->device().type() == infinilm::runtime::Device::Type::kCpu
+                             && input.slot_mapping.value()->device().type() == infinilm::runtime::Device::Type::kCpu
+                             && input.input_ids.value()->is_contiguous()
+                             && input.position_ids.value()->is_contiguous()
+                             && input.slot_mapping.value()->is_contiguous()
+                             && input.input_ids.value()->nbytes() == sizeof(int64_t)
+                             && input.position_ids.value()->nbytes() == sizeof(int64_t)
+                             && input.slot_mapping.value()->nbytes() == sizeof(int64_t);
+    if (use_packed_i64) {
+        constexpr size_t kPackedBytes = 3 * sizeof(int64_t);
+        if (!selected_result->pinned_packed_i64
+            || selected_result->pinned_packed_i64->size() < kPackedBytes) {
+            selected_result->pinned_packed_i64 = runtime_.allocatePinnedHostMemory(kPackedBytes);
+        }
+        auto *dst_i64 = reinterpret_cast<int64_t *>(selected_result->pinned_packed_i64->data());
+        dst_i64[0] = *reinterpret_cast<const int64_t *>(input.input_ids.value()->data());
+        dst_i64[1] = *reinterpret_cast<const int64_t *>(input.position_ids.value()->data());
+        dst_i64[2] = *reinterpret_cast<const int64_t *>(input.slot_mapping.value()->data());
+        runtime_.memcpyH2D(selected_result->packed_i64_dev->data(), dst_i64,
+                           kPackedBytes, /*async=*/true);
+    } else {
+        async_h2d(graph_input.input_ids.value(), input.input_ids.value(),
+                  selected_result->pinned_input_ids);
+        async_h2d(graph_input.position_ids.value(), input.position_ids.value(),
+                  selected_result->pinned_position_ids);
+    }
     async_h2d(graph_input.total_sequence_lengths.value(),
               input.total_sequence_lengths.value(),
               selected_result->pinned_total_seq_lens);
@@ -649,8 +714,10 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
                 ->copy_from(runtime_, runtime_block_tables);
         }
     }
-    async_h2d(graph_input.slot_mapping.value(), input.slot_mapping.value(),
-              selected_result->pinned_slot_mapping);
+    if (!use_packed_i64) {
+        async_h2d(graph_input.slot_mapping.value(), input.slot_mapping.value(),
+                  selected_result->pinned_slot_mapping);
+    }
 
     const auto &compiled_output = std::get<1>(selected_result->compiled);
     auto shared_output = resume_output(*compiled_output);

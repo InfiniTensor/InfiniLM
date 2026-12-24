@@ -93,13 +93,21 @@ protected:
                 output.hidden_states,
                 infinilm::execution::graph::GraphTensor::SnapshotPolicy::kBlob);
         }
+        infinilm::runtime::Tensor graph_greedy_token_id;
+        if (output.greedy_token_id) {
+            graph_greedy_token_id = infinilm::execution::graph::GraphTensor(
+                runtime_,
+                output.greedy_token_id,
+                infinilm::execution::graph::GraphTensor::SnapshotPolicy::kBlob);
+        }
         return std::shared_ptr<InfinilmModel::Output>(
             new InfinilmModel::Output{
                 infinilm::execution::graph::GraphTensor(
                     runtime_,
                     output.logits,
                     infinilm::execution::graph::GraphTensor::SnapshotPolicy::kBlob),
-                graph_hidden_states});
+                graph_hidden_states,
+                graph_greedy_token_id});
     }
 
     std::shared_ptr<InfinilmModel::Output> resume_output(const InfinilmModel::Output &output) {
@@ -107,10 +115,15 @@ protected:
         if (output.hidden_states) {
             hidden_states = output.hidden_states->resume_from_blob_(runtime_);
         }
+        infinilm::runtime::Tensor greedy_token_id;
+        if (output.greedy_token_id) {
+            greedy_token_id = output.greedy_token_id->resume_from_blob_(runtime_);
+        }
         return std::shared_ptr<InfinilmModel::Output>(
             new InfinilmModel::Output{
                 output.logits->resume_from_blob_(runtime_),
-                hidden_states});
+                hidden_states,
+                greedy_token_id});
     }
 
     std::shared_ptr<InfinilmModel> model_;

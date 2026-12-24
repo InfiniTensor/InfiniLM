@@ -759,6 +759,7 @@ void RankWorker::thread_loop() {
 
                         infinilm::runtime::Tensor logits;
                         infinilm::runtime::Tensor hidden_states;
+                        infinilm::runtime::Tensor greedy_token_id;
                         std::optional<infinilm::execution::graph::Graph::ExecutionReport> graph_execution;
                         auto effective_args = local_args;
                         std::shared_ptr<const nsa::Proof> nsa_proof;
@@ -878,6 +879,7 @@ void RankWorker::thread_loop() {
                                     graph_execution = graph->execution_report();
                                     logits = output->logits;
                                     hidden_states = output->hidden_states;
+                                    greedy_token_id = output->greedy_token_id;
                                 }
                             }
                             // Fall back to eager mode
@@ -1002,8 +1004,6 @@ void RankWorker::thread_loop() {
                                 const size_t logits_positions = batch_size * total_len;
                                 const bool logits_are_last_token_only = !sample_all_positions && logits_positions == n_req;
                                 const size_t n_out = sample_all_positions ? static_cast<size_t>(input_offsets[n_req]) : n_req;
-                                auto output_ids{infinilm::runtime::Tensor::empty(*runtime_, {n_out}, infinilm::runtime::DataType::kInt64)};
-
                                 const bool parameter_greedy = local_args.sampling_rows.has_value()
                                                                 ? std::all_of(local_args.sampling_rows->begin(),
                                                                               local_args.sampling_rows->end(),
@@ -1018,52 +1018,76 @@ void RankWorker::thread_loop() {
                                                        && logits_positions == n_out
                                                        && logits->is_contiguous()
                                                        && (sample_all_positions || logits_are_last_token_only);
-                                if (batch_greedy) {
-                                    float random_val = 0.0f;
+                                infinilm::runtime::Tensor output_ids;
+                                if (batch_greedy && n_out == 1 && greedy_token_id
+                                    && rank_info_.pp_size == 1) {
                                     if (!local_args.random_values.has_value()) {
-                                        for (size_t i{0}; i < n_out; ++i) {
-                                            random_val = std::uniform_real_distribution<float>(0, 1)(rng_);
-                                        }
+                                        (void)std::uniform_real_distribution<float>(0, 1)(rng_);
                                     }
-                                    sample_request_token(
-                                        *runtime_,
-                                        output_ids,
-                                        logits->view({logits_positions, vocab_size}),
-                                        random_val,
-                                        1.0f,
-                                        1,
-                                        1.0f);
+                                    if (!pinned_greedy_token_) {
+                                        pinned_greedy_token_ = runtime_->allocatePinnedHostMemory(sizeof(int64_t));
+                                    }
+                                    runtime_->memcpyD2H(pinned_greedy_token_->data(),
+                                                        greedy_token_id->data(),
+                                                        sizeof(int64_t));
+                                    runtime_->syncStream();
+                                    auto token_storage = std::make_shared<int64_t>(
+                                        *reinterpret_cast<const int64_t *>(pinned_greedy_token_->data()));
+                                    output_ids = infinilm::runtime::Tensor::from_blob(
+                                        token_storage.get(), {1},
+                                        infinilm::runtime::DataType::kInt64,
+                                        infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu},
+                                        std::move(token_storage));
                                 } else {
-                                    for (size_t i{0}; i < n_out; ++i) {
-                                        size_t score_idx = i;
-                                        if (!sample_all_positions && !logits_are_last_token_only) {
-                                            score_idx = static_cast<size_t>(input_offsets[i + 1] - 1);
-                                        }
-                                        auto score{logits->view({logits_positions, vocab_size})->narrow({{0, score_idx, 1}})->view({vocab_size})};
-                                        auto out{output_ids->narrow({{0, i, 1}})->view({})};
-                                        float random_val = local_args.random_values.has_value()
-                                                             ? local_args.random_values.value()[i]
-                                                             : std::uniform_real_distribution<float>(0, 1)(rng_);
-                                        if (local_args.sampling_rows.has_value()) {
-                                            std::tie(temperature, top_p, top_k) = local_args.sampling_rows.value()[i];
+                                    output_ids = infinilm::runtime::Tensor::empty(
+                                        *runtime_, {n_out}, infinilm::runtime::DataType::kInt64);
+                                    if (batch_greedy) {
+                                        float random_val = 0.0f;
+                                        if (!local_args.random_values.has_value()) {
+                                            for (size_t i{0}; i < n_out; ++i) {
+                                                random_val = std::uniform_real_distribution<float>(0, 1)(rng_);
+                                            }
                                         }
                                         sample_request_token(
                                             *runtime_,
-                                            out, score, random_val, top_p, top_k, temperature);
+                                            output_ids,
+                                            logits->view({logits_positions, vocab_size}),
+                                            random_val,
+                                            1.0f,
+                                            1,
+                                            1.0f);
+                                    } else {
+                                        for (size_t i{0}; i < n_out; ++i) {
+                                            size_t score_idx = i;
+                                            if (!sample_all_positions && !logits_are_last_token_only) {
+                                                score_idx = static_cast<size_t>(input_offsets[i + 1] - 1);
+                                            }
+                                            auto score{logits->view({logits_positions, vocab_size})->narrow({{0, score_idx, 1}})->view({vocab_size})};
+                                            auto out{output_ids->narrow({{0, i, 1}})->view({})};
+                                            float random_val = local_args.random_values.has_value()
+                                                                 ? local_args.random_values.value()[i]
+                                                                 : std::uniform_real_distribution<float>(0, 1)(rng_);
+                                            if (local_args.sampling_rows.has_value()) {
+                                                std::tie(temperature, top_p, top_k) = local_args.sampling_rows.value()[i];
+                                            }
+                                            sample_request_token(
+                                                *runtime_,
+                                                out, score, random_val, top_p, top_k, temperature);
+                                        }
                                     }
+
+                                    if (rank_info_.pp_size > 1) {
+                                        infinilm::engine::distributed::send(
+                                            *runtime_,
+                                            output_ids,
+                                            0,
+                                            rank_info_.world_comm);
+                                    }
+
+                                    output_ids = output_ids->to(*runtime_, infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
+
+                                    runtime_->syncStream();
                                 }
-
-                                if (rank_info_.pp_size > 1) {
-                                    infinilm::engine::distributed::send(
-                                        *runtime_,
-                                        output_ids,
-                                        0,
-                                        rank_info_.world_comm);
-                                }
-
-                                output_ids = output_ids->to(*runtime_, infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
-
-                                runtime_->syncStream();
                                 if (nsa_pool_epoch_) {
                                     model_->finish_paged_owner(true);
                                     forward_context_.nsa_owner.reset();

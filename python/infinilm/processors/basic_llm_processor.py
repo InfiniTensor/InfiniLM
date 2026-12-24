@@ -293,7 +293,13 @@ class BasicLLMProcessor(InfinilmProcessor):
             raise RuntimeError(
                 "build_model_inputs called with empty scheduled_requests"
             )
-        if len(reqs) == 1 and scheduler_output.num_decode_requests == 1:
+        if (
+            len(reqs) == 1
+            and scheduler_output.num_decode_requests == 1
+            and len(reqs[0].slot_mapping) == 1
+        ):
+            import numpy as np
+
             req = reqs[0]
             seq_len = req.get_total_length()
             last_token = (
@@ -301,10 +307,88 @@ class BasicLLMProcessor(InfinilmProcessor):
                 if req.generated_token_ids
                 else req.prompt_token_ids[-1]
             )
-            offsets_t = getattr(self, "_cached_b1_input_offsets", None)
-            if offsets_t is None:
-                offsets_t = infinicore.from_list([0, 1], dtype=infinicore.int32)
-                self._cached_b1_input_offsets = offsets_t
+            b1_state = getattr(self, "_cached_b1_decode_state", None)
+            if b1_state is None:
+                arr_ids = np.empty((1, 1), dtype=np.int64)
+                arr_pos = np.empty((1,), dtype=np.int64)
+                arr_past = np.empty((1,), dtype=np.int32)
+                arr_total = np.empty((1,), dtype=np.int32)
+                arr_cu = np.array([0, 0], dtype=np.int32)
+                arr_slot = np.empty((1,), dtype=np.int64)
+                cpu_dev = infinicore.device("cpu", 0)
+                b1_state = (
+                    arr_ids,
+                    infinicore.from_blob(
+                        arr_ids.ctypes.data,
+                        (1, 1),
+                        dtype=infinicore.int64,
+                        device=cpu_dev,
+                        owner=arr_ids,
+                    ),
+                    arr_pos,
+                    infinicore.from_blob(
+                        arr_pos.ctypes.data,
+                        (1,),
+                        dtype=infinicore.int64,
+                        device=cpu_dev,
+                        owner=arr_pos,
+                    ),
+                    arr_past,
+                    infinicore.from_blob(
+                        arr_past.ctypes.data,
+                        (1,),
+                        dtype=infinicore.int32,
+                        device=cpu_dev,
+                        owner=arr_past,
+                    ),
+                    arr_total,
+                    infinicore.from_blob(
+                        arr_total.ctypes.data,
+                        (1,),
+                        dtype=infinicore.int32,
+                        device=cpu_dev,
+                        owner=arr_total,
+                    ),
+                    infinicore.from_list([0, 1], dtype=infinicore.int32),
+                    arr_cu,
+                    infinicore.from_blob(
+                        arr_cu.ctypes.data,
+                        (2,),
+                        dtype=infinicore.int32,
+                        device=cpu_dev,
+                        owner=arr_cu,
+                    ),
+                    arr_slot,
+                    infinicore.from_blob(
+                        arr_slot.ctypes.data,
+                        (1,),
+                        dtype=infinicore.int64,
+                        device=cpu_dev,
+                        owner=arr_slot,
+                    ),
+                )
+                self._cached_b1_decode_state = b1_state
+            (
+                arr_ids,
+                t_ids,
+                arr_pos,
+                t_pos,
+                arr_past,
+                t_past,
+                arr_total,
+                t_total,
+                offsets_t,
+                arr_cu,
+                t_cu,
+                arr_slot,
+                t_slot,
+            ) = b1_state
+            arr_ids[0, 0] = last_token
+            arr_pos[0] = seq_len - 1
+            arr_past[0] = req.num_local_cached_tokens
+            arr_total[0] = seq_len
+            arr_cu[1] = seq_len
+            arr_slot[0] = req.slot_mapping[0]
             bt_key = tuple(req.block_table)
             cached_bt = getattr(self, "_cached_b1_block_table", None)
             if cached_bt is not None and cached_bt[0] == bt_key:
@@ -313,26 +397,14 @@ class BasicLLMProcessor(InfinilmProcessor):
                 bt_t = infinicore.from_list([req.block_table], dtype=infinicore.int32)
                 self._cached_b1_block_table = (bt_key, bt_t)
             return {
-                "input_ids": infinicore.from_list(
-                    [[last_token]], dtype=infinicore.int64
-                ),
-                "position_ids": infinicore.from_list(
-                    [seq_len - 1], dtype=infinicore.int64
-                ),
-                "past_kv_lengths": infinicore.from_list(
-                    [req.num_local_cached_tokens], dtype=infinicore.int32
-                ),
-                "total_kv_lengths": infinicore.from_list(
-                    [seq_len], dtype=infinicore.int32
-                ),
+                "input_ids": t_ids,
+                "position_ids": t_pos,
+                "past_kv_lengths": t_past,
+                "total_kv_lengths": t_total,
                 "input_offsets": offsets_t,
-                "cu_seqlens": infinicore.from_list(
-                    [0, seq_len], dtype=infinicore.int32
-                ),
+                "cu_seqlens": t_cu,
                 "block_tables": bt_t,
-                "slot_mapping": infinicore.from_list(
-                    req.slot_mapping, dtype=infinicore.int64
-                ),
+                "slot_mapping": t_slot,
                 "temperature": temperature,
                 "top_k": top_k,
                 "top_p": top_p,

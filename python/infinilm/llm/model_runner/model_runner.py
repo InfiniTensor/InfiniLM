@@ -1,3 +1,4 @@
+import ctypes
 import logging
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -320,7 +321,22 @@ class ModelRunner:
             raise
         if self.pipeline_control is not None:
             self.pipeline_control.wait_forward()
-        sampled_tokens_list = sampled_tokens.to_numpy().tolist()
+        if (
+            sampled_tokens.device.type == "cpu"
+            and sampled_tokens.dtype == infinicore.int64
+            and sampled_tokens.is_contiguous()
+            and len(sampled_tokens.shape) == 1
+        ):
+            n_sampled = sampled_tokens.shape[0]
+            sampled_tokens_list = (
+                list(
+                    (ctypes.c_int64 * n_sampled).from_address(sampled_tokens.data_ptr())
+                )
+                if n_sampled > 0
+                else []
+            )
+        else:
+            sampled_tokens_list = sampled_tokens.to_numpy().tolist()
 
         return sampled_tokens_list
 

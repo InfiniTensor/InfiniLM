@@ -65,6 +65,10 @@ private:
         InfinilmModel::Input input;
         Compiled compiled;
         std::shared_ptr<std::vector<int32_t>> host_sequence_lengths;
+        // Optional 3-element int64 device buffer packing [input_ids, position_ids, slot_mapping]
+        // for b=1 single-axis decode so all 3 upload in a single 24-byte async H2D DMA.
+        infinilm::runtime::Tensor packed_i64_dev;
+        std::shared_ptr<infinilm::runtime::Memory> pinned_packed_i64;
         // Reusable pinned-host staging buffers for async H2D uploads and
         // host-side caches to skip unchanged metadata transfers.
         std::shared_ptr<infinilm::runtime::Memory> pinned_input_ids;

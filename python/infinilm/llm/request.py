@@ -168,6 +168,7 @@ class InferenceRequest:
         request_data: Optional[dict] = None,
         *,
         has_multimodal_inputs: bool = False,
+        stream: bool = True,
     ):
         self.arrival_time: float = arrival_time or time.time()
         self.finished_time: Optional[float] = None
@@ -250,6 +251,7 @@ class InferenceRequest:
         self.request_data: Optional[dict] = request_data
 
         # Async output & streaming
+        self.stream: bool = stream
         self._output_queue: Optional[janus.Queue] = None
         self._aborted: bool = False
         self._abort_enqueued: bool = False

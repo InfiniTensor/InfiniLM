@@ -76,6 +76,8 @@ public:
         infinilm::runtime::Tensor logits;
         /// Optional final hidden states, used by MTP/Eagle draft models.
         infinilm::runtime::Tensor hidden_states;
+        /// Optional graph-captured greedy argmax token ID (`[1]` int64) for b=1 decode.
+        infinilm::runtime::Tensor greedy_token_id;
     };
 
     virtual ~InfinilmModel() = default;

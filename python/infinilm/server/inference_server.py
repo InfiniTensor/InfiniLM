@@ -508,6 +508,7 @@ class InferenceServer:
                 request_data=data,
                 add_generation_prompt=bool(data.get("add_generation_prompt", True)),
                 chat_template_kwargs=data.get("chat_template_kwargs") or {},
+                stream=False,
             )
             parser = self._agent_parser(data, req)
 
@@ -661,6 +662,7 @@ class InferenceServer:
                 request_data=data,
                 add_generation_prompt=bool(data.get("add_generation_prompt", True)),
                 chat_template_kwargs=data.get("chat_template_kwargs") or {},
+                stream=False,
             )
 
             # Collect all generated tokens
@@ -812,6 +814,7 @@ class InferenceServer:
                 sampling_params=sampling_params,
                 request_id=request_id,
                 request_data=data,
+                stream=False,
             )
 
             output_text = ""

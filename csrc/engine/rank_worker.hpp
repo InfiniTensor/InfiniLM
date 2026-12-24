@@ -235,6 +235,7 @@ private:
 
     // Output (protected by mutex)
     Output output_;
+    std::shared_ptr<infinilm::runtime::Memory> pinned_greedy_token_;
 
     // Thread sync
     std::thread thread_;
