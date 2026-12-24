@@ -336,6 +336,14 @@ infinicore::Tensor DeepseekV4MoE::forward(infinicore::Tensor hidden, const std::
             const char *env = std::getenv("INFINI_ROUTE_ROWS_MAX");
             return env != nullptr ? static_cast<size_t>(std::strtoull(env, nullptr, 10)) : size_t{8192};
         }();
+        static const size_t kTcuMinTokens = []() -> size_t {
+            const char *env = std::getenv("INFINI_DSV4_MOE_TCU_MIN_TOKENS");
+            if (env != nullptr && env[0] != '\0') {
+                return static_cast<size_t>(std::max(0, std::atoi(env)));
+            }
+            return 1;
+        }();
+        const bool need_mix = (tokens < kTcuMinTokens);
         if (!router_host_forced && rows_cap <= route_rows_max
             && device_moe_route(router_out,
                                 bias_t ? &bias_t : nullptr,
@@ -348,15 +356,9 @@ infinicore::Tensor DeepseekV4MoE::forward(infinicore::Tensor hidden, const std::
                                 renormalize_,
                                 routed_scale_,
                                 rows_cap,
-                                routed)) {
+                                routed,
+                                need_mix)) {
             const size_t local_experts = w1_packed_->size(0);
-            static const size_t kTcuMinTokens = []() -> size_t {
-                const char *env = std::getenv("INFINI_DSV4_MOE_TCU_MIN_TOKENS");
-                if (env != nullptr && env[0] != '\0') {
-                    return static_cast<size_t>(std::max(0, std::atoi(env)));
-                }
-                return 1;
-            }();
 
             if (tokens >= kTcuMinTokens) {
                 // Download only local_experts int32s (128 B) BEFORE allocating any CPU tensor
@@ -387,18 +389,23 @@ infinicore::Tensor DeepseekV4MoE::forward(infinicore::Tensor hidden, const std::
                 auto tokens_per_experts = upload_i32(h_counts, {local_experts}, infinicore::Device::cpu());
                 infinicore::context::setDevice(device);
 
-                infinicore::Tensor packed_act;
+                auto act_i8 = infinicore::Tensor::empty({live_rows, hidden_}, infinicore::DataType::I8, device);
+                auto act_scale = infinicore::Tensor::empty({live_rows, size_t{1}}, infinicore::DataType::F32, device);
+                static const bool unfused_gather = std::getenv("INFINI_DSV4_MOE_UNFUSED_GATHER") != nullptr;
                 {
                     GpuScope gather_scope(GpuBucket::FfnQuant);
                     RouteRange gather_range("moe_route_gather");
-                    auto row_token_live = routed.row_token->narrow({{0, 0, live_rows}});
-                    packed_act = infinicore::op::embedding(row_token_live, x);
-                }
-                auto act_i8 = infinicore::Tensor::empty({live_rows, hidden_}, infinicore::DataType::I8, device);
-                auto act_scale = infinicore::Tensor::empty({live_rows, size_t{1}}, infinicore::DataType::F32, device);
-                {
-                    GpuScope quant_scope(GpuBucket::FfnQuant);
-                    infinicore::op::per_channel_quant_i8_(packed_act, act_i8, act_scale);
+                    if (unfused_gather
+                        || !((routed.tok_slot
+                              && device_moe_expand_quant_i8(x, routed.tok_slot, tokens, topk_, act_i8, act_scale))
+                             || device_moe_gather_quant_i8(x, routed.row_token, live_rows, act_i8, act_scale))) {
+                        infinicore::Tensor packed_act;
+                        if (!device_moe_gather_bf16(x, routed.row_token, live_rows, packed_act)) {
+                            auto row_token_live = routed.row_token->narrow({{0, 0, live_rows}});
+                            packed_act = infinicore::op::embedding(row_token_live, x);
+                        }
+                        infinicore::op::per_channel_quant_i8_(packed_act, act_i8, act_scale);
+                    }
                 }
                 auto gate = infinicore::Tensor::empty({live_rows, intermediate_}, dtype, device);
                 auto up = infinicore::Tensor::empty({live_rows, intermediate_}, dtype, device);
@@ -425,7 +432,10 @@ infinicore::Tensor DeepseekV4MoE::forward(infinicore::Tensor hidden, const std::
                 {
                     GpuScope scatter_scope(GpuBucket::FfnScatter);
                     RouteRange scatter_range("moe_route_scatter");
-                    if (!device_moe_scatter_add(down, routed.row_token, routed.row_weight, routed.counts, tokens, local_experts, acc)) {
+                    const bool ok = (routed.tok_slot && routed.tok_weight
+                                     && device_moe_scatter_add_v2(down, routed.tok_slot, routed.tok_weight, tokens, topk_, acc))
+                        || device_moe_scatter_add(down, routed.row_token, routed.row_weight, routed.counts, tokens, local_experts, acc);
+                    if (!ok) {
                         acc = infinicore::Tensor::zeros({tokens, hidden_}, dtype, device);
                     }
                 }

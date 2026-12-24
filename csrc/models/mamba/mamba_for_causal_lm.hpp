@@ -9,16 +9,27 @@
 #include "infinicore/nn/rmsnorm.hpp"
 #include "infinicore/ops.hpp"
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace infinilm::models::mamba {
+
+struct MambaStepMeta {
+    std::optional<infinicore::Tensor> cu_seqlens;
+    std::optional<infinicore::Tensor> init_state_indices;
+    std::optional<infinicore::Tensor> final_state_indices;
+    bool indexed_pool = false;
+    bool is_decode = false;
+    size_t num_requests = 1;
+};
 
 class MambaMixer : public infinicore::nn::Module {
 public:
     MambaMixer(std::shared_ptr<infinilm::config::ModelConfig> config,
                size_t layer_idx,
                const infinicore::Device &device);
-    infinicore::Tensor forward(const infinicore::Tensor &hidden_states) const;
+    infinicore::Tensor forward(const infinicore::Tensor &hidden_states,
+                               const MambaStepMeta &meta) const;
 
 private:
     size_t layer_idx_;
@@ -42,7 +53,8 @@ public:
     MambaBlock(std::shared_ptr<infinilm::config::ModelConfig> config,
                size_t layer_idx,
                const infinicore::Device &device);
-    infinicore::Tensor forward(const infinicore::Tensor &hidden_states) const;
+    infinicore::Tensor forward(const infinicore::Tensor &hidden_states,
+                               const MambaStepMeta &meta) const;
 
 private:
     INFINICORE_NN_MODULE(infinicore::nn::RMSNorm, norm);

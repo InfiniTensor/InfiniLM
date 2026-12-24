@@ -11,6 +11,7 @@
 #include "infinicore/ops/rms_norm.hpp"
 #include "infinicore/ops/softmax.hpp"
 
+#include <infinirt.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -337,19 +338,26 @@ infinicore::Tensor DeepseekV4Attention::forward(infinicore::Tensor hidden,
         kv = apply_rope(kv, positions, rope_cache_, head_dim_ - rope_dim_, rope_dim_, false);
     }
 
-    for (size_t r = 0; r < num_reqs; ++r) {
-        const size_t off = req_offsets[r];
-        const size_t n = req_offsets[r + 1] - off;
-        if (n == 0) {
-            continue;
-        }
-        const size_t slot_base = req_slots[r] * slot_cap;
-        int64_t origin = 0;
-        if (contiguous_span(positions, off, n, &origin)) {
-            copy_rows(swa_cache, slot_base + static_cast<size_t>(origin), kv, off, n);
-        } else {
-            for (size_t t = off; t < off + n; ++t) {
-                copy_last_row(swa_cache, slot_base + static_cast<size_t>(positions[t]), kv, t);
+    {
+        infinirt_prof::ScopedEvent _prof_kv(
+            INFINI_PROF_STATE_CACHE, INFINI_PROF_LAYER_RUNTIME,
+            INFINI_PROF_TS_STEADY_CLOCK, -1,
+            static_cast<int32_t>(tokens), static_cast<int32_t>(num_reqs),
+            static_cast<int32_t>(slot_cap), 0u, "dsv4_swa_kv_cache_update");
+        for (size_t r = 0; r < num_reqs; ++r) {
+            const size_t off = req_offsets[r];
+            const size_t n = req_offsets[r + 1] - off;
+            if (n == 0) {
+                continue;
+            }
+            const size_t slot_base = req_slots[r] * slot_cap;
+            int64_t origin = 0;
+            if (contiguous_span(positions, off, n, &origin)) {
+                copy_rows(swa_cache, slot_base + static_cast<size_t>(origin), kv, off, n);
+            } else {
+                for (size_t t = off; t < off + n; ++t) {
+                    copy_last_row(swa_cache, slot_base + static_cast<size_t>(positions[t]), kv, t);
+                }
             }
         }
     }
@@ -551,108 +559,131 @@ infinicore::Tensor DeepseekV4Attention::forward(infinicore::Tensor hidden,
         }
     }
 
-    infinicore::Tensor packed;
-    std::vector<size_t> starts(tokens, 0);
-    std::vector<size_t> lens(tokens, 0);
-    {
-        GpuScope pack_scope(GpuBucket::AttnPack);
-        size_t packed_rows = 0;
-        std::vector<size_t> swa_at(tokens, 0);
-        std::vector<size_t> swa_n(tokens, 0);
-        std::vector<size_t> cmp_at(tokens, 0);
-        std::vector<size_t> cmp_n(tokens, 0);
-        for (size_t r = 0; r < num_reqs; ++r) {
-            const size_t slot_base = req_slots[r] * slot_cap;
-            const size_t cmp_slot_base = req_slots[r] * cmp_slot_cap;
-            for (size_t t = req_offsets[r]; t < req_offsets[r + 1]; ++t) {
-                const int64_t pos = positions[t];
-                const int64_t begin = std::max<int64_t>(0, pos - sliding_window_ + 1);
-                swa_at[t] = slot_base + static_cast<size_t>(begin);
-                swa_n[t] = static_cast<size_t>(pos - begin + 1);
-                packed_rows += swa_n[t];
-                if (compressor_) {
-                    int64_t count = (pos + 1) / ratio;
-                    int64_t keep = count;
-                    if (index_topk_ > 0 && keep > index_topk_) {
-                        keep = index_topk_;
-                    }
-                    cmp_at[t] = cmp_slot_base + static_cast<size_t>(count - keep);
-                    cmp_n[t] = static_cast<size_t>(keep);
-                    packed_rows += cmp_n[t];
+    std::vector<size_t> swa_at(tokens, 0);
+    std::vector<size_t> swa_n(tokens, 0);
+    std::vector<size_t> cmp_at(tokens, 0);
+    std::vector<size_t> cmp_n(tokens, 0);
+    size_t packed_rows = 0;
+    bool all_div6 = (num_reqs > 0);
+    bool all_div3 = (num_reqs > 0);
+    bool all_div2 = (num_reqs > 0);
+    for (size_t r = 0; r < num_reqs; ++r) {
+        const size_t req_len = req_offsets[r + 1] - req_offsets[r];
+        if (req_len == 0 || (req_len % 6) != 0) all_div6 = false;
+        if (req_len == 0 || (req_len % 3) != 0) all_div3 = false;
+        if (req_len == 0 || (req_len % 2) != 0) all_div2 = false;
+        const size_t slot_base = req_slots[r] * slot_cap;
+        const size_t cmp_slot_base = req_slots[r] * cmp_slot_cap;
+        for (size_t t = req_offsets[r]; t < req_offsets[r + 1]; ++t) {
+            if (t > req_offsets[r] && positions[t] != positions[t - 1] + 1) {
+                all_div6 = false;
+                all_div3 = false;
+                all_div2 = false;
+            }
+            const int64_t pos = positions[t];
+            const int64_t begin = std::max<int64_t>(0, pos - sliding_window_ + 1);
+            swa_at[t] = slot_base + static_cast<size_t>(begin);
+            swa_n[t] = static_cast<size_t>(pos - begin + 1);
+            packed_rows += swa_n[t];
+            if (compressor_) {
+                int64_t count = (pos + 1) / ratio;
+                int64_t keep = count;
+                if (index_topk_ > 0 && keep > index_topk_) {
+                    keep = index_topk_;
                 }
+                cmp_at[t] = cmp_slot_base + static_cast<size_t>(count - keep);
+                cmp_n[t] = static_cast<size_t>(keep);
+                packed_rows += cmp_n[t];
             }
         }
-        if (packed_rows == 0) {
-            throw std::runtime_error("deepseek_v4 attention: no keys for FlashMLA");
-        }
-        packed = infinicore::Tensor::empty({packed_rows, head_dim_}, dtype, device);
-        size_t cursor = 0;
-        infinicore::Tensor compressed_cache;
-        if (compressor_) {
-            compressed_cache = cache_slot(layer_idx_, kCompressedCacheSlot);
-        }
-        static const bool pack_host_forced = std::getenv("INFINI_ATTN_PACK_HOST") != nullptr;
-        bool packed_on_device = false;
-        if (!pack_host_forced) {
-            // Row layout first (starts/lens), then one gather launch for every
-            // token's window rows; the loop below is the per-copy reference.
-            for (size_t t = 0; t < tokens; ++t) {
-                starts[t] = cursor;
-                lens[t] = swa_n[t] + cmp_n[t];
-                cursor += lens[t];
-            }
-            packed_on_device = device_attn_pack(packed, swa_cache, compressor_ ? &compressed_cache : nullptr,
-                                                starts, swa_at, swa_n, cmp_at, cmp_n);
-        }
-        if (!packed_on_device) {
-            cursor = 0;
-            for (size_t t = 0; t < tokens; ++t) {
-                starts[t] = cursor;
-                copy_rows(packed, cursor, swa_cache, swa_at[t], swa_n[t]);
-                cursor += swa_n[t];
-                if (cmp_n[t] > 0) {
-                    copy_rows(packed, cursor, compressed_cache, cmp_at[t], cmp_n[t]);
-                    cursor += cmp_n[t];
-                }
-                lens[t] = cursor - starts[t];
-            }
-        }
+    }
+    if (packed_rows == 0) {
+        throw std::runtime_error("deepseek_v4 attention: no keys for FlashMLA");
+    }
+    infinicore::Tensor compressed_cache;
+    if (compressor_) {
+        compressed_cache = cache_slot(layer_idx_, kCompressedCacheSlot);
     }
     auto query = q->contiguous();
     auto sink = attn_sink_->contiguous();
     auto attn = infinicore::Tensor::empty({tokens, local_heads_, head_dim_}, dtype, device);
-    {
-    GpuScope flash_scope(GpuBucket::AttnFlash);
-    if (device.getType() == infinicore::Device::Type::ILUVATAR) {
-        std::vector<int32_t> row_starts(tokens);
-        std::vector<int32_t> row_lens(tokens);
-        for (size_t t = 0; t < tokens; ++t) {
-            row_starts[t] = static_cast<int32_t>(starts[t]);
-            row_lens[t] = static_cast<int32_t>(lens[t]);
-        }
-        auto &timer = flash_mla_timer();
-        if (timer.enabled) {
-            double rows = 0.0;
-            for (const auto len : row_lens) {
-                rows += static_cast<double>(len);
-            }
-            const auto begin = std::chrono::steady_clock::now();
-            infinicore::op::flash_mla_(attn, query, packed, sink, scale_, row_starts, row_lens);
-            const auto end = std::chrono::steady_clock::now();
-            timer.add(tokens,
-                      std::chrono::duration<double, std::milli>(end - begin).count(),
-                      2.0 * static_cast<double>(local_heads_) * static_cast<double>(head_dim_) * rows);
-        } else {
-            infinicore::op::flash_mla_(attn, query, packed, sink, scale_, row_starts, row_lens);
-        }
-    } else {
-        for (size_t t = 0; t < tokens; ++t) {
-            auto q_t = query->narrow({{0, t, 1}})->contiguous()->view({local_heads_, head_dim_});
-            auto k_t = packed->narrow({{0, starts[t], lens[t]}})->contiguous()->view({lens[t], head_dim_});
-            auto out_t = attend_heads(q_t, k_t, scale_, sink);
-            attn->narrow({{0, t, 1}})->view({local_heads_, head_dim_})->copy_from(out_t);
-        }
+
+    static const bool legacy_mla_forced = std::getenv("INFINI_FLASH_MLA_LEGACY") != nullptr;
+    bool flash_done = false;
+    if (!legacy_mla_forced && device.getType() == infinicore::Device::Type::ILUVATAR) {
+        GpuScope flash_scope(GpuBucket::AttnFlash);
+        const int tok_group = all_div6 ? 6 : (all_div3 ? 3 : (all_div2 ? 2 : 1));
+        flash_done = device_flash_mla_tcu(
+            attn, query, swa_cache, compressor_ ? &compressed_cache : nullptr,
+            sink, swa_at, swa_n, cmp_at, cmp_n, tok_group, scale_);
     }
+
+    if (!flash_done) {
+        infinicore::Tensor packed;
+        std::vector<size_t> starts(tokens, 0);
+        std::vector<size_t> lens(tokens, 0);
+        {
+            GpuScope pack_scope(GpuBucket::AttnPack);
+            packed = infinicore::Tensor::empty({packed_rows, head_dim_}, dtype, device);
+            size_t cursor = 0;
+            static const bool pack_host_forced = std::getenv("INFINI_ATTN_PACK_HOST") != nullptr;
+            bool packed_on_device = false;
+            if (!pack_host_forced) {
+                for (size_t t = 0; t < tokens; ++t) {
+                    starts[t] = cursor;
+                    lens[t] = swa_n[t] + cmp_n[t];
+                    cursor += lens[t];
+                }
+                packed_on_device = device_attn_pack(packed, swa_cache, compressor_ ? &compressed_cache : nullptr,
+                                                    starts, swa_at, swa_n, cmp_at, cmp_n);
+            }
+            if (!packed_on_device) {
+                cursor = 0;
+                for (size_t t = 0; t < tokens; ++t) {
+                    starts[t] = cursor;
+                    copy_rows(packed, cursor, swa_cache, swa_at[t], swa_n[t]);
+                    cursor += swa_n[t];
+                    if (cmp_n[t] > 0) {
+                        copy_rows(packed, cursor, compressed_cache, cmp_at[t], cmp_n[t]);
+                        cursor += cmp_n[t];
+                    }
+                    lens[t] = cursor - starts[t];
+                }
+            }
+        }
+        {
+        GpuScope flash_scope(GpuBucket::AttnFlash);
+        if (device.getType() == infinicore::Device::Type::ILUVATAR) {
+            std::vector<int32_t> row_starts(tokens);
+            std::vector<int32_t> row_lens(tokens);
+            for (size_t t = 0; t < tokens; ++t) {
+                row_starts[t] = static_cast<int32_t>(starts[t]);
+                row_lens[t] = static_cast<int32_t>(lens[t]);
+            }
+            auto &timer = flash_mla_timer();
+            if (timer.enabled) {
+                double rows = 0.0;
+                for (const auto len : row_lens) {
+                    rows += static_cast<double>(len);
+                }
+                const auto begin = std::chrono::steady_clock::now();
+                infinicore::op::flash_mla_(attn, query, packed, sink, scale_, row_starts, row_lens);
+                const auto end = std::chrono::steady_clock::now();
+                timer.add(tokens,
+                          std::chrono::duration<double, std::milli>(end - begin).count(),
+                          2.0 * static_cast<double>(local_heads_) * static_cast<double>(head_dim_) * rows);
+            } else {
+                infinicore::op::flash_mla_(attn, query, packed, sink, scale_, row_starts, row_lens);
+            }
+        } else {
+            for (size_t t = 0; t < tokens; ++t) {
+                auto q_t = query->narrow({{0, t, 1}})->contiguous()->view({local_heads_, head_dim_});
+                auto k_t = packed->narrow({{0, starts[t], lens[t]}})->contiguous()->view({lens[t], head_dim_});
+                auto out_t = attend_heads(q_t, k_t, scale_, sink);
+                attn->narrow({{0, t, 1}})->view({local_heads_, head_dim_})->copy_from(out_t);
+            }
+        }
+        }
     }
 
     infinicore::Tensor out;

@@ -153,22 +153,25 @@ std::vector<int64_t> DeepseekV4DecoderLayer::sample_dspark_blocks(infinicore::Te
         auto id_t = ids->narrow({{0, i, 1}})->view({batch});
         auto embed = markov_head_->embed_tensor(id_t);
         auto bias = markov_head_->bias(embed)->contiguous();
-        infinicore::Tensor step_logits;
-        if (batch == 1) {
-            step_logits = logits->narrow({{0, i, 1}})->contiguous();
-        } else {
-            std::vector<infinicore::Tensor> rows;
-            rows.reserve(batch);
-            for (size_t b = 0; b < batch; ++b) {
-                rows.push_back(logits->narrow({{0, b * bs + i, 1}}));
+        auto dst_step = ids->narrow({{0, i + 1, 1}})->view({batch});
+        if (!device_markov_add_argmax_bf16(logits, bias, batch, bs, i, dst_step)) {
+            infinicore::Tensor step_logits;
+            if (batch == 1) {
+                step_logits = logits->narrow({{0, i, 1}})->contiguous();
+            } else {
+                std::vector<infinicore::Tensor> rows;
+                rows.reserve(batch);
+                for (size_t b = 0; b < batch; ++b) {
+                    rows.push_back(logits->narrow({{0, b * bs + i, 1}}));
+                }
+                step_logits = infinicore::op::cat(rows, 0)->contiguous();
             }
-            step_logits = infinicore::op::cat(rows, 0)->contiguous();
-        }
-        auto scored = infinicore::op::add(step_logits, bias)->contiguous();
-        for (size_t b = 0; b < batch; ++b) {
-            auto row = scored->narrow({{0, b, 1}})->view({vocab});
-            auto dst = ids->narrow({{0, i + 1, 1}, {1, b, 1}})->view({});
-            infinicore::op::random_sample_(dst, row, 0.0f, 1.0f, 1, 1.0f);
+            auto scored = infinicore::op::add(step_logits, bias)->contiguous();
+            for (size_t b = 0; b < batch; ++b) {
+                auto row = scored->narrow({{0, b, 1}})->view({vocab});
+                auto dst = ids->narrow({{0, i + 1, 1}, {1, b, 1}})->view({});
+                infinicore::op::random_sample_(dst, row, 0.0f, 1.0f, 1, 1.0f);
+            }
         }
     }
     const auto step_major = download_i64(ids);

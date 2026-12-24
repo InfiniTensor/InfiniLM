@@ -1,3 +1,6 @@
+import atexit
+import collections
+import json
 import logging
 import os
 import time
@@ -43,6 +46,121 @@ def _nvtx_range_pop() -> None:
         _nvtx_lib.nvtxRangePop()
 
 
+# Unified low-perturbation lock-free ring-buffer special profiler (Metrics 11 & 12):
+#   INFINI_SPEC_PROF=off|full|sample (alias: INFINILM_SPEC_PROF)
+#   INFINI_SPEC_PROF_SAMPLE_RATE=16  (sample 1 of N steps when mode == sample)
+#   INFINI_SPEC_PROF_OUT=<path.jsonl> (C++ libinfinirt unified ring-buffer + .summary.json)
+#   INFINILM_SPEC_PROF_IXSYS_SAMPLE=1 (optional cudaProfilerStart/Stop step-sampling for ixsys)
+class _SpecProfiler:
+    __slots__ = ("mode", "sample_rate", "ixsys_sample", "_cudart", "_rt", "_step_rec")
+
+    def __init__(self) -> None:
+        raw = (
+            os.environ.get("INFINI_SPEC_PROF")
+            or os.environ.get("INFINILM_SPEC_PROF")
+            or ""
+        ).strip().lower()
+        self.mode = raw if raw in ("full", "sample") else ""
+        self.sample_rate = max(
+            1,
+            int(
+                os.environ.get("INFINI_SPEC_PROF_SAMPLE_RATE")
+                or os.environ.get("INFINILM_SPEC_PROF_SAMPLE_RATE")
+                or "16"
+            ),
+        )
+        self.ixsys_sample = os.environ.get("INFINILM_SPEC_PROF_IXSYS_SAMPLE", "") == "1"
+        self._cudart = None
+        self._rt = None
+        self._step_rec = False
+        if self.mode:
+            import ctypes
+
+            for lib_path in (
+                "/root/.infini/lib/libinfinirt.so",
+                "libinfinirt.so",
+            ):
+                try:
+                    rt = ctypes.CDLL(lib_path)
+                    rt.infinirtSpecProfBeginStep.argtypes = [
+                        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_uint32)
+                    ]
+                    rt.infinirtSpecProfBeginStep.restype = ctypes.c_int
+                    rt.infinirtSpecProfEndStep.argtypes = [
+                        ctypes.c_uint32, ctypes.c_uint64, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int
+                    ]
+                    rt.infinirtSpecProfEndStep.restype = None
+                    rt.infinirtSpecProfNowNs.argtypes = []
+                    rt.infinirtSpecProfNowNs.restype = ctypes.c_uint64
+                    rt.infinirtSpecProfRecord.argtypes = [
+                        ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint8, ctypes.c_int,
+                        ctypes.c_uint64, ctypes.c_uint64,
+                        ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+                        ctypes.c_uint32, ctypes.c_char_p,
+                    ]
+                    rt.infinirtSpecProfRecord.restype = None
+                    rt.infinirtSpecProfFlush.argtypes = []
+                    rt.infinirtSpecProfFlush.restype = None
+                    import atexit
+                    atexit.register(rt.infinirtSpecProfFlush)
+                    self._rt = rt
+                    break
+                except OSError:
+                    continue
+            if self.ixsys_sample:
+                try:
+                    self._cudart = ctypes.CDLL("/usr/local/corex/lib64/libcudart.so")
+                except OSError:
+                    self._cudart = None
+
+    def begin_step(self, is_prefill: bool, num_reqs: int, max_seq: int) -> tuple[bool, int, int]:
+        if self._rt is None:
+            self._step_rec = False
+            return False, 0, 0
+        import ctypes
+        step_id = ctypes.c_uint32(0)
+        rec = self._rt.infinirtSpecProfBeginStep(
+            1 if is_prefill else 0, num_reqs, max_seq, ctypes.byref(step_id)
+        )
+        self._step_rec = bool(rec)
+        if not rec:
+            return False, int(step_id.value), 0
+        t0_ns = int(self._rt.infinirtSpecProfNowNs())
+        return True, int(step_id.value), t0_ns
+
+    def end_step(self, step_id: int, t0_ns: int, is_prefill: bool,
+                 num_reqs: int, out_tokens: int, max_seq: int) -> None:
+        self._step_rec = False
+        if self._rt is not None:
+            self._rt.infinirtSpecProfEndStep(
+                step_id, t0_ns, 1 if is_prefill else 0, num_reqs, out_tokens, max_seq
+            )
+
+    def now_ns(self) -> int:
+        return int(self._rt.infinirtSpecProfNowNs()) if self._rt is not None else 0
+
+    def record_mtp(self, t0_ns: int, num_reqs: int, chain_len: int, accepted_tokens: int, tag: bytes) -> None:
+        if self._rt is None:
+            return
+        t1_ns = int(self._rt.infinirtSpecProfNowNs())
+        dur_ns = max(0, t1_ns - t0_ns)
+        # INFINI_PROF_MTP_BRANCH=2, LAYER_RUNTIME=0, TS_STEADY_CLOCK=0
+        self._rt.infinirtSpecProfRecord(
+            2, 0, 0, 0, t0_ns, dur_ns, num_reqs, chain_len, accepted_tokens, 1, tag
+        )
+
+    def start_ixsys(self) -> None:
+        if self._cudart is not None:
+            self._cudart.cudaProfilerStart()
+
+    def stop_ixsys(self) -> None:
+        if self._cudart is not None:
+            self._cudart.cudaProfilerStop()
+
+
+_spec_prof = _SpecProfiler()
+
+
 @dataclass
 class KVConnectorOutput:
     finished_sending: set[str] | None = None
@@ -69,6 +187,7 @@ class ModelRunner:
     def __init__(self, config: EngineConfig, initialize_processor: bool = True):
         self.config = config
         self._closed = False
+        self._dspark_pending_drafts: dict[str, tuple[int, list[int]]] = {}
         self.kv_transfer_config = config.kv_transfer_config
         logger.info(f"kv_transfer_config: {self.kv_transfer_config}")
 
@@ -212,14 +331,47 @@ class ModelRunner:
         sampled_tokens_list = []
         kv_connector_output = None
 
-        if self.kv_connector is None:
-            sampled_tokens_list = self._model_forward(scheduler_output)
-        else:
-            with self.maybe_get_kv_connector_output(
-                scheduler_output,
-            ) as kv_connector_output:
-                if scheduler_output.num_requests > 0:
-                    sampled_tokens_list = self._model_forward(scheduler_output)
+        rec = False
+        step_id = 0
+        t0_ns = 0
+        if _spec_prof.mode:
+            max_seq_in = max(
+                (r.get_total_length() for r in scheduler_output.scheduled_requests),
+                default=0,
+            )
+            rec, step_id, t0_ns = _spec_prof.begin_step(
+                scheduler_output.is_prefill, scheduler_output.num_requests, max_seq_in
+            )
+            if rec:
+                if _spec_prof.ixsys_sample:
+                    _spec_prof.start_ixsys()
+                _nvtx_range_push("spec_prefill" if scheduler_output.is_prefill else "spec_decode")
+
+        try:
+            if self.kv_connector is None:
+                sampled_tokens_list = self._model_forward(scheduler_output)
+            else:
+                with self.maybe_get_kv_connector_output(
+                    scheduler_output,
+                ) as kv_connector_output:
+                    if scheduler_output.num_requests > 0:
+                        sampled_tokens_list = self._model_forward(scheduler_output)
+        finally:
+            if rec:
+                _nvtx_range_pop()
+                if _spec_prof.ixsys_sample:
+                    _spec_prof.stop_ixsys()
+                out_toks = sum(
+                    len(x) if isinstance(x, list) else 1 for x in sampled_tokens_list
+                )
+                max_seq = max(
+                    (r.get_total_length() for r in scheduler_output.scheduled_requests),
+                    default=0,
+                )
+                _spec_prof.end_step(
+                    step_id, t0_ns, scheduler_output.is_prefill,
+                    scheduler_output.num_requests, out_toks, max_seq,
+                )
 
         #  model_runner_output
         req_ids = []
@@ -233,6 +385,17 @@ class ModelRunner:
         )
 
     def _model_forward(self, scheduler_output):
+        # Fast path: single-forward fused DeepSeek-V4 DSpark MTP verify+draft.
+        # Skips building throwaway B-token decode tensors in processor.build_model_inputs.
+        if (
+            self.speculative_runner is None
+            and self._use_deepseek_dspark(scheduler_output)
+            and not os.environ.get("INFINI_DSV4_MTP_LEGACY")
+        ):
+            fused = self._try_deepseek_dspark_fused_forward(scheduler_output)
+            if fused is not None:
+                return fused
+
         # Build model inputs
         model_input = self.processor.build_model_inputs(
             scheduler_output,
@@ -246,6 +409,40 @@ class ModelRunner:
 
         if self._use_deepseek_dspark(scheduler_output):
             return self._deepseek_dspark_forward(scheduler_output, model_input)
+
+        # Prefill with DeepSeek-V4 DSpark: capture the initial draft block emitted
+        # by C++ prefill so the very first decode step takes the single-forward fast path.
+        if (
+            self.model_engine.model_type == "deepseek_v4"
+            and self.config.top_k == 1
+            and scheduler_output.is_prefill
+            and self.pipeline_control is None
+            and not os.environ.get("INFINI_DSV4_MTP_LEGACY")
+        ):
+            raw = self.model_engine.forward_raw(
+                **model_input, sample_all_positions=False
+            )
+            sampled = raw["output_ids"].to_numpy().tolist()
+            draft_tensor = raw["hidden_states"]
+            num_reqs = scheduler_output.num_requests
+            if (
+                draft_tensor is not None
+                and draft_tensor.numel() > 0
+                and len(sampled) == num_reqs
+            ):
+                flat_draft = [
+                    int(token) for token in draft_tensor.to_numpy().reshape(-1).tolist()
+                ]
+                if flat_draft and len(flat_draft) % num_reqs == 0:
+                    chain_len = len(flat_draft) // num_reqs
+                    for r, req in enumerate(scheduler_output.scheduled_requests):
+                        d = flat_draft[r * chain_len : (r + 1) * chain_len]
+                        if d and d[0] == int(sampled[r]):
+                            self._dspark_pending_drafts[req.request_id] = (
+                                req.get_total_length(),
+                                d,
+                            )
+            return sampled
 
         # Wake every stage before stage 0 enters forward. Each worker receives
         # the same metadata and then blocks in its model on the activation from
@@ -277,6 +474,150 @@ class ModelRunner:
             and scheduler_output.num_requests >= 1
             and not scheduler_output.is_prefill
         )
+
+    def _try_deepseek_dspark_fused_forward(self, scheduler_output):
+        reqs = scheduler_output.scheduled_requests
+        num_reqs = scheduler_output.num_requests
+        if num_reqs == 0 or not self._dspark_pending_drafts:
+            return None
+
+        drafts = []
+        base_positions = []
+        chain_len = 0
+        for req in reqs:
+            entry = self._dspark_pending_drafts.get(req.request_id)
+            if entry is None or not req.generated_token_ids:
+                return None
+            base_pos = req.get_total_length() - 1
+            if entry[0] != base_pos or entry[1][0] != int(req.generated_token_ids[-1]):
+                return None
+            if chain_len == 0:
+                chain_len = len(entry[1])
+            elif len(entry[1]) != chain_len:
+                return None
+            base_positions.append(base_pos)
+            drafts.append(entry[1])
+
+        if chain_len < 2:
+            return None
+
+        verify_tokens = []
+        verify_positions = []
+        past_lens = []
+        total_lens = []
+        input_offsets = [0]
+        cu_seqlens = [0]
+        max_bt_len = 1
+        for req in reqs:
+            bt = req.block_table
+            if bt and len(bt) > max_bt_len:
+                max_bt_len = len(bt)
+        block_tables = []
+        for r, req in enumerate(reqs):
+            base_pos = base_positions[r]
+            verify_tokens.extend(drafts[r])
+            verify_positions.extend(range(base_pos, base_pos + chain_len))
+            past_lens.append(base_pos)
+            total_len = base_pos + chain_len
+            total_lens.append(total_len)
+            input_offsets.append(len(verify_tokens))
+            cu_seqlens.append(cu_seqlens[-1] + total_len)
+            bt = list(req.block_table) if req.block_table else [0]
+            if len(bt) < max_bt_len:
+                bt.extend([0] * (max_bt_len - len(bt)))
+            block_tables.append(bt)
+
+        metric_timer = os.environ.get("INFINI_METRIC_TIMER")
+        verify_start = time.perf_counter() if metric_timer else 0.0
+        mtp_t0_ns = _spec_prof.now_ns() if _spec_prof._step_rec else 0
+        _nvtx_range_push("dspark_fused_verify_draft")
+        try:
+            verify = self.model_engine.forward_raw(
+                input_ids=infinicore.from_list([verify_tokens], dtype=infinicore.int64),
+                position_ids=infinicore.from_list(verify_positions, dtype=infinicore.int64),
+                past_kv_lengths=infinicore.from_list(past_lens, dtype=infinicore.int32),
+                total_kv_lengths=infinicore.from_list(total_lens, dtype=infinicore.int32),
+                input_offsets=infinicore.from_list(input_offsets, dtype=infinicore.int32),
+                cu_seqlens=infinicore.from_list(cu_seqlens, dtype=infinicore.int32),
+                block_tables=infinicore.from_list(block_tables, dtype=infinicore.int32),
+                sample_all_positions=True,
+                temperature=1.0,
+                top_k=1,
+                top_p=1.0,
+            )
+        finally:
+            _nvtx_range_pop()
+            if mtp_t0_ns:
+                _spec_prof.record_mtp(
+                    mtp_t0_ns, num_reqs, chain_len, num_reqs * chain_len, b"mtp_dspark_fused_verify_draft"
+                )
+        if metric_timer:
+            elapsed_ms = (time.perf_counter() - verify_start) * 1000.0
+            print(
+                f"METRIC_MTP fused_verify_draft_ms {elapsed_ms:.3f}",
+                flush=True,
+            )
+
+        verify_ids = [
+            int(token) for token in verify["output_ids"].to_numpy().reshape(-1).tolist()
+        ]
+        if len(verify_ids) < num_reqs * chain_len:
+            for req in reqs:
+                self._dspark_pending_drafts.pop(req.request_id, None)
+            return None
+
+        next_draft_tensor = verify["hidden_states"]
+        next_drafts = None
+        if next_draft_tensor is not None and next_draft_tensor.numel() == num_reqs * chain_len:
+            flat_next = [
+                int(token) for token in next_draft_tensor.to_numpy().reshape(-1).tolist()
+            ]
+            next_drafts = [
+                flat_next[r * chain_len : (r + 1) * chain_len] for r in range(num_reqs)
+            ]
+
+        batch_outputs = []
+        active_ids = set()
+        for r, req in enumerate(reqs):
+            active_ids.add(req.request_id)
+            draft = drafts[r]
+            req_verify = verify_ids[r * chain_len : (r + 1) * chain_len]
+            accepted = 1
+            correction = req_verify[chain_len - 1]
+            for idx in range(1, chain_len):
+                expected = req_verify[idx - 1]
+                if draft[idx] != expected:
+                    correction = expected
+                    break
+                accepted += 1
+            # draft[0] was already appended on the previous step; emit only new tokens.
+            output_tokens = draft[1:accepted] + [correction]
+            max_tokens = req.sampling_params.max_tokens
+            hit_limit = False
+            if max_tokens is not None:
+                remaining = max_tokens - req.get_num_generated_tokens()
+                if remaining > 0 and len(output_tokens) >= remaining:
+                    output_tokens = output_tokens[:remaining]
+                    hit_limit = True
+            if (
+                not hit_limit
+                and next_drafts is not None
+                and next_drafts[r][0] == correction
+            ):
+                self._dspark_pending_drafts[req.request_id] = (
+                    base_positions[r] + accepted,
+                    next_drafts[r],
+                )
+            else:
+                self._dspark_pending_drafts.pop(req.request_id, None)
+            batch_outputs.append(output_tokens)
+
+        if len(self._dspark_pending_drafts) > max(64, num_reqs * 4):
+            for k in list(self._dspark_pending_drafts.keys()):
+                if k not in active_ids:
+                    self._dspark_pending_drafts.pop(k, None)
+
+        return batch_outputs
 
     def _deepseek_dspark_forward(self, scheduler_output, model_input):
         # The target forward also runs the DSpark block for all active requests.
@@ -355,6 +696,20 @@ class ModelRunner:
         if len(verify_ids) < num_reqs * chain_len:
             return sampled
 
+        next_draft_tensor = verify["hidden_states"]
+        next_drafts = None
+        if (
+            not os.environ.get("INFINI_DSV4_MTP_LEGACY")
+            and next_draft_tensor is not None
+            and next_draft_tensor.numel() == num_reqs * chain_len
+        ):
+            flat_next = [
+                int(token) for token in next_draft_tensor.to_numpy().reshape(-1).tolist()
+            ]
+            next_drafts = [
+                flat_next[r * chain_len : (r + 1) * chain_len] for r in range(num_reqs)
+            ]
+
         batch_outputs = []
         for r, req in enumerate(scheduler_output.scheduled_requests):
             draft = drafts[r]
@@ -371,10 +726,23 @@ class ModelRunner:
                 correction = req_verify[chain_len - 1]
             output_tokens = draft[:accepted] + [correction]
             max_tokens = req.sampling_params.max_tokens
+            hit_limit = False
             if max_tokens is not None:
                 remaining = max_tokens - req.get_num_generated_tokens()
-                if remaining > 0:
+                if remaining > 0 and len(output_tokens) >= remaining:
                     output_tokens = output_tokens[:remaining]
+                    hit_limit = True
+            if (
+                not hit_limit
+                and next_drafts is not None
+                and next_drafts[r][0] == correction
+            ):
+                self._dspark_pending_drafts[req.request_id] = (
+                    past_lens[r] + accepted,
+                    next_drafts[r],
+                )
+            else:
+                self._dspark_pending_drafts.pop(req.request_id, None)
             batch_outputs.append(output_tokens)
         return batch_outputs
 

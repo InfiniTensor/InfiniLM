@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <vector>
 
@@ -21,6 +22,24 @@ bool has_mamba_cache(const infinilm::global_state::ForwardContext &forward_conte
     };
 
     return has_state(forward_context.conv_state_vec) || has_state(forward_context.ssm_state_vec);
+}
+
+inline size_t align_up_64(size_t v) {
+    return (v + 63u) & ~static_cast<size_t>(63u);
+}
+
+bool is_identity_decode_offsets(const infinicore::Tensor &t, size_t b) {
+    if (!t || t->device().getType() != infinicore::Device::Type::CPU
+        || t->dtype() != infinicore::DataType::I32 || t->numel() != b + 1) {
+        return false;
+    }
+    const auto *p = reinterpret_cast<const int32_t *>(t->data());
+    for (size_t i = 0; i <= b; ++i) {
+        if (p[i] != static_cast<int32_t>(i)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 } // namespace
@@ -76,50 +95,100 @@ void PagedCompiler::compile() {
             {nblocks * max_batch_size}, infinicore::DataType::I32, infinicore::context::getDevice());
         set_zeros(block_tables_holder_);
 
-        auto make_decode_input = [&](size_t b) {
+        auto make_decode_input = [&](size_t b, CoalescedMetaLayout &meta) {
+            const auto dev = infinicore::context::getDevice();
+            const size_t block_per_req = nblocks;
+
+            meta = CoalescedMetaLayout{};
+            meta.has_mamba = has_mamba_state;
+            size_t cursor = 0;
+
+            meta.off_input_ids = cursor;
+            meta.bytes_input_ids = b * sizeof(int64_t);
+            cursor = align_up_64(cursor + meta.bytes_input_ids);
+
+            meta.off_position_ids = cursor;
+            meta.bytes_position_ids = position_id_axes * b * sizeof(int64_t);
+            cursor = align_up_64(cursor + meta.bytes_position_ids);
+
+            meta.off_total_seq_lens = cursor;
+            meta.bytes_total_seq_lens = b * sizeof(int32_t);
+            cursor = align_up_64(cursor + meta.bytes_total_seq_lens);
+
+            meta.off_slot_mapping = cursor;
+            meta.bytes_slot_mapping = b * sizeof(int64_t);
+            cursor = align_up_64(cursor + meta.bytes_slot_mapping);
+
+            meta.off_block_tables = cursor;
+            meta.bytes_block_tables = b * block_per_req * sizeof(int32_t);
+            cursor = align_up_64(cursor + meta.bytes_block_tables);
+
+            if (has_mamba_state) {
+                meta.off_mamba_init = cursor;
+                meta.bytes_mamba_init = b * sizeof(int32_t);
+                cursor = align_up_64(cursor + meta.bytes_mamba_init);
+
+                meta.off_mamba_final = cursor;
+                meta.bytes_mamba_final = b * sizeof(int32_t);
+                cursor = align_up_64(cursor + meta.bytes_mamba_final);
+            }
+            meta.total_bytes = cursor;
+
+            // Pack all per-step dynamic decode metadata into one contiguous device blob
+            // paired with one pinned host staging buffer so replay updates require only
+            // a single cudaMemcpyAsync (eliminating 6 H2D + 1 memset + 1 rearrange launch).
+            meta.dev_blob = infinicore::Tensor::empty({meta.total_bytes}, infinicore::DataType::U8, dev);
+            meta.host_staging = infinicore::context::allocatePinnedHostMemory(meta.total_bytes);
+            auto *h_base = reinterpret_cast<uint8_t *>(meta.host_staging->data());
+            auto *d_base = reinterpret_cast<uint8_t *>(meta.dev_blob->data());
+            std::memset(h_base, 0, meta.total_bytes);
+
+            auto *h_tot = reinterpret_cast<int32_t *>(h_base + meta.off_total_seq_lens);
+            for (size_t i = 0; i < b; ++i) {
+                h_tot[i] = 1;
+            }
+            if (has_mamba_state) {
+                auto *h_init = reinterpret_cast<int32_t *>(h_base + meta.off_mamba_init);
+                auto *h_final = reinterpret_cast<int32_t *>(h_base + meta.off_mamba_final);
+                for (size_t i = 0; i < b; ++i) {
+                    h_init[i] = 0;
+                    h_final[i] = 1;
+                }
+            }
+            infinicore::context::memcpyH2D(d_base, h_base, meta.total_bytes, false);
+
             InfinilmModel::Input input;
-            input.input_ids = infinicore::Tensor::empty({1, b}, infinicore::DataType::I64, infinicore::context::getDevice());
-            input.position_ids = infinicore::Tensor::empty(
+            input.input_ids = infinicore::Tensor::from_blob(
+                d_base + meta.off_input_ids, {1, b}, infinicore::DataType::I64, dev);
+            input.position_ids = infinicore::Tensor::from_blob(
+                d_base + meta.off_position_ids,
                 position_id_axes > 1
                     ? std::vector<size_t>{position_id_axes, b}
                     : std::vector<size_t>{b},
-                infinicore::DataType::I64, infinicore::context::getDevice());
-            input.total_sequence_lengths = infinicore::Tensor::empty({b}, infinicore::DataType::I32, infinicore::context::getDevice());
-            set_zeros(input.input_ids.value());
-            set_zeros(input.position_ids.value());
-            set_zeros(input.total_sequence_lengths.value());
-            std::vector<int32_t> total_sequence_lengths_vec(b, 1);
-            infinicore::context::memcpyH2D(input.total_sequence_lengths.value()->data(), total_sequence_lengths_vec.data(), b * sizeof(int32_t), false);
-            input.input_offsets = infinicore::Tensor::empty({b + 1}, infinicore::DataType::I32, infinicore::context::getDevice());
+                infinicore::DataType::I64, dev);
+            input.total_sequence_lengths = infinicore::Tensor::from_blob(
+                d_base + meta.off_total_seq_lens, {b}, infinicore::DataType::I32, dev);
+            input.slot_mapping = infinicore::Tensor::from_blob(
+                d_base + meta.off_slot_mapping, {b}, infinicore::DataType::I64, dev);
+            input.block_tables = infinicore::Tensor::from_blob(
+                d_base + meta.off_block_tables, {b, block_per_req}, infinicore::DataType::I32, dev);
+
+            input.input_offsets = infinicore::Tensor::empty({b + 1}, infinicore::DataType::I32, dev);
             std::vector<int32_t> input_offsets_vec(b + 1, 0);
             for (size_t i = 0; i <= b; i++) {
-                input_offsets_vec[i] = i;
+                input_offsets_vec[i] = static_cast<int32_t>(i);
             }
-            infinicore::context::memcpyH2D(input.input_offsets.value()->data(), input_offsets_vec.data(), (b + 1) * sizeof(int32_t), false);
-            input.cu_seqlens = infinicore::Tensor::empty({b + 1}, infinicore::DataType::I32, infinicore::context::getDevice());
-            infinicore::context::memcpyH2D(input.cu_seqlens.value()->data(), input_offsets_vec.data(), (b + 1) * sizeof(int32_t), false);
-            const size_t block_per_req = nblocks;
-            input.block_tables = block_tables_holder_->as_strided({b, block_per_req}, {(ptrdiff_t)block_per_req, 1});
-            input.slot_mapping = infinicore::Tensor::empty({b}, infinicore::DataType::I64, infinicore::context::getDevice());
-            set_zeros(input.slot_mapping.value());
+            infinicore::context::memcpyH2D(
+                input.input_offsets.value()->data(), input_offsets_vec.data(), (b + 1) * sizeof(int32_t), false);
+            input.cu_seqlens = infinicore::Tensor::empty({b + 1}, infinicore::DataType::I32, dev);
+            infinicore::context::memcpyH2D(
+                input.cu_seqlens.value()->data(), input_offsets_vec.data(), (b + 1) * sizeof(int32_t), false);
 
             if (has_mamba_state) {
-                input.mamba_init_state_indices = infinicore::Tensor::empty(
-                    {b}, infinicore::DataType::I32, infinicore::context::getDevice());
-                input.mamba_final_state_indices = infinicore::Tensor::empty(
-                    {b}, infinicore::DataType::I32, infinicore::context::getDevice());
-                std::vector<int32_t> init_state_indices_vec(b, 0);
-                std::vector<int32_t> final_state_indices_vec(b, 1);
-                infinicore::context::memcpyH2D(
-                    input.mamba_init_state_indices.value()->data(),
-                    init_state_indices_vec.data(),
-                    b * sizeof(int32_t),
-                    false);
-                infinicore::context::memcpyH2D(
-                    input.mamba_final_state_indices.value()->data(),
-                    final_state_indices_vec.data(),
-                    b * sizeof(int32_t),
-                    false);
+                input.mamba_init_state_indices = infinicore::Tensor::from_blob(
+                    d_base + meta.off_mamba_init, {b}, infinicore::DataType::I32, dev);
+                input.mamba_final_state_indices = infinicore::Tensor::from_blob(
+                    d_base + meta.off_mamba_final, {b}, infinicore::DataType::I32, dev);
             }
 
             // Attention reads attn_metadata from thread-local forward context.
@@ -144,7 +213,8 @@ void PagedCompiler::compile() {
 
         {
             const size_t warmup_batch_size = std::min(max_batch_size, static_cast<size_t>(64));
-            auto input = make_decode_input(warmup_batch_size);
+            CoalescedMetaLayout warmup_meta;
+            auto input = make_decode_input(warmup_batch_size, warmup_meta);
             model_->forward(input);
             infinicore::context::syncStream();
             // Warmup runs the eager Marlin path and may leave per-layer lock
@@ -155,7 +225,8 @@ void PagedCompiler::compile() {
         }
 
         for (size_t b : decode_batch_sizes_) {
-            auto input = make_decode_input(b);
+            CoalescedMetaLayout meta;
+            auto input = make_decode_input(b, meta);
 
             barrier_->wait();
             (void)model_->forward(input);
@@ -174,7 +245,10 @@ void PagedCompiler::compile() {
             auto shared_output = std::shared_ptr<InfinilmModel::Output>(
                 new InfinilmModel::Output{infinicore::graph::GraphTensor(output.logits)});
 
-            compiled_map_decode_[b] = CompiledResult{std::move(input), std::make_tuple(graph, shared_output)};
+            compiled_map_decode_[b] = CompiledResult{
+                std::move(input),
+                std::make_tuple(graph, shared_output),
+                std::move(meta)};
         }
     }
 }
@@ -193,12 +267,7 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
                 return {nullptr, nullptr};
             }
             auto &graph_input = result->second.input;
-
-            graph_input.input_ids.value()->copy_from(input.input_ids.value());
-            graph_input.position_ids.value()->copy_from(input.position_ids.value());
-            graph_input.total_sequence_lengths.value()->copy_from(input.total_sequence_lengths.value());
-            graph_input.input_offsets.value()->copy_from(input.input_offsets.value());
-            graph_input.cu_seqlens.value()->copy_from(input.cu_seqlens.value());
+            auto &meta = result->second.meta;
 
             const size_t compiled_block_per_req = graph_input.block_tables.value()->size(1);
             if (block_per_req > compiled_block_per_req) {
@@ -206,25 +275,94 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
                 return {nullptr, nullptr};
             }
 
-            // Initialize only the active graph rows to -1, then overwrite the
-            // runtime logical region. Avoid clearing the full preallocated
-            // holder on every decode token.
-            auto &graph_block_tables = graph_input.block_tables.value();
-            set_minus_one_device_async(graph_block_tables);
-            graph_block_tables->narrow({{1, 0, block_per_req}})->copy_from(input.block_tables.value());
-            graph_input.slot_mapping.value()->copy_from(input.slot_mapping.value());
-
-            const bool graph_has_mamba_indices = graph_input.mamba_init_state_indices.has_value() && graph_input.mamba_final_state_indices.has_value();
-            const bool input_has_mamba_indices = input.mamba_init_state_indices.has_value() && input.mamba_final_state_indices.has_value();
+            const bool graph_has_mamba_indices = graph_input.mamba_init_state_indices.has_value()
+                                                 && graph_input.mamba_final_state_indices.has_value();
+            const bool input_has_mamba_indices = input.mamba_init_state_indices.has_value()
+                                                 && input.mamba_final_state_indices.has_value();
             if (graph_has_mamba_indices != input_has_mamba_indices) {
                 return {nullptr, nullptr};
             }
-            if (graph_has_mamba_indices) {
-                graph_input.mamba_init_state_indices.value()->copy_from(
-                    input.mamba_init_state_indices.value());
-                graph_input.mamba_final_state_indices.value()->copy_from(
-                    input.mamba_final_state_indices.value());
+
+            const bool all_cpu_contig =
+                input.input_ids.value()->device().getType() == infinicore::Device::Type::CPU
+                && input.position_ids.value()->device().getType() == infinicore::Device::Type::CPU
+                && input.total_sequence_lengths.value()->device().getType() == infinicore::Device::Type::CPU
+                && input.slot_mapping.value()->device().getType() == infinicore::Device::Type::CPU
+                && input.block_tables.value()->device().getType() == infinicore::Device::Type::CPU
+                && input.input_ids.value()->is_contiguous()
+                && input.position_ids.value()->is_contiguous()
+                && input.total_sequence_lengths.value()->is_contiguous()
+                && input.slot_mapping.value()->is_contiguous()
+                && input.block_tables.value()->is_contiguous()
+                && input.input_ids.value()->nbytes() == meta.bytes_input_ids
+                && input.position_ids.value()->nbytes() == meta.bytes_position_ids
+                && input.total_sequence_lengths.value()->nbytes() == meta.bytes_total_seq_lens
+                && input.slot_mapping.value()->nbytes() == meta.bytes_slot_mapping
+                && input.block_tables.value()->dtype() == infinicore::DataType::I32
+                && (!graph_has_mamba_indices
+                    || (input.mamba_init_state_indices.value()->device().getType() == infinicore::Device::Type::CPU
+                        && input.mamba_final_state_indices.value()->device().getType() == infinicore::Device::Type::CPU
+                        && input.mamba_init_state_indices.value()->is_contiguous()
+                        && input.mamba_final_state_indices.value()->is_contiguous()
+                        && input.mamba_init_state_indices.value()->nbytes() == meta.bytes_mamba_init
+                        && input.mamba_final_state_indices.value()->nbytes() == meta.bytes_mamba_final));
+
+            if (all_cpu_contig && meta.dev_blob && meta.host_staging) {
+                auto *h_base = reinterpret_cast<uint8_t *>(meta.host_staging->data());
+                std::memcpy(h_base + meta.off_input_ids, input.input_ids.value()->data(), meta.bytes_input_ids);
+                std::memcpy(h_base + meta.off_position_ids, input.position_ids.value()->data(), meta.bytes_position_ids);
+                std::memcpy(h_base + meta.off_total_seq_lens, input.total_sequence_lengths.value()->data(), meta.bytes_total_seq_lens);
+                std::memcpy(h_base + meta.off_slot_mapping, input.slot_mapping.value()->data(), meta.bytes_slot_mapping);
+
+                auto *dst_bt = reinterpret_cast<int32_t *>(h_base + meta.off_block_tables);
+                const auto *src_bt = reinterpret_cast<const int32_t *>(input.block_tables.value()->data());
+                if (block_per_req == compiled_block_per_req) {
+                    std::memcpy(dst_bt, src_bt, meta.bytes_block_tables);
+                } else {
+                    for (size_t r = 0; r < batch_size; ++r) {
+                        int32_t *row_dst = dst_bt + r * compiled_block_per_req;
+                        std::memcpy(row_dst, src_bt + r * block_per_req, block_per_req * sizeof(int32_t));
+                        std::fill(row_dst + block_per_req, row_dst + compiled_block_per_req, -1);
+                    }
+                }
+
+                if (graph_has_mamba_indices) {
+                    std::memcpy(h_base + meta.off_mamba_init, input.mamba_init_state_indices.value()->data(), meta.bytes_mamba_init);
+                    std::memcpy(h_base + meta.off_mamba_final, input.mamba_final_state_indices.value()->data(), meta.bytes_mamba_final);
+                }
+
+                // Single coalesced async H2D transfer for all dynamic decode metadata.
+                infinicore::context::setDevice(meta.dev_blob->device());
+                infinicore::context::memcpyH2D(meta.dev_blob->data(), h_base, meta.total_bytes, true);
+
+                // input_offsets and cu_seqlens are invariant [0, 1, ..., b] for decode batches;
+                // only copy if caller supplied non-identity values.
+                if (!is_identity_decode_offsets(input.input_offsets.value(), batch_size)) {
+                    graph_input.input_offsets.value()->copy_from(input.input_offsets.value());
+                }
+                if (!is_identity_decode_offsets(input.cu_seqlens.value(), batch_size)) {
+                    graph_input.cu_seqlens.value()->copy_from(input.cu_seqlens.value());
+                }
+            } else {
+                graph_input.input_ids.value()->copy_from(input.input_ids.value());
+                graph_input.position_ids.value()->copy_from(input.position_ids.value());
+                graph_input.total_sequence_lengths.value()->copy_from(input.total_sequence_lengths.value());
+                graph_input.input_offsets.value()->copy_from(input.input_offsets.value());
+                graph_input.cu_seqlens.value()->copy_from(input.cu_seqlens.value());
+
+                auto &graph_block_tables = graph_input.block_tables.value();
+                set_minus_one_device_async(graph_block_tables);
+                graph_block_tables->narrow({{1, 0, block_per_req}})->copy_from(input.block_tables.value());
+                graph_input.slot_mapping.value()->copy_from(input.slot_mapping.value());
+
+                if (graph_has_mamba_indices) {
+                    graph_input.mamba_init_state_indices.value()->copy_from(
+                        input.mamba_init_state_indices.value());
+                    graph_input.mamba_final_state_indices.value()->copy_from(
+                        input.mamba_final_state_indices.value());
+                }
             }
+
             // CUDA graph replay reuses the same per-layer Marlin workspaces.
             // The graph itself does not contain a workspace reset, so enqueue
             // one on the same stream before launch. This is correct but costs

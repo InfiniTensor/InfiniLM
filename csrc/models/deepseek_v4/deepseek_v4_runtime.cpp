@@ -15,6 +15,7 @@
 #include "infinicore/ops/sum.hpp"
 
 #include <dlfcn.h>
+#include <infinirt.h>
 
 #include <algorithm>
 #include <atomic>
@@ -294,21 +295,42 @@ std::vector<float> download_f32(const infinicore::Tensor &x) {
 }
 
 std::vector<int64_t> download_i64(const infinicore::Tensor &x) {
-    sync_device();
-    auto cpu = x->to(infinicore::Device::cpu())->contiguous();
-    sync_device();
-    std::vector<int64_t> out(cpu->numel());
-    if (cpu->dtype() == infinicore::DataType::I64) {
-        const auto *ptr = reinterpret_cast<const int64_t *>(cpu->data());
-        std::copy(ptr, ptr + cpu->numel(), out.begin());
-    } else if (cpu->dtype() == infinicore::DataType::I32) {
-        const auto *ptr = reinterpret_cast<const int32_t *>(cpu->data());
-        for (size_t i = 0; i < cpu->numel(); ++i) {
-            out[i] = ptr[i];
-        }
-    } else {
+    const size_t n = x->numel();
+    std::vector<int64_t> out(n);
+    if (n == 0) {
+        return out;
+    }
+    const auto dtype = x->dtype();
+    if (dtype != infinicore::DataType::I64 && dtype != infinicore::DataType::I32) {
         throw std::runtime_error("deepseek_v4: expected an int32 or int64 tensor");
     }
+    if (x->device().getType() == infinicore::Device::Type::CPU) {
+        auto cpu = x->contiguous();
+        if (dtype == infinicore::DataType::I64) {
+            const auto *ptr = reinterpret_cast<const int64_t *>(cpu->data());
+            std::copy(ptr, ptr + n, out.begin());
+        } else {
+            const auto *ptr = reinterpret_cast<const int32_t *>(cpu->data());
+            for (size_t i = 0; i < n; ++i) {
+                out[i] = ptr[i];
+            }
+        }
+        return out;
+    }
+    const auto saved = infinicore::context::getDevice();
+    auto dev_t = x->contiguous();
+    infinicore::context::setDevice(dev_t->device());
+    infinicore::context::syncStream();
+    if (dtype == infinicore::DataType::I64) {
+        infinicore::context::memcpyD2H(out.data(), dev_t->data(), n * sizeof(int64_t));
+    } else {
+        std::vector<int32_t> tmp(n);
+        infinicore::context::memcpyD2H(tmp.data(), dev_t->data(), n * sizeof(int32_t));
+        for (size_t i = 0; i < n; ++i) {
+            out[i] = tmp[i];
+        }
+    }
+    infinicore::context::setDevice(saved);
     return out;
 }
 
@@ -435,6 +457,30 @@ struct KernelLib {
     CompressWriteFn compress_write_state_bf16 = nullptr;
     using PackSingleFn = int (*)(void *, const void *, const void *, int, int, int, int, int, int, int, void *);
     PackSingleFn attn_pack_single = nullptr;
+    using FlashMlaTcuFn = int (*)(void *, const void *, const void *, const void *, const void *, const void *,
+                                  int, int, int, int, int, float, void *);
+    FlashMlaTcuFn flash_mla_tcu_bf16 = nullptr;
+    using FlashMlaTcuInlineFn = int (*)(void *, const void *, const void *, const void *, const void *,
+                                        int, int, int, int, int, int, int, int,
+                                        int, int, int, int, int, int, int, int,
+                                        int, int, int, int, float, void *);
+    FlashMlaTcuInlineFn flash_mla_tcu_inline_bf16 = nullptr;
+    using RouteV2Fn = int (*)(const void *, const void *, const void *, const void *,
+                              int, int, int, int, int, int, int, float, int,
+                              int *, float *, int *, int *, float *, int *, float *, float *, void *);
+    RouteV2Fn route_v2 = nullptr;
+    using GatherBf16Fn = int (*)(const void *, const void *, void *, int, int, void *);
+    GatherBf16Fn moe_gather_bf16 = nullptr;
+    using GatherQuantI8Fn = int (*)(const void *, const void *, void *, void *, int, int, void *);
+    GatherQuantI8Fn moe_gather_quant_i8_bf16 = nullptr;
+    using ExpandQuantI8Fn = int (*)(const void *, const void *, void *, void *, int, int, int, void *);
+    ExpandQuantI8Fn moe_expand_quant_i8_bf16 = nullptr;
+    using ScatterV2Fn = int (*)(const void *, const void *, const void *, void *, int, int, int, void *);
+    ScatterV2Fn moe_scatter_add_v2_bf16 = nullptr;
+    using ArgmaxBf16Fn = int (*)(const void *, void *, int, int, void *);
+    ArgmaxBf16Fn argmax_bf16_batched = nullptr;
+    using MarkovArgmaxBf16Fn = int (*)(const void *, const void *, void *, int, int, int, int, void *);
+    MarkovArgmaxBf16Fn markov_add_argmax_bf16 = nullptr;
 
     static const KernelLib &instance() {
         static const KernelLib lib;
@@ -480,6 +526,15 @@ struct KernelLib {
         group_gemm_w13_swiglu_bf16 = reinterpret_cast<GroupW13SwigluFn>(dlsym(handle, "dsv4_group_gemm_w13_swiglu_bf16"));
         compress_write_state_bf16 = reinterpret_cast<CompressWriteFn>(dlsym(handle, "dsv4_compress_write_state_bf16"));
         attn_pack_single = reinterpret_cast<PackSingleFn>(dlsym(handle, "dsv4_attn_pack_single"));
+        flash_mla_tcu_bf16 = reinterpret_cast<FlashMlaTcuFn>(dlsym(handle, "dsv4_flash_mla_tcu_bf16"));
+        flash_mla_tcu_inline_bf16 = reinterpret_cast<FlashMlaTcuInlineFn>(dlsym(handle, "dsv4_flash_mla_tcu_inline_bf16"));
+        route_v2 = reinterpret_cast<RouteV2Fn>(dlsym(handle, "dsv4_moe_route_f32_v2"));
+        moe_gather_bf16 = reinterpret_cast<GatherBf16Fn>(dlsym(handle, "dsv4_moe_gather_bf16"));
+        moe_gather_quant_i8_bf16 = reinterpret_cast<GatherQuantI8Fn>(dlsym(handle, "dsv4_moe_gather_quant_i8_bf16"));
+        moe_expand_quant_i8_bf16 = reinterpret_cast<ExpandQuantI8Fn>(dlsym(handle, "dsv4_moe_expand_quant_i8_bf16"));
+        moe_scatter_add_v2_bf16 = reinterpret_cast<ScatterV2Fn>(dlsym(handle, "dsv4_moe_scatter_add_v2_bf16"));
+        argmax_bf16_batched = reinterpret_cast<ArgmaxBf16Fn>(dlsym(handle, "dsv4_argmax_bf16_batched"));
+        markov_add_argmax_bf16 = reinterpret_cast<MarkovArgmaxBf16Fn>(dlsym(handle, "dsv4_markov_add_argmax_bf16"));
         return mhc_pre != nullptr || rope != nullptr;
     }
 };
@@ -881,6 +936,130 @@ bool device_attn_pack(const infinicore::Tensor &packed,
     return rc == 0;
 }
 
+bool device_flash_mla_tcu(const infinicore::Tensor &out,
+                          const infinicore::Tensor &query,
+                          const infinicore::Tensor &swa_cache,
+                          const infinicore::Tensor *compressed_cache,
+                          const infinicore::Tensor &sink,
+                          const std::vector<size_t> &swa_at,
+                          const std::vector<size_t> &swa_n,
+                          const std::vector<size_t> &cmp_at,
+                          const std::vector<size_t> &cmp_n,
+                          int tok_group,
+                          float scale) {
+    const auto &kernels = KernelLib::instance();
+    if (kernels.flash_mla_tcu_bf16 == nullptr || out->ndim() != 3 || query->ndim() != 3 || swa_cache->ndim() != 2) {
+        return false;
+    }
+    const size_t tokens = query->size(0);
+    const size_t heads = query->size(1);
+    const size_t dim = query->size(2);
+    if (tokens == 0 || tokens > 65535 || (heads != 8 && heads != 16) || dim != 512
+        || !out->is_contiguous()
+        || query->dtype() != infinicore::DataType::BF16
+        || out->dtype() != infinicore::DataType::BF16
+        || swa_cache->dtype() != infinicore::DataType::BF16
+        || sink->dtype() != infinicore::DataType::F32
+        || swa_at.size() != tokens || swa_n.size() != tokens
+        || cmp_at.size() != tokens || cmp_n.size() != tokens) {
+        return false;
+    }
+    bool has_cmp = false;
+    infinicore::Tensor cmp_c;
+    if (compressed_cache != nullptr && (*compressed_cache)->numel() > 0) {
+        if ((*compressed_cache)->ndim() != 2 || (*compressed_cache)->size(1) != dim
+            || (*compressed_cache)->dtype() != infinicore::DataType::BF16) {
+            return false;
+        }
+        has_cmp = true;
+        cmp_c = (*compressed_cache)->contiguous();
+    }
+    auto out_mut = out;
+    auto q_c = query->is_contiguous() ? query : query->contiguous();
+    auto swa_c = swa_cache->is_contiguous() ? swa_cache : swa_cache->contiguous();
+    auto sink_c = sink->is_contiguous() ? sink : sink->contiguous();
+
+    int max_kv_len = 0;
+    for (size_t t = 0; t < tokens; ++t) {
+        const int len_t = static_cast<int>(swa_n[t] + (has_cmp ? cmp_n[t] : 0));
+        if (len_t > max_kv_len) max_kv_len = len_t;
+    }
+
+    const bool prof_on = infinirt_prof::is_active();
+    const uint64_t prof_t0 = prof_on ? infinirtSpecProfNowNs() : 0ULL;
+    const int prof_rank = static_cast<int>(query->device().getIndex());
+    infinirtStream_t prof_stream = infinicore::context::getStream();
+
+    if (tokens <= 4 && tok_group == 1 && kernels.flash_mla_tcu_inline_bf16 != nullptr) {
+        auto get_i = [](const std::vector<size_t> &v, size_t idx) -> int {
+            return idx < v.size() ? static_cast<int>(v[idx]) : 0;
+        };
+        const int gpu_slot = (prof_on && prof_rank == 0)
+            ? infinirtSpecProfAsyncBegin(0, prof_stream, INFINI_PROF_FLASH_MLA, INFINI_PROF_LAYER_DEVICE_TRACE,
+                                         static_cast<int32_t>(tokens), static_cast<int32_t>(heads), max_kv_len,
+                                         "dsv4_flash_mla_tcu")
+            : -1;
+        const int rc = kernels.flash_mla_tcu_inline_bf16(
+            out_mut->data(), q_c->data(), swa_c->data(), has_cmp ? cmp_c->data() : nullptr, sink_c->data(),
+            get_i(swa_at, 0), get_i(swa_at, 1), get_i(swa_at, 2), get_i(swa_at, 3),
+            get_i(swa_n, 0),  get_i(swa_n, 1),  get_i(swa_n, 2),  get_i(swa_n, 3),
+            get_i(cmp_at, 0), get_i(cmp_at, 1), get_i(cmp_at, 2), get_i(cmp_at, 3),
+            get_i(cmp_n, 0),  get_i(cmp_n, 1),  get_i(cmp_n, 2),  get_i(cmp_n, 3),
+            static_cast<int>(tokens), static_cast<int>(heads), static_cast<int>(dim),
+            max_kv_len, scale, prof_stream);
+        if (gpu_slot >= 0) {
+            infinirtSpecProfAsyncEnd(gpu_slot, prof_stream);
+        }
+        if (prof_on) {
+            const uint64_t t1 = infinirtSpecProfNowNs();
+            const uint64_t dur = t1 >= prof_t0 ? (t1 - prof_t0) : 0ULL;
+            infinirtSpecProfRecord(INFINI_PROF_FLASH_MLA, INFINI_PROF_LAYER_OP_DISPATCH,
+                                   INFINI_PROF_TS_STEADY_CLOCK, prof_rank, prof_t0, dur,
+                                   static_cast<int32_t>(tokens), static_cast<int32_t>(heads), max_kv_len,
+                                   1u, "dsv4_flash_mla_tcu_inline");
+            infinirtSpecProfRecord(INFINI_PROF_KERNEL_LAUNCH, INFINI_PROF_LAYER_OP_DISPATCH,
+                                   INFINI_PROF_TS_STEADY_CLOCK, prof_rank, prof_t0, dur,
+                                   static_cast<int32_t>(tokens), static_cast<int32_t>(heads), max_kv_len,
+                                   1u, "flash_mla_inline");
+        }
+        return rc == 0;
+    }
+
+    std::vector<int32_t> meta(4 * tokens, 0);
+    for (size_t t = 0; t < tokens; ++t) {
+        meta[t] = static_cast<int32_t>(swa_at[t]);
+        meta[tokens + t] = static_cast<int32_t>(swa_n[t]);
+        meta[2 * tokens + t] = static_cast<int32_t>(cmp_at[t]);
+        meta[3 * tokens + t] = static_cast<int32_t>(cmp_n[t]);
+    }
+    auto meta_dev = upload_i32(meta, {4 * tokens}, query->device());
+    const int gpu_slot = (prof_on && prof_rank == 0)
+        ? infinirtSpecProfAsyncBegin(0, prof_stream, INFINI_PROF_FLASH_MLA, INFINI_PROF_LAYER_DEVICE_TRACE,
+                                     static_cast<int32_t>(tokens), static_cast<int32_t>(heads), max_kv_len,
+                                     "dsv4_flash_mla_tcu")
+        : -1;
+    const int rc = kernels.flash_mla_tcu_bf16(
+        out_mut->data(), q_c->data(), swa_c->data(), has_cmp ? cmp_c->data() : nullptr, sink_c->data(),
+        meta_dev->data(), static_cast<int>(tokens), static_cast<int>(heads), static_cast<int>(dim),
+        tok_group, max_kv_len, scale, prof_stream);
+    if (gpu_slot >= 0) {
+        infinirtSpecProfAsyncEnd(gpu_slot, prof_stream);
+    }
+    if (prof_on) {
+        const uint64_t t1 = infinirtSpecProfNowNs();
+        const uint64_t dur = t1 >= prof_t0 ? (t1 - prof_t0) : 0ULL;
+        infinirtSpecProfRecord(INFINI_PROF_FLASH_MLA, INFINI_PROF_LAYER_OP_DISPATCH,
+                               INFINI_PROF_TS_STEADY_CLOCK, prof_rank, prof_t0, dur,
+                               static_cast<int32_t>(tokens), static_cast<int32_t>(heads), max_kv_len,
+                               static_cast<uint32_t>(tok_group), "dsv4_flash_mla_tcu");
+        infinirtSpecProfRecord(INFINI_PROF_KERNEL_LAUNCH, INFINI_PROF_LAYER_OP_DISPATCH,
+                               INFINI_PROF_TS_STEADY_CLOCK, prof_rank, prof_t0, dur,
+                               static_cast<int32_t>(tokens), static_cast<int32_t>(heads), max_kv_len,
+                               static_cast<uint32_t>(tok_group), "flash_mla_tcu");
+    }
+    return rc == 0;
+}
+
 bool device_mhc_post(const infinicore::Tensor &x,
                      const infinicore::Tensor &residual,
                      const infinicore::Tensor &post_mix,
@@ -1112,6 +1291,123 @@ bool device_moe_scatter_add(const infinicore::Tensor &down,
                                         infinicore::context::getStream()) == 0;
 }
 
+bool device_moe_scatter_add_v2(const infinicore::Tensor &down,
+                               const infinicore::Tensor &tok_slot,
+                               const infinicore::Tensor &tok_weight,
+                               size_t tokens,
+                               size_t topk,
+                               infinicore::Tensor &out) {
+    const auto &kernels = KernelLib::instance();
+    if (kernels.moe_scatter_add_v2_bf16 == nullptr
+        || !tok_slot || !tok_weight
+        || down->ndim() != 2 || down->dtype() != infinicore::DataType::BF16) {
+        return false;
+    }
+    auto d_c = down->contiguous();
+    const int hidden = static_cast<int>(d_c->size(1));
+    out = infinicore::Tensor::empty({tokens, static_cast<size_t>(hidden)}, d_c->dtype(), d_c->device());
+    infinirtStream_t s_stream = infinicore::context::getStream();
+    int gpu_slot = -1;
+    if (infinirt_prof::is_active() && d_c->device().getIndex() == 0) {
+        static thread_local uint32_t sc_seq = 0;
+        if ((sc_seq++ & 3u) == 0u) {
+            gpu_slot = infinirtSpecProfAsyncBegin(0, s_stream, INFINI_PROF_MOE_ROUTE, INFINI_PROF_LAYER_DEVICE_TRACE,
+                                                  static_cast<int32_t>(tokens), static_cast<int32_t>(topk),
+                                                  hidden, "dsv4_moe_scatter_add");
+        }
+    }
+    const bool ok = kernels.moe_scatter_add_v2_bf16(d_c->data(),
+                                                    tok_slot->data(),
+                                                    tok_weight->data(),
+                                                    out->data(),
+                                                    static_cast<int>(tokens),
+                                                    static_cast<int>(topk),
+                                                    hidden,
+                                                    s_stream) == 0;
+    if (gpu_slot >= 0) {
+        infinirtSpecProfAsyncEnd(gpu_slot, s_stream);
+    }
+    return ok;
+}
+
+bool device_moe_gather_bf16(const infinicore::Tensor &x,
+                            const infinicore::Tensor &row_token,
+                            size_t live_rows,
+                            infinicore::Tensor &out) {
+    const auto &kernels = KernelLib::instance();
+    if (kernels.moe_gather_bf16 == nullptr
+        || live_rows == 0 || x->ndim() != 2 || x->dtype() != infinicore::DataType::BF16) {
+        return false;
+    }
+    auto x_c = x->contiguous();
+    const int hidden = static_cast<int>(x_c->size(1));
+    out = infinicore::Tensor::empty({live_rows, static_cast<size_t>(hidden)}, x_c->dtype(), x_c->device());
+    return kernels.moe_gather_bf16(x_c->data(),
+                                   row_token->data(),
+                                   out->data(),
+                                   static_cast<int>(live_rows),
+                                   hidden,
+                                   infinicore::context::getStream()) == 0;
+}
+
+bool device_moe_gather_quant_i8(const infinicore::Tensor &x,
+                                const infinicore::Tensor &row_token,
+                                size_t live_rows,
+                                infinicore::Tensor &out_i8,
+                                infinicore::Tensor &out_scale) {
+    const auto &kernels = KernelLib::instance();
+    if (kernels.moe_gather_quant_i8_bf16 == nullptr
+        || live_rows == 0 || x->ndim() != 2 || x->dtype() != infinicore::DataType::BF16) {
+        return false;
+    }
+    auto x_c = x->contiguous();
+    const int hidden = static_cast<int>(x_c->size(1));
+    return kernels.moe_gather_quant_i8_bf16(x_c->data(),
+                                            row_token->data(),
+                                            out_i8->data(),
+                                            out_scale->data(),
+                                            static_cast<int>(live_rows),
+                                            hidden,
+                                            infinicore::context::getStream()) == 0;
+}
+
+bool device_moe_expand_quant_i8(const infinicore::Tensor &x,
+                                const infinicore::Tensor &tok_slot,
+                                size_t tokens,
+                                size_t topk,
+                                infinicore::Tensor &out_i8,
+                                infinicore::Tensor &out_scale) {
+    const auto &kernels = KernelLib::instance();
+    if (kernels.moe_expand_quant_i8_bf16 == nullptr
+        || !tok_slot || tokens == 0 || x->ndim() != 2 || x->dtype() != infinicore::DataType::BF16) {
+        return false;
+    }
+    auto x_c = x->contiguous();
+    const int hidden = static_cast<int>(x_c->size(1));
+    infinirtStream_t e_stream = infinicore::context::getStream();
+    int gpu_slot = -1;
+    if (infinirt_prof::is_active() && x_c->device().getIndex() == 0) {
+        static thread_local uint32_t ex_seq = 0;
+        if ((ex_seq++ & 3u) == 0u) {
+            gpu_slot = infinirtSpecProfAsyncBegin(0, e_stream, INFINI_PROF_MOE_ROUTE, INFINI_PROF_LAYER_DEVICE_TRACE,
+                                                  static_cast<int32_t>(tokens), static_cast<int32_t>(topk),
+                                                  hidden, "dsv4_moe_expand_quant");
+        }
+    }
+    const bool ok = kernels.moe_expand_quant_i8_bf16(x_c->data(),
+                                                     tok_slot->data(),
+                                                     out_i8->data(),
+                                                     out_scale->data(),
+                                                     static_cast<int>(tokens),
+                                                     static_cast<int>(topk),
+                                                     hidden,
+                                                     e_stream) == 0;
+    if (gpu_slot >= 0) {
+        infinirtSpecProfAsyncEnd(gpu_slot, e_stream);
+    }
+    return ok;
+}
+
 bool device_moe_route(const infinicore::Tensor &logits,
                       const infinicore::Tensor *bias,
                       const infinicore::Tensor *tid2eid,
@@ -1123,9 +1419,10 @@ bool device_moe_route(const infinicore::Tensor &logits,
                       bool renormalize,
                       float routed_scale,
                       size_t rows_cap,
-                      DeviceRoute &out) {
+                      DeviceRoute &out,
+                      bool need_mix) {
     const auto &kernels = KernelLib::instance();
-    if (kernels.route == nullptr) {
+    if (kernels.route_v2 == nullptr && kernels.route == nullptr) {
         return false;
     }
     const auto logits_c = logits->contiguous();
@@ -1165,9 +1462,85 @@ bool device_moe_route(const infinicore::Tensor &logits,
     }
 
     const size_t local_experts = n_experts / tp_size;
+    static const bool route_legacy_forced = std::getenv("INFINI_DSV4_MOE_ROUTE_LEGACY") != nullptr;
+    if (!route_legacy_forced && kernels.route_v2 != nullptr && n_experts <= 256 && local_experts <= 64) {
+        const bool fused_small = (tokens <= 16 && local_experts <= 32 && !need_mix);
+        out.counts = infinicore::Tensor::empty({local_experts}, i32, device);
+        out.row_token = infinicore::Tensor::empty({rows_cap}, i32, device);
+        out.row_weight = infinicore::Tensor::empty({rows_cap}, f32, device);
+        out.tok_slot = infinicore::Tensor::empty({tokens * topk}, i32, device);
+        out.tok_weight = infinicore::Tensor::empty({tokens * topk}, f32, device);
+        if (need_mix) {
+            out.mix = infinicore::Tensor::zeros({tokens, rows_cap}, f32, device);
+        } else {
+            out.mix = infinicore::Tensor{};
+        }
+        infinicore::Tensor chosen_local_e;
+        infinicore::Tensor chosen_w;
+        if (!fused_small) {
+            chosen_local_e = infinicore::Tensor::empty({tokens * topk}, i32, device);
+            chosen_w = infinicore::Tensor::empty({tokens * topk}, f32, device);
+        }
+        const bool prof_on = infinirt_prof::is_active();
+        const uint64_t prof_t0 = prof_on ? infinirtSpecProfNowNs() : 0ULL;
+        infinirtStream_t r_stream = infinicore::context::getStream();
+        int gpu_slot = -1;
+        if (prof_on && tp_rank == 0) {
+            static thread_local uint32_t rt_seq = 0;
+            if ((rt_seq++ & 3u) == 0u) {
+                gpu_slot = infinirtSpecProfAsyncBegin(0, r_stream, INFINI_PROF_MOE_ROUTE, INFINI_PROF_LAYER_DEVICE_TRACE,
+                                                      static_cast<int32_t>(tokens), static_cast<int32_t>(topk),
+                                                      static_cast<int32_t>(n_experts), "dsv4_moe_route_v2");
+            }
+        }
+        const int rc = kernels.route_v2(
+            logits_c->data(),
+            bias_c ? bias_c->data() : nullptr,
+            tid_c ? tid_c->data() : nullptr,
+            token_dev ? token_dev->data() : nullptr,
+            static_cast<int>(tokens),
+            static_cast<int>(n_experts),
+            static_cast<int>(topk),
+            static_cast<int>(tp_size),
+            static_cast<int>(tp_rank),
+            hash ? 1 : 0,
+            renormalize ? 1 : 0,
+            routed_scale,
+            static_cast<int>(rows_cap),
+            chosen_local_e ? reinterpret_cast<int *>(chosen_local_e->data()) : nullptr,
+            chosen_w ? reinterpret_cast<float *>(chosen_w->data()) : nullptr,
+            reinterpret_cast<int *>(out.counts->data()),
+            reinterpret_cast<int *>(out.row_token->data()),
+            reinterpret_cast<float *>(out.row_weight->data()),
+            reinterpret_cast<int *>(out.tok_slot->data()),
+            reinterpret_cast<float *>(out.tok_weight->data()),
+            out.mix ? reinterpret_cast<float *>(out.mix->data()) : nullptr,
+            r_stream);
+        if (gpu_slot >= 0) {
+            infinirtSpecProfAsyncEnd(gpu_slot, r_stream);
+        }
+        if (rc == 0) {
+            if (prof_on) {
+                const uint64_t t1 = infinirtSpecProfNowNs();
+                const uint64_t dur = t1 >= prof_t0 ? (t1 - prof_t0) : 0ULL;
+                infinirtSpecProfRecord(INFINI_PROF_MOE_ROUTE, INFINI_PROF_LAYER_OP_DISPATCH,
+                                       INFINI_PROF_TS_STEADY_CLOCK, static_cast<int>(tp_rank), prof_t0, dur,
+                                       static_cast<int32_t>(tokens), static_cast<int32_t>(topk),
+                                       static_cast<int32_t>(n_experts), fused_small ? 1u : 2u,
+                                       fused_small ? "dsv4_moe_route_v2_fused" : "dsv4_moe_route_v2_warp64");
+            }
+            return true;
+        }
+    }
+
+    if (kernels.route == nullptr) {
+        return false;
+    }
     out.counts = infinicore::Tensor::zeros({local_experts}, i32, device);
     out.row_token = infinicore::Tensor::empty({rows_cap}, i32, device);
     out.row_weight = infinicore::Tensor::empty({rows_cap}, f32, device);
+    out.tok_slot = infinicore::Tensor{};
+    out.tok_weight = infinicore::Tensor{};
     out.mix = infinicore::Tensor::zeros({tokens, rows_cap}, f32, device);
     auto chosen_id = infinicore::Tensor::empty({tokens * topk}, i32, device);
     auto chosen_w = infinicore::Tensor::empty({tokens * topk}, f32, device);
@@ -1532,6 +1905,71 @@ void gpu_timer_flush_thread() {
         pool.next = 0;
     }
     infinicore::context::setDevice(saved);
+}
+
+bool device_argmax_bf16_batched(const infinicore::Tensor &logits,
+                                infinicore::Tensor &out_ids) {
+    const auto &lib = KernelLib::instance();
+    if (lib.argmax_bf16_batched == nullptr
+        || logits->device().getType() != infinicore::Device::Type::ILUVATAR
+        || logits->dtype() != infinicore::DataType::BF16
+        || logits->ndim() != 2) {
+        return false;
+    }
+    auto logits_c = logits->contiguous();
+    const size_t batch = logits_c->size(0);
+    const size_t vocab = logits_c->size(1);
+    if (batch == 0 || vocab == 0) {
+        return false;
+    }
+    if (!out_ids || out_ids->numel() != batch || out_ids->dtype() != infinicore::DataType::I64
+        || out_ids->device() != logits_c->device()) {
+        out_ids = infinicore::Tensor::empty({batch}, infinicore::DataType::I64, logits_c->device());
+    }
+    infinicore::context::setDevice(logits_c->device());
+    return lib.argmax_bf16_batched(logits_c->data(),
+                                   out_ids->data(),
+                                   static_cast<int>(batch),
+                                   static_cast<int>(vocab),
+                                   infinicore::context::getStream()) == 0;
+}
+
+bool device_markov_add_argmax_bf16(const infinicore::Tensor &logits,
+                                   const infinicore::Tensor &bias,
+                                   size_t batch,
+                                   size_t block_size,
+                                   size_t step_idx,
+                                   infinicore::Tensor &out_ids) {
+    const auto &lib = KernelLib::instance();
+    if (lib.markov_add_argmax_bf16 == nullptr
+        || logits->device().getType() != infinicore::Device::Type::ILUVATAR
+        || logits->dtype() != infinicore::DataType::BF16
+        || bias->dtype() != infinicore::DataType::BF16
+        || logits->ndim() != 2
+        || bias->ndim() != 2) {
+        return false;
+    }
+    auto logits_c = logits->contiguous();
+    auto bias_c = bias->contiguous();
+    const size_t vocab = logits_c->size(1);
+    if (batch == 0 || block_size == 0 || step_idx >= block_size
+        || logits_c->size(0) != batch * block_size
+        || bias_c->size(0) != batch || bias_c->size(1) != vocab) {
+        return false;
+    }
+    if (!out_ids || out_ids->numel() != batch || out_ids->dtype() != infinicore::DataType::I64
+        || out_ids->device() != logits_c->device()) {
+        out_ids = infinicore::Tensor::empty({batch}, infinicore::DataType::I64, logits_c->device());
+    }
+    infinicore::context::setDevice(logits_c->device());
+    return lib.markov_add_argmax_bf16(logits_c->data(),
+                                      bias_c->data(),
+                                      out_ids->data(),
+                                      static_cast<int>(batch),
+                                      static_cast<int>(block_size),
+                                      static_cast<int>(step_idx),
+                                      static_cast<int>(vocab),
+                                      infinicore::context::getStream()) == 0;
 }
 
 } // namespace infinilm::models::deepseek_v4

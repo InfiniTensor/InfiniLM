@@ -305,72 +305,182 @@ infinilm::InfinilmModel::Output DeepseekV4ForCausalLM::forward(const Input &inpu
     auto logits = head_->forward(normed)->contiguous();
     auto logits_view = logits->view({size_t{1}, logits->size(0), logits->size(logits->ndim() - 1)});
     const double metric_head = metric_lap();
+    const auto dev = hidden->device();
     infinicore::Tensor draft_ids = infinicore::Tensor::empty({size_t{0}}, infinicore::DataType::I64, infinicore::Device::cpu());
-    const bool run_dspark = !input.sample_all_positions && dspark_block_size_ > 0 && mtp_.size() >= 3 && target_hidden.size() == dspark_target_layers_.size();
-    if (run_dspark) {
+    infinicore::Tensor sampled_ids;
+    infinicore::context::setDevice(dev);
+
+    auto greedy_argmax_rows = [&](const infinicore::Tensor &rows_logits) -> std::vector<int64_t> {
+        const size_t n_rows = rows_logits->size(0);
+        const size_t vocab = rows_logits->size(rows_logits->ndim() - 1);
+        infinicore::Tensor dev_ids;
+        if (!device_argmax_bf16_batched(rows_logits, dev_ids)) {
+            dev_ids = infinicore::Tensor::empty({n_rows}, infinicore::DataType::I64, dev);
+            for (size_t r = 0; r < n_rows; ++r) {
+                auto row = rows_logits->narrow({{0, r, 1}})->contiguous()->view({vocab});
+                auto idx = dev_ids->narrow({{0, r, 1}})->view({});
+                infinicore::op::random_sample_(idx, row, 0.0f, 1.0f, 1, 1.0f);
+            }
+        }
+        return download_i64(dev_ids);
+    };
+
+    auto make_cpu_i64 = [&](const std::vector<int64_t> &vals, const infinicore::Shape &shape) {
+        auto t = infinicore::Tensor::empty(shape, infinicore::DataType::I64, infinicore::Device::cpu());
+        if (!vals.empty()) {
+            std::memcpy(t->data(), vals.data(), vals.size() * sizeof(int64_t));
+        }
+        infinicore::context::setDevice(dev);
+        return t;
+    };
+
+    auto run_mtp_draft_blocks = [&](const std::vector<int64_t> &anchors,
+                                    const std::vector<int64_t> &draft_base_positions) -> infinicore::Tensor {
+        const size_t bs = static_cast<size_t>(dspark_block_size_);
+        for (size_t r = 0; r < num_reqs; ++r) {
+            if (draft_base_positions[r] < 0
+                || draft_base_positions[r] + static_cast<int64_t>(bs) >= static_cast<int64_t>(effective_slot_cap)) {
+                return draft_ids;
+            }
+        }
+        std::vector<int64_t> block_ids(num_reqs * bs, dspark_noise_token_);
+        std::vector<int64_t> block_positions(num_reqs * bs);
+        std::vector<size_t> draft_offsets(num_reqs + 1, 0);
+        for (size_t r = 0; r < num_reqs; ++r) {
+            block_ids[r * bs] = anchors[r];
+            for (size_t i = 0; i < bs; ++i) {
+                block_positions[r * bs + i] = draft_base_positions[r] + static_cast<int64_t>(i);
+            }
+            draft_offsets[r + 1] = (r + 1) * bs;
+        }
+        auto block_tokens_cpu = make_cpu_i64(block_ids, {block_ids.size()});
+        auto block_tokens = block_tokens_cpu->to(dev);
+        auto block_hidden = embed_->forward(block_tokens)->contiguous();
+        if (block_hidden->ndim() == 3) {
+            block_hidden = block_hidden->view({block_hidden->numel() / block_hidden->size(block_hidden->ndim() - 1),
+                                               block_hidden->size(block_hidden->ndim() - 1)});
+        }
+        for (const auto &layer : mtp_) {
+            block_hidden = layer->forward(block_hidden, block_positions, block_ids, draft_offsets, req_slots, effective_slot_cap);
+        }
+        const auto sampled = mtp_.back()->sample_dspark_blocks(block_hidden, anchors, dspark_block_size_, *head_);
+        return make_cpu_i64(sampled, {num_reqs, bs + 1});
+    };
+
+    static const bool legacy_mtp = std::getenv("INFINI_DSV4_MTP_LEGACY") != nullptr;
+    const bool has_dspark_ctx = dspark_block_size_ > 0 && mtp_.size() >= 3
+                                && target_hidden.size() == dspark_target_layers_.size();
+
+    if (!input.sample_all_positions && has_dspark_ctx) {
+        // Prefill or single-token decode: cache context KV into MTP layers and immediately draft the next block.
         auto main_hidden = target_hidden.size() == 1 ? target_hidden[0] : infinicore::op::cat(target_hidden, 1);
         auto main_x = mtp_.front()->combine_main(main_hidden);
         for (const auto &layer : mtp_) {
             layer->cache_draft_context(main_x, positions, req_offsets, req_slots, effective_slot_cap);
         }
         const double metric_cache = metric_lap();
-        bool can_draft = is_decode_batch;
+        const bool can_draft = is_decode_batch || (!legacy_mtp && logits->size(0) == num_reqs);
         if (can_draft) {
+            const auto anchors = greedy_argmax_rows(logits);
+            sampled_ids = make_cpu_i64(anchors, {num_reqs});
+            std::vector<int64_t> draft_base_positions(num_reqs, 0);
             for (size_t r = 0; r < num_reqs; ++r) {
-                if (positions[r] + dspark_block_size_ + 1 >= static_cast<int64_t>(effective_slot_cap)) {
-                    can_draft = false;
+                draft_base_positions[r] = positions[req_offsets[r + 1] - 1] + 1;
+            }
+            draft_ids = run_mtp_draft_blocks(anchors, draft_base_positions);
+            const double metric_draft_done = metric_lap();
+            if (time_decode) {
+                std::fprintf(stderr,
+                             "METRIC_MTP target_layers_ms %.3f head_ms %.3f cache_ms %.3f draft_and_sample_ms %.3f\n",
+                             metric_layers,
+                             metric_head - metric_layers,
+                             metric_cache - metric_head,
+                             metric_draft_done - metric_cache);
+            }
+        }
+    } else if (input.sample_all_positions && !legacy_mtp && has_dspark_ctx) {
+        // Single-forward fused multi-branch MTP Verify + Accept + Accepted-Context KV Inject + Next-Block Draft.
+        const size_t chain_len = static_cast<size_t>(dspark_block_size_) + 1;
+        bool valid_verify_batch = (num_reqs >= 1 && token_ids.size() == num_reqs * chain_len
+                                   && logits->size(0) == token_ids.size());
+        if (valid_verify_batch) {
+            for (size_t r = 0; r < num_reqs; ++r) {
+                if (req_offsets[r] != r * chain_len || req_offsets[r + 1] != (r + 1) * chain_len) {
+                    valid_verify_batch = false;
+                    break;
+                }
+                for (size_t i = 1; i < chain_len; ++i) {
+                    if (positions[r * chain_len + i] != positions[r * chain_len + i - 1] + 1) {
+                        valid_verify_batch = false;
+                        break;
+                    }
+                }
+                if (!valid_verify_batch) {
                     break;
                 }
             }
         }
-        if (can_draft) {
-            const size_t vocab = logits->size(logits->ndim() - 1);
-            auto anchors_dev = infinicore::Tensor::empty({num_reqs}, infinicore::DataType::I64, hidden->device());
+        if (valid_verify_batch) {
+            const auto verify_ids = greedy_argmax_rows(logits);
+            sampled_ids = make_cpu_i64(verify_ids, {verify_ids.size()});
+
+            std::vector<size_t> accepted(num_reqs, 1);
+            std::vector<int64_t> next_anchors(num_reqs, 0);
+            std::vector<int64_t> next_base_pos(num_reqs, 0);
+            std::vector<int64_t> acc_positions;
+            std::vector<size_t> acc_offsets(num_reqs + 1, 0);
+            acc_positions.reserve(token_ids.size());
+            bool all_full_accept = true;
+
             for (size_t r = 0; r < num_reqs; ++r) {
-                auto row = logits->narrow({{0, r, 1}})->contiguous()->view({vocab});
-                auto idx = anchors_dev->narrow({{0, r, 1}})->view({});
-                infinicore::op::random_sample_(idx, row, 0.0f, 1.0f, 1, 1.0f);
-            }
-            const auto anchors = download_i64(anchors_dev);
-            const size_t bs = static_cast<size_t>(dspark_block_size_);
-            std::vector<int64_t> block_ids(num_reqs * bs, dspark_noise_token_);
-            std::vector<int64_t> block_positions(num_reqs * bs);
-            std::vector<size_t> draft_offsets(num_reqs + 1, 0);
-            for (size_t r = 0; r < num_reqs; ++r) {
-                block_ids[r * bs] = anchors[r];
-                for (size_t i = 0; i < bs; ++i) {
-                    block_positions[r * bs + i] = positions[r] + 1 + static_cast<int64_t>(i);
+                const size_t base = r * chain_len;
+                size_t acc = 1;
+                int64_t corr = verify_ids[base + chain_len - 1];
+                for (size_t idx = 1; idx < chain_len; ++idx) {
+                    const int64_t expected = verify_ids[base + idx - 1];
+                    if (token_ids[base + idx] != expected) {
+                        corr = expected;
+                        break;
+                    }
+                    ++acc;
                 }
-                draft_offsets[r + 1] = (r + 1) * bs;
+                if (acc != chain_len) {
+                    all_full_accept = false;
+                }
+                accepted[r] = acc;
+                next_anchors[r] = corr;
+                next_base_pos[r] = positions[base] + static_cast<int64_t>(acc);
+                for (size_t i = 0; i < acc; ++i) {
+                    acc_positions.push_back(positions[base + i]);
+                }
+                acc_offsets[r + 1] = acc_positions.size();
             }
-            auto block_tokens = infinicore::Tensor::empty({block_ids.size()}, infinicore::DataType::I64, infinicore::Device::cpu());
-            std::memcpy(block_tokens->data(), block_ids.data(), block_ids.size() * sizeof(int64_t));
-            block_tokens = block_tokens->to(hidden->device());
-            auto block_hidden = embed_->forward(block_tokens)->contiguous();
-            if (block_hidden->ndim() == 3) {
-                block_hidden = block_hidden->view({block_hidden->numel() / block_hidden->size(block_hidden->ndim() - 1), block_hidden->size(block_hidden->ndim() - 1)});
+
+            // Inject ALL accepted positions' target hidden states into the 3 MTP layers' KV cache (zero holes).
+            auto main_hidden = target_hidden.size() == 1 ? target_hidden[0] : infinicore::op::cat(target_hidden, 1);
+            infinicore::Tensor acc_hidden;
+            if (all_full_accept) {
+                acc_hidden = main_hidden;
+            } else {
+                std::vector<infinicore::Tensor> slices;
+                slices.reserve(num_reqs);
+                for (size_t r = 0; r < num_reqs; ++r) {
+                    slices.push_back(main_hidden->narrow({{0, r * chain_len, accepted[r]}}));
+                }
+                acc_hidden = slices.size() == 1 ? slices[0]->contiguous()
+                                                : infinicore::op::cat(slices, 0)->contiguous();
             }
+            auto main_x = mtp_.front()->combine_main(acc_hidden);
             for (const auto &layer : mtp_) {
-                block_hidden = layer->forward(block_hidden, block_positions, block_ids, draft_offsets, req_slots, effective_slot_cap);
+                layer->cache_draft_context(main_x, acc_positions, acc_offsets, req_slots, effective_slot_cap);
             }
-            const double metric_draft_layers = metric_lap();
-            const auto sampled = mtp_.back()->sample_dspark_blocks(block_hidden, anchors, dspark_block_size_, *head_);
-            draft_ids = infinicore::Tensor::empty({num_reqs, bs + 1}, infinicore::DataType::I64, infinicore::Device::cpu());
-            std::memcpy(draft_ids->data(), sampled.data(), sampled.size() * sizeof(int64_t));
-            const double metric_sample = metric_lap();
-            if (time_decode) {
-                std::fprintf(stderr,
-                             "METRIC_MTP target_layers_ms %.3f head_ms %.3f cache_ms %.3f draft_layers_ms %.3f sample_ms %.3f\n",
-                             metric_layers,
-                             metric_head - metric_layers,
-                             metric_cache - metric_head,
-                             metric_draft_layers - metric_cache,
-                             metric_sample - metric_draft_layers);
-            }
+
+            // Immediately draft the next multi-branch block for all B requests (3 MTP layers only).
+            draft_ids = run_mtp_draft_blocks(next_anchors, next_base_pos);
         }
     }
     gpu_timer_flush_thread();
-    return {logits_view, draft_ids};
+    return {logits_view, draft_ids, sampled_ids};
 }
 
 void DeepseekV4ForCausalLM::reset_cache(const cache::CacheConfig *cache_config) {

@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <dlfcn.h>
+#include <infinirt_prof.h>
 #include <spdlog/spdlog.h>
 #include <stdexcept>
 #include <unordered_map>
@@ -463,13 +464,22 @@ void RankWorker::thread_loop() {
 
                         infinicore::Tensor logits;
                         infinicore::Tensor hidden_states;
+                        infinicore::Tensor pre_sampled_ids;
+                        const bool prof_graph = infinirt_prof::is_active() && (rank_info_.tp_rank == 0);
+                        uint64_t graph_sub_t0 = 0;
+                        bool used_graph_replay = false;
+                        static thread_local uint64_t s_prev_sync_end_ns = 0;
                         // All-position speculative/MTP runs need eager mode because
                         // hidden states are not part of compiled graph outputs.
                         if (!local_args.sample_all_positions && compiler_ != nullptr && rank_info_.pp_size == 1) {
+                            if (prof_graph) {
+                                graph_sub_t0 = infinirtSpecProfNowNs();
+                            }
                             auto [graph, output] = compiler_->get_compiled(local_args.to_model_input(infinicore::Device::cpu()));
                             if (graph != nullptr && output != nullptr) {
                                 graph->run();
                                 logits = output->logits;
+                                used_graph_replay = true;
                             }
                         }
                         // Fall back to eager mode
@@ -478,6 +488,7 @@ void RankWorker::thread_loop() {
                             auto model_output = model_->forward(model_args);
                             logits = model_output.logits;
                             hidden_states = model_output.hidden_states;
+                            pre_sampled_ids = model_output.sampled_ids;
                         }
 
                         if (rank_info_.pp_size > 1 && rank_info_.pp_stage + 1 != rank_info_.pp_size) {
@@ -527,30 +538,103 @@ void RankWorker::thread_loop() {
                             const size_t logits_positions = batch_size * total_len;
                             const bool logits_are_last_token_only = !sample_all_positions && logits_positions == n_req;
                             const size_t n_out = sample_all_positions ? static_cast<size_t>(input_offsets[n_req]) : n_req;
-                            auto output_ids{infinicore::Tensor::empty({n_out}, infinicore::DataType::I64, rank_info_.device)};
-
-                            for (size_t i{0}; i < n_out; ++i) {
-                                size_t score_idx = i;
-                                if (!sample_all_positions && !logits_are_last_token_only) {
-                                    score_idx = static_cast<size_t>(input_offsets[i + 1] - 1);
+                            infinicore::Tensor output_ids;
+                            const bool use_pre_sampled = (top_k == 1)
+                                && pre_sampled_ids
+                                && pre_sampled_ids->dtype() == infinicore::DataType::I64
+                                && pre_sampled_ids->numel() == n_out;
+                            if (use_pre_sampled) {
+                                output_ids = pre_sampled_ids;
+                                if (rank_info_.pp_size > 1) {
+                                    auto dev_ids = output_ids->device().getType() == infinicore::Device::Type::CPU
+                                                       ? output_ids->to(rank_info_.device)
+                                                       : output_ids;
+                                    infinicore::op::distributed::send(
+                                        dev_ids,
+                                        0,
+                                        rank_info_.world_comm);
                                 }
-                                auto score{logits->view({logits_positions, vocab_size})->narrow({{0, score_idx, 1}})->view({vocab_size})};
-                                auto out{output_ids->narrow({{0, i, 1}})->view({})};
-                                float random_val = std::uniform_real_distribution<float>(0, 1)(rng_);
-                                infinicore::op::random_sample_(
-                                    out, score, random_val, top_p, top_k, temperature);
+                                if (output_ids->device().getType() != infinicore::Device::Type::CPU) {
+                                    output_ids = output_ids->to(infinicore::Device::cpu());
+                                    infinicore::context::syncStream();
+                                }
+                            } else {
+                                using ArgmaxBF16Fn = infiniStatus_t (*)(int64_t *, const void *, uint32_t, uint32_t, infinirtStream_t);
+                                static ArgmaxBF16Fn s_argmax_bf16_fn = reinterpret_cast<ArgmaxBF16Fn>(
+                                    dlsym(RTLD_DEFAULT, "infinirtIluvatarArgmaxBF16Batched"));
+                                const bool use_batched_bf16_argmax = (top_k == 1)
+                                    && (rank_info_.pp_size == 1)
+                                    && (s_argmax_bf16_fn != nullptr)
+                                    && (logits_are_last_token_only || sample_all_positions)
+                                    && (logits->dtype() == infinicore::DataType::BF16)
+                                    && logits->is_contiguous()
+                                    && (logits_positions == n_out);
+
+                                if (use_batched_bf16_argmax) {
+                                    static thread_local infinicore::Tensor s_dev_ids;
+                                    if (!s_dev_ids || s_dev_ids->numel() < n_out) {
+                                        s_dev_ids = infinicore::Tensor::empty(
+                                            {std::max<size_t>(n_out, 64)}, infinicore::DataType::I64, rank_info_.device);
+                                    }
+                                    infinicore::context::setDevice(rank_info_.device);
+                                    if (s_argmax_bf16_fn(
+                                            reinterpret_cast<int64_t *>(s_dev_ids->data()),
+                                            logits->data(),
+                                            static_cast<uint32_t>(n_out),
+                                            static_cast<uint32_t>(vocab_size),
+                                            infinicore::context::getStream())
+                                        != INFINI_STATUS_SUCCESS) {
+                                        throw std::runtime_error("infinirtIluvatarArgmaxBF16Batched failed");
+                                    }
+                                    output_ids = infinicore::Tensor::empty({n_out}, infinicore::DataType::I64, infinicore::Device::cpu());
+                                    if (prof_graph && used_graph_replay) {
+                                        const uint64_t sub_t1 = infinirtSpecProfNowNs();
+                                        const uint64_t api_ns = sub_t1 >= graph_sub_t0 ? (sub_t1 - graph_sub_t0) : 0ULL;
+                                        infinirtSpecProfRecord(INFINI_PROF_KERNEL_LAUNCH, INFINI_PROF_LAYER_RUNTIME,
+                                                               INFINI_PROF_TS_STEADY_CLOCK, 0, graph_sub_t0, api_ns,
+                                                               static_cast<int32_t>(n_out), 5, 1, 1u, "batch_submit_api");
+                                        if (s_prev_sync_end_ns > 0 && sub_t1 >= s_prev_sync_end_ns) {
+                                            const uint64_t win_ns = sub_t1 - s_prev_sync_end_ns;
+                                            if (win_ns < 50000000ULL) {
+                                                infinirtSpecProfRecord(INFINI_PROF_KERNEL_LAUNCH, INFINI_PROF_LAYER_RUNTIME,
+                                                                       INFINI_PROF_TS_STEADY_CLOCK, 0, s_prev_sync_end_ns, win_ns,
+                                                                       static_cast<int32_t>(n_out), 5, 1, 1u, "batch_submit_window");
+                                            }
+                                        }
+                                    }
+                                    infinicore::context::setDevice(rank_info_.device);
+                                    infinicore::context::memcpyD2H(
+                                        output_ids->data(), s_dev_ids->data(), n_out * sizeof(int64_t));
+                                    if (prof_graph) {
+                                        s_prev_sync_end_ns = infinirtSpecProfNowNs();
+                                    }
+                                } else {
+                                    output_ids = infinicore::Tensor::empty({n_out}, infinicore::DataType::I64, rank_info_.device);
+
+                                    for (size_t i{0}; i < n_out; ++i) {
+                                        size_t score_idx = i;
+                                        if (!sample_all_positions && !logits_are_last_token_only) {
+                                            score_idx = static_cast<size_t>(input_offsets[i + 1] - 1);
+                                        }
+                                        auto score{logits->view({logits_positions, vocab_size})->narrow({{0, score_idx, 1}})->view({vocab_size})};
+                                        auto out{output_ids->narrow({{0, i, 1}})->view({})};
+                                        float random_val = std::uniform_real_distribution<float>(0, 1)(rng_);
+                                        infinicore::op::random_sample_(
+                                            out, score, random_val, top_p, top_k, temperature);
+                                    }
+
+                                    if (rank_info_.pp_size > 1) {
+                                        infinicore::op::distributed::send(
+                                            output_ids,
+                                            0,
+                                            rank_info_.world_comm);
+                                    }
+
+                                    output_ids = output_ids->to(infinicore::Device::cpu());
+
+                                    infinicore::context::syncStream();
+                                }
                             }
-
-                            if (rank_info_.pp_size > 1) {
-                                infinicore::op::distributed::send(
-                                    output_ids,
-                                    0,
-                                    rank_info_.world_comm);
-                            }
-
-                            output_ids = output_ids->to(infinicore::Device::cpu());
-
-                            infinicore::context::syncStream();
 
                             auto out{Output{output_ids, logits, hidden_states}};
 

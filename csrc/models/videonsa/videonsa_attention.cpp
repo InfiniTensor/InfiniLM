@@ -17,6 +17,7 @@
 #include "infinicore/ops/softmax.hpp"
 #include "infinicore/ops/sum.hpp"
 #include "infinicore/ops/take.hpp"
+#include <infinirt.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -24,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <infinirt.h>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -88,7 +90,12 @@ struct NsaGenTimer {
     struct Entry {
         infinirtEvent_t c0 = nullptr, c1 = nullptr, a0 = nullptr, a1 = nullptr;
     };
+    std::mutex mu;
     std::vector<Entry> entries;
+    void record_entry(const Entry &e) {
+        std::lock_guard<std::mutex> lk(mu);
+        entries.push_back(e);
+    }
     ~NsaGenTimer() {
         if (!enabled || entries.empty()) {
             return;
@@ -117,11 +124,12 @@ struct NsaGenTimer {
                      comp_ms / n,
                      attn_ms,
                      attn_ms / n);
+        std::fflush(stderr);
     }
 };
 
 NsaGenTimer &nsa_gen_timer() {
-    thread_local NsaGenTimer timer;
+    static NsaGenTimer timer;
     return timer;
 }
 
@@ -556,15 +564,38 @@ infinicore::Tensor VideoNSAAttention::forward(const infinicore::Tensor &position
             infinirtEventCreate(&nentry.a1);
             infinirtEventRecord(nentry.c0, nstream);
         }
-        infinicore::op::nsa_compress_paged_cache_(
-            nsa_k_cmp_cache_.value(),
-            nsa_v_cmp_cache_.value(),
-            k_cache_for_nsa,
-            v_cache_for_nsa,
-            attn_metadata.block_tables.value(),
-            attn_metadata.total_sequence_lengths.value(),
-            static_cast<int>(kNsaBlockSize),
-            update_last_only);
+        {
+            infinirt_prof::ScopedEvent _prof_nsa_cmp(
+                INFINI_PROF_NSA_ATTN, INFINI_PROF_LAYER_OP_DISPATCH,
+                INFINI_PROF_TS_STEADY_CLOCK, -1,
+                static_cast<int32_t>(seq_len), static_cast<int32_t>(cmp_blocks),
+                static_cast<int32_t>(num_attention_heads_), update_last_only ? 1u : 0u,
+                "nsa_compress_paged_cache");
+            infinirtStream_t pstream = infinirt_prof::is_active() ? infinicore::context::getStream() : nullptr;
+            const int gslot = infinirt_prof::is_active()
+                ? infinirtSpecProfAsyncBegin(0, pstream, INFINI_PROF_NSA_ATTN, INFINI_PROF_LAYER_DEVICE_TRACE,
+                                             static_cast<int32_t>(seq_len), static_cast<int32_t>(cmp_blocks),
+                                             static_cast<int32_t>(num_attention_heads_), "nsa_compress")
+                : -1;
+            infinicore::op::nsa_compress_paged_cache_(
+                nsa_k_cmp_cache_.value(),
+                nsa_v_cmp_cache_.value(),
+                k_cache_for_nsa,
+                v_cache_for_nsa,
+                attn_metadata.block_tables.value(),
+                attn_metadata.total_sequence_lengths.value(),
+                static_cast<int>(kNsaBlockSize),
+                update_last_only);
+            if (gslot >= 0) {
+                infinirtSpecProfAsyncEnd(gslot, pstream);
+            }
+        }
+        if (infinirt_prof::is_active()) {
+            infinirtSpecProfRecord(INFINI_PROF_STATE_CACHE, INFINI_PROF_LAYER_RUNTIME,
+                                   INFINI_PROF_TS_STEADY_CLOCK, -1, infinirtSpecProfNowNs(), 0u,
+                                   static_cast<int32_t>(seq_len), static_cast<int32_t>(cmp_blocks),
+                                   update_last_only ? 1 : 0, 1u, "nsa_cmp_cache_update");
+        }
         if (nt.enabled) {
             infinirtEventRecord(nentry.c1, nstream);
         }
@@ -574,23 +605,40 @@ infinicore::Tensor VideoNSAAttention::forward(const infinicore::Tensor &position
         if (nt.enabled) {
             infinirtEventRecord(nentry.a0, nstream);
         }
-        infinicore::op::nsa_paged_attention_(
-            nsa_heads,
-            q_reshaped,
-            nsa_k_cmp_cache_.value(),
-            nsa_v_cmp_cache_.value(),
-            k_cache_for_nsa,
-            v_cache_for_nsa,
-            attn_metadata.block_tables.value(),
-            attn_metadata.total_sequence_lengths.value(),
-            gates,
-            scale,
-            static_cast<int>(kNsaBlockSize),
-            256,
-            kNsaSelectBlocks);
+        {
+            infinirt_prof::ScopedEvent _prof_nsa_attn(
+                INFINI_PROF_NSA_ATTN, INFINI_PROF_LAYER_OP_DISPATCH,
+                INFINI_PROF_TS_STEADY_CLOCK, -1,
+                static_cast<int32_t>(seq_len), static_cast<int32_t>(cmp_blocks),
+                static_cast<int32_t>(num_attention_heads_), static_cast<uint32_t>(kNsaSelectBlocks),
+                "nsa_paged_attention");
+            infinirtStream_t pstream = infinirt_prof::is_active() ? infinicore::context::getStream() : nullptr;
+            const int gslot = infinirt_prof::is_active()
+                ? infinirtSpecProfAsyncBegin(0, pstream, INFINI_PROF_NSA_ATTN, INFINI_PROF_LAYER_DEVICE_TRACE,
+                                             static_cast<int32_t>(seq_len), static_cast<int32_t>(cmp_blocks),
+                                             static_cast<int32_t>(num_attention_heads_), "nsa_paged_attn")
+                : -1;
+            infinicore::op::nsa_paged_attention_(
+                nsa_heads,
+                q_reshaped,
+                nsa_k_cmp_cache_.value(),
+                nsa_v_cmp_cache_.value(),
+                k_cache_for_nsa,
+                v_cache_for_nsa,
+                attn_metadata.block_tables.value(),
+                attn_metadata.total_sequence_lengths.value(),
+                gates,
+                scale,
+                static_cast<int>(kNsaBlockSize),
+                256,
+                kNsaSelectBlocks);
+            if (gslot >= 0) {
+                infinirtSpecProfAsyncEnd(gslot, pstream);
+            }
+        }
         if (nt.enabled) {
             infinirtEventRecord(nentry.a1, nstream);
-            nt.entries.push_back(nentry);
+            nt.record_entry(nentry);
         }
         auto attn_output = nsa_heads->view({1, seq_len, num_attention_heads_ * head_dim_});
         return o_proj_->forward(attn_output);

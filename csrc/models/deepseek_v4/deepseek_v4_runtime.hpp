@@ -109,7 +109,9 @@ struct DeviceRoute {
     infinicore::Tensor counts;     // [local_experts] i32, rows per local expert
     infinicore::Tensor row_token;  // [rows_cap] i32, token of each route row
     infinicore::Tensor row_weight; // [rows_cap] f32
-    infinicore::Tensor mix;        // [tokens, rows_cap] f32, weights in row order
+    infinicore::Tensor tok_slot;   // [tokens * topk] i32, grouped row slot (-1 if non-local)
+    infinicore::Tensor tok_weight; // [tokens * topk] f32, normalized scaled weight
+    infinicore::Tensor mix;        // optional [tokens, rows_cap] f32 (only when need_mix=true)
 };
 
 // Returns false when the kernel library is missing or the shape is outside what
@@ -126,7 +128,8 @@ bool device_moe_route(const infinicore::Tensor &logits,
                       bool renormalize,
                       float routed_scale,
                       size_t rows_cap,
-                      DeviceRoute &out);
+                      DeviceRoute &out,
+                      bool need_mix = false);
 
 // Writes out's rows in expert-major order using per-expert counts that live on
 // the device, so no host read is needed. Rows past sum(counts) are untouched.
@@ -151,6 +154,18 @@ bool device_attn_pack(const infinicore::Tensor &packed,
                       const std::vector<size_t> &swa_n,
                       const std::vector<size_t> &cmp_at,
                       const std::vector<size_t> &cmp_n);
+
+bool device_flash_mla_tcu(const infinicore::Tensor &out,
+                          const infinicore::Tensor &query,
+                          const infinicore::Tensor &swa_cache,
+                          const infinicore::Tensor *compressed_cache,
+                          const infinicore::Tensor &sink,
+                          const std::vector<size_t> &swa_at,
+                          const std::vector<size_t> &swa_n,
+                          const std::vector<size_t> &cmp_at,
+                          const std::vector<size_t> &cmp_n,
+                          int tok_group,
+                          float scale);
 
 bool device_compress_emit(const infinicore::Tensor &state_cache,
                           size_t slab_lo,
@@ -225,6 +240,31 @@ bool device_moe_scatter_add(const infinicore::Tensor &down,
                             size_t experts,
                             infinicore::Tensor &out);
 
+bool device_moe_scatter_add_v2(const infinicore::Tensor &down,
+                               const infinicore::Tensor &tok_slot,
+                               const infinicore::Tensor &tok_weight,
+                               size_t tokens,
+                               size_t topk,
+                               infinicore::Tensor &out);
+
+bool device_moe_gather_bf16(const infinicore::Tensor &x,
+                            const infinicore::Tensor &row_token,
+                            size_t live_rows,
+                            infinicore::Tensor &out);
+
+bool device_moe_gather_quant_i8(const infinicore::Tensor &x,
+                                const infinicore::Tensor &row_token,
+                                size_t live_rows,
+                                infinicore::Tensor &out_i8,
+                                infinicore::Tensor &out_scale);
+
+bool device_moe_expand_quant_i8(const infinicore::Tensor &x,
+                                const infinicore::Tensor &tok_slot,
+                                size_t tokens,
+                                size_t topk,
+                                infinicore::Tensor &out_i8,
+                                infinicore::Tensor &out_scale);
+
 bool device_group_gemm_w13_swiglu(const infinicore::Tensor &out,
                                   const infinicore::Tensor &input_i8,
                                   const infinicore::Tensor &w1,
@@ -243,6 +283,18 @@ bool device_compress_write_state(const infinicore::Tensor &kv_bf16,
                                  const infinicore::Tensor &state_cache_f32,
                                  size_t origin,
                                  size_t ratio);
+
+// Batched greedy argmax over [batch, vocab] BF16 logits -> [batch] I64 token IDs.
+bool device_argmax_bf16_batched(const infinicore::Tensor &logits,
+                                infinicore::Tensor &out_ids);
+
+// Fused Markov bias addition + greedy argmax over logits[b * block_size + step_idx, :] + bias[b, :].
+bool device_markov_add_argmax_bf16(const infinicore::Tensor &logits,
+                                   const infinicore::Tensor &bias,
+                                   size_t batch,
+                                   size_t block_size,
+                                   size_t step_idx,
+                                   infinicore::Tensor &out_ids);
 
 // Native infiniop int8 GEMM. weight is [N, K], weight_scale is [N, 1], input is [M, K].
 infinicore::Tensor int8_gemm(const infinicore::Tensor &input,

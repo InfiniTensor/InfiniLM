@@ -64,6 +64,8 @@ public:
         infinicore::Tensor logits;
         /// Optional final hidden states, used by MTP/Eagle draft models.
         infinicore::Tensor hidden_states;
+        /// Optional pre-sampled greedy token IDs (I64, CPU or device), bypassing redundant per-row random_sample_ launches.
+        infinicore::Tensor sampled_ids;
     };
 
     virtual ~InfinilmModel() = default;
