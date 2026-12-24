@@ -137,19 +137,34 @@ infinilm::runtime::Tensor Gemma4DecoderLayer::forward(
     pre_feedforward_layernorm_->forward_inplace(runtime, attn, residual);
     auto ffn = mlp_->forward(runtime, attn);
     if (use_moe_) {
-        auto dense_branch = post_feedforward_layernorm_1_->forward(runtime, ffn);
         const auto shape = residual->shape();
+        const size_t tokens = shape[0] * shape[1];
+        const size_t hidden_dim = shape[2];
         auto flat_residual = residual->is_contiguous() ? residual : residual->contiguous(runtime);
-        flat_residual = flat_residual->view({flat_residual->size(0) * flat_residual->size(1), flat_residual->size(2)});
-        auto [topk_weights, topk_ids] = router_->forward(runtime, flat_residual);
-        auto expert_input = pre_feedforward_layernorm_2_->forward(runtime, residual);
-        expert_input = expert_input->is_contiguous() ? expert_input : expert_input->contiguous(runtime);
-        expert_input = expert_input->view({flat_residual->size(0), flat_residual->size(1)});
-        auto expert_branch = experts_->forward(runtime, expert_input, topk_weights, topk_ids);
-        expert_branch = expert_branch->view(shape);
-        expert_branch = post_feedforward_layernorm_2_->forward(runtime, expert_branch);
-        // Fused: expert_branch += dense_branch; dense_branch = post_feedforward_layernorm(expert_branch).
-        post_feedforward_layernorm_->forward_inplace(runtime, dense_branch, expert_branch);
+        auto res_3d = flat_residual->view({tokens, 1, hidden_dim});
+        // Fused dual RMSNorm #1: compute router input norm and pre_feedforward_layernorm_2
+        // in a single FusedQkRmsNorm kernel launch (-30 ops/tok on 26B-A4B).
+        auto [router_normed_3d, expert_in_3d] = gemma4_fused_qk_rms_norm(
+            runtime, res_3d, res_3d,
+            router_->norm_weight(), pre_feedforward_layernorm_2_->weight(),
+            static_cast<float>(rms_norm_eps_));
+        auto [topk_weights, topk_ids] = router_->forward_prenormed(
+            runtime, router_normed_3d->view({tokens, hidden_dim}));
+        auto expert_branch = experts_->forward(
+            runtime, expert_in_3d->view({tokens, hidden_dim}), topk_weights, topk_ids);
+        auto flat_ffn = ffn->is_contiguous() ? ffn : ffn->contiguous(runtime);
+        // Fused dual RMSNorm #2: compute post_feedforward_layernorm_1 (dense) and
+        // post_feedforward_layernorm_2 (expert) in a single FusedQkRmsNorm launch (-30 ops/tok).
+        auto [dense_branch_3d, expert_branch_3d] = gemma4_fused_qk_rms_norm(
+            runtime, flat_ffn->view({tokens, 1, hidden_dim}),
+            expert_branch->view({tokens, 1, hidden_dim}),
+            post_feedforward_layernorm_1_->weight(),
+            post_feedforward_layernorm_2_->weight(),
+            static_cast<float>(rms_norm_eps_));
+        auto dense_branch = dense_branch_3d->view(shape);
+        auto expert_normed = expert_branch_3d->view(shape);
+        // Fused: expert_normed += dense_branch; dense_branch = post_feedforward_layernorm(expert_normed).
+        post_feedforward_layernorm_->forward_inplace(runtime, dense_branch, expert_normed);
         ffn = dense_branch;
     } else {
         ffn = post_feedforward_layernorm_->forward(runtime, ffn);
@@ -312,8 +327,9 @@ Gemma4TextModel::Gemma4TextModel(
 void Gemma4TextModel::process_weights_after_loading(
     infinilm::runtime::Runtime &runtime, bool /*pre_transpose*/) {
     if (use_ple_ && per_layer_projection_norm_ && !ple_norm_weight_scaled_) {
-        ple_norm_weight_scaled_ = gemma4_mul_scalar(
-            runtime, per_layer_projection_norm_->weight(), std::sqrt(0.5));
+        ple_norm_weight_scaled_ = gemma4_persist_tensor(
+            runtime, gemma4_mul_scalar(
+                         runtime, per_layer_projection_norm_->weight(), std::sqrt(0.5)));
     }
 }
 

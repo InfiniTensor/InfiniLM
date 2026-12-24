@@ -70,8 +70,17 @@ std::pair<infinilm::runtime::Tensor, infinilm::runtime::Tensor> Gemma4Router::fo
     if (hidden_flat->ndim() != 2 || hidden_flat->size(1) != hidden_size_) {
         throw std::invalid_argument("Gemma4 router expects [tokens, hidden] input");
     }
-    const size_t tokens = hidden_flat->size(0);
     auto normed = gemma4_rms_norm_raw(runtime, hidden_flat, norm_weight_, static_cast<float>(rms_norm_eps_));
+    return forward_prenormed(runtime, normed);
+}
+
+std::pair<infinilm::runtime::Tensor, infinilm::runtime::Tensor> Gemma4Router::forward_prenormed(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &normed) const {
+    if (normed->ndim() != 2 || normed->size(1) != hidden_size_) {
+        throw std::invalid_argument("Gemma4 router expects [tokens, hidden] input");
+    }
+    const size_t tokens = normed->size(0);
     infinilm::runtime::Tensor logits;
     if (runtime.isGraphRecording()) {
         logits = infinilm::runtime::Tensor::empty(

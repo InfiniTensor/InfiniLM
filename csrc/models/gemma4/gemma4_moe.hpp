@@ -27,9 +27,14 @@ public:
         infinilm::runtime::Runtime &runtime,
         const infinilm::runtime::Tensor &hidden_flat) const;
 
+    std::pair<infinilm::runtime::Tensor, infinilm::runtime::Tensor> forward_prenormed(
+        infinilm::runtime::Runtime &runtime,
+        const infinilm::runtime::Tensor &normed_flat) const;
+
     void process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
 
     infinilm::runtime::Tensor per_expert_scale() const { return per_expert_scale_; }
+    infinilm::runtime::Tensor norm_weight() const { return norm_weight_; }
     size_t num_experts() const { return num_experts_; }
 
 private:

@@ -97,10 +97,24 @@ inline std::vector<uint8_t> download_contiguous(infinilm::runtime::Runtime &runt
     return bytes;
 }
 
+inline infinilm::runtime::Tensor gemma4_persist_tensor(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &src) {
+    auto cont = src->is_contiguous() ? src : src->contiguous(runtime);
+    auto dst = infinilm::runtime::Tensor::empty_parameter(
+        runtime, cont->shape(), cont->dtype());
+    dst->copy_from(runtime, cont);
+    if (runtime.device().type() != infinilm::runtime::Device::Type::kCpu) {
+        runtime.syncStream();
+    }
+    return dst;
+}
+
 inline infinilm::runtime::Tensor upload_bf16(
     infinilm::runtime::Runtime &runtime,
     const std::vector<float> &values,
-    const infinilm::runtime::Shape &shape) {
+    const infinilm::runtime::Shape &shape,
+    bool persistent = false) {
     std::vector<uint16_t> bits(values.size());
     for (size_t i = 0; i < values.size(); ++i) {
         bits[i] = float_to_bf16_bits(values[i]);
@@ -108,8 +122,11 @@ inline infinilm::runtime::Tensor upload_bf16(
     const infinilm::runtime::Device cpu_device{infinilm::runtime::Device::Type::kCpu, 0};
     auto host = infinilm::runtime::Tensor::from_blob(
         bits.data(), shape, infinilm::runtime::DataType::kBFloat16, cpu_device);
-    auto device = infinilm::runtime::Tensor::empty(
-        runtime, shape, infinilm::runtime::DataType::kBFloat16);
+    auto device = persistent
+                    ? infinilm::runtime::Tensor::empty_parameter(
+                          runtime, shape, infinilm::runtime::DataType::kBFloat16)
+                    : infinilm::runtime::Tensor::empty(
+                          runtime, shape, infinilm::runtime::DataType::kBFloat16);
     device->copy_from(runtime, host);
     runtime.syncStream();
     return device;
@@ -133,13 +150,17 @@ inline infinilm::runtime::Tensor upload_f32(
 inline infinilm::runtime::Tensor upload_i64(
     infinilm::runtime::Runtime &runtime,
     const std::vector<int64_t> &values,
-    const infinilm::runtime::Shape &shape) {
+    const infinilm::runtime::Shape &shape,
+    bool persistent = false) {
     const infinilm::runtime::Device cpu_device{infinilm::runtime::Device::Type::kCpu, 0};
     auto host = infinilm::runtime::Tensor::from_blob(
         const_cast<int64_t *>(values.data()), shape,
         infinilm::runtime::DataType::kInt64, cpu_device);
-    auto device = infinilm::runtime::Tensor::empty(
-        runtime, shape, infinilm::runtime::DataType::kInt64);
+    auto device = persistent
+                    ? infinilm::runtime::Tensor::empty_parameter(
+                          runtime, shape, infinilm::runtime::DataType::kInt64)
+                    : infinilm::runtime::Tensor::empty(
+                          runtime, shape, infinilm::runtime::DataType::kInt64);
     device->copy_from(runtime, host);
     runtime.syncStream();
     return device;
@@ -148,13 +169,17 @@ inline infinilm::runtime::Tensor upload_i64(
 inline infinilm::runtime::Tensor upload_i32(
     infinilm::runtime::Runtime &runtime,
     const std::vector<int32_t> &values,
-    const infinilm::runtime::Shape &shape) {
+    const infinilm::runtime::Shape &shape,
+    bool persistent = false) {
     const infinilm::runtime::Device cpu_device{infinilm::runtime::Device::Type::kCpu, 0};
     auto host = infinilm::runtime::Tensor::from_blob(
         const_cast<int32_t *>(values.data()), shape,
         infinilm::runtime::DataType::kInt32, cpu_device);
-    auto device = infinilm::runtime::Tensor::empty(
-        runtime, shape, infinilm::runtime::DataType::kInt32);
+    auto device = persistent
+                    ? infinilm::runtime::Tensor::empty_parameter(
+                          runtime, shape, infinilm::runtime::DataType::kInt32)
+                    : infinilm::runtime::Tensor::empty(
+                          runtime, shape, infinilm::runtime::DataType::kInt32);
     device->copy_from(runtime, host);
     runtime.syncStream();
     return device;
@@ -402,8 +427,11 @@ inline infinilm::runtime::Tensor gemma4_make_ones(
 inline infinilm::runtime::Tensor gemma4_make_zeros(
     infinilm::runtime::Runtime &runtime,
     const std::vector<size_t> &shape,
-    infinilm::runtime::DataType dtype) {
-    auto out = infinilm::runtime::Tensor::empty(runtime, shape, dtype);
+    infinilm::runtime::DataType dtype,
+    bool persistent = false) {
+    auto out = persistent
+                 ? infinilm::runtime::Tensor::empty_parameter(runtime, shape, dtype)
+                 : infinilm::runtime::Tensor::empty(runtime, shape, dtype);
     gemma4_op_checked("FillZeros", [&] {
         infinilm::execution::submit<infini::ops::Fill>(
             runtime, infini::ops::Fill::DefaultConfig(runtime.device().type()),

@@ -279,8 +279,9 @@ void Gemma4AudioAttention::process_weights_after_loading(
         // per_dim_scale is a learned constant; compute softplus + q_scale once at
         // load instead of re-running two kernels for every audio layer request.
         const double q_scale = std::pow(static_cast<double>(head_dim_), -0.5) / std::log(2.0);
-        q_dim_scale_ = gemma4_softplus(runtime, per_dim_scale_);
-        q_dim_scale_ = gemma4_mul_scalar(runtime, q_dim_scale_, q_scale);
+        auto tmp = gemma4_softplus(runtime, per_dim_scale_);
+        tmp = gemma4_mul_scalar(runtime, tmp, q_scale);
+        q_dim_scale_ = gemma4_persist_tensor(runtime, tmp);
         q_dim_scale_ready_ = true;
     }
     if (!qkv_weight_ && !pre_transpose
@@ -317,7 +318,7 @@ infinilm::runtime::Tensor Gemma4AudioAttention::forward(
     const infinilm::runtime::Tensor &attn_mask,
     const infinilm::runtime::Tensor &zero_col) const {
     const size_t time = hidden_states->size(0);
-    infinilm::runtime::Tensor q, k, v;
+    infinilm::runtime::Tensor q_h, k_h, v_h;
     if (qkv_weight_) {
         auto clamped = q_proj_->clamp_input(runtime, hidden_states);
         auto qkv = infinilm::layers::linear::dense_projection(
@@ -326,31 +327,50 @@ infinilm::runtime::Tensor Gemma4AudioAttention::forward(
             std::optional<infinilm::runtime::DataType>{}, false,
             infinilm::runtime::Tensor{});
         const size_t d = num_heads_ * head_dim_;
+        const auto row_stride = qkv->stride(0);
+        const auto hd_stride = static_cast<ptrdiff_t>(head_dim_);
         auto q_s = qkv->narrow({{1, 0, d}});
         auto k_s = qkv->narrow({{1, d, d}});
         auto v_s = qkv->narrow({{1, 2 * d, d}});
-        q = (q_proj_->has_output_bounds() ? q_proj_->clamp_output(runtime, q_s) : q_s->contiguous(runtime))
-                ->view({time, num_heads_, head_dim_});
-        k = (k_proj_->has_output_bounds() ? k_proj_->clamp_output(runtime, k_s) : k_s->contiguous(runtime))
-                ->view({time, num_heads_, head_dim_});
-        v = (v_proj_->has_output_bounds() ? v_proj_->clamp_output(runtime, v_s) : v_s->contiguous(runtime))
-                ->view({time, num_heads_, head_dim_});
+        if (q_proj_->has_output_bounds()) {
+            q_h = q_proj_->clamp_output(runtime, q_s)
+                      ->view({time, num_heads_, head_dim_})
+                      ->permute({1, 0, 2})
+                      ->contiguous(runtime);
+        } else {
+            q_h = q_s->as_strided({num_heads_, time, head_dim_}, {hd_stride, row_stride, 1})
+                      ->contiguous(runtime);
+        }
+        if (k_proj_->has_output_bounds()) {
+            k_h = k_proj_->clamp_output(runtime, k_s)
+                      ->view({time, num_heads_, head_dim_})
+                      ->permute({1, 0, 2})
+                      ->contiguous(runtime);
+        } else {
+            k_h = k_s->as_strided({num_heads_, time, head_dim_}, {hd_stride, row_stride, 1})
+                      ->contiguous(runtime);
+        }
+        if (v_proj_->has_output_bounds()) {
+            v_h = v_proj_->clamp_output(runtime, v_s)
+                      ->view({time, num_heads_, head_dim_})
+                      ->permute({1, 0, 2})
+                      ->contiguous(runtime);
+        } else {
+            v_h = v_s->as_strided({num_heads_, time, head_dim_}, {hd_stride, row_stride, 1})
+                      ->contiguous(runtime);
+        }
     } else if (q_proj_->has_same_input_bounds(*k_proj_) && q_proj_->has_same_input_bounds(*v_proj_)) {
         auto clamped = q_proj_->clamp_input(runtime, hidden_states);
-        q = q_proj_->forward_preclamped(runtime, clamped)->view({time, num_heads_, head_dim_});
-        k = k_proj_->forward_preclamped(runtime, clamped)->view({time, num_heads_, head_dim_});
-        v = v_proj_->forward_preclamped(runtime, clamped)->view({time, num_heads_, head_dim_});
+        q_h = q_proj_->forward_preclamped(runtime, clamped)->view({time, num_heads_, head_dim_})->permute({1, 0, 2})->contiguous(runtime);
+        k_h = k_proj_->forward_preclamped(runtime, clamped)->view({time, num_heads_, head_dim_})->permute({1, 0, 2})->contiguous(runtime);
+        v_h = v_proj_->forward_preclamped(runtime, clamped)->view({time, num_heads_, head_dim_})->permute({1, 0, 2})->contiguous(runtime);
     } else {
-        q = q_proj_->forward(runtime, hidden_states)->view({time, num_heads_, head_dim_});
-        k = k_proj_->forward(runtime, hidden_states)->view({time, num_heads_, head_dim_});
-        v = v_proj_->forward(runtime, hidden_states)->view({time, num_heads_, head_dim_});
+        q_h = q_proj_->forward(runtime, hidden_states)->view({time, num_heads_, head_dim_})->permute({1, 0, 2})->contiguous(runtime);
+        k_h = k_proj_->forward(runtime, hidden_states)->view({time, num_heads_, head_dim_})->permute({1, 0, 2})->contiguous(runtime);
+        v_h = v_proj_->forward(runtime, hidden_states)->view({time, num_heads_, head_dim_})->permute({1, 0, 2})->contiguous(runtime);
     }
 
-    q = gemma4_mul_tensor(runtime, q, q_dim_scale_->view({1, 1, head_dim_}));
-
-    auto q_h = q->permute({1, 0, 2})->contiguous(runtime);
-    auto k_h = k->permute({1, 0, 2})->contiguous(runtime);
-    auto v_h = v->permute({1, 0, 2})->contiguous(runtime);
+    q_h = gemma4_mul_tensor(runtime, q_h, q_dim_scale_->view({1, 1, head_dim_}));
     auto k_t = k_h->permute({0, 2, 1});
     const float inv_cap = static_cast<float>(1.0 / attention_logit_cap_);
     auto scores = gemma4_gemm(runtime, q_h, k_t, static_cast<float>(k_scale_) * inv_cap);
@@ -359,7 +379,8 @@ infinilm::runtime::Tensor Gemma4AudioAttention::forward(
         auto pos_input = pos_embed;
         auto rel_keys = relative_k_proj_->forward(runtime, pos_input)
                             ->view({pos_embed->size(0), num_heads_, head_dim_});
-        rel_keys_cache_ = rel_keys->permute({1, 2, 0})->contiguous(runtime);
+        rel_keys_cache_ = gemma4_persist_tensor(
+            runtime, rel_keys->permute({1, 2, 0})->contiguous(runtime));
         rel_keys_ready_ = true;
     }
     auto rel_scores = gemma4_gemm(runtime, q_h, rel_keys_cache_, inv_cap)->view({num_heads_, time, pos_embed->size(0)});
@@ -407,7 +428,7 @@ Gemma4AudioLightConv::Gemma4AudioLightConv(
             infinilm::weights::Weight(
                 runtime, {spec.hidden_size, 1, spec.conv_kernel_size}, dtype));
         causal_pad_zeros_ = gemma4_make_zeros(
-            runtime, {1, spec.hidden_size, spec.conv_kernel_size - 1}, dtype);
+            runtime, {1, spec.hidden_size, spec.conv_kernel_size - 1}, dtype, true);
         if (runtime.device().type() != infinilm::runtime::Device::Type::kCpu) {
             runtime.syncStream();
         }
@@ -560,7 +581,7 @@ Gemma4AudioTower::Gemma4AudioTower(
                 pos_vals[r * spec.hidden_size + num_timescales + j] = static_cast<float>(std::cos(angle));
             }
         }
-        pos_embed_ = upload_bf16(runtime, pos_vals, {num_pos, spec.hidden_size});
+        pos_embed_ = upload_bf16(runtime, pos_vals, {num_pos, spec.hidden_size}, true);
         if (runtime.device().type() != infinilm::runtime::Device::Type::kCpu) {
             runtime.syncStream();
         }
@@ -616,9 +637,9 @@ infinilm::runtime::Tensor Gemma4AudioTower::forward(
         for (size_t h = 0; h < spec_.num_heads; ++h) {
             std::memcpy(rel_idx_3d.data() + h * time * time, rel_idx.data(), time * time * sizeof(int64_t));
         }
-        cached_rel_index_ = upload_i64(runtime, rel_idx_3d, {spec_.num_heads, time, time});
-        cached_attn_mask_ = upload_bf16(runtime, mask_vals, {time, time});
-        cached_zero_col_ = gemma4_make_zeros(runtime, {spec_.num_heads, time, 1}, hidden_dtype);
+        cached_rel_index_ = upload_i64(runtime, rel_idx_3d, {spec_.num_heads, time, time}, true);
+        cached_attn_mask_ = upload_bf16(runtime, mask_vals, {time, time}, true);
+        cached_zero_col_ = gemma4_make_zeros(runtime, {spec_.num_heads, time, 1}, hidden_dtype, true);
         cached_mask_ = mask_out;
         cached_dtype_ = hidden_dtype;
     }

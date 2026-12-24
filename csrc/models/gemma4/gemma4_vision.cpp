@@ -223,7 +223,8 @@ infinilm::runtime::Tensor Gemma4VisionPatchEmbedder::forward_with_pos_emb(
     infinilm::runtime::Runtime &runtime,
     const infinilm::runtime::Tensor &pixels,
     const infinilm::runtime::Tensor &pos_emb) const {
-    auto proj = input_proj_->forward(runtime, pixels);
+    auto x = pixels;
+    auto proj = input_proj_->forward(runtime, x);
     return gemma4_add(runtime, proj, pos_emb);
 }
 
@@ -703,15 +704,19 @@ infinilm::runtime::Tensor Gemma4VisionTower::forward(
         std::vector<float> cs_x_host, cs_y_host;
         build_vision_rope_cos_sin(pos_host, spec_.head_dim, spec_.rope_theta, cs_x_host, cs_y_host);
         const size_t seg_dim = spec_.head_dim / 2;
-        cached_cs_x_ = upload_bf16(runtime, cs_x_host, {patches, seg_dim});
-        cached_cs_y_ = upload_bf16(runtime, cs_y_host, {patches, seg_dim});
+        // Allocate cross-request caches with empty_parameter (direct device
+        // allocation outside ReusableMemoryPool) so decode graph replays can
+        // never alias or overwrite cached vision metadata.
+        cached_cs_x_ = upload_bf16(runtime, cs_x_host, {patches, seg_dim}, true);
+        cached_cs_y_ = upload_bf16(runtime, cs_y_host, {patches, seg_dim}, true);
         std::vector<int64_t> rope_pos_host(patches);
         for (size_t i = 0; i < patches; ++i) {
             rope_pos_host[i] = static_cast<int64_t>(i);
         }
-        cached_rope_pos_ = upload_i64(runtime, rope_pos_host, {patches});
-        cached_cu_seqlens_ = upload_i32(runtime, {0, static_cast<int32_t>(patches)}, {2});
-        cached_pos_emb_ = patch_embedder_->compute_pos_emb(runtime, pos_host);
+        cached_rope_pos_ = upload_i64(runtime, rope_pos_host, {patches}, true);
+        cached_cu_seqlens_ = upload_i32(runtime, {0, static_cast<int32_t>(patches)}, {2}, true);
+        cached_pos_emb_ = gemma4_persist_tensor(
+            runtime, patch_embedder_->compute_pos_emb(runtime, pos_host));
 
         const size_t out_tokens = patches / k_sq;
         int64_t max_x = 0;
@@ -739,7 +744,7 @@ infinilm::runtime::Tensor Gemma4VisionTower::forward(
             }
             gather_idx.insert(gather_idx.end(), groups[g].begin(), groups[g].end());
         }
-        cached_gather_idx_ = upload_i64(runtime, gather_idx, {out_tokens * k_sq});
+        cached_gather_idx_ = upload_i64(runtime, gather_idx, {out_tokens * k_sq}, true);
         cached_out_tokens_ = out_tokens;
         cached_pos_host_ = std::move(pos_host);
         cached_dtype_ = pix_dtype;
