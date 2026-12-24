@@ -236,8 +236,10 @@ infinilm::runtime::Tensor Gemma4Attention::forward_custom_attention(
                                   k_reshaped->permute({0, 2, 1, 3}), false, k_dst);
         submit<infini::ops::Copy>(runtime, infini::ops::Copy::DefaultConfig(dev),
                                   v_reshaped->permute({0, 2, 1, 3}), false, v_dst);
-        runtime.syncStream();
-
+        // Decode is a short chain of stream-ordered ops: the copy, the two GEMMs
+        // and the in-place softmax all run on the same stream, so there is no
+        // host-side synchronization point between them (a per-op syncStream made
+        // the host wait for each kernel and cost ~10% of the decode time).
         const size_t total = past + 1;
         size_t start = 0;
         if (sliding_ && cfg_sliding_window_ > 0 && total > cfg_sliding_window_) {
@@ -258,18 +260,15 @@ infinilm::runtime::Tensor Gemma4Attention::forward_custom_attention(
                                   std::optional<Tensor>{}, std::optional<float>{1.0f},
                                   std::optional<float>{0.0f}, std::optional<int>{},
                                   std::optional<int>{}, score);
-        runtime.syncStream();
         auto sc_dec = score->view({batch * nq, size_t{1}, len});
         submit<infini::ops::Softmax>(runtime, pol, infini::ops::Softmax::DefaultConfig(dev),
                                      sc_dec, int64_t{-1},
                                      std::optional<infini::ops::DataType>{}, sc_dec);
-        runtime.syncStream();
         auto out = Tensor::empty(runtime, {batch * nkv, ng, hd}, dtype);
         submit<infini::ops::Gemm>(runtime, pol, gcfg_dec, score, V,
                                   std::optional<Tensor>{}, std::optional<float>{1.0f},
                                   std::optional<float>{0.0f}, std::optional<int>{},
                                   std::optional<int>{}, out);
-        runtime.syncStream();
         return out->view({batch, nkv, ng, size_t{1}, hd})
             ->permute({0, 3, 1, 2, 4})
             ->contiguous(runtime)
@@ -287,7 +286,6 @@ infinilm::runtime::Tensor Gemma4Attention::forward_custom_attention(
                                   k_reshaped->permute({0, 2, 1, 3}), false, k_dst);
         submit<infini::ops::Copy>(runtime, infini::ops::Copy::DefaultConfig(dev),
                                   v_reshaped->permute({0, 2, 1, 3}), false, v_dst);
-        runtime.syncStream();
     }
 
     // Q: [batch*nkv, ng*seq, hd]; K/V: [batch*nkv, seq, hd]; KT: [batch*nkv, hd, seq]
@@ -302,7 +300,6 @@ infinilm::runtime::Tensor Gemma4Attention::forward_custom_attention(
     submit<infini::ops::Gemm>(runtime, pol, gcfg, Q, KT,
                               std::optional<Tensor>{}, std::optional<float>{1.0f},
                               std::optional<float>{0.0f}, std::optional<int>{}, std::optional<int>{}, score);
-    runtime.syncStream();
 
     // Reinterpret as [batch*nq, seq, seq] for the 2-D mask add and softmax.
     auto sc = score->view({batch * nq, seq, seq});
@@ -341,18 +338,15 @@ infinilm::runtime::Tensor Gemma4Attention::forward_custom_attention(
 
     submit<infini::ops::Add>(runtime, pol, infini::ops::Add::DefaultConfig(dev),
                              sc, combined, sc);
-    runtime.syncStream();
 
     submit<infini::ops::Softmax>(runtime, pol, infini::ops::Softmax::DefaultConfig(dev),
                                  sc, int64_t{-1}, std::optional<infini::ops::DataType>{}, sc);
-    runtime.syncStream();
 
     // P @ V: use the original [batch*nkv, ng*seq, seq] view with V.
     auto out = Tensor::empty(runtime, {batch * nkv, ng * seq, hd}, dtype);
     submit<infini::ops::Gemm>(runtime, pol, gcfg, score, V,
                               std::optional<Tensor>{}, std::optional<float>{1.0f},
                               std::optional<float>{0.0f}, std::optional<int>{}, std::optional<int>{}, out);
-    runtime.syncStream();
 
     return out->view({batch, nkv, ng, seq, hd})
         ->permute({0, 3, 1, 2, 4}) // [b, seq, nkv, ng, hd] so the flattened heads are in q-head order
