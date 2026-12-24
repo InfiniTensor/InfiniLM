@@ -9,7 +9,7 @@ require prefix caching to be disabled as documented by the model backend.
 
 | Parser | Native format | Model/template examples |
 | --- | --- | --- |
-| `qwen3_coder` | `<tool_call><function=...><parameter=...>` | Qwen3-Coder, Qwen3.5 |
+| `qwen3_coder` | `<tool_call><function=...><parameter=...>` | Qwen3-Coder, Qwen3.5, Qwen4-35B-A3B |
 | `hermes` | `<tool_call>{"name": ..., "arguments": {...}}</tool_call>` | Qwen2.5-Instruct, Qwen3, Hermes tool-use templates |
 | `llama3_json` | JSON with `name` and `parameters`, optionally preceded by `<\|python_tag\|>` | Llama 3.1/3.3 JSON tool mode |
 | `mistral` | `[TOOL_CALLS]` followed by a JSON array | Mistral-7B-Instruct-v0.3 |
@@ -163,3 +163,38 @@ The text benchmark clients measure TTFT at the first nonempty `delta.content`,
 ignoring role-only, usage and finish chunks. Reasoning/tool events do not start
 this text-content clock. Their existing output counts are content chunks, not
 tokenizer-verified token counts; ITL and throughput remain chunk-based estimates.
+
+## Qwen4-35B-A3B with paged attention
+
+For a checkpoint using Qwen4's XML function and parameter tags, select
+`qwen3_coder`. This example targets two 80 GB NVIDIA A100 GPUs. Set
+`INFINILM_QWEN4_MODEL` to the checkpoint directory and start the server
+from the repository root.
+
+```bash
+INFINILM_GRAPH_BATCH_SIZES=1,2,4,8,16 \
+INFINILM_MAX_NUM_BATCHED_TOKENS=4096 \
+INFINILM_SERVER_REQUEST_TIMEOUT=7200 \
+python3 python/infinilm/server/inference_server.py \
+    --model "$INFINILM_QWEN4_MODEL" --device cuda --backend cpp \
+    --tp 2 --ep 1 --moe-ep-backend disabled \
+    --enable-paged-attn --attn flash-attn --enable-graph \
+    --disable-prefix-caching --max-batch-size 16 \
+    --num-blocks 256 --block-size 4096 --chunked-prefill-size 4096 \
+    --tool-call-parser qwen3_coder --host 127.0.0.1 --port 8000
+```
+
+The 256 pages hold 1,048,576 tokens **across all active requests**.
+Allow room for the chat template, tool definitions, tool results and generated
+tokens. A near-capacity request can occupy the whole cache. The 4,096-token
+prefill budget limits work per scheduling step for chunked text prompts.
+Multimodal prompts bypass chunked prefill. Set the client's timeout separately
+to accommodate long prefills.
+
+To check that concurrent requests with different prompt lengths keep their
+own answers, run the following with the server running and `requests` installed.
+
+```bash
+INFINILM_QWEN4_BASE_URL=http://127.0.0.1:8000/v1 \
+python3 -m pytest -q test/service/test_qwen4_serving.py
+```
