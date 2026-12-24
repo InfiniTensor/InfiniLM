@@ -205,12 +205,15 @@ infinilm::runtime::Tensor Gemma4AudioFeedForward::forward(
     const double clip = std::min(
         gradient_clipping_,
         static_cast<double>(std::numeric_limits<float>::max()));
-    auto x = gemma4_clamp_scalar(runtime, residual, -clip, clip);
+    const bool apply_grad_clip = clip < 1e9;
+    auto x = apply_grad_clip ? gemma4_clamp_scalar(runtime, residual, -clip, clip) : residual;
     x = pre_layer_norm_->forward(runtime, x);
     x = ffw_layer_1_->forward(runtime, x);
     x = gemma4_silu(runtime, x);
     x = ffw_layer_2_->forward(runtime, x);
-    x = gemma4_clamp_scalar(runtime, x, -clip, clip);
+    if (apply_grad_clip) {
+        x = gemma4_clamp_scalar(runtime, x, -clip, clip);
+    }
     x = post_layer_norm_->forward(runtime, x);
     auto out = infinilm::runtime::Tensor::empty(runtime, residual->shape(), residual->dtype());
     gemma4_op_checked("AudioAddScaled", [&] {
@@ -435,7 +438,9 @@ infinilm::runtime::Tensor Gemma4AudioLightConv::forward(
     const double clip = std::min(
         gradient_clipping_,
         static_cast<double>(std::numeric_limits<float>::max()));
-    conv2 = gemma4_clamp_scalar(runtime, conv2, -clip, clip);
+    if (clip < 1e9) {
+        conv2 = gemma4_clamp_scalar(runtime, conv2, -clip, clip);
+    }
     conv2 = conv_norm_->forward(runtime, conv2);
     conv2 = gemma4_silu(runtime, conv2);
     conv2 = linear_end_->forward(runtime, conv2);
@@ -494,17 +499,24 @@ infinilm::runtime::Tensor Gemma4AudioLayer::forward(
     const double clip = std::min(
         gradient_clipping_,
         static_cast<double>(std::numeric_limits<float>::max()));
+    const bool apply_grad_clip = clip < 1e9;
     auto x = feed_forward1_->forward(runtime, hidden_states);
     auto residual = x;
-    x = gemma4_clamp_scalar(runtime, x, -clip, clip);
+    if (apply_grad_clip) {
+        x = gemma4_clamp_scalar(runtime, x, -clip, clip);
+    }
     x = norm_pre_attn_->forward(runtime, x);
     x = self_attn_->forward(runtime, x, pos_embed, rel_index, attn_mask, zero_col);
-    x = gemma4_clamp_scalar(runtime, x, -clip, clip);
+    if (apply_grad_clip) {
+        x = gemma4_clamp_scalar(runtime, x, -clip, clip);
+    }
     x = norm_post_attn_->forward(runtime, x);
     x = gemma4_add(runtime, x, residual);
     x = lconv1d_->forward(runtime, x);
     x = feed_forward2_->forward(runtime, x);
-    x = gemma4_clamp_scalar(runtime, x, -clip, clip);
+    if (apply_grad_clip) {
+        x = gemma4_clamp_scalar(runtime, x, -clip, clip);
+    }
     return norm_out_->forward(runtime, x);
 }
 

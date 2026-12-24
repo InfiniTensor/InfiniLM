@@ -79,6 +79,13 @@ public:
                                       const infinilm::runtime::Tensor &pixels,
                                       const std::vector<int64_t> &positions) const;
 
+    infinilm::runtime::Tensor compute_pos_emb(infinilm::runtime::Runtime &runtime,
+                                              const std::vector<int64_t> &positions) const;
+
+    infinilm::runtime::Tensor forward_with_pos_emb(infinilm::runtime::Runtime &runtime,
+                                                   const infinilm::runtime::Tensor &pixels,
+                                                   const infinilm::runtime::Tensor &pos_emb) const;
+
 private:
     size_t hidden_size_;
     size_t position_embedding_size_;
@@ -201,6 +208,15 @@ private:
     std::shared_ptr<Gemma4VisionEncoder> encoder_;
     infinilm::runtime::Tensor std_bias_;
     infinilm::runtime::Tensor std_scale_;
+    mutable std::vector<int64_t> cached_pos_host_;
+    mutable infinilm::runtime::DataType cached_dtype_{infinilm::runtime::DataType::kBFloat16};
+    mutable infinilm::runtime::Tensor cached_cs_x_;
+    mutable infinilm::runtime::Tensor cached_cs_y_;
+    mutable infinilm::runtime::Tensor cached_rope_pos_;
+    mutable infinilm::runtime::Tensor cached_cu_seqlens_;
+    mutable infinilm::runtime::Tensor cached_pos_emb_;
+    mutable infinilm::runtime::Tensor cached_gather_idx_;
+    mutable size_t cached_out_tokens_{0};
 };
 
 } // namespace infinilm::models::gemma4

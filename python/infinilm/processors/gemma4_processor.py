@@ -14,15 +14,60 @@ from ..llm.static_scheduler import StaticSchedulerOutput
 from .basic_llm_processor import BasicLLMProcessor
 from .processor import register_processor
 
+_POLYPHASE_FIR_CACHE: dict[tuple[int, int], tuple[int, "object"]] = {}
+
 
 def _resample_to_16k(data: np.ndarray, rate: int) -> np.ndarray:
     if rate == 16000 or data.size == 0:
         return data.astype(np.float32, copy=False)
     try:
-        from scipy.signal import resample_poly
+        from scipy.signal import firwin, resample_poly
 
         gcd = int(np.gcd(rate, 16000))
-        return resample_poly(data, 16000 // gcd, rate // gcd).astype(np.float32)
+        up, down = 16000 // gcd, rate // gcd
+        # Fast multithreaded PyTorch polyphase conv1d matching scipy.signal.resample_poly
+        # (Kaiser beta=5.0, max_diff < 1e-7) for common ratios such as 24k/32k/48k -> 16k.
+        if up <= 4 and data.size >= 4096:
+            try:
+                import torch
+
+                key = (up, down)
+                cached = _POLYPHASE_FIR_CACHE.get(key)
+                if cached is None:
+                    max_rate = max(up, down)
+                    half_len = 10 * max_rate
+                    h = (
+                        firwin(2 * half_len + 1, 1.0 / max_rate, window=("kaiser", 5.0))
+                        * up
+                    )
+                    k_t = torch.from_numpy(h[::-1].copy()).float().view(1, 1, -1)
+                    cached = (half_len, k_t)
+                    _POLYPHASE_FIR_CACHE[key] = cached
+                half_len, k_t = cached
+                prev_t = torch.get_num_threads()
+                passive = (
+                    os.environ.get("OMP_WAIT_POLICY", "").upper() == "PASSIVE"
+                    or os.environ.get("KMP_BLOCKTIME") == "0"
+                )
+                tgt_t = min(32 if passive else 4, os.cpu_count() or 1)
+                if prev_t < tgt_t:
+                    torch.set_num_threads(tgt_t)
+                try:
+                    x_t = torch.from_numpy(np.ascontiguousarray(data, dtype=np.float32))
+                    n = x_t.numel()
+                    x_up = torch.zeros((1, 1, n * up), dtype=torch.float32)
+                    x_up[0, 0, ::up] = x_t
+                    y = torch.nn.functional.conv1d(
+                        x_up, k_t, stride=down, padding=half_len
+                    )
+                    out_len = (n * up + down - 1) // down
+                    return y[0, 0, :out_len].numpy().copy()
+                finally:
+                    if prev_t < tgt_t:
+                        torch.set_num_threads(prev_t)
+            except Exception:
+                pass
+        return resample_poly(data, up, down).astype(np.float32)
     except Exception:
         target_len = max(1, int(round(data.shape[0] * 16000.0 / float(rate))))
         x_old = np.linspace(0.0, 1.0, num=data.shape[0], endpoint=False)
@@ -170,6 +215,87 @@ class Gemma4Processor(BasicLLMProcessor):
         self.dtype = getattr(torch, str(dtype_name))
         vision_config = config.get("vision_config") or {}
         self.pooling_kernel_size = int(vision_config.get("pooling_kernel_size", 3))
+        self._install_fast_audio_mel()
+
+    def _install_fast_audio_mel(self):
+        fe = getattr(self.hf_processor, "feature_extractor", None)
+        if fe is None or not hasattr(fe, "_extract_spectrogram"):
+            return
+        if not all(
+            hasattr(fe, attr)
+            for attr in (
+                "window",
+                "mel_filters",
+                "frame_length",
+                "hop_length",
+                "fft_length",
+                "preemphasis",
+                "mel_floor",
+                "dither",
+                "input_scale_factor",
+            )
+        ):
+            return
+        import torch
+
+        win_t = torch.from_numpy(np.ascontiguousarray(fe.window, dtype=np.float32))
+        mel_t = torch.from_numpy(np.ascontiguousarray(fe.mel_filters, dtype=np.float32))
+        mean_t = (
+            torch.from_numpy(np.ascontiguousarray(fe.per_bin_mean, dtype=np.float32))
+            if getattr(fe, "per_bin_mean", None) is not None
+            else None
+        )
+        std_t = (
+            torch.from_numpy(np.ascontiguousarray(fe.per_bin_stddev, dtype=np.float32))
+            if getattr(fe, "per_bin_stddev", None) is not None
+            else None
+        )
+        orig_extract = fe._extract_spectrogram
+
+        def _fast_extract_spectrogram(waveform: np.ndarray, attention_mask: np.ndarray):
+            if fe.dither > 0.0:
+                return orig_extract(waveform, attention_mask)
+            w_np = np.ascontiguousarray(waveform, dtype=np.float32)
+            if w_np.ndim == 1:
+                w = torch.from_numpy(w_np).unsqueeze(0)
+            else:
+                w = torch.from_numpy(w_np)
+            if fe.input_scale_factor != 1.0:
+                w = w * fe.input_scale_factor
+            pad_left = fe.frame_length // 2
+            w = torch.nn.functional.pad(w, (pad_left, 0))
+            attn_pad = np.pad(
+                attention_mask, (pad_left, 0), mode="constant", constant_values=0
+            )
+            frame_size_for_unfold = fe.frame_length + 1
+            frames = w.unfold(-1, frame_size_for_unfold, fe.hop_length)
+            if fe.preemphasis > 0.0:
+                if getattr(fe, "preemphasis_htk_flavor", True):
+                    first_in = frames[..., :1] * (1.0 - fe.preemphasis)
+                    rest_in = frames[..., 1:-1] - fe.preemphasis * frames[..., :-2]
+                    frames = torch.cat([first_in, rest_in], dim=-1)
+                else:
+                    frames = frames[..., 1:] - fe.preemphasis * frames[..., :-1]
+            else:
+                frames = frames[..., :-1]
+            frames = frames * win_t
+            stft = torch.fft.rfft(frames, n=fe.fft_length, dim=-1)
+            mag = stft.abs()
+            mel_spec = torch.matmul(mag, mel_t)
+            log_mel = torch.log(mel_spec + fe.mel_floor)
+            if mean_t is not None:
+                log_mel = log_mel - mean_t
+            if std_t is not None:
+                log_mel = log_mel / std_t
+            mel_spectrogram = log_mel.squeeze(0).numpy()
+            num_mel_frames = mel_spectrogram.shape[0]
+            frame_end_indices = (
+                np.arange(num_mel_frames) * fe.hop_length + frame_size_for_unfold - 1
+            )
+            mask = attn_pad[frame_end_indices].astype(bool)
+            return mel_spectrogram, mask
+
+        fe._extract_spectrogram = _fast_extract_spectrogram
 
     @override
     def apply_chat_template(
@@ -238,7 +364,8 @@ class Gemma4Processor(BasicLLMProcessor):
             or os.environ.get("KMP_BLOCKTIME") == "0"
         )
         target_threads = min(32 if passive else 4, os.cpu_count() or 1)
-        if images and prev_threads < target_threads:
+        boost_threads = bool(images or audios) and prev_threads < target_threads
+        if boost_threads:
             torch.set_num_threads(target_threads)
         try:
             processed = self.hf_processor(
@@ -248,7 +375,7 @@ class Gemma4Processor(BasicLLMProcessor):
                 return_tensors=mode,
             )
         finally:
-            if images and prev_threads < target_threads:
+            if boost_threads:
                 torch.set_num_threads(prev_threads)
         return processed
 

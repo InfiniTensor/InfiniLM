@@ -198,14 +198,10 @@ Gemma4VisionPatchEmbedder::Gemma4VisionPatchEmbedder(
     }
 }
 
-infinilm::runtime::Tensor Gemma4VisionPatchEmbedder::forward(
+infinilm::runtime::Tensor Gemma4VisionPatchEmbedder::compute_pos_emb(
     infinilm::runtime::Runtime &runtime,
-    const infinilm::runtime::Tensor &pixels,
     const std::vector<int64_t> &positions) const {
-    const size_t patches = pixels->size(0);
-    if (positions.size() != patches * 2) {
-        throw std::invalid_argument("Gemma4 vision positions shape mismatch");
-    }
+    const size_t patches = positions.size() / 2;
     std::vector<int64_t> xs(patches);
     std::vector<int64_t> ys(patches);
     for (size_t i = 0; i < patches; ++i) {
@@ -220,10 +216,27 @@ infinilm::runtime::Tensor Gemma4VisionPatchEmbedder::forward(
     auto table1 = table1_v->is_contiguous() ? table1_v : table1_v->contiguous(runtime);
     auto x_emb = gemma4_embedding(runtime, x_dev, table0);
     auto y_emb = gemma4_embedding(runtime, y_dev, table1);
-    auto pos_emb = gemma4_add(runtime, x_emb, y_emb);
-    auto pixel_input = pixels;
-    auto proj = input_proj_->forward(runtime, pixel_input);
+    return gemma4_add(runtime, x_emb, y_emb);
+}
+
+infinilm::runtime::Tensor Gemma4VisionPatchEmbedder::forward_with_pos_emb(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &pixels,
+    const infinilm::runtime::Tensor &pos_emb) const {
+    auto proj = input_proj_->forward(runtime, pixels);
     return gemma4_add(runtime, proj, pos_emb);
+}
+
+infinilm::runtime::Tensor Gemma4VisionPatchEmbedder::forward(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &pixels,
+    const std::vector<int64_t> &positions) const {
+    const size_t patches = pixels->size(0);
+    if (positions.size() != patches * 2) {
+        throw std::invalid_argument("Gemma4 vision positions shape mismatch");
+    }
+    auto pos_emb = compute_pos_emb(runtime, positions);
+    return forward_with_pos_emb(runtime, pixels, pos_emb);
 }
 
 namespace {
@@ -680,55 +693,65 @@ infinilm::runtime::Tensor Gemma4VisionTower::forward(
     const size_t patches = positions->size(0);
     std::vector<int64_t> pos_host(patches * 2);
     std::memcpy(pos_host.data(), pos_bytes.data(), pos_bytes.size());
-    std::vector<float> cs_x_host, cs_y_host;
-    build_vision_rope_cos_sin(pos_host, spec_.head_dim, spec_.rope_theta, cs_x_host, cs_y_host);
-    const size_t seg_dim = spec_.head_dim / 2;
-    auto cs_x = upload_bf16(runtime, cs_x_host, {patches, seg_dim});
-    auto cs_y = upload_bf16(runtime, cs_y_host, {patches, seg_dim});
-    std::vector<int64_t> rope_pos_host(patches);
-    for (size_t i = 0; i < patches; ++i) {
-        rope_pos_host[i] = static_cast<int64_t>(i);
-    }
-    auto rope_pos = upload_i64(runtime, rope_pos_host, {patches});
-    auto hidden = patch_embedder_->forward(runtime, pixels, pos_host);
-    auto cu_seqlens = upload_i32(
-        runtime, {0, static_cast<int32_t>(patches)}, {2});
-    hidden = encoder_->forward(runtime, hidden, cs_x, cs_y, rope_pos, cu_seqlens);
-
     const size_t pool_k = spec_.pooling_kernel_size;
     const size_t k_sq = pool_k * pool_k;
     if (patches % k_sq != 0) {
         throw std::invalid_argument("Gemma4 vision patch count must be divisible by pooling area");
     }
-    const size_t out_tokens = patches / k_sq;
-    int64_t max_x = 0;
-    for (size_t i = 0; i < patches; ++i) {
-        max_x = std::max<int64_t>(max_x, pos_host[2 * i]);
-    }
-    const int64_t grid_w = max_x + 1;
-    const int64_t pool_cols = grid_w / static_cast<int64_t>(pool_k);
-    std::vector<std::vector<int64_t>> groups(out_tokens);
-    for (size_t i = 0; i < patches; ++i) {
-        const int64_t x = std::max<int64_t>(0, pos_host[2 * i]);
-        const int64_t y = std::max<int64_t>(0, pos_host[2 * i + 1]);
-        const int64_t group = (x / static_cast<int64_t>(pool_k))
-                            + pool_cols * (y / static_cast<int64_t>(pool_k));
-        if (group < 0 || static_cast<size_t>(group) >= out_tokens) {
-            throw std::runtime_error("Gemma4 vision pooling group out of range");
+    const auto pix_dtype = pixels->dtype();
+    if (!cached_cs_x_ || cached_dtype_ != pix_dtype || cached_pos_host_ != pos_host) {
+        std::vector<float> cs_x_host, cs_y_host;
+        build_vision_rope_cos_sin(pos_host, spec_.head_dim, spec_.rope_theta, cs_x_host, cs_y_host);
+        const size_t seg_dim = spec_.head_dim / 2;
+        cached_cs_x_ = upload_bf16(runtime, cs_x_host, {patches, seg_dim});
+        cached_cs_y_ = upload_bf16(runtime, cs_y_host, {patches, seg_dim});
+        std::vector<int64_t> rope_pos_host(patches);
+        for (size_t i = 0; i < patches; ++i) {
+            rope_pos_host[i] = static_cast<int64_t>(i);
         }
-        groups[static_cast<size_t>(group)].push_back(static_cast<int64_t>(i));
-    }
-    std::vector<int64_t> gather_idx;
-    gather_idx.reserve(out_tokens * k_sq);
-    for (size_t g = 0; g < out_tokens; ++g) {
-        if (groups[g].size() != k_sq) {
-            throw std::runtime_error("Gemma4 vision pooling group has unexpected size");
+        cached_rope_pos_ = upload_i64(runtime, rope_pos_host, {patches});
+        cached_cu_seqlens_ = upload_i32(runtime, {0, static_cast<int32_t>(patches)}, {2});
+        cached_pos_emb_ = patch_embedder_->compute_pos_emb(runtime, pos_host);
+
+        const size_t out_tokens = patches / k_sq;
+        int64_t max_x = 0;
+        for (size_t i = 0; i < patches; ++i) {
+            max_x = std::max<int64_t>(max_x, pos_host[2 * i]);
         }
-        gather_idx.insert(gather_idx.end(), groups[g].begin(), groups[g].end());
+        const int64_t grid_w = max_x + 1;
+        const int64_t pool_cols = grid_w / static_cast<int64_t>(pool_k);
+        std::vector<std::vector<int64_t>> groups(out_tokens);
+        for (size_t i = 0; i < patches; ++i) {
+            const int64_t x = std::max<int64_t>(0, pos_host[2 * i]);
+            const int64_t y = std::max<int64_t>(0, pos_host[2 * i + 1]);
+            const int64_t group = (x / static_cast<int64_t>(pool_k))
+                                + pool_cols * (y / static_cast<int64_t>(pool_k));
+            if (group < 0 || static_cast<size_t>(group) >= out_tokens) {
+                throw std::runtime_error("Gemma4 vision pooling group out of range");
+            }
+            groups[static_cast<size_t>(group)].push_back(static_cast<int64_t>(i));
+        }
+        std::vector<int64_t> gather_idx;
+        gather_idx.reserve(out_tokens * k_sq);
+        for (size_t g = 0; g < out_tokens; ++g) {
+            if (groups[g].size() != k_sq) {
+                throw std::runtime_error("Gemma4 vision pooling group has unexpected size");
+            }
+            gather_idx.insert(gather_idx.end(), groups[g].begin(), groups[g].end());
+        }
+        cached_gather_idx_ = upload_i64(runtime, gather_idx, {out_tokens * k_sq});
+        cached_out_tokens_ = out_tokens;
+        cached_pos_host_ = std::move(pos_host);
+        cached_dtype_ = pix_dtype;
     }
-    auto idx_dev = upload_i64(runtime, gather_idx, {out_tokens, pool_k, pool_k});
-    auto gathered_idx = idx_dev->view({out_tokens * k_sq});
-    auto gathered = gemma4_embedding(runtime, gathered_idx, hidden)->view({out_tokens, k_sq, spec_.hidden_size});
+
+    auto hidden = patch_embedder_->forward_with_pos_emb(runtime, pixels, cached_pos_emb_);
+    hidden = encoder_->forward(
+        runtime, hidden, cached_cs_x_, cached_cs_y_, cached_rope_pos_, cached_cu_seqlens_);
+
+    const size_t out_tokens = cached_out_tokens_;
+    auto gathered = gemma4_embedding(runtime, cached_gather_idx_, hidden)
+                        ->view({out_tokens, k_sq, spec_.hidden_size});
     auto sum = infinilm::runtime::Tensor::empty(runtime, {out_tokens, spec_.hidden_size}, gathered->dtype());
     gemma4_op_checked("VisionPoolSum", [&] {
         infinilm::execution::submit<infini::ops::Sum>(
