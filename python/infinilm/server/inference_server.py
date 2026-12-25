@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import secrets
 import sys
 import time
 import uuid
@@ -139,8 +140,9 @@ class InferenceServer:
         temperature: float = 1.0,
         top_p: float = 0.8,
         top_k: int = 1,
-        host: str = "0.0.0.0",
+        host: str = "127.0.0.1",
         port: int = 8000,
+        api_key: Optional[str] = None,
         enable_graph: bool = False,
         attn_backend: str = "default",
         use_mla: bool = False,
@@ -205,6 +207,7 @@ class InferenceServer:
         self.top_k = top_k
         self.host = host
         self.port = port
+        self.api_key = api_key
         self.enable_graph = enable_graph
         self.attn_backend = attn_backend
         self.use_mla = use_mla
@@ -291,6 +294,30 @@ class InferenceServer:
             self.engine.stop()
 
         app = FastAPI(lifespan=lifespan)
+        if self.api_key:
+            api_key = self.api_key
+
+            @app.middleware("http")
+            async def _require_api_key(request: Request, call_next):
+                # Health checks stay public so orchestrators can probe the
+                # server; every other endpoint requires a Bearer API key.
+                if request.url.path == "/health":
+                    return await call_next(request)
+                scheme, _, token = request.headers.get("authorization", "").partition(" ")
+                if scheme.lower() != "bearer" or not secrets.compare_digest(
+                    token, api_key
+                ):
+                    return JSONResponse(
+                        status_code=401,
+                        content={
+                            "error": {
+                                "message": "Unauthorized",
+                                "type": "authentication_error",
+                            }
+                        },
+                    )
+                return await call_next(request)
+
         self._register_routes(app)
         return app
 
@@ -989,6 +1016,7 @@ def main():
         top_k=cfg.top_k,
         host=cfg.host,
         port=cfg.port,
+        api_key=cfg.api_key,
         enable_graph=cfg.enable_graph,
         attn_backend=cfg.attn,
         use_mla=cfg.use_mla,
