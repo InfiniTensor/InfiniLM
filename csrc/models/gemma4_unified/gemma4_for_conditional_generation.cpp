@@ -35,27 +35,17 @@ Gemma4UnifiedForConditionalGeneration::Gemma4UnifiedForConditionalGeneration(
             std::make_shared<Gemma4TextModel>(
                 runtime, text_config, rank_info, attention_backend, ep_config));
 
-        // Tied lm_head: the checkpoint has no lm_head.weight, and Gemma4 ties
-        // it to embed_tokens.  Bind the head's weight as a DERIVED weight so it
-        // shares the embedding tensor's storage instead of allocating a second
-        // vocab-sized matrix (262144 x 3840 bf16 = 1.88 GiB, which does not fit
-        // alongside the 22.28 GiB of real weights on a 32 GiB device).
+        // Tied lm_head: no lm_head.weight in checkpoint.  Construct the head
+        // then rebind its weight to the embedding tensor as a derived weight
+        // so strict loading never asks for a missing key.
         lm_head_ = this->bind_child(
             "lm_head",
-            (infinilm::layers::linear::ReplicatedLinear::arm_skip_next_weight(),
-             std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
-                 runtime, cfg.hidden_size(), cfg.vocab_size(), false,
-                 model_config->get_dtype())));
-        // Point lm_head.weight at the EMBEDDING storage (not at the head's own
-        // freshly allocated matrix).  Re-binding the name replaces the entry in
-        // local_weights_, and because `bind_derived_weight` wraps an existing
-        // Tensor the head then reads the same bytes as embed_tokens instead of
-        // holding a second 262144 x 3840 bf16 matrix (1.88 GiB).
-        // The head is a ModelWeights child with its OWN local_weights_ map, so
-        // the rebinding must happen on the head (not on `this`).  Replacing the
-        // entry drops the head's private 1.88 GiB matrix and makes weight()
-        // return the embedding storage.
-        lm_head_->tie_weight(language_model_->embed_tokens_weight());
+            std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
+                runtime, cfg.hidden_size(), cfg.vocab_size(), false,
+                model_config->get_dtype()));
+        // Tied embedding: lm_head.weight is filled from embed_tokens by the
+        // loader's tie path, so it must not be required from the checkpoint.
+        lm_head_->mark_weight_optional("weight");
 
         // Multimodal slots (keys bound even in text-only mode).
         vision_embedder_ = this->bind_child(
@@ -95,7 +85,6 @@ InfinilmModel::Output Gemma4UnifiedForConditionalGeneration::forward(
     // No fused Softcap op in the installed InfiniOps, so compose Div -> Tanh
     // -> Mul using the base ops verified in /root/.infini/include/base/.
     if (final_logit_softcapping_ > 0.0) {
-#if defined(INFINI_OPS_HAS_DIV_TANH)
         auto &runtime = *forward_context.runtime;
         auto scaled = infinilm::runtime::Tensor::empty(runtime, logits->shape(), logits->dtype());
         infinilm::execution::submit<infini::ops::Div>(
@@ -109,12 +98,6 @@ InfinilmModel::Output Gemma4UnifiedForConditionalGeneration::forward(
             runtime, infini::ops::Mul::DefaultConfig(runtime.device().type()),
             tanh, static_cast<double>(final_logit_softcapping_), capped);
         logits = capped;
-#else
-        throw std::runtime_error(
-            "Gemma4: final_logit_softcapping requires Div+Tanh ops absent from the "
-            "installed CPU InfiniOps. Rebuild with INFINI_OPS_OPS including div,tanh "
-            "and compile with -DINFINI_OPS_HAS_DIV_TANH");
-#endif
     }
     return {logits, hidden};
 }

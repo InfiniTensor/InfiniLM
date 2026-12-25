@@ -61,43 +61,10 @@ infinilm::runtime::Tensor Gemma4MLP::forward(
     auto up = gate_up->narrow({{shape.size() - 1, shape.back(), shape.back()}});
 
     // gelu_pytorch_tanh == infini::ops::Gelu(approximate="tanh").
-    // The installed CPU InfiniOps build instantiates only a small op set and
-    // omits Gelu; INFINI_OPS_HAS_GELU is defined by the build that includes
-    // `gelu` in INFINI_OPS_OPS. Without it we fail loudly rather than silently
-    // substituting a different activation (which would break HF alignment).
     auto activated = infinilm::runtime::Tensor::empty(runtime, shape, gate_up->dtype());
-#if defined(INFINI_OPS_HAS_GELU) && !defined(GEMMA4_MLP_GELU_HOST)
     infinilm::execution::submit<infini::ops::Gelu>(
         runtime, infini::ops::Gelu::DefaultConfig(runtime.device().type()),
         gate, std::string{"tanh"}, activated);
-#elif defined(GEMMA4_MLP_GELU_HOST)
-    {
-        // Model-side adaptation for MetaX C500 / MACA 3.3: the native Gelu
-        // provider does not write back to the output tensor correctly and the
-        // ATen provider is unavailable there. Compute gelu_pytorch_tanh
-        // exactly in host f32 (same pattern as multimodal_rmsnorm_sf), then
-        // write bf16 bits back. This is numerically equivalent to
-        // torch.nn.functional.gelu(approximate="tanh") at bf16 precision.
-        // This branch is OFF by default; the production path above is unchanged.
-        runtime.syncStream();
-        size_t n = gate->numel();
-        std::vector<uint16_t> in_bits(n), out_bits(n);
-        runtime.memcpyD2H(in_bits.data(), gate->data(), n * 2);
-        constexpr float kSqrt2OverPi = 0.7978845608028654f;
-        constexpr float kCoef = 0.044715f;
-        for (size_t i = 0; i < n; ++i) {
-            float x = infini::rt::BFloat16{in_bits[i]}.ToFloat();
-            float c = kSqrt2OverPi * (x + kCoef * x * x * x);
-            float y = 0.5f * x * (1.0f + std::tanh(c));
-            out_bits[i] = infini::rt::BFloat16::FromFloat(y).bits;
-        }
-        runtime.memcpyH2D(activated->data(), out_bits.data(), n * 2, true);
-    }
-#else
-    throw std::runtime_error(
-        "Gemma4MLP: InfiniOps build lacks Gelu. Rebuild InfiniOps with "
-        "INFINI_OPS_OPS including 'gelu' and compile with -DINFINI_OPS_HAS_GELU");
-#endif
 
     auto product = infinilm::runtime::Tensor::empty(runtime, shape, gate_up->dtype());
     infinilm::execution::submit<infini::ops::Mul>(

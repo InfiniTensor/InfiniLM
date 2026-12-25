@@ -187,19 +187,14 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
     // place: q_out/k_out alias q_reshaped/k_reshaped, so no copies are issued).
     rotary_emb_->forward(runtime, q_reshaped, k_reshaped, q_reshaped, k_reshaped, pos_ids);
 
-#if defined(GEMMA4_CUSTOM_ATTN)
     // Use the explicit Gemm/Softmax attention for every layer (sliding gets
     // the extra window mask). This avoids relying on the framework static
     // attention / FlashAttnVarlenFunc path being numerically consistent on
     // every backend (kMetax had no native provider; kMars is verified here).
     auto attn_out = forward_custom_attention(runtime, q_reshaped, k_reshaped, v_reshaped, forward_context);
-#else
-    auto attn_out = attn_->forward(q_reshaped, k_reshaped, v_reshaped, forward_context);
-#endif
     return o_proj_->forward(runtime, attn_out);
 }
 
-#if defined(GEMMA4_CUSTOM_ATTN)
 // Hand-written causal (+ sliding-window) attention for MetaX C500, where the
 // framework's FlashAttnVarlenFunc has no native kMetax provider and the
 // finite_window path in static_attn.cpp skips the CanMake() check.
@@ -360,6 +355,5 @@ infinilm::runtime::Tensor Gemma4Attention::forward_custom_attention(
         ->contiguous(runtime)
         ->view({batch, seq, nq * hd});
 }
-#endif // GEMMA4_CUSTOM_ATTN
 
 } // namespace infinilm::models::gemma4_unified

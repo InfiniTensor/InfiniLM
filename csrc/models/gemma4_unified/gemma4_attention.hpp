@@ -28,14 +28,12 @@ public:
         const infinilm::runtime::Tensor &positions,
         const infinilm::runtime::Tensor &hidden_states,
         infinilm::global_state::ForwardContext &forward_context) const;
-#if defined(GEMMA4_CUSTOM_ATTN)
     infinilm::runtime::Tensor forward_custom_attention(
         infinilm::runtime::Runtime &runtime,
         const infinilm::runtime::Tensor &q_reshaped,
         const infinilm::runtime::Tensor &k_reshaped,
         const infinilm::runtime::Tensor &v_reshaped,
         infinilm::global_state::ForwardContext &forward_context) const;
-#endif
 
     std::vector<std::shared_ptr<infinilm::weights::ModelWeights>> loading_children() const override {
         auto result = ModelWeights::loading_children();
