@@ -1,0 +1,57 @@
+{
+  "date": "2026-12-01",
+  "scope": "operator_helpers_not_native_model_integration",
+  "hardware": "MLU580-X4",
+  "kernel_arch": "mtp_613",
+  "cncc": "5.7.6",
+  "cpu_unit_tests": 5,
+  "kernel_build_pass": true,
+  "single_device_check": {
+    "returncode": 0,
+    "allocated_cards": 1,
+    "contaminated": false,
+    "eager_and_graph_bitwise": true,
+    "changed_smoothing_graph_check": true
+  },
+  "projection_fixtures": [
+    {
+      "input": [
+        32,
+        1024
+      ],
+      "weight": [
+        4096,
+        1024
+      ],
+      "dtype": "bfloat16/int8/float32 scales",
+      "default_us": 10.3375,
+      "split_us": 10.079166666666667
+    },
+    {
+      "input": [
+        32,
+        1024
+      ],
+      "weight": [
+        8192,
+        1024
+      ],
+      "dtype": "bfloat16/int8/float32 scales",
+      "default_us": 14.489583333333334,
+      "split_us": 14.0625
+    }
+  ],
+  "layout_device_and_graph_checks": {
+    "dtypes": [
+      "bfloat16",
+      "float16"
+    ],
+    "rtol": 0.02,
+    "atol": 0.002
+  },
+  "groups": 30,
+  "calls_per_graph": 16,
+  "fixtures_included": false,
+  "current_native_full_model_validated": false,
+  "stage2_complete": false
+}
