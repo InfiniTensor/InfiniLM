@@ -20,7 +20,13 @@ InfiniLM 的 `csrc/runtime` 管理 owning Tensor/Memory 和 worker Runtime；
 按固定子模块的 [README](third_party/InfiniCore/README.md) 使用原生构建入口，
 先安装 InfiniRT/InfiniOps/InfiniCCL，再设置 `INFINI_ROOT` 为同一安装前缀。
 LM 不隐式构建依赖栈，也不安装 Core 的独立 Python runtime。
-算子选择与 provider profile 由 InfiniOps 管理。
+可按[模型与平台生成 InfiniOps 裁剪配置](docs/infiniops-profiles.md)。
+在 InfiniOps 的 CMake 配置命令中加入以下参数，即可合并 NVIDIA 上 Qwen3 与 Llama 的需求。
+`LM` 为 InfiniLM 仓库的绝对路径。具体实现及依赖由 InfiniOps 解析。
+
+```bash
+-DINFINILM_PLATFORM=nvidia '-DINFINILM_MODELS=qwen3;llama' -C "$LM/scripts/infiniops_profile.cmake"
+```
 
 #### 二、编译并安装  `InfiniLM`
   - 克隆项目
