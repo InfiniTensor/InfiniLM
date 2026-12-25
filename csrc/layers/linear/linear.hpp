@@ -15,6 +15,14 @@ public:
            const infinilm::runtime::DataType &dtype = infinilm::runtime::DataType::kFloat32,
            std::optional<infinilm::runtime::DataType> output_dtype = std::nullopt);
 
+    // Tied head: construct without allocating "weight", then bind it to another
+    // module's storage.  A private vocab-sized matrix does not fit beside the
+    // 22.28 GiB of real weights on a 32 GiB device.
+    struct TiedTag {};
+    Linear(TiedTag, infinilm::runtime::Runtime &runtime, size_t in_features,
+           size_t out_features, bool bias,
+           const infinilm::runtime::DataType &dtype);
+
     Linear(infinilm::runtime::Runtime &runtime, size_t in_features, size_t out_features,
            std::shared_ptr<infinilm::quantization::BaseQuantization> quantization,
            bool bias = true,

@@ -72,12 +72,11 @@ infinilm::runtime::Tensor FlashAttentionImpl::forward(const AttentionLayer &laye
         runtime, {seq_len, num_heads_, head_dim_}, query->dtype());
     if (is_prefill) {
         const auto prefill_query = pre_transpose && !query->is_contiguous()
-                                       ? query->contiguous(runtime)
-                                       : query;
-        const auto prefill_block_tables =
-            pre_transpose && !block_tables.value()->is_contiguous()
-                ? block_tables.value()->contiguous(runtime)
-                : block_tables.value();
+                                     ? query->contiguous(runtime)
+                                     : query;
+        const auto prefill_block_tables = pre_transpose && !block_tables.value()->is_contiguous()
+                                            ? block_tables.value()->contiguous(runtime)
+                                            : block_tables.value();
         infinilm::execution::submit<infini::ops::FlashAttnVarlenFunc>(
             runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
             infini::ops::Config::Automatic(),
@@ -100,6 +99,7 @@ infinilm::runtime::Tensor FlashAttentionImpl::forward(const AttentionLayer &laye
         const auto kv_bound = infinilm::layers::attention::detail::check_kvcache(
             runtime, attn_out_4d, q_for_fa, k_total, v_total, total_sequence_lengths.value(), block_tables.value(),
             std::nullopt, attn_metadata.logical_kv_upper_bound);
+#if defined(INFINI_OPS_HAS_FLASH_ATTN_WITH_KVCACHE)
         infini::ops::FlashAttnWithKvcacheConfig kv_config(kv_bound);
         kv_config.set_implementation_index(infini::ops::Config::kAutomaticImplementation);
         const std::optional<infinilm::runtime::Tensor> kv_none;
@@ -112,6 +112,13 @@ infinilm::runtime::Tensor FlashAttentionImpl::forward(const AttentionLayer &laye
             std::optional<double>{scale_}, true, kv_window, double{0.0}, true,
             int64_t{0}, false, attn_out_4d, kv_none);
         INFINILM_TRACE_OP(MhaKVCache, attn_out_4d);
+#else
+        (void)kv_bound;
+        (void)q_for_fa;
+        (void)attn_out_4d;
+        (void)kv_window;
+        throw std::runtime_error("FlashAttnWithKvcache is not available in this InfiniOps build");
+#endif
     }
     return attn_output->view({1, seq_len, num_heads_ * head_dim_});
 }

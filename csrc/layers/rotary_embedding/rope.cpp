@@ -115,6 +115,7 @@ void RoPE::initialize_cache(Runtime &runtime) {
 
     if ((device_.type() == Device::Type::kNvidia
          || device_.type() == Device::Type::kMetax
+         || device_.type() == Device::Type::kMars
          || device_.type() == Device::Type::kIluvatar
          || device_.type() == Device::Type::kMoore
          || device_.type() == Device::Type::kCambricon
@@ -321,6 +322,7 @@ std::pair<Tensor, Tensor> RoPE::forward(Runtime &runtime, const Tensor &q, const
     auto k_flat = mrope_flatten_input(k, head_dim_, "k");
     auto q_out = Tensor::empty(runtime, q_flat->shape(), q_flat->dtype());
     auto k_out = Tensor::empty(runtime, k_flat->shape(), k_flat->dtype());
+#if defined(INFINI_OPS_HAS_MROPE)
     const auto &section = mrope_section_.value();
     execution::submit<infini::ops::Mrope>(
         runtime, execution::RecordingPolicy::HostOnly,
@@ -330,6 +332,13 @@ std::pair<Tensor, Tensor> RoPE::forward(Runtime &runtime, const Tensor &q, const
         section[0], section[1], section[2], mrope_interleaved_, q_out, k_out);
     INFINILM_TRACE_OP(MRoPE, q_out);
     return {q_out->view(q->shape()), k_out->view(k->shape())};
+#else
+    (void)q_flat;
+    (void)k_flat;
+    (void)q_out;
+    (void)k_out;
+    throw std::runtime_error("MRoPE is not available in this InfiniOps build");
+#endif
 }
 
 std::pair<Tensor, Tensor> RoPE::forward(Runtime &runtime, Tensor q_out,
@@ -387,6 +396,7 @@ std::pair<Tensor, Tensor> RoPE::forward(Runtime &runtime, Tensor q_out,
     auto k_flat = mrope_flatten_input(k, head_dim_, "k");
     auto q_out_flat = mrope_flatten_output(q_out, head_dim_, "q_out");
     auto k_out_flat = mrope_flatten_output(k_out, head_dim_, "k_out");
+#if defined(INFINI_OPS_HAS_MROPE)
     const auto &section = mrope_section_.value();
     execution::submit<infini::ops::Mrope>(
         runtime, execution::RecordingPolicy::HostOnly,
@@ -396,6 +406,13 @@ std::pair<Tensor, Tensor> RoPE::forward(Runtime &runtime, Tensor q_out,
         section[0], section[1], section[2], mrope_interleaved_, q_out_flat, k_out_flat);
     INFINILM_TRACE_OP(MRoPE, q_out_flat);
     return {q_out, k_out};
+#else
+    (void)q_flat;
+    (void)k_flat;
+    (void)q_out_flat;
+    (void)k_out_flat;
+    throw std::runtime_error("MRoPE is not available in this InfiniOps build");
+#endif
 }
 
 std::string RoPE::extra_repr() const {
