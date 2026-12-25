@@ -289,6 +289,13 @@ def load_model_state_dict_by_file(
     t1 = time.time()
 
     model_type = model.hf_config.get("model_type", "")
+    if model_type == "fm9gv" and model.hf_config.get("architectures") == ["FM9GVText"]:
+        from .processors.fm9gv_text_processor import initialize_backend
+
+        initialize_backend()
+        model.process_weights_after_loading()
+        return {}
+
     is_ernie = model_type == "ernie4_5_moe_vl"
     tie_word_embeddings = _declares_tied_embeddings(model.hf_config)
     model_keys = model.state_dict_keyname()
