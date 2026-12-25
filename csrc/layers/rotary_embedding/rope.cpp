@@ -323,7 +323,7 @@ std::pair<Tensor, Tensor> RoPE::forward(Runtime &runtime, const Tensor &q, const
     auto k_out = Tensor::empty(runtime, k_flat->shape(), k_flat->dtype());
     const auto &section = mrope_section_.value();
     execution::submit<infini::ops::Mrope>(
-        runtime, execution::RecordingPolicy::HostOnly,
+        runtime,
         infini::ops::Mrope::DefaultConfig(runtime.device().type()),
         q_flat, k_flat, cos_cache_, sin_cache_, positions,
         static_cast<int>(head_dim_), static_cast<int>(rotary_dim_),
@@ -389,7 +389,7 @@ std::pair<Tensor, Tensor> RoPE::forward(Runtime &runtime, Tensor q_out,
     auto k_out_flat = mrope_flatten_output(k_out, head_dim_, "k_out");
     const auto &section = mrope_section_.value();
     execution::submit<infini::ops::Mrope>(
-        runtime, execution::RecordingPolicy::HostOnly,
+        runtime,
         infini::ops::Mrope::DefaultConfig(runtime.device().type()),
         q_flat, k_flat, cos_cache_, sin_cache_, positions,
         static_cast<int>(head_dim_), static_cast<int>(rotary_dim_),

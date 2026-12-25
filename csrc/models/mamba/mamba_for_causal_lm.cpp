@@ -309,7 +309,7 @@ infinilm::runtime::Tensor MambaMixer::forward(const infinilm::runtime::Tensor &h
         runtime, infinilm::execution::RecordingPolicy::HostOnly,
         infini::ops::CausalConv1d::DefaultConfig(runtime.device().type()),
         x, conv_weight, conv_state, conv_bias, no_conv_tensor, no_conv_tensor,
-        no_conv_tensor, /*apply_silu=*/false, conv_out, std::optional<infinilm::runtime::Tensor>{conv_state});
+        no_conv_tensor, /*apply_silu=*/true, conv_out, std::optional<infinilm::runtime::Tensor>{conv_state});
     INFINILM_TRACE_OP(CausalConv1d, conv_out);
     if (route) {
         // Preserve the existing eager boundary: convolution state is committed
@@ -318,10 +318,6 @@ infinilm::runtime::Tensor MambaMixer::forward(const infinilm::runtime::Tensor &h
             copy_state_row(runtime, conv_pool->narrow({{0, slot, 1}}), conv_state->narrow({{0, request, 1}}));
         });
     }
-    auto activated = infinilm::runtime::Tensor::empty(runtime, conv_out->shape(), conv_out->dtype());
-    infinilm::execution::submit<infini::ops::Silu>(
-        runtime, infini::ops::Silu::DefaultConfig(runtime.device().type()), conv_out, activated);
-    conv_out = activated;
 
     auto ssm_params_in = conv_out;
     auto ssm_params = x_proj_->forward(runtime, ssm_params_in);
