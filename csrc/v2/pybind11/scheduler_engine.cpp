@@ -1,6 +1,8 @@
 #include "scheduler_engine.hpp"
+#include "sample_event.hpp"
 
 #include "../engine/infer_engine.hpp"
+#include "../sampling/sampler.hpp"
 
 #include <infini/ops.h>
 #include <pybind11/stl.h>
@@ -30,8 +32,9 @@ void bind_native_serving_engine(py::module_ &module) {
             load(py::cast(&rank, py::return_value_policy::reference), config, index, experts);
         });
     });
+    module.def("supports_logprobs", &sampling::available);
     module.def("supports_stochastic_sampling", [](runtime::Device::Type device) {
-        return !infini::ops::TopKTopPSamplingFromLogits::active_implementation_indices(device).empty();
+        return sampling::available(device) || !infini::ops::TopKTopPSamplingFromLogits::active_implementation_indices(device).empty();
     });
     py::class_<NativeServingEngine, std::shared_ptr<NativeServingEngine>>(
         module,
@@ -104,7 +107,7 @@ void bind_native_serving_engine(py::module_ &module) {
         .def("kv_pages", &NativeServingEngine::kv_pages)
         .def("start", &NativeServingEngine::start, py::call_guard<py::gil_scoped_release>())
         .def("close", &NativeServingEngine::close, py::call_guard<py::gil_scoped_release>())
-        .def("submit", &NativeServingEngine::submit, py::arg("request_id"), py::arg("prompt_token_ids"), py::arg("max_new_tokens"), py::arg("eos_token_ids"), py::arg("ignore_eos") = false, py::arg("temperature") = 0.0f, py::arg("top_p") = 1.0f, py::arg("top_k") = 1, py::arg("server_pre_submit_ms") = 0.0, py::arg("cache_salt") = "", py::call_guard<py::gil_scoped_release>())
+        .def("submit", &NativeServingEngine::submit, py::arg("request_id"), py::arg("prompt_token_ids"), py::arg("max_new_tokens"), py::arg("eos_token_ids"), py::arg("ignore_eos") = false, py::arg("temperature") = 0.0f, py::arg("top_p") = 1.0f, py::arg("top_k") = 1, py::arg("server_pre_submit_ms") = 0.0, py::arg("cache_salt") = "", py::arg("seed") = py::none(), py::arg("top_logprobs") = -1, py::arg("sampling_mask") = false, py::call_guard<py::gil_scoped_release>())
         .def("abort", &NativeServingEngine::abort, py::call_guard<py::gil_scoped_release>())
         .def_property_readonly("active_cluster_step", &NativeServingEngine::active_cluster_step)
         .def_property_readonly("cluster_stopped", &NativeServingEngine::cluster_stopped)
@@ -116,15 +119,7 @@ void bind_native_serving_engine(py::module_ &module) {
                 }
                 py::list result;
                 for (const auto &event : events) {
-                    py::dict item;
-                    item["request_id"] = event.request_id;
-                    item["token_id"] = event.token_id;
-                    item["finished"] = event.finished;
-                    item["finish_reason"] = event.finish_reason;
-                    item["prompt_tokens"] = event.prompt_tokens;
-                    item["completion_tokens"] = event.completion_tokens;
-                    item["admission_to_first_schedule_ms"] = event.admission_to_first_schedule_ms;
-                    result.append(std::move(item));
+                    result.append(sample_event(event));
                 }
                 return result; }, py::arg("max_events") = 256, py::arg("timeout_ms") = 100)
         .def("stats", &NativeServingEngine::stats);

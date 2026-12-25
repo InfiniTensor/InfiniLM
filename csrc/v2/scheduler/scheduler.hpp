@@ -30,6 +30,7 @@ public:
         std::size_t prompt_tokens{0};
         std::size_t completion_tokens{0};
         double admission_to_first_schedule_ms{-1.0};
+        std::optional<TokenScore> score{};
     };
 
     Scheduler(std::size_t blocks, std::size_t page_size, std::size_t max_batch, std::size_t budget, bool prefix_cache, const std::string &policy, std::size_t chunk_size, const std::vector<StateGroup> &groups = {});
@@ -43,7 +44,7 @@ public:
         float temperature,
         float top_p,
         int top_k,
-        double server_pre_submit_ms = 0.0, std::string cache_salt = "");
+        double server_pre_submit_ms = 0.0, std::string cache_salt = "", std::optional<int64_t> seed = {}, int top_logprobs = -1, bool sampling_mask = false);
 
     bool abort(const std::string &request_id);
     std::vector<Event> poll(std::size_t max_events, std::size_t timeout_ms);
@@ -61,7 +62,7 @@ private:
         const std::int64_t *token_ids,
         std::chrono::steady_clock::duration preparation_time,
         std::chrono::steady_clock::duration forward_time,
-        std::chrono::steady_clock::duration scheduling_gap, bool has_successor = false);
+        std::chrono::steady_clock::duration scheduling_gap, bool has_successor = false, const std::vector<TokenScore> &scores = {});
 
     void retire_request_locked(const std::shared_ptr<Request> &request, bool aborted = false, bool defer_kv_release = false);
     void finish_aborted_locked();

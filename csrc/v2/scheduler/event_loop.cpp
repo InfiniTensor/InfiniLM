@@ -120,7 +120,7 @@ void EventLoop::run() noexcept {
             }
             if (replica_forward_) {
                 // A step spans all attention groups, including those with zero live requests.
-                auto ids = replica_forward_(batch);
+                auto samples = replica_forward_(batch);
                 if (steps_ && steps_->stopped()) {
                     std::lock_guard lock(scheduler_.scheduler_mutex_);
                     scheduler_.stopping_ = true;
@@ -131,11 +131,11 @@ void EventLoop::run() noexcept {
                 if (batch.empty()) {
                     continue;
                 }
-                if (ids.size() != batch.requests.size()) {
+                if (samples.ids.size() != batch.requests.size()) {
                     throw std::logic_error("invalid DP completion");
                 }
-                scheduler_.process_batch_result(batch, ids.data(), schedule_end - preparation_start,
-                                                Clock::now() - schedule_end, schedule_end - scheduler_.previous_step_end_);
+                scheduler_.process_batch_result(batch, samples.ids.data(), schedule_end - preparation_start,
+                                                Clock::now() - schedule_end, schedule_end - scheduler_.previous_step_end_, false, samples.scores);
                 scheduler_.previous_step_end_ = Clock::now();
                 continue;
             }
@@ -219,8 +219,8 @@ void EventLoop::run() noexcept {
                         attach(next_input, next, batch);
                     }
                     done = completions->submit([this, batch, ahead, handle = output.handle, prep = forward_start - preparation_start, forward_start, scheduling_gap] {
-                        auto ids = group_.collect(handle);
-                        scheduler_.process_batch_result(batch, ids.data(), prep, Clock::now() - forward_start, scheduling_gap, ahead);
+                        auto samples = group_.collect(handle);
+                        scheduler_.process_batch_result(batch, samples.ids.data(), prep, Clock::now() - forward_start, scheduling_gap, ahead, samples.scores);
                         return Clock::now();
                     });
                     previous = batch;
@@ -243,15 +243,15 @@ void EventLoop::run() noexcept {
                 scheduler_.previous_step_end_ = Clock::now();
                 continue;
             }
-            const auto ids = group_.collect(output.handle);
-            const auto *token_ids = ids.data();
+            const auto samples = group_.collect(output.handle);
+            const auto *token_ids = samples.ids.data();
 
             scheduler_.process_batch_result(
                 batch,
                 token_ids,
                 forward_start - preparation_start,
                 forward_end - forward_start,
-                scheduling_gap);
+                scheduling_gap, false, samples.scores);
             if (trace) {
                 spdlog::info("V2ROUND rows={} tokens={} decode={} end_ns={} plan_us={} build_us={}", batch.requests.size(), batch.input_token_count, batch.num_decode_requests, std::chrono::duration_cast<std::chrono::nanoseconds>(schedule_end.time_since_epoch()).count(), milliseconds(schedule_end - preparation_start) * 1000, milliseconds(forward_start - schedule_end) * 1000);
             }

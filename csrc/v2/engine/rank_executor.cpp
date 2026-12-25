@@ -3,6 +3,7 @@
 #include "../../layers/moe/ep/ep_config.hpp"
 #include "../../models/model_factory.hpp"
 #include "../../weights/weights.hpp"
+#include "../sampling/sampler.hpp"
 #include "engine/compiler/paged_compiler.hpp"
 #include "engine/compiler/paged_decode_bucket.hpp"
 #include "engine/compiler/static_batching_compiler.hpp"
@@ -541,9 +542,7 @@ void RankExecutor::run(const Input &local_args) {
                                                 ? std::all_of(local_args.sampling_rows->begin(),
                                                               local_args.sampling_rows->end(),
                                                               [](const auto &row) {
-                                                                  return std::get<1>(row) == 0.0f
-                                                                      || std::get<2>(row) == 1
-                                                                      || std::get<0>(row) == 0.0f;
+                                                                  return row.greedy();
                                                               })
                                                 : top_p == 0.0f || top_k == 1 || temperature == 0.0f;
                 const bool batch_greedy = parameter_greedy
@@ -551,7 +550,11 @@ void RankExecutor::run(const Input &local_args) {
                                        && logits_positions == n_out
                                        && logits->is_contiguous()
                                        && (sample_all_positions || logits_are_last_token_only);
-                if (batch_greedy) {
+                std::vector<TokenScore> scores;
+                if (local_args.sampling_rows && sampling::required(*local_args.sampling_rows) && sampling::available(rank_info_.device.type())) {
+                    scores = sampling::sample(*runtime_, logits, output_ids, *local_args.sampling_rows,
+                                              logits_are_last_token_only ? nullptr : input_offsets);
+                } else if (batch_greedy) {
                     float random_val = 0.0f;
                     if (!local_args.random_values.has_value()) {
                         for (size_t i{0}; i < n_out; ++i) {
@@ -578,7 +581,11 @@ void RankExecutor::run(const Input &local_args) {
                                              ? local_args.random_values.value()[i]
                                              : std::uniform_real_distribution<float>(0, 1)(rng_);
                         if (local_args.sampling_rows.has_value()) {
-                            std::tie(temperature, top_p, top_k) = local_args.sampling_rows.value()[i];
+                            const auto &r = local_args.sampling_rows.value()[i];
+                            temperature = r.temperature;
+                            top_p = r.top_p;
+                            top_k = r.top_k;
+                            random_val = r.uniform;
                         }
                         sample_request_token(
                             *runtime_,
@@ -608,7 +615,7 @@ void RankExecutor::run(const Input &local_args) {
                 }
 
                 auto out{Output{output_ids, logits, hidden_states,
-                                std::move(graph_execution), eager_reason}};
+                                std::move(graph_execution), eager_reason, std::move(scores)}};
 
                 output_ = std::move(out);
             }

@@ -1,4 +1,5 @@
 #pragma once
+#include "../sampling/types.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -27,7 +28,7 @@ struct StepPlan {
     std::vector<std::int64_t> input_ids, position_ids, slot_mapping;
     std::vector<std::int32_t> initial_states, final_states;
     std::vector<std::int32_t> past_lengths, total_lengths, input_offsets, cu_seqlens;
-    std::vector<std::tuple<float, float, int>> sampling_rows;
+    std::vector<SamplingRow> sampling_rows;
 
     // An omitted table refers to the previously installed table of this version.
     std::uint64_t table_version{};
@@ -49,7 +50,7 @@ struct Submission {
 };
 
 struct ReplicaResults {
-    std::vector<std::vector<int64_t>> ids;
+    std::vector<SampleBatch> samples;
     bool full_graph{};
 };
 
@@ -62,7 +63,7 @@ public:
     virtual size_t decode_bucket(size_t rows) const = 0;
     virtual ReplicaResults run_replicas(std::vector<StepPlan> plans) = 0;
     virtual Submission submit(StepPlan plan) = 0;
-    virtual std::vector<std::int64_t> collect(ExecutionHandle handle) = 0;
+    virtual SampleBatch collect(ExecutionHandle handle) = 0;
 };
 
 } // namespace infinilm::v2::engine

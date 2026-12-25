@@ -1,4 +1,5 @@
 #pragma once
+#include "../sampling/types.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -31,6 +32,14 @@ struct RequestState {
     std::size_t num_computed_tokens{0};
     std::size_t num_committed_tokens{0};
     std::size_t max_new_tokens{0};
+    uint64_t sampling_seed{};
+    int top_logprobs{-1};
+    bool sampling_mask{};
+    SamplingRow sampling_row(size_t end) const {
+        auto position = end > prompt_token_ids.size() ? end - prompt_token_ids.size() : 0;
+        return {temperature, top_p, top_k, sampling_uniform(sampling_seed, position), top_logprobs, sampling_mask};
+    }
+
     float temperature{0.0f};
     float top_p{1.0f};
     int top_k{1};

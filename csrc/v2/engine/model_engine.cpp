@@ -405,7 +405,9 @@ Submission ThreadRankGroup::submit(StepPlan plan) {
             input.v2_ticket = slot.ticket;
             slot.ticket->source_table = input.block_tables.value();
         }
-        slot.ids = forward(input).output_ids;
+        auto output = forward(input);
+        slot.ids = std::move(output.output_ids);
+        slot.scores = std::move(output.scores);
         if (async) {
             auto &first = slot.ticket->ranks.front();
             submitted.full_graph = first.full_graph;
@@ -420,12 +422,12 @@ Submission ThreadRankGroup::submit(StepPlan plan) {
     return submitted;
 }
 
-std::vector<int64_t> ThreadRankGroup::collect(ExecutionHandle handle) {
+SampleBatch ThreadRankGroup::collect(ExecutionHandle handle) {
     return ring_.collect(handle, [](Slot &slot) {
         if (slot.ticket) {
             slot.ticket->wait();
         }
-        auto result = read_ids(slot.ids, slot.rows);
+        SampleBatch result{read_ids(slot.ids, slot.rows), std::move(slot.scores)};
         slot.ids.reset();
         return result;
     });
@@ -463,7 +465,9 @@ ThreadRankGroup::Output ThreadRankGroup::forward(const ThreadRankGroup::Input &i
             throw std::invalid_argument(
                 "sampling_rows requires one value per request and last-token sampling");
         }
-        for (const auto &[temperature, top_p, top_k] : *input.sampling_rows) {
+        for (const auto &row : *input.sampling_rows) {
+            auto temperature = row.temperature, top_p = row.top_p;
+            auto top_k = row.top_k;
             if (!std::isfinite(temperature) || temperature < 0.0f
                 || !std::isfinite(top_p) || top_p < 0.0f || top_p > 1.0f
                 || top_k <= 0) {
@@ -698,11 +702,12 @@ ReplicaResults ThreadRankGroup::run_replicas(std::vector<StepPlan> plans) {
         worker->wait();
     }
     ReplicaResults outputs;
-    outputs.ids.resize(dp);
+    outputs.samples.resize(dp);
     for (size_t i = 0; i < dp; ++i) {
         replica_tickets_[i]->wait();
         if (inputs[i].total_sequence_lengths) {
-            outputs.ids[i] = read_ids(workers_[i * tp]->get_output().output_ids, inputs[i].total_sequence_lengths.value()->numel());
+            const auto &output = workers_[i * tp]->get_output();
+            outputs.samples[i] = {read_ids(output.output_ids, inputs[i].total_sequence_lengths.value()->numel()), output.scores};
         }
     }
     outputs.full_graph = replica_tickets_.front()->ranks.front().full_graph;

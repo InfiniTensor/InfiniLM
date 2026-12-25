@@ -1,5 +1,6 @@
 #pragma once
 #include "../../weights/weights.hpp"
+#include "../sampling/types.hpp"
 #include "expert_parallel.hpp"
 
 #include "../../backends/attention_backends.hpp"
@@ -92,7 +93,7 @@ public:
 
         // Sampling parameters in request order. The scalar fields above remain
         // the direct-engine default when this optional batch input is absent.
-        std::optional<std::vector<std::tuple<float, float, int>>> sampling_rows;
+        std::optional<std::vector<SamplingRow>> sampling_rows;
 
         std::optional<nsa::Snapshot> nsa_owner_snapshot;
         std::shared_ptr<v2::ExecutionTicket> v2_ticket;
@@ -115,6 +116,7 @@ public:
         // Present only after this forward actually submitted the selected plan.
         std::optional<infinilm::execution::graph::Graph::ExecutionReport> graph_execution;
         const char *eager_reason = "graphs_disabled";
+        std::vector<TokenScore> scores{};
     };
 
     RankExecutor(std::shared_ptr<infinilm::global_state::InfinilmConfig> infinilm_config,

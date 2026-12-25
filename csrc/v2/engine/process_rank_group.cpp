@@ -246,25 +246,36 @@ Submission ProcessRankGroup::submit(StepPlan plan) {
 }
 ReplicaResults ProcessRankGroup::retire(uint64_t seq, const std::vector<size_t> &rows) {
     ReplicaResults result;
-    result.ids.resize(dp_);
+    result.samples.resize(dp_);
     for (size_t i = 0; i < peers_.size(); ++i) {
         auto reply = Packet::receive(peers_[i].second);
         if (reply.get<uint64_t>() != seq) {
             throw std::runtime_error("stale V2 rank completion");
         }
         if (i % tp_ == 0) {
-            auto &ids = result.ids[i / tp_];
+            auto &batch = result.samples[i / tp_];
+            auto &ids = batch.ids;
             ids = reply.vector<int64_t>();
             if (ids.size() != rows.at(i / tp_)) {
                 throw std::runtime_error("invalid V2 process result length");
+            }
+            if (reply.get<uint8_t>()) {
+                batch.scores.resize(ids.size());
+                for (auto &score : batch.scores) {
+                    score.logprob = reply.get<float>();
+                    score.sampling_logprob = reply.get<float>();
+                    score.support = reply.get<int>();
+                    score.ids = reply.vector<int32_t>();
+                    score.logprobs = reply.vector<float>();
+                }
             }
         }
         reply.finish();
     }
     return result;
 }
-std::vector<int64_t> ProcessRankGroup::collect(ExecutionHandle handle) {
-    return ring_.collect(handle, [&](size_t rows) {auto result=retire(handle.sequence,{rows});return std::move(result.ids.front()); });
+SampleBatch ProcessRankGroup::collect(ExecutionHandle handle) {
+    return ring_.collect(handle, [&](size_t rows) {auto result=retire(handle.sequence,{rows});return std::move(result.samples.front()); });
 }
 ReplicaResults ProcessRankGroup::run_replicas(std::vector<StepPlan> plans) {
     if (plans.size() != dp_) {
@@ -312,7 +323,7 @@ void serve_steps(RankExecutor &executor, int command, int completion) {
         if (drained.valid()) {
             drained.get();
         }
-        drained = completions.submit([=, ids = executor.output().output_ids, root = rank.tp_rank == 0] {
+        drained = completions.submit([=, ids = executor.output().output_ids, scores = executor.output().scores, root = rank.tp_rank == 0] {
             try {
                 ticket->wait();
                 Packet result;
@@ -326,6 +337,16 @@ void serve_steps(RankExecutor &executor, int command, int completion) {
                         std::memcpy(tokens.data(), ids->data(), rows * sizeof(int64_t));
                     }
                     result.put(tokens);
+                    result.put<uint8_t>(rows && !scores.empty());
+                    if (rows) {
+                        for (auto &score : scores) {
+                            result.put(score.logprob);
+                            result.put(score.sampling_logprob);
+                            result.put(score.support);
+                            result.put(score.ids);
+                            result.put(score.logprobs);
+                        }
+                    }
                 }
                 result.send(completion);
             } catch (...) {

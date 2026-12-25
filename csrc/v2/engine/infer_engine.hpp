@@ -61,13 +61,14 @@ public:
         float temperature,
         float top_p,
         int top_k,
-        double server_pre_submit_ms = 0.0, std::string cache_salt = "");
+        double server_pre_submit_ms = 0.0, std::string cache_salt = "", std::optional<int64_t> seed = {}, int top_logprobs = -1, bool sampling_mask = false);
 
     bool abort(const std::string &request_id);
     std::vector<Event> poll(std::size_t max_events, std::size_t timeout_ms);
     std::unordered_map<std::string, double> stats() const;
 
 private:
+    runtime::Device::Type device_type_;
     std::shared_ptr<config::ModelConfig> model_config_;
     std::unique_ptr<engine::RankGroup> group_;
     engine::ThreadRankGroup &threads() {
@@ -78,7 +79,7 @@ private:
         return *local;
     }
     std::mutex startup_mutex_;
-    std::vector<int64_t> forward_replicas(const ScheduleBatch &batch);
+    SampleBatch forward_replicas(const ScheduleBatch &batch);
     Scheduler scheduler_;
     EventLoop loop_;
 };

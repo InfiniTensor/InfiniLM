@@ -1,5 +1,6 @@
 #include "infer_engine.hpp"
 #include "../../config/config_factory.hpp"
+#include "../sampling/sampler.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <string_view>
@@ -115,7 +116,7 @@ NativeServingEngine::NativeServingEngine(
     bool pre_transpose,
     std::size_t max_num_batched_tokens, bool prefix_cache, const std::string &policy, std::size_t chunk_size,
     GraphCaptureOptions graphs, size_t dp_size, bool grouped_experts, const engine::NodeConfig &nodes, const engine::ProcessOptions &process)
-    : model_config_(checked_config(config_str, distributed_config, device_type, enable_graph_compiling, attention_backend, cache_config, dp_size, grouped_experts, nodes)),
+    : device_type_(device_type), model_config_(checked_config(config_str, distributed_config, device_type, enable_graph_compiling, attention_backend, cache_config, dp_size, grouped_experts, nodes)),
       group_([&]() -> std::unique_ptr<engine::RankGroup> {
           if (!process.sockets.empty()) {
               if (!use_tickets() || grouped_experts || (distributed_config.moe_ep_size > 1 && distributed_config.moe_ep_backend != "local_allreduce") || kv_cache_dtype || use_mla || pre_transpose || weight_load_mode != "async") {
@@ -205,7 +206,7 @@ void NativeServingEngine::submit(
     float temperature,
     float top_p,
     int top_k,
-    double server_pre_submit_ms, std::string cache_salt) {
+    double server_pre_submit_ms, std::string cache_salt, std::optional<int64_t> seed, int top_logprobs, bool sampling_mask) {
     const auto context = model_config_->get<std::size_t>("max_position_embeddings");
     if (prompt_token_ids.size() > context || max_new_tokens > context - prompt_token_ids.size()) {
         throw std::invalid_argument("request maximum sequence length exceeds model context");
@@ -214,7 +215,10 @@ void NativeServingEngine::submit(
     if (std::any_of(prompt_token_ids.begin(), prompt_token_ids.end(), [vocab](int64_t id) { return id < 0 || id >= vocab; })) {
         throw std::invalid_argument("prompt token ID outside model vocabulary");
     }
-    scheduler_.submit(std::move(request_id), std::move(prompt_token_ids), max_new_tokens, std::move(eos_token_ids), ignore_eos, temperature, top_p, top_k, server_pre_submit_ms, std::move(cache_salt));
+    if (top_logprobs > vocab || (sampling_mask && top_k > vocab) || (top_logprobs >= 0 && !sampling::available(device_type_))) {
+        throw std::invalid_argument("invalid candidate count or unavailable logprob provider");
+    }
+    scheduler_.submit(std::move(request_id), std::move(prompt_token_ids), max_new_tokens, std::move(eos_token_ids), ignore_eos, temperature, top_p, top_k, server_pre_submit_ms, std::move(cache_salt), seed, top_logprobs, sampling_mask);
     loop_.notify_submission();
 }
 
