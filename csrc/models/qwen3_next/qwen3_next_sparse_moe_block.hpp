@@ -56,6 +56,14 @@ protected:
     std::shared_ptr<infinilm::layers::moe::FusedMoE> fused_moe_;
     std::shared_ptr<Qwen3NextSharedExpert> shared_expert_;
     std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> shared_expert_gate_;
+
+    // Opt-in: the shared expert is loaded into a reserved slot of the routed
+    // expert tensors and selected for every token, so the block launches one
+    // MoE and one all-reduce instead of two.
+    void process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
+    infinilm::runtime::Tensor merged_gate_weight_;
+    bool fuse_shared_expert_{false};
+    size_t local_experts_{0};
 };
 
 } // namespace infinilm::models::qwen3_next

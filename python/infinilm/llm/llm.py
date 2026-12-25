@@ -122,9 +122,15 @@ class LLMEngine:
         self._async_abort_owner = False
         self._model_lock = threading.RLock()
         hf_config = read_hf_config(config.model_path)
+        if config.cache_type == "static" and hf_config.get("model_type") == "qwen4_moe":
+            raise ValueError(
+                "Qwen4 requires paged cache for recurrent state indices. "
+                "Use `cache_type='paged'` or `--enable-paged-attn`."
+            )
         has_mamba_cache = model_uses_mamba_cache(hf_config)
         if (
-            has_mamba_cache
+            config.cache_type == "paged"
+            and has_mamba_cache
             and config.enable_prefix_caching
             and not model_supports_state_snapshots(hf_config)
         ):
@@ -171,7 +177,9 @@ class LLMEngine:
                 )
             self.scheduler = StaticScheduler(
                 max_cache_len=config.max_cache_len,
-                enable_prefix_caching=config.enable_prefix_caching,
+                # A static row holds the final recurrent state and cannot rewind.
+                enable_prefix_caching=config.enable_prefix_caching
+                and not has_mamba_cache,
                 cache_capacity=config.static_cache_capacity,
                 on_aborted_request=self._on_static_scheduler_abort,
             )
@@ -243,6 +251,7 @@ class LLMEngine:
                 ),
                 chunked_prefill_size=config.chunked_prefill_size,
                 enable_mixed_batching=config.enable_mixed_batching,
+                require_uniform_prefill=hf_config.get("model_type") == "mamba",
             )
             if model_engine.model_type == "videonsa":
                 self.model_runner.bind_nsa_scheduler(self.scheduler)
@@ -258,10 +267,13 @@ class LLMEngine:
 
         self.cache_type = config.cache_type
 
-        # Get EOS token IDs from model config
-        self.eos_token_ids = self.model_runner.eos_token_id or []
-        if isinstance(self.eos_token_ids, int):
-            self.eos_token_ids = [self.eos_token_ids]
+        eos_token_ids = self.model_runner.eos_token_id
+        if isinstance(eos_token_ids, int):
+            eos_token_ids = [eos_token_ids]
+        if not eos_token_ids:
+            tokenizer_eos = getattr(self.tokenizer, "eos_token_id", None)
+            eos_token_ids = [] if tokenizer_eos is None else [tokenizer_eos]
+        self.eos_token_ids = eos_token_ids
 
         logger.info(
             f"LLMEngine initialized with model at {config.model_path} "

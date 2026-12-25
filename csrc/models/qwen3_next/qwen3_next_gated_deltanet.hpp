@@ -64,7 +64,16 @@ public:
     infinilm::runtime::Tensor forward(const infinilm::runtime::Tensor &hidden_states,
                                       const infinilm::global_state::ForwardContext &forward_context) const;
 
+    void process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
+
 protected:
+    // Stacked [qkv + z + a + b, hidden] projection; built from the four native
+    // weights after loading so one `Gemm` replaces four per layer.
+    infinilm::runtime::Tensor in_proj_qkvzab_;
+    size_t in_proj_qkv_dim_{0};
+    size_t in_proj_z_dim_{0};
+    size_t in_proj_a_dim_{0};
+    size_t in_proj_b_dim_{0};
     std::shared_ptr<layers::linear::QKVParallelLinear> in_proj_qkv_;
     std::shared_ptr<layers::linear::ColumnParallelLinear> in_proj_z_;
     std::shared_ptr<layers::linear::ColumnParallelLinear> in_proj_a_;
@@ -83,6 +92,9 @@ protected:
     size_t value_head_dim_;
     size_t local_key_dim_;
     size_t local_value_dim_;
+    // Qwen4 uses sigmoid output gating; Qwen3-Next/Qwen3.5 default to SiLU.
+    bool pack_input_projections_ = false;
+    bool output_gate_sigmoid_ = false;
 };
 
 } // namespace infinilm::models::qwen3_next

@@ -14,15 +14,56 @@ namespace infinilm::engine {
 
 namespace detail {
 
-inline void require_no_recurrent_prepare_state(const global_state::ForwardContext &context) {
+// Validate the layout before constructing the warmup views.
+inline void validate_recurrent_prepare_state(const global_state::ForwardContext &context) {
     for (const auto &state : context.conv_state_vec) {
-        if (state) {
-            throw std::invalid_argument("prepare cannot isolate convolution state");
+        if (!state) {
+            continue;
+        }
+        if (state->ndim() != 3 || state->size(0) < 2) {
+            throw std::invalid_argument("Preparation requires a recurrent conv pool with a spare row.");
         }
     }
     for (const auto &state : context.ssm_state_vec) {
-        if (state) {
-            throw std::invalid_argument("prepare cannot isolate SSM state");
+        if (!state) {
+            continue;
+        }
+        if (state->ndim() != 4 || state->size(0) < 2) {
+            throw std::invalid_argument("Preparation requires a recurrent SSM pool with a spare row.");
+        }
+    }
+}
+
+// Row zero is the initial state of a new request. Each warmup lane owns
+// a distinct writable row, including in model-specific pools such as PLE.
+inline size_t recurrent_warmup_capacity(
+    const global_state::ForwardContext &context,
+    const std::vector<infinilm::runtime::Tensor> &model_pools) {
+    size_t capacity = 0;
+    const auto check = [&](const auto &pools) {
+        for (const auto &pool : pools) {
+            if (!pool) {
+                continue;
+            }
+            if (pool->ndim() == 0 || pool->size(0) < 2
+                || (capacity && capacity != pool->size(0) - 1)) {
+                throw std::invalid_argument("Paged preparation requires uniform recurrent pool depth and a writable row.");
+            }
+            capacity = pool->size(0) - 1;
+        }
+    };
+    check(context.conv_state_vec);
+    check(context.ssm_state_vec);
+    check(model_pools);
+    return capacity;
+}
+
+inline void append_recurrent_prepare_views(
+    std::vector<infinilm::runtime::Tensor> &views,
+    const std::vector<infinilm::runtime::Tensor> &pools, size_t batch_size) {
+    for (const auto &pool : pools) {
+        if (pool) {
+            views.push_back(pool->narrow({{0, 1, batch_size}}));
         }
     }
 }
@@ -33,7 +74,16 @@ inline void require_no_recurrent_prepare_state(const global_state::ForwardContex
 inline std::vector<infinilm::runtime::Tensor> static_prepare_views(
     infinilm::runtime::Runtime &runtime, const global_state::ForwardContext &context) {
     runtime.assertOwnerThread();
-    detail::require_no_recurrent_prepare_state(context);
+    for (const auto &state : context.conv_state_vec) {
+        if (state) {
+            throw std::invalid_argument("Preparation cannot isolate convolution state.");
+        }
+    }
+    for (const auto &state : context.ssm_state_vec) {
+        if (state) {
+            throw std::invalid_argument("Preparation cannot isolate SSM state.");
+        }
+    }
     if (context.kv_cache_vec.empty()) {
         throw std::invalid_argument("static prepare requires ordinary nonempty KV caches");
     }
@@ -58,7 +108,7 @@ inline std::vector<infinilm::runtime::Tensor> paged_prepare_views(
     infinilm::runtime::Runtime &runtime, const global_state::ForwardContext &context,
     size_t num_blocks, size_t block_size, size_t prepare_blocks, size_t token_count) {
     runtime.assertOwnerThread();
-    detail::require_no_recurrent_prepare_state(context);
+    detail::validate_recurrent_prepare_state(context);
     if (num_blocks == 0 || block_size == 0 || prepare_blocks == 0 || token_count == 0
         || prepare_blocks > num_blocks || token_count > block_size) {
         throw std::invalid_argument("paged prepare write region is out of bounds");

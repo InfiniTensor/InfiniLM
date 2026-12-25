@@ -6,6 +6,7 @@
 #include "base/mamba_selective_scan.h"
 #include "runtime/runtime.hpp"
 #include "runtime/utils.hpp"
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <exception>
@@ -309,7 +310,7 @@ infinilm::runtime::Tensor MambaMixer::forward(const infinilm::runtime::Tensor &h
         runtime, infinilm::execution::RecordingPolicy::HostOnly,
         infini::ops::CausalConv1d::DefaultConfig(runtime.device().type()),
         x, conv_weight, conv_state, conv_bias, no_conv_tensor, no_conv_tensor,
-        no_conv_tensor, conv_out, std::optional<infinilm::runtime::Tensor>{conv_state});
+        no_conv_tensor, /*apply_silu=*/true, conv_out, std::optional<infinilm::runtime::Tensor>{conv_state});
     INFINILM_TRACE_OP(CausalConv1d, conv_out);
     if (route) {
         // Preserve the existing eager boundary: convolution state is committed
@@ -318,10 +319,6 @@ infinilm::runtime::Tensor MambaMixer::forward(const infinilm::runtime::Tensor &h
             copy_state_row(runtime, conv_pool->narrow({{0, slot, 1}}), conv_state->narrow({{0, request, 1}}));
         });
     }
-    auto activated = infinilm::runtime::Tensor::empty(runtime, conv_out->shape(), conv_out->dtype());
-    infinilm::execution::submit<infini::ops::Silu>(
-        runtime, infini::ops::Silu::DefaultConfig(runtime.device().type()), conv_out, activated);
-    conv_out = activated;
 
     auto ssm_params_in = conv_out;
     auto ssm_params = x_proj_->forward(runtime, ssm_params_in);
@@ -426,7 +423,8 @@ MambaModel::MambaModel(infinilm::runtime::Runtime &runtime,
 }
 
 infinilm::runtime::Tensor MambaModel::forward(const infinilm::InfinilmModel::Input &input,
-                                              const global_state::ForwardContext &forward_context) const {
+                                              const global_state::ForwardContext &forward_context,
+                                              bool static_cache) const {
     if (!forward_context.runtime) {
         throw std::runtime_error("Mamba: explicit forward requires a Runtime");
     }
@@ -441,19 +439,49 @@ infinilm::runtime::Tensor MambaModel::forward(const infinilm::InfinilmModel::Inp
     }
     validate_pools(runtime, forward_context, layers_.size(), routing_channels_, routing_states_, routing_history_, routing_dtype_);
     const auto &metadata = forward_context.mamba_metadata;
-    const bool has_metadata = metadata.input_offsets || metadata.init_state_indices || metadata.final_state_indices;
+    const bool static_rows = static_cache && !metadata.init_state_indices
+                          && !metadata.final_state_indices && input.past_sequence_lengths;
+    const bool has_metadata = static_rows || metadata.input_offsets
+                           || metadata.init_state_indices || metadata.final_state_indices;
     std::optional<state_routing::Plan> plan;
     if (has_metadata) {
-        // The local host mapping is eager-only. Host-read indices must never be
-        // baked into a recorded graph whose metadata can change on replay.
+        // Host-read routing cannot be baked into a graph with mutable metadata.
         if (runtime.isGraphRecording()) {
             throw std::invalid_argument("Mamba indexed/packed routing requires eager execution");
         }
+        auto initial = read_metadata(runtime, metadata.init_state_indices);
+        auto final = read_metadata(runtime, metadata.final_state_indices);
+        if (static_rows && input.block_tables) {
+            const auto &table = input.block_tables.value();
+            if (!table || table->ndim() != 2 || table->size(1) != 1 || !table->is_contiguous()) {
+                throw std::invalid_argument("Mamba static cache requires one physical row per request.");
+            }
+            initial = read_metadata(runtime, table->view({table->size(0)}));
+            final = initial;
+        }
         plan = state_routing::make_plan(input_ids->size(0), input_ids->size(1),
                                         forward_context.kv_cache_vec.empty() ? 0 : forward_context.kv_cache_vec[0]->size(0),
-                                        read_metadata(runtime, metadata.input_offsets),
-                                        read_metadata(runtime, metadata.init_state_indices),
-                                        read_metadata(runtime, metadata.final_state_indices));
+                                        read_metadata(runtime, metadata.input_offsets), initial, final);
+        if (static_rows) {
+            const auto past = read_metadata(runtime, input.past_sequence_lengths).value();
+            if (past.size() != plan->requests
+                || std::any_of(past.begin(), past.end(), [](int64_t n) { return n < 0; })) {
+                throw std::invalid_argument("Mamba static cache requires a valid past length per request.");
+            }
+            // Static cache rows are leased to requests. A zero past length
+            // starts a new lease and must not read the previous request's state.
+            for (size_t request = 0; request < past.size(); ++request) {
+                if (past[request] != 0) {
+                    continue;
+                }
+                for (const auto &pool : forward_context.kv_cache_vec) {
+                    auto row = pool->narrow({{0, plan->initial[request], 1}});
+                    if (row->nbytes() != 0) {
+                        runtime.setDeviceMemoryAsync(row->data(), 0, row->nbytes(), runtime.stream());
+                    }
+                }
+            }
+        }
     }
     const auto requests = plan ? plan->requests : input_ids->size(0);
     if (!forward_context.kv_cache_vec.empty() && requests > forward_context.kv_cache_vec[0]->size(0)) {
@@ -505,7 +533,8 @@ InfinilmModel::Output MambaForCausalLM::forward(const InfinilmModel::Input &inpu
     }
     auto &runtime = *forward_context.runtime;
     runtime.assertOwnerThread();
-    auto hidden_states = backbone_->forward(input, forward_context);
+    const bool static_cache = dynamic_cast<const cache::StaticKVCacheConfig *>(cache_config_.get()) != nullptr;
+    auto hidden_states = backbone_->forward(input, forward_context, static_cache);
     auto logits = lm_head_->forward(runtime, hidden_states);
     return {logits, hidden_states};
 }

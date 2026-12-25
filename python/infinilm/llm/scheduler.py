@@ -199,6 +199,7 @@ class Scheduler:
         nsa_owner_pool_epoch: int | None = None,
         chunked_prefill_size: int = 0,
         enable_mixed_batching: bool = False,
+        require_uniform_prefill: bool = False,
     ):
         if nsa_owner_pool_epoch is not None and (
             connector is not None or has_mamba_cache
@@ -236,6 +237,7 @@ class Scheduler:
             ),
         )
         self.has_mamba_cache = has_mamba_cache
+        self.require_uniform_prefill = require_uniform_prefill
         # Linear-attention state snapshots keyed by prefix block hash: a
         # Sizing, reservation, capability gating, slot -> tail-row
         # conversion, warn-once and stats all live in the mamba module's
@@ -549,6 +551,20 @@ class Scheduler:
             if req.is_finished():
                 self.complete_requests([req])
                 continue
+
+            # Pure Mamba reshapes packed tokens into a rectangle. It has no
+            # prefix hits, but chunk boundaries can shorten a scheduled row.
+            if (
+                self.require_uniform_prefill
+                and scheduled_requests
+                and (
+                    self.chunked_prefill_size is not None
+                    or req.get_prompt_length()
+                    != scheduled_requests[0].get_prompt_length()
+                )
+            ):
+                deferred_requests.append(req)
+                break
 
             # Prompt-heavy and long-output requests retain the original global
             # running cap. Only compact requests may prefill early and pause

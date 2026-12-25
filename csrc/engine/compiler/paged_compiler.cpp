@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <initializer_list>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -20,6 +21,7 @@
 namespace infinilm::engine {
 namespace {
 
+constexpr size_t kMediumDecodePages = 16;
 constexpr size_t kShortDecodeBlockTableWidth = 8;
 constexpr size_t kShortDecodeBlockSize = 256;
 constexpr size_t kShortDecodeMaxSequenceLength = kShortDecodeBlockTableWidth * kShortDecodeBlockSize;
@@ -209,11 +211,6 @@ void PagedCompiler::compile() {
             skip_unavailable_prepare("paged graph prepare cannot restore this model's state");
             return;
         }
-        // Rank-local violations must fail/abort the worker group, not return
-        // while peers enter capture barriers. The opt-in above is model-wide.
-        if (has_mamba_state) {
-            throw std::invalid_argument("KV-only prepare model owns recurrent state");
-        }
         const size_t position_id_axes = model_config == nullptr
                                           ? 1
                                           : model_config->get_or<size_t>("position_id_axes", 1);
@@ -221,13 +218,27 @@ void PagedCompiler::compile() {
             throw std::runtime_error("PagedCompiler: position_id_axes must be positive");
         }
 
-        const size_t max_batch_size = *std::max_element(decode_batch_sizes_.begin(), decode_batch_sizes_.end());
+        const auto model_pools = model_->recurrent_state_pools();
+        const size_t capacity = detail::recurrent_warmup_capacity(forward_context, model_pools);
+        auto batches = decode_batch_sizes_;
+        if (has_mamba_state) {
+            batches.erase(std::remove_if(batches.begin(), batches.end(),
+                                         [capacity](size_t b) { return b > capacity; }),
+                          batches.end());
+            if (batches.empty()) {
+                return;
+            }
+        }
+        const size_t max_batch_size = *std::max_element(batches.begin(), batches.end());
         if (nblocks > static_cast<size_t>(std::numeric_limits<int32_t>::max())
             || nblocks > static_cast<size_t>(std::numeric_limits<ptrdiff_t>::max()) / max_batch_size) {
             throw std::invalid_argument("paged prepare block table size overflows");
         }
         auto write_views = paged_prepare_views(
             runtime_, forward_context, nblocks, paged_config->block_size(), max_batch_size, 1);
+        detail::append_recurrent_prepare_views(write_views, forward_context.conv_state_vec, max_batch_size);
+        detail::append_recurrent_prepare_views(write_views, forward_context.ssm_state_vec, max_batch_size);
+        detail::append_recurrent_prepare_views(write_views, model_pools, max_batch_size);
         PrepareStateGuard prepare_state{runtime_, forward_context, std::move(write_views)};
         decltype(compiled_map_decode_) candidate_decode;
         decltype(compiled_short_decode_b1_) candidate_short_decode;
@@ -270,7 +281,6 @@ void PagedCompiler::compile() {
                 runtime_, input.block_tables.value(), input.slot_mapping.value(),
                 nblocks, paged_config->block_size());
 
-            // Only ordinary KV state is qualified by this prepare contract.
             forward_context.attn_metadata = {
                 input.past_sequence_lengths,
                 input.total_sequence_lengths,
@@ -280,11 +290,31 @@ void PagedCompiler::compile() {
                 input.slot_mapping,
             };
             forward_context.attn_metadata.logical_kv_upper_bound = logical_bound;
-            forward_context.mamba_metadata = {
-                input.input_offsets,
-                std::nullopt,
-                std::nullopt,
-            };
+            if (has_mamba_state) {
+                input.mamba_init_state_indices = infinilm::runtime::Tensor::empty(
+                    runtime_, {b}, infinilm::runtime::DataType::kInt32);
+                input.mamba_final_state_indices = infinilm::runtime::Tensor::empty(
+                    runtime_, {b}, infinilm::runtime::DataType::kInt32);
+                std::vector<int32_t> warmup_rows(b);
+                std::iota(warmup_rows.begin(), warmup_rows.end(), 1);
+                runtime_.memcpyH2D(
+                    input.mamba_init_state_indices.value()->data(),
+                    warmup_rows.data(), b * sizeof(int32_t), false);
+                runtime_.memcpyH2D(
+                    input.mamba_final_state_indices.value()->data(),
+                    warmup_rows.data(), b * sizeof(int32_t), false);
+                forward_context.mamba_metadata = {
+                    input.input_offsets,
+                    input.mamba_init_state_indices,
+                    input.mamba_final_state_indices,
+                };
+            } else {
+                forward_context.mamba_metadata = {
+                    input.input_offsets,
+                    std::nullopt,
+                    std::nullopt,
+                };
+            }
             return input;
         };
 
@@ -325,10 +355,24 @@ void PagedCompiler::compile() {
             }
         };
 
-        for (size_t b : decode_batch_sizes_) {
+        // Avoid splitting short Qwen4 attention over the entire KV pool. Retain
+        // the general graph for larger requests and honor explicit width overrides.
+        const bool capture_medium = graph_blocks_per_request > kMediumDecodePages
+                                 && paged_config->block_size() == kShortDecodeBlockSize
+                                 && graph_config_.attention_backend == backends::AttentionBackend::FLASH_ATTN
+                                 && graph_config_.pp_size == 1 && model_config
+                                 && model_config->get_or<std::string>("model_type", "") == "qwen4_moe"
+                                 && model_config->get_kv_quant_scheme() == quantization::KVQuantAlgo::NONE
+                                 && !std::getenv("INFINILM_GRAPH_MAX_BLOCKS_PER_REQUEST");
+        for (size_t b : batches) {
             candidate_decode.emplace(
                 std::make_pair(b, size_t{0}),
                 capture_decode(b, graph_blocks_per_request, candidate_holder, 0));
+            if (capture_medium && b <= 8) {
+                candidate_decode.emplace(
+                    std::make_pair(b, kMediumDecodePages * kShortDecodeBlockSize),
+                    capture_decode(b, kMediumDecodePages, candidate_holder, 0));
+            }
         }
 
         const auto finite_profile = make_finite_paged_decode_profile(
@@ -473,6 +517,21 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
         }
     }
 
+    if (!use_short_decode_graph && input.logical_kv_upper_bound == 0
+        && block_per_req > 0 && block_per_req <= kMediumDecodePages) {
+        auto medium = compiled_map_decode_.find(
+            std::make_pair(batch_size, kMediumDecodePages * kShortDecodeBlockSize));
+        if (medium != compiled_map_decode_.end()
+            && is_cpu_contiguous_tensor(input.total_sequence_lengths,
+                                        infinilm::runtime::DataType::kInt32, {batch_size})) {
+            const auto *lengths = reinterpret_cast<const int32_t *>(input.total_sequence_lengths.value()->data());
+            if (std::all_of(lengths, lengths + batch_size, [block_per_req](int32_t n) {
+                    return n > 0 && static_cast<size_t>(n) <= block_per_req * kShortDecodeBlockSize;
+                })) {
+                selected_result = &medium->second;
+            }
+        }
+    }
     auto &graph_input = selected_result->input;
     const size_t compiled_block_per_req = graph_input.block_tables.value()->size(1);
     if ((!use_short_decode_graph && block_per_req > compiled_block_per_req)
@@ -511,31 +570,41 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
         std::copy_n(lengths, batch_size, selected_result->host_sequence_lengths->begin());
     }
 
-    graph_input.input_ids.value()->copy_from(runtime_, input.input_ids.value());
-    graph_input.position_ids.value()->copy_from(runtime_, input.position_ids.value());
-    graph_input.total_sequence_lengths.value()->copy_from(runtime_, input.total_sequence_lengths.value());
-    graph_input.input_offsets.value()->copy_from(runtime_, input.input_offsets.value());
-    graph_input.cu_seqlens.value()->copy_from(runtime_, input.cu_seqlens.value());
+    copy_paged_graph_inputs(runtime_, [&] {
+        graph_input.input_ids.value()->copy_from(runtime_, input.input_ids.value(), /*async=*/true);
+        graph_input.position_ids.value()->copy_from(runtime_, input.position_ids.value(), /*async=*/true);
+        graph_input.total_sequence_lengths.value()->copy_from(runtime_, input.total_sequence_lengths.value(), /*async=*/true);
+        graph_input.input_offsets.value()->copy_from(runtime_, input.input_offsets.value(), /*async=*/true);
+        graph_input.cu_seqlens.value()->copy_from(runtime_, input.cu_seqlens.value(), /*async=*/true);
 
-    auto &graph_block_tables = graph_input.block_tables.value();
-    if (use_short_decode_graph) {
-        runtime_.setDeviceMemoryAsync(graph_block_tables->data(), 0xFF,
-                                      graph_block_tables->nbytes(), runtime_.stream());
-        runtime_.memcpyH2D(
-            graph_block_tables->data(),
-            runtime_block_tables->data(),
-            required_pages * sizeof(int32_t),
-            false);
-    } else {
-        // Initialize only the active graph rows to -1, then overwrite the
-        // runtime logical region. Avoid clearing the full preallocated holder
-        // on every decode token.
-        runtime_.setDeviceMemoryAsync(graph_block_tables->data(), 0xFF,
-                                      graph_block_tables->nbytes(), runtime_.stream());
-        graph_block_tables->narrow({{1, 0, block_per_req}})
-            ->copy_from(runtime_, runtime_block_tables);
-    }
-    graph_input.slot_mapping.value()->copy_from(runtime_, input.slot_mapping.value());
+        auto &graph_block_tables = graph_input.block_tables.value();
+        if (use_short_decode_graph) {
+            runtime_.setDeviceMemoryAsync(graph_block_tables->data(), 0xFF,
+                                          graph_block_tables->nbytes(), runtime_.stream());
+            runtime_.memcpyH2D(
+                graph_block_tables->data(),
+                runtime_block_tables->data(),
+                required_pages * sizeof(int32_t),
+                true);
+        } else {
+            // Initialize only the active graph rows to -1, then overwrite the
+            // runtime logical region. Avoid clearing the full preallocated holder
+            // on every decode token.
+            runtime_.setDeviceMemoryAsync(graph_block_tables->data(), 0xFF,
+                                          graph_block_tables->nbytes(), runtime_.stream());
+            graph_block_tables->narrow({{1, 0, block_per_req}})
+                ->copy_from(runtime_, runtime_block_tables, /*async=*/true);
+        }
+        graph_input.slot_mapping.value()->copy_from(runtime_, input.slot_mapping.value(), /*async=*/true);
+        if (graph_input.mamba_init_state_indices && input.mamba_init_state_indices) {
+            graph_input.mamba_init_state_indices.value()->copy_from(
+                runtime_, input.mamba_init_state_indices.value(), /*async=*/true);
+        }
+        if (graph_input.mamba_final_state_indices && input.mamba_final_state_indices) {
+            graph_input.mamba_final_state_indices.value()->copy_from(
+                runtime_, input.mamba_final_state_indices.value(), /*async=*/true);
+        }
+    });
 
     const auto &compiled_output = std::get<1>(selected_result->compiled);
     auto shared_output = resume_output(*compiled_output);
