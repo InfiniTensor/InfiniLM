@@ -2,6 +2,7 @@
 
 #include "../../../execution/submit.hpp"
 #include "runtime/runtime.hpp"
+#include <base/moe_decode_dense.h>
 
 #include "cuda_fused_moe_runner_fail_stop.hpp"
 #include <cstdint>
@@ -19,11 +20,45 @@ namespace infinilm::layers::moe {
 CudaFusedMoeRunner::CudaFusedMoeRunner(size_t num_local_experts,
                                        size_t hidden_size,
                                        size_t intermediate_size_per_partition,
-                                       size_t align_block_size)
+                                       size_t align_block_size,
+                                       bool fused_decode)
     : num_local_experts_(num_local_experts),
       hidden_size_(hidden_size),
       intermediate_size_per_partition_(intermediate_size_per_partition),
-      align_block_size_(align_block_size) {}
+      align_block_size_(align_block_size),
+      fused_decode_(fused_decode) {}
+
+// Decode and other small batches do not need block alignment, the grouped GEMM
+// setup or the shuffle: two kernels stream the selected experts' weights
+// directly. Every check here is a shape/type fact known on the host, so the
+// decision is identical while recording and while replaying a graph.
+bool CudaFusedMoeRunner::can_fuse_decode(const DispatchOutput &dispatch_output,
+                                         const MoeWeights &weights) const {
+    const auto &hidden_states = dispatch_output.hidden_states;
+    const auto &topk_output = dispatch_output.topk_output;
+    const auto &ids = topk_output.topk_ids;
+    const auto &topk_weights = topk_output.topk_weights;
+    return fused_decode_ && weights.has_packed_dense_weights()
+        && !weights.packed_b13 && !weights.packed_b2 && !dispatch_output.expert_map
+        && hidden_states && ids && topk_weights && hidden_states->ndim() == 2
+        && !infini::ops::MoeDecodeDense::active_implementation_indices(hidden_states->device().type()).empty()
+        && hidden_states->size(0) > 0 && hidden_states->size(0) <= 16
+        && hidden_states->size(1) == hidden_size_ && hidden_size_ % 256 == 0
+        && intermediate_size_per_partition_ % 256 == 0
+        && hidden_states->is_contiguous() && ids->ndim() == 2
+        && ids->size(0) == hidden_states->size(0) && ids->size(1) > 0
+        && ids->size(1) <= 32 && ids->dtype() == infinilm::runtime::DataType::kInt32
+        && ids->is_contiguous() && topk_weights->shape() == ids->shape()
+        && topk_weights->dtype() == infinilm::runtime::DataType::kFloat32
+        && topk_weights->is_contiguous()
+        && hidden_states->dtype() == weights.packed_w13->dtype()
+        && weights.packed_w13->size(1) == 2 * intermediate_size_per_partition_
+        && weights.packed_w13->size(2) == hidden_size_
+        && weights.packed_w2->size(0) == num_local_experts_
+        && weights.packed_w2->size(1) == hidden_size_
+        && weights.packed_w2->size(2) == intermediate_size_per_partition_
+        && weights.packed_w13->is_contiguous() && weights.packed_w2->is_contiguous();
+}
 
 namespace {
 
@@ -109,6 +144,24 @@ CombineInput CudaFusedMoeRunner::run(infinilm::runtime::Runtime &runtime,
     CudaFusedMoeRunnerInput runner_input;
     const bool recording = runtime.isGraphRecording();
     try {
+        if (can_fuse_decode(dispatch_output, weights)) {
+            const auto &topk_output = dispatch_output.topk_output;
+            ensure_tensor(runtime, workspace.fused_moe_output, dispatch_output.hidden_states->shape(),
+                          dispatch_output.hidden_states->dtype(), runtime.device());
+            workspace.fused_moe_output_tokens_capacity = dispatch_output.hidden_states->shape()[0];
+            infinilm::execution::submit<infini::ops::MoeDecodeDense>(
+                runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
+                infini::ops::MoeDecodeDense::DefaultConfig(runtime.device().type()),
+                dispatch_output.hidden_states, weights.packed_w13, weights.packed_w2, topk_output.topk_weights,
+                topk_output.topk_ids, workspace.fused_moe_output);
+            INFINILM_TRACE_OP(MoeDecodeDense, workspace.fused_moe_output);
+            return CombineInput{
+                CombineInputFormat::Standard,
+                workspace.fused_moe_output,
+                topk_output,
+                MoeRoutingMetadata{},
+            };
+        }
         runner_input = prepare_runner_input(runtime, dispatch_output, workspace);
         auto runner_output = run_fused_core(runtime, runner_input, weights, workspace);
         return CombineInput{
