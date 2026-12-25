@@ -36,13 +36,13 @@ def has_multimodal_inputs(messages: Union[List[dict], dict]) -> bool:
             return False
 
         for item in content:
-            if item.get("type") in ["image_url", "video_url", "audio_url"]:
+            if item.get("type") in ["image_url", "video_url", "audio_url", "audio"]:
                 return True
 
     return False
 
 
-def resolve_multimodal_inputs(messages: Union[List[dict], dict]):
+def resolve_multimodal_inputs(messages: Union[List[dict], dict], *, allow_audio=False):
     """Get images, videos, audios from the messages."""
     if isinstance(messages, dict):
         messages = [messages]
@@ -75,7 +75,15 @@ def resolve_multimodal_inputs(messages: Union[List[dict], dict]):
                     video_urls.append(
                         f"predecoded_video:{len(video_urls)}:{len(video)}"
                     )
-            else:  # TODO support audio
+            elif allow_audio and item.get("type") in ("audio", "audio_url"):
+                source = (
+                    item["audio_url"]["url"]
+                    if item["type"] == "audio_url"
+                    else item["path"]
+                )
+                audios.append(source)
+                audio_urls.append(source)
+            else:
                 raise NotImplementedError("Only image/video input is supported for now")
 
     return {

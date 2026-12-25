@@ -141,6 +141,13 @@ def read_hf_config(model_path):
             f"`model_type` is not specified in the config file `{config_path}`."
         )
 
+    if config_dict["model_type"] == "gemma4_text":
+        config_dict = {
+            **config_dict,
+            "model_type": "gemma4",
+            "text_config": config_dict,
+        }
+
     if config_dict.get("model_type") == "minicpm":
         model_dir_name = os.path.basename(os.path.normpath(model_path)).lower()
         if "eagle" in model_dir_name:
@@ -308,6 +315,11 @@ class InferEngine(_infinilm.InferEngine):
         eos_token_id = (
             self.hf_generation_config.get("eos_token_id")
             or self.hf_config.get("eos_token_id")
+            or (
+                self.hf_config.get("text_config", {}).get("eos_token_id")
+                if isinstance(self.hf_config.get("text_config"), dict)
+                else None
+            )
             or []
         )
         if isinstance(eos_token_id, int):
@@ -336,6 +348,10 @@ class InferEngine(_infinilm.InferEngine):
         image_grid_thw=None,
         image_req_ids=None,
         visual_token_ranges=None,
+        projected_media_features=None,
+        projected_media_positions=None,
+        audio_features=None,
+        audio_positions=None,
         target_hidden_states=None,
         sample_all_positions=False,
         diffusion_preview=False,
@@ -377,6 +393,22 @@ class InferEngine(_infinilm.InferEngine):
         image_bound = convert_tensor_list(image_bound)
         tgt_sizes = convert_tensor_list(tgt_sizes)
         image_grid_thw = convert_tensor_list(image_grid_thw)
+        if audio_features is not None:
+            audio_features = [unwrap_tensor(clip) for clip in audio_features]
+        if audio_positions is not None:
+            audio_positions = [
+                (int(row), int(start), int(end)) for row, start, end in audio_positions
+            ]
+        if projected_media_features is not None:
+            if not isinstance(projected_media_features, list):
+                projected_media_features = list(projected_media_features)
+            projected_media_features = [
+                unwrap_tensor(tensor) for tensor in projected_media_features
+            ]
+        if projected_media_positions is not None:
+            projected_media_positions = [
+                (int(row), int(start)) for row, start in projected_media_positions
+            ]
 
         temperature = 1.0 if temperature is None else temperature
         top_k = 1 if top_k is None else top_k
@@ -409,6 +441,10 @@ class InferEngine(_infinilm.InferEngine):
             random_values=random_values,
             sampling_rows=sampling_rows,
             nsa_owner_snapshot=nsa_owner_snapshot,
+            projected_media_features=projected_media_features,
+            projected_media_positions=projected_media_positions,
+            audio_features=audio_features,
+            audio_positions=audio_positions,
         )
 
     def forward(
@@ -430,6 +466,10 @@ class InferEngine(_infinilm.InferEngine):
         image_grid_thw=None,
         image_req_ids=None,
         visual_token_ranges=None,
+        projected_media_features=None,
+        projected_media_positions=None,
+        audio_features=None,
+        audio_positions=None,
         target_hidden_states=None,
         temperature=None,
         top_k=None,
@@ -505,6 +545,10 @@ class InferEngine(_infinilm.InferEngine):
                         image_grid_thw=image_grid_thw,
                         image_req_ids=image_req_ids,
                         visual_token_ranges=visual_token_ranges,
+                        projected_media_features=projected_media_features,
+                        projected_media_positions=projected_media_positions,
+                        audio_features=audio_features,
+                        audio_positions=audio_positions,
                         target_hidden_states=target_hidden_states,
                         temperature=temperature,
                         top_k=top_k,
@@ -536,6 +580,10 @@ class InferEngine(_infinilm.InferEngine):
         tgt_sizes=None,
         image_req_ids=None,
         visual_token_ranges=None,
+        projected_media_features=None,
+        projected_media_positions=None,
+        audio_features=None,
+        audio_positions=None,
         target_hidden_states=None,
         sample_all_positions=True,
         diffusion_preview=False,
@@ -563,6 +611,10 @@ class InferEngine(_infinilm.InferEngine):
                     tgt_sizes=tgt_sizes,
                     image_req_ids=image_req_ids,
                     visual_token_ranges=visual_token_ranges,
+                    projected_media_features=projected_media_features,
+                    projected_media_positions=projected_media_positions,
+                    audio_features=audio_features,
+                    audio_positions=audio_positions,
                     target_hidden_states=target_hidden_states,
                     sample_all_positions=sample_all_positions,
                     diffusion_preview=diffusion_preview,

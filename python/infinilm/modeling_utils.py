@@ -20,6 +20,19 @@ if TYPE_CHECKING:
     from .infer_engine import InferEngine
 
 
+_GEMMA4_MODEL_TYPES = ("gemma4", "gemma4_text")
+_GEMMA4_LANGUAGE_PREFIX = "model.language_model."
+_GEMMA4_VISION_PREFIXES = (
+    "model.vision_tower.",
+    "model.embed_vision.",
+)
+_GEMMA4_AUDIO_PREFIXES = (
+    "model.audio_tower.",
+    "model.embed_audio.",
+)
+_GEMMA4_CLIP_SUFFIXES = (".input_min", ".input_max", ".output_min", ".output_max")
+
+
 def _get_scale_emb(model_path: str) -> float:
     config_path = os.path.join(model_path, "config.json")
     if not os.path.exists(config_path):
@@ -78,10 +91,19 @@ def _load_pytorch_bin(file_path: str) -> Dict[str, torch.Tensor]:
 def _declares_tied_embeddings(config: dict | None) -> bool:
     if not config:
         return False
-    if config.get("model_type") == "gpt2":
-        tied = config.get("tie_word_embeddings", True)
+    model_type = config.get("model_type")
+    if model_type == "gpt2" or model_type in _GEMMA4_MODEL_TYPES:
+        if "tie_word_embeddings" in config:
+            tied = config["tie_word_embeddings"]
+        elif model_type in _GEMMA4_MODEL_TYPES and isinstance(
+            config.get("text_config"), dict
+        ):
+            tied = config["text_config"].get("tie_word_embeddings", True)
+        else:
+            tied = True
         if not isinstance(tied, bool):
-            raise ValueError("GPT2 tie_word_embeddings must be a boolean")
+            name = "GPT2" if model_type == "gpt2" else "Gemma4"
+            raise ValueError(f"{name} tie_word_embeddings must be a boolean")
         return tied
     if "tie_word_embeddings" in config:
         return bool(config["tie_word_embeddings"])
@@ -279,6 +301,40 @@ def _load_checkpoint_shard(file_path, dtype, preserve_fp32_suffixes, *, raw, key
     )
 
 
+def _gemma4_unused_shared_kv(config):
+    text = config.get("text_config", config)
+    num_shared = text.get("num_kv_shared_layers", 0)
+    if not num_shared:
+        return set()
+    num_layers = text["num_hidden_layers"]
+    suffixes = ["k_proj.weight", "v_proj.weight", "k_norm.weight"]
+    if text.get("attention_bias", False):
+        suffixes += ["k_proj.bias", "v_proj.bias"]
+    # The E2B and E4B releases serialize these tensors even for KV consumers.
+    return {
+        f"model.layers.{layer}.self_attn.{suffix}"
+        for layer in range(num_layers - num_shared, num_layers)
+        for suffix in suffixes
+    }
+
+
+def _gemma4_checkpoint_name_map(names, model_keys, unused_shared_kv):
+    selected = {}
+    for source in names:
+        name = source
+        if source.startswith(_GEMMA4_LANGUAGE_PREFIX):
+            name = "model." + source.removeprefix(_GEMMA4_LANGUAGE_PREFIX)
+        if name not in model_keys and (
+            source.startswith(_GEMMA4_VISION_PREFIXES + _GEMMA4_AUDIO_PREFIXES)
+            or name in unused_shared_kv
+        ):
+            continue
+        if name in selected:
+            raise ValueError(f"Duplicate Gemma4 checkpoint key after renaming: {name}")
+        selected[name] = source
+    return selected
+
+
 def load_model_state_dict_by_file(
     model: InferEngine,
     model_path: str,
@@ -290,9 +346,11 @@ def load_model_state_dict_by_file(
 
     model_type = model.hf_config.get("model_type", "")
     is_ernie = model_type == "ernie4_5_moe_vl"
+    is_gemma4 = model_type in _GEMMA4_MODEL_TYPES
     tie_word_embeddings = _declares_tied_embeddings(model.hf_config)
     model_keys = model.state_dict_keyname()
     model_key_set = set(model_keys)
+    unused_gemma4_kv = _gemma4_unused_shared_kv(model.hf_config) if is_gemma4 else None
     parameter_dtypes = {
         name: infinicore.Tensor(parameter).dtype
         for parameters in model.state_dict()
@@ -438,6 +496,14 @@ def load_model_state_dict_by_file(
             for file_path in file_list:
                 shard_raw = raw_checkpoint
                 selection = {}
+                if is_gemma4:
+                    with SafeTensorsMmap(file_path) as shard:
+                        name_map = _gemma4_checkpoint_name_map(
+                            shard.tensors, model_key_set, unused_gemma4_kv
+                        )
+                    if not name_map:
+                        continue
+                    selection["keys"] = name_map.values()
                 if shard_raw and (
                     scale_emb != 1.0
                     or is_baichuan2
@@ -470,7 +536,9 @@ def load_model_state_dict_by_file(
                 params = _load_checkpoint_shard(
                     file_path, None, (), raw=shard_raw, **selection
                 )
-                if remapper is not None:
+                if is_gemma4:
+                    params = {name: params[source] for name, source in name_map.items()}
+                elif remapper is not None:
                     if remapper in (
                         _remap_mamba,
                         _remap_gpt2,
@@ -489,13 +557,18 @@ def load_model_state_dict_by_file(
                     del params
         elif os.path.exists(os.path.join(model_path, "pytorch_model.bin")):
             params = _load_pytorch_bin(os.path.join(model_path, "pytorch_model.bin"))
-            if remapper is not None:
+            if is_gemma4:
+                name_map = _gemma4_checkpoint_name_map(
+                    params, model_key_set, unused_gemma4_kv
+                )
+                params = {name: params[source] for name, source in name_map.items()}
+            elif remapper is not None:
                 if is_qwen35:
                     params = remapper(params, config=model.hf_config, defer_tie=True)
                 else:
                     params = remapper(params, config=model.hf_config)
             try:
-                yield "pytorch_model.bin", params, True
+                yield "pytorch_model.bin", params, not is_gemma4
             finally:
                 params.clear()
                 del params
@@ -534,6 +607,13 @@ def load_model_state_dict_by_file(
         model_param_infini = {}
         for key in model_param:
             tensor = model_param[key]
+            if (
+                is_gemma4
+                and key.startswith(("model.vision_tower.", "model.audio_tower."))
+                and key.endswith(_GEMMA4_CLIP_SUFFIXES)
+                and len(tensor.shape) == 0
+            ):
+                tensor = tensor.view((1,))
             model_param_infini[key] = _prepare_checkpoint_tensor(
                 tensor, parameter_dtypes.get(key)
             )
