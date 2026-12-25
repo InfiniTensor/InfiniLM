@@ -20,6 +20,8 @@ class SamplingParams:
     )
     ignore_eos: bool = False
     seed: Optional[int] = None
+    # Offline ID-only generation. Text stops and streaming still require text.
+    detokenize: bool = True
 
     def __post_init__(self):
         if self.stop is None:
@@ -38,4 +40,5 @@ class SamplingParams:
             stop=self.stop.copy() if self.stop else None,
             stop_token_ids=self.stop_token_ids.copy() if self.stop_token_ids else None,
             ignore_eos=self.ignore_eos,
+            detokenize=self.detokenize,
         )

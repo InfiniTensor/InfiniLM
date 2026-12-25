@@ -1,7 +1,7 @@
 #pragma once
 
 #include "../../backends/attention_backends.hpp"
-#include "graph_compiler.hpp"
+#include "paged_plan.hpp"
 #include "paged_decode_bucket.hpp"
 
 #include <map>
@@ -55,6 +55,8 @@ public:
 
 private:
     const PagedGraphConfig graph_config_;
+    const PagedPlanProvider *provider_ = nullptr;
+    std::map<size_t, std::unique_ptr<PagedPlan>> plans_;
     std::vector<size_t> decode_batch_sizes_;
 
     infinilm::runtime::Tensor block_tables_holder_;

@@ -31,11 +31,17 @@ public:
 
 class RecordedCall final {
 public:
+    // An isolated device call may borrow its backend's stream. It must
+    // outlive the graph. The runtime joins it at both segment boundaries.
     explicit RecordedCall(std::function<void()> call,
                           bool device_graph_capture_safe,
-                          bool explicit_host_replay = true)
+                          bool explicit_host_replay = true,
+                          infini::rt::runtime::Stream stream = nullptr)
         : RecordedCall([fn = std::move(call)](infini::ops::Handle &) { fn(); },
-                       device_graph_capture_safe, explicit_host_replay) {}
+                       device_graph_capture_safe, explicit_host_replay) {
+        stream_ = stream;
+    }
+    infini::rt::runtime::Stream stream() const { return stream_; }
     RecordedCall(std::function<void(infini::ops::Handle &)> call,
                  bool device_graph_capture_safe, bool explicit_host_replay,
                  std::function<bool(const infini::ops::HostInputLookup &)> prepare_capture = {})
@@ -74,6 +80,7 @@ public:
     }
 
 private:
+    infini::rt::runtime::Stream stream_ = nullptr;
     std::function<void(infini::ops::Handle &)> call_;
     bool device_graph_capture_safe_;
     bool explicit_host_replay_;

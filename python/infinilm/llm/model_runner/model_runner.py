@@ -135,6 +135,10 @@ class ModelRunner:
             else None
         )
 
+        validate_config = getattr(self.processor, "validate_engine_config", None)
+        if validate_config is not None:
+            validate_config(config)
+
         self.pipeline_control = None
         if config.pipeline_parallel_size > 1 and config.pipeline_parallel_stage == 0:
             # The bootstrap listener has closed by this point. Stage 0 now

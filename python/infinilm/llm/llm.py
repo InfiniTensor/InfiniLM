@@ -533,10 +533,16 @@ class LLMEngine:
                 with req._terminal_lock:
                     if req.is_finished() or req.is_aborted():
                         break
-                    pending_tokens = list(
-                        req.generated_token_ids[req._token_decode_offset :]
-                    ) + [token_id]
-                delta = self.tokenizer.decode(pending_tokens)
+                    need_text = (
+                        req.sampling_params.detokenize
+                        or req.sampling_params.stop
+                        or req._output_queue is not None
+                    )
+                    if need_text:
+                        pending_tokens = list(
+                            req.generated_token_ids[req._token_decode_offset :]
+                        ) + [token_id]
+                delta = self.tokenizer.decode(pending_tokens) if need_text else ""
                 holds_back = bool(delta) and delta.endswith("\ufffd")
 
                 # Token, text, finish reason, and output form one commit.
@@ -773,7 +779,7 @@ class LLM:
 
     def generate(
         self,
-        prompts: Union[str, List[str]] = None,
+        prompts: Union[str, List[str], List[List[int]]] = None,
         messages: Union[List[dict], List[List[dict]]] = None,
         sampling_params: Optional[SamplingParams] = None,
         use_tqdm: bool = True,
@@ -781,7 +787,7 @@ class LLM:
         """Generate completions for the given prompts.
 
         Args:
-            prompts: A single prompt string or list of prompt strings.
+            prompts: A prompt string, list of strings, or batch of token ID lists.
             sampling_params: Sampling parameters for generation.
             use_tqdm: Whether to show progress bar.
 
@@ -838,7 +844,13 @@ class LLM:
                 )
             else:
                 prompt = content
-                prompt_token_ids = self.engine.tokenize(prompt)
+                if isinstance(prompt, list):
+                    if not prompt or any(type(token) is not int or token < 0 for token in prompt):
+                        raise ValueError("Expected a nonempty list of nonnegative token IDs")
+                    prompt_token_ids = prompt.copy()
+                    prompt = ""
+                else:
+                    prompt_token_ids = self.engine.tokenize(prompt)
 
             req = InferenceRequest(
                 request_id=request_id,

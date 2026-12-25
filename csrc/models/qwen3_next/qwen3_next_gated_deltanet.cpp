@@ -184,7 +184,7 @@ infinilm::runtime::Tensor Qwen3NextCausalConv1D::forward(const infinilm::runtime
         infini::ops::CausalConv1d::DefaultConfig(runtime.device().type()),
         qkv, conv_weight, conv_state, no_conv_tensor,
         std::optional<infinilm::runtime::Tensor>{conv_offsets}, std::optional<infinilm::runtime::Tensor>{conv_initial},
-        std::optional<infinilm::runtime::Tensor>{conv_final}, conv_out, no_conv_tensor);
+        std::optional<infinilm::runtime::Tensor>{conv_final}, false, conv_out, no_conv_tensor);
     INFINILM_TRACE_OP(CausalConv1d, conv_out);
     auto conv_qkv = infinilm::runtime::Tensor::empty(runtime, conv_out->shape(), conv_out->dtype());
     infinilm::execution::submit<infini::ops::Silu>(

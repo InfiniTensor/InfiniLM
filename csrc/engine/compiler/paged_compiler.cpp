@@ -174,6 +174,15 @@ void PagedCompiler::compile() {
         runtime_.trimMemory();
         compiled_short_decode_b1_.reset();
         compiled_map_decode_.clear();
+        plans_.clear();
+        provider_ = dynamic_cast<const PagedPlanProvider *>(model_.get());
+        if (provider_) {
+            // Use one lookup for bucket validation and lazy plan binding.
+            for (size_t batch : decode_batch_sizes_) {
+                plans_.try_emplace(batch);
+            }
+            return;
+        }
         block_tables_holder_.reset();
         short_block_tables_holder_.reset();
 
@@ -373,6 +382,25 @@ void PagedCompiler::compile() {
     }
 }
 
+size_t PagedPlan::validate_input(const InfinilmModel::Input &input, size_t num_blocks) {
+    using runtime::DataType;
+    if (!input.block_tables || !*input.block_tables || (*input.block_tables)->ndim() != 2
+        || !input.input_ids || !*input.input_ids) {
+        throw std::invalid_argument("Missing packed paged plan input");
+    }
+    const auto batch = (*input.block_tables)->size(0);
+    const auto width = (*input.block_tables)->size(1);
+    if (!batch || !width || width > num_blocks
+        || !is_cpu_contiguous_tensor(input.block_tables, DataType::kInt32, {batch, width})
+        || !is_cpu_contiguous_tensor(input.input_ids, DataType::kInt64, {1, (*input.input_ids)->numel()})
+        || !is_cpu_contiguous_tensor(input.input_offsets, DataType::kInt32, {batch + 1})
+        || !is_cpu_contiguous_tensor(input.past_sequence_lengths, DataType::kInt32, {batch})
+        || !is_cpu_contiguous_tensor(input.total_sequence_lengths, DataType::kInt32, {batch})) {
+        throw std::invalid_argument("Invalid packed paged plan input");
+    }
+    return batch;
+}
+
 PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &input) {
     const auto *paged_config = dynamic_cast<const cache::PagedKVCacheConfig *>(
         model_->get_cache_config());
@@ -389,6 +417,22 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
     const auto &runtime_block_tables = input.block_tables.value();
     const size_t batch_size = runtime_block_tables->size(0);
     const size_t block_per_req = runtime_block_tables->size(1);
+
+    if (provider_) {
+        auto bucket = plans_.find(batch_size);
+        if (bucket == plans_.end()) {
+            throw std::invalid_argument("Unsupported paged plan batch");
+        }
+        PagedPlan::validate_input(input, paged_config->num_blocks());
+        auto &plan = bucket->second;
+        if (!plan) {
+            plan = provider_->prepare_paged_plan(runtime_, batch_size);
+            if (!plan) {
+                throw std::runtime_error("Missing paged plan");
+            }
+        }
+        return plan->bind(input);
+    }
 
     CompiledResult *selected_result = nullptr;
     bool use_short_decode_graph = false;

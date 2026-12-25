@@ -37,5 +37,7 @@ class AutoInfinilmProcessor:
         ):
             model_type = "videonsa"
 
+        if architectures == ["FM9GVText"]:
+            model_type = "fm9gv_text"
         processor_cls = get_processor_class(model_type)
         return processor_cls(model_dir_path)

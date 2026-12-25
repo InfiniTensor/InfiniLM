@@ -200,7 +200,19 @@ void Graph::run() const {
         }
         const Segment *previous = nullptr;
         for (const auto &segment : segments_) {
+#ifdef USE_INFINIRT_GRAPH
+            const auto &device = segment->device_graph_;
+            const bool borrowed = device && device->stream != runtime_lease_->stream();
+            if (borrowed) {
+                runtime_lease_->syncStream();
+            }
+#endif
             segment->run();
+#ifdef USE_INFINIRT_GRAPH
+            if (borrowed) {
+                device->synchronize();
+            }
+#endif
             previous = segment.get();
         }
     } catch (...) {
@@ -302,6 +314,14 @@ void Graph::instantiate(const infini::ops::HostInputLookup &host_input) {
         segment->device_graph_->device_type = current_device.type();
         segment->device_graph_->device_index = current_device.index();
         segment->device_graph_->stream = runtime_lease_->stream();
+        for (const auto &op : segment->ops) {
+            if (op->stream() && op->stream() != runtime_lease_->stream()) {
+                if (segment->ops.size() != 1) {
+                    throw std::invalid_argument("A borrowed stream requires an isolated graph segment");
+                }
+                segment->device_graph_->stream = op->stream();
+            }
+        }
 
         StreamCaptureGuard capture_guard{segment->device_graph_->stream};
         execution_report_.capture_attempted = true;
