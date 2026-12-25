@@ -91,6 +91,28 @@ def blocks_held(s):
 
 
 class ChunkedPrefillSchedTest(unittest.TestCase):
+    def test_uniform_prefill_groups_equal_prompts_and_drains_queue(self):
+        for chunk in (0, 16):
+            s = make_scheduler(
+                has_mamba_cache=True,
+                num_mamba_cache_blocks=8,
+                require_uniform_prefill=True,
+                chunked_prefill_size=chunk,
+            )
+            requests = [
+                make_request(name, size)
+                for name, size in [("a", 18), ("b", 18), ("c", 23)]
+            ]
+            for req in requests:
+                s.add_request(req)
+            phases = []
+            self.assertTrue(run_scheduler(s, requests, phases))
+            prefills = [phase for phase in phases if phase.startswith("P:")]
+            if chunk:
+                self.assertTrue(all("," not in phase for phase in prefills))
+            else:
+                self.assertEqual(prefills, ["P:a,b", "P:c"])
+
     def test_mixed_decode_and_resumed_prefill_share_budget(self):
         from infinilm.processors.basic_llm_processor import BasicLLMProcessor
 
