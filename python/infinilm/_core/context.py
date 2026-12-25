@@ -22,5 +22,9 @@ def sync_stream():
     _infinicore.sync_stream()
 
 
+def ccl_requires_full_peer_device_visibility() -> bool:
+    return _infinicore.ccl_requires_full_peer_device_visibility()
+
+
 def sync_device():
     _infinicore.sync_device()

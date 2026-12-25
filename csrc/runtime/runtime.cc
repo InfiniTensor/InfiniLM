@@ -162,7 +162,16 @@ void Runtime::syncStream() {
 
 void Runtime::syncDevice() {
     infini::rt::DeviceGuard device_guard{device_.type(), device_.index(), true};
-    INFINILM_CHECK_ERROR(infini::rt::runtime::DeviceSynchronize());
+    if (infini::rt::runtime::IsDeviceSynchronizeSupported()) {
+        INFINILM_CHECK_ERROR(infini::rt::runtime::DeviceSynchronize());
+    } else {
+        // This runtime cannot fence the whole device (kunlun: XRE
+        // `xpu_wait()` drains the default stream only — InfiniRT reports
+        // the gap through IsDeviceSynchronizeSupported()). Fence the pool
+        // stream instead — every kernel this Runtime submits (ops, graph
+        // capture, CCL) runs there, so this covers all of our work.
+        INFINILM_CHECK_ERROR(infini::rt::runtime::StreamSynchronize(stream()));
+    }
 }
 
 void Runtime::syncStreamForCleanup() noexcept {
