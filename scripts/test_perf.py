@@ -154,13 +154,20 @@ async def benchmark_user(
                     model=MODEL,
                     messages=messages,
                     stream=True,
+                    stream_options={"include_usage": True},
                 )
 
                 first_token_time = None
-                total_tokens = 0
+                usage_tokens = None
                 answer_chunks = []
 
                 async for chunk in stream:
+                    usage = getattr(chunk, "usage", None)
+                    if (
+                        usage is not None
+                        and getattr(usage, "completion_tokens", None) is not None
+                    ):
+                        usage_tokens = usage.completion_tokens
                     if not chunk.choices:
                         continue
                     delta = chunk.choices[0].delta.content
@@ -168,10 +175,14 @@ async def benchmark_user(
                         if first_token_time is None:
                             first_token_time = time.time()
                         answer_chunks.append(delta)
-                        total_tokens += 1
-                    if chunk.choices[0].finish_reason is not None:
-                        break
 
+                # The usage chunk is sent after the finish_reason chunk, so the
+                # whole stream must be consumed. Prefer the server-reported
+                # completion token count; fall back to content chunks only when
+                # the server does not report usage.
+                total_tokens = (
+                    usage_tokens if usage_tokens is not None else len(answer_chunks)
+                )
                 end_time = time.time()
 
                 ttft = first_token_time - start_time if first_token_time else None
