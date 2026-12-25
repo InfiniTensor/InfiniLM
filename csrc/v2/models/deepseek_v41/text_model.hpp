@@ -7,10 +7,9 @@
 namespace infinilm::v2::deepseek_v41 {
 
 // The input embedding is replicated. The projection contains a contiguous
-// range of vocabulary rows in rank order, stored in FP32 as in the checkpoint
-// reference implementation. Share these weights between graph buckets.
+// range of vocabulary rows in rank order, either FP32 or channel INT8.
 struct TextWeights {
-    runtime::Tensor embedding, norm, head;
+    runtime::Tensor embedding, norm, head, head_scale;
 };
 
 class TextModelBucket {
@@ -22,7 +21,7 @@ class TextModelBucket {
     size_t rows_, copies_, hidden_, vocab_, outputs_;
     float eps_;
     DecoderState state_;
-    T embeddings_, initial_, collapsed_, tails_, norm_, fp32_, local_, contribution_, logits_, sampled_;
+    T embeddings_, initial_, collapsed_, tails_, norm_, head_scratch_, local_, contribution_, logits_, sampled_;
 
     template <class Op, class... Args>
     static void run(runtime::Runtime &rt, const Args &...args) {
@@ -39,7 +38,8 @@ public:
         : rank_(rank), weights_(std::move(weights)), rows_(layout.rows), copies_(c.at("hc_mult")),
           hidden_(c.at("hidden_size")), vocab_(c.at("vocab_size")), outputs_(outputs), eps_(c.at("rms_norm_eps")),
           step(rt, c, rank, cache, layout, tile, max_context, local_rope, compressed_rope) {
-        if (!outputs || outputs > rows_ || !vocab_ || vocab_ % rank.tp_size || !weights_.embedding || !weights_.norm || !weights_.head || weights_.embedding->shape() != runtime::Shape{vocab_, hidden_} || weights_.head->shape() != runtime::Shape{vocab_ / rank.tp_size, hidden_} || weights_.norm->shape() != runtime::Shape{hidden_} || weights_.embedding->dtype() != D::kBFloat16 || weights_.norm->dtype() != D::kBFloat16 || weights_.head->dtype() != D::kFloat32) {
+        const auto head_type = weights_.head_scale ? D::kInt8 : D::kFloat32;
+        if (!outputs || outputs > rows_ || !vocab_ || vocab_ % rank.tp_size || !weights_.embedding || !weights_.norm || !weights_.head || weights_.embedding->shape() != runtime::Shape{vocab_, hidden_} || weights_.head->shape() != runtime::Shape{vocab_ / rank.tp_size, hidden_} || weights_.norm->shape() != runtime::Shape{hidden_} || weights_.embedding->dtype() != D::kBFloat16 || weights_.norm->dtype() != D::kBFloat16 || weights_.head->dtype() != head_type) {
             throw std::invalid_argument("invalid DeepSeek text head or vocabulary partition");
         }
         auto alloc = [&](runtime::Shape shape, D dtype = D::kBFloat16) { return T::empty(rt, shape, dtype); };
@@ -55,7 +55,7 @@ public:
         collapsed_ = alloc({rows_, hidden_});
         tails_ = alloc({outputs_, hidden_});
         norm_ = alloc({outputs_, hidden_});
-        fp32_ = alloc({outputs_, hidden_}, D::kFloat32);
+        head_scratch_ = weights_.head_scale ? alloc({outputs_, vocab_ / rank.tp_size}) : alloc({outputs_, hidden_}, D::kFloat32);
         logits_ = alloc({outputs_, vocab_}, D::kFloat32);
         local_ = rank.tp_size == 1 ? logits_ : alloc({outputs_, vocab_ / rank.tp_size}, D::kFloat32);
         if (rank.tp_size > 1) {
@@ -81,9 +81,14 @@ public:
         HyperConnections::collapse(rt, state_.streams, state_.mixes, collapsed_);
         run<infini::ops::Embedding>(rt, output_rows, collapsed_, tails_);
         run<infini::ops::RmsNorm>(rt, tails_, weights_.norm, eps_, norm_);
-        run<infini::ops::Cast>(rt, norm_, fp32_);
-        run<infini::ops::Gemm>(rt, fp32_, weights_.head, std::optional<T>{}, std::optional<float>{1.f},
-                               std::optional<float>{0.f}, std::optional<int>{0}, std::optional<int>{1}, local_);
+        if (weights_.head_scale) {
+            ChannelQuant::linear(rt, norm_, weights_.head, weights_.head_scale, head_scratch_);
+            run<infini::ops::Cast>(rt, head_scratch_, local_);
+        } else {
+            run<infini::ops::Cast>(rt, norm_, head_scratch_);
+            run<infini::ops::Gemm>(rt, head_scratch_, weights_.head, std::optional<T>{}, std::optional<float>{1.f},
+                                   std::optional<float>{0.f}, std::optional<int>{0}, std::optional<int>{1}, local_);
+        }
         if (rank_.tp_size > 1) {
             // The ordinary AllGather is host-only under graph capture. Each
             // vocabulary column has just one writer, so summation is exact.

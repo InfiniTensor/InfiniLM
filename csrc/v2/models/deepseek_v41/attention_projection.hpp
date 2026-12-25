@@ -15,7 +15,7 @@ namespace infinilm::v2::deepseek_v41 {
 struct AttentionWeights {
     runtime::Tensor q_a, q_norm, q_b, kv, kv_norm, o_a, o_b, sink;
     runtime::Tensor index_q, index_weights;
-    runtime::Tensor q_a_scale, q_b_scale, kv_scale, o_b_scale, index_q_scale;
+    runtime::Tensor q_a_scale, q_b_scale, kv_scale, o_b_scale, index_q_scale, o_a_scale;
 };
 
 // Scratch for one rank and one packed token bucket, reused across layers.
@@ -136,7 +136,7 @@ public:
         const size_t width = heads_ * dim_ / groups_;
         check(attention, {rows_, heads_, dim_});
         check(contribution, {rows_, hidden_});
-        check(w.o_a, {groups_ * o_rank_, width});
+        check(w.o_a, {groups_ * o_rank_, width}, w.o_a_scale ? D::kInt8 : D::kBFloat16);
         check(w.o_b, {hidden_, groups_ * o_rank_}, w.o_b_scale ? D::kInt8 : D::kBFloat16);
         auto flat = attention->view({rows_, heads_ * dim_});
         rotate(rt, positions, rope, flat, dim_, true);
@@ -145,7 +145,23 @@ public:
         }
         auto input = flat->view({rows_, groups_, width})->permute({1, 0, 2});
         auto output = grouped_->view({rows_, groups_, o_rank_})->permute({1, 0, 2});
-        mm(rt, input, w.o_a->view({groups_, o_rank_, width}), output);
+        if (!w.o_a_scale) {
+            mm(rt, input, w.o_a->view({groups_, o_rank_, width}), output);
+        } else if (groups_ == 1) {
+            ChannelQuant::linear(rt, flat, w.o_a, w.o_a_scale, grouped_);
+        } else {
+            // A per-token activation scale belongs to one group, not the
+            // concatenated heads. The channel provider requires dense rows.
+            auto x = T::empty(rt, {rows_, width}, D::kBFloat16);
+            auto y = T::empty(rt, {rows_, o_rank_}, D::kBFloat16);
+            for (size_t g = 0; g < groups_; ++g) {
+                x->copy_from(rt, input->narrow({{0, g, 1}})->squeeze(0));
+                auto weight = w.o_a->narrow({{0, g * o_rank_, o_rank_}});
+                auto scale = w.o_a_scale->narrow({{0, g * o_rank_, o_rank_}});
+                ChannelQuant::linear(rt, x, weight, scale, y);
+                output->narrow({{0, g, 1}})->squeeze(0)->copy_from(rt, y);
+            }
+        }
         if (!w.o_b_scale) {
             run<infini::ops::BlockFakeQuant>(rt, grouped_, int64_t{8}, grouped_);
         }

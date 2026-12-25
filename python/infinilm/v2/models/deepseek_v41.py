@@ -26,8 +26,11 @@ class AttentionCheckpoint:
         self.config = model["text_config"]
         quant = model.get("quantization_config") or {}
         self.w4a8 = quant.get("quant_method") == "compressed-tensors"
+        self.int8_wo_a = self.int8_head = False
         if self.w4a8:
             groups = quant["config_groups"]
+            self.int8_wo_a = "group_int8_wo_a" in groups
+            self.int8_head = "group_int8_lm_head" in groups
             for key in (
                 "int4_routed_experts",
                 "int8_shared_experts",
@@ -35,6 +38,7 @@ class AttentionCheckpoint:
                 "int8_attn_output",
                 "int8_indexer_wq_b",
                 "int8_engram_wkv",
+                *(k for k in ("int8_wo_a", "int8_lm_head") if "group_" + k in groups),
             ):
                 group = groups["group_" + key]
                 w, a = group["weights"], group["input_activations"]
@@ -146,9 +150,14 @@ class AttentionCheckpoint:
             **self._projection("wq_b", prefix + "wq_b", 0, self.heads * c["head_dim"]),
             **self._projection("wkv", prefix + "wkv"),
             "kv_norm": weight("kv_norm"),
-            "wo_a": self._matrix(prefix + "wo_a", 0, out),
             **self._projection("wo_b", prefix + "wo_b", 1, out),
         }
+        if self.int8_wo_a != (prefix + "wo_a.weight_scale" in self.index):
+            raise ValueError("wo_a quantization config and weight index disagree")
+        if self.int8_wo_a:
+            tensors.update(self._projection("wo_a", prefix + "wo_a", 0, out))
+        else:
+            tensors["wo_a"] = self._matrix(prefix + "wo_a", 0, out)
         if layer in c["index_source_layer_ids"]:
             tensors.update(self._projection("index_q", prefix + "indexer.wq_b"))
             tensors["index_weights"] = weight("indexer.weights_proj")
@@ -284,11 +293,20 @@ class AttentionCheckpoint:
             raise ValueError("TP must partition the vocabulary evenly.")
         size = vocab // self.tp
         rows = slice(self.rank * size, (self.rank + 1) * size)
-        return dict(
+        tensors = dict(
             embedding=self._slice("embed.weight").to(self.device),
             norm=self._slice("norm.weight").to(self.device),
-            head=self._slice("head.weight", rows).to(self.device, torch.float32),
         )
+        if self.int8_head != ("head.weight_scale" in self.index):
+            raise ValueError("LM head quantization config and weight index disagree")
+        if self.int8_head:
+            tensors.update(self._projection("head", "head", 0, size))
+        else:
+            head = self._slice("head.weight", rows)
+            if not head.is_floating_point():
+                raise ValueError("Integer LM head requires channel scales")
+            tensors["head"] = head.to(self.device, torch.float32)
+        return tensors
 
     def _channel_experts(self, prefix, local, h, i):
         import deepgemm

@@ -37,7 +37,7 @@ RankWeights borrow_rank(const nlohmann::json &c, int rank, py::dict tensors) {
                             device);
     };
     auto t = [&](const char *name) { return get(tensors, name); };
-    RankWeights weights{{t("embedding"), t("norm"), t("head")},
+    RankWeights weights{{t("embedding"), t("norm"), t("head"), tensors.contains("head_scale") ? t("head_scale") : T{}},
                         {t("vocab"), t("multipliers"), t("primes"), t("offsets"), t("history")},
                         t("local_rope"),
                         t("compressed_rope"),
@@ -58,6 +58,7 @@ RankWeights borrow_rank(const nlohmann::json &c, int rank, py::dict tensors) {
             a.weights.q_a_scale = w("wq_a_scale");
             a.weights.q_b_scale = w("wq_b_scale");
             a.weights.kv_scale = w("wkv_scale");
+            a.weights.o_a_scale = opt("wo_a_scale");
             a.weights.o_b_scale = w("wo_b_scale");
             a.weights.index_q_scale = opt("index_q_scale");
         }
