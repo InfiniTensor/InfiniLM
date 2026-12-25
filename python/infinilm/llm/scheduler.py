@@ -13,6 +13,7 @@ import janus
 from infinilm.llm.cache_manager import BlockManager
 from infinilm.llm.mamba_snapshot_pool import build_mamba_caches
 from infinilm.llm.nsa_paged_owner import OwnerClock, capture_owner_batch, claim_first
+from infinilm.llm.prefix_cache import mm_prefix_cache_enabled
 from infinilm.llm.request import InferenceRequest, RequestStatus
 from infinilm.llm.scheduler_stats import SchedulerStats
 
@@ -354,11 +355,15 @@ class Scheduler:
                     or request.request_id in self.pending_free_blocks
                 ):
                     raise ValueError("paged request ID still owns cache resources")
-                # TODO: Remove the multimodal exclusion once media-aware prefix
-                # hashing and model-side cache-boundary handling are supported.
+                # Media-aware prefix hashing covers multimodal requests; they
+                # stay excluded unless INFINILM_MM_PREFIX_CACHE=1 is set (pending
+                # model-side cache-boundary validation).
                 request.initialize_block_hashes(
                     self.block_size,
-                    self.enable_prefix_caching and not request.has_multimodal_inputs,
+                    self.enable_prefix_caching
+                    and (
+                        not request.has_multimodal_inputs or mm_prefix_cache_enabled()
+                    ),
                 )
                 request._paged_submitted = True
                 try:
@@ -594,6 +599,14 @@ class Scheduler:
                     break
 
             if req.num_computed_tokens == 0:
+                # Media-aware reuse needs the request's media spans so the cache
+                # boundary can respect bidirectional spans; text-only requests
+                # pass None and keep the upstream behaviour byte-for-byte.
+                mm_items = (
+                    req.mm_token_index_mappings
+                    if mm_prefix_cache_enabled() and req.has_multimodal_inputs
+                    else None
+                )
                 if self.has_mamba_cache:
                     # A hybrid request may only reuse a KV prefix up to a
                     # block boundary whose recurrent state snapshot exists:
@@ -602,9 +615,15 @@ class Scheduler:
                     # manager owns truncation here and restore after the
                     # state row is allocated; a None manager (unsupported
                     # model) drops the hit entirely.
-                    cached_block_table, num_local_computed_tokens = (
-                        self._truncate_mamba_prefill_hit(req)
-                    )
+                    if mm_items is not None:
+                        # Recurrent-state snapshots are not media-aware, so a
+                        # multimodal hit cannot be validated against them yet.
+                        cached_block_table = []
+                        num_local_computed_tokens = 0
+                    else:
+                        cached_block_table, num_local_computed_tokens = (
+                            self._truncate_mamba_prefill_hit(req)
+                        )
                 else:
                     # Plain KV prefix reuse: no recurrent state to restore.
                     if self.enable_prefix_caching:
@@ -612,7 +631,9 @@ class Scheduler:
                             cached_block_table,
                             num_local_computed_tokens,
                         ) = self.cache_manager.get_computed_blocks(
-                            req.block_hashes, req.get_prompt_length() - 1
+                            req.block_hashes,
+                            req.get_prompt_length() - 1,
+                            mm_items=mm_items,
                         )
                     else:
                         cached_block_table = []
@@ -1332,12 +1353,18 @@ class Scheduler:
             len(request.block_hashes),
         )
         if target_blocks != indexed_blocks:
+            mm_items = (
+                request.mm_token_index_mappings
+                if mm_prefix_cache_enabled() and request.has_multimodal_inputs
+                else None
+            )
             request.num_cache_indexed_blocks = (
                 self.cache_manager.publish_computed_blocks(
                     request.block_table,
                     request.block_hashes,
                     request.num_cache_indexed_blocks,
                     num_computed_tokens,
+                    mm_items=mm_items,
                 )
             )
         if self.has_mamba_cache:

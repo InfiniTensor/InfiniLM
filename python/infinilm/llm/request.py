@@ -17,6 +17,7 @@ import janus
 from infinilm.llm.prefix_cache import (
     EMPTY_BLOCK_HASH,
     BlockHash,
+    block_mm_items,
     hash_block_tokens,
 )
 from infinilm.llm.sampling_params import SamplingParams
@@ -322,12 +323,21 @@ class InferenceRequest:
             return
 
         num_full_blocks = self.prompt_length // block_size
+        mm_mappings = (
+            self.mm_token_index_mappings
+            if self.has_multimodal_inputs and self.mm_token_index_mappings
+            else None
+        )
         parent_hash = EMPTY_BLOCK_HASH
         for block_idx in range(num_full_blocks):
             start = block_idx * block_size
             end = start + block_size
+            # Media-aware: blocks covered by an image/audio placeholder also
+            # hash (span, media digest); text-only blocks keep the v1 digest.
             parent_hash = hash_block_tokens(
-                self.prompt_token_ids[start:end], parent_hash
+                self.prompt_token_ids[start:end],
+                parent_hash,
+                block_mm_items(mm_mappings, start, end),
             )
             self._block_hashes.append(parent_hash)
 

@@ -8,7 +8,7 @@ from typing import List, Optional
 
 import janus
 
-from infinilm.llm.prefix_cache import BlockHash
+from infinilm.llm.prefix_cache import BlockHash, mm_prefix_cache_enabled
 from infinilm.llm.request import (
     FinishReason,
     InferenceRequest,
@@ -148,11 +148,15 @@ class StaticScheduler:
                 raise ValueError(
                     "static scheduler requires a new, non-aborted waiting request"
                 )
-            # TODO: Remove the multimodal exclusion once media-aware prefix
-            # hashing and model-side cache-boundary handling are supported.
+            # Media-aware prefix hashing covers multimodal requests; they stay
+            # excluded unless INFINILM_MM_PREFIX_CACHE=1 is set (pending
+            # model-side cache-boundary validation).
             request.initialize_block_hashes(
                 _BLOCK_SIZE,
-                self.enable_prefix_caching and not request.has_multimodal_inputs,
+                self.enable_prefix_caching
+                and (
+                    not request.has_multimodal_inputs or mm_prefix_cache_enabled()
+                ),
             )
             self._queued_request_ids.add(id(request))
             try:

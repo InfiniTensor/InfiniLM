@@ -8,6 +8,8 @@ from infinilm.llm.nsa_paged_owner import allocation_before_reset
 from infinilm.llm.prefix_cache import (
     EMPTY_BLOCK_HASH,
     BlockHash,
+    clamp_hit_blocks,
+    publishable_block_count,
 )
 
 
@@ -110,11 +112,19 @@ class BlockManager:
         self,
         block_hashes: Sequence[BlockHash],
         max_cache_hit_tokens: int,
+        mm_items: Sequence[dict] | None = None,
     ) -> tuple[List[int], int]:
         """Pin the longest consecutive cached prefix identified by hashes."""
         max_hit_blocks = min(
             len(block_hashes), max(0, max_cache_hit_tokens) // self.block_size
         )
+        if mm_items:
+            # Bidirectional media spans are atomic cache units: a hit may not
+            # stop inside one, or the resumed prefill would recompute K/V that
+            # the cached blocks never saw.
+            max_hit_blocks = clamp_hit_blocks(
+                mm_items, max_hit_blocks, self.block_size
+            )
         cached_block_table: List[int] = []
         for block_idx in range(max_hit_blocks):
             block_hash = block_hashes[block_idx]
@@ -284,6 +294,7 @@ class BlockManager:
         block_hashes: Sequence[BlockHash],
         start_block: int,
         num_computed_tokens: int,
+        mm_items: Sequence[dict] | None = None,
     ) -> int:
         """Publish newly computed full blocks and return the indexed boundary."""
         end_block = min(
@@ -291,6 +302,15 @@ class BlockManager:
             len(block_table),
             len(block_hashes),
         )
+        if mm_items:
+            # Blocks that only cover part of a bidirectional media span are
+            # withheld until this request computed the span whole.
+            end_block = min(
+                end_block,
+                publishable_block_count(
+                    mm_items, num_computed_tokens, self.block_size, len(block_hashes)
+                ),
+            )
         if not 0 <= start_block <= end_block:
             raise ValueError(
                 f"invalid publish range: start_block={start_block}, end_block={end_block}"

@@ -26,6 +26,7 @@ from infinilm.infer_engine import model_uses_mamba_cache, read_hf_config
 from infinilm.kv_connector import KVConnectorFactory, KVConnectorRole
 from infinilm.llm.mamba_snapshot_pool import model_supports_state_snapshots
 from infinilm.llm.model_runner.model_runner import ModelRunner
+from infinilm.llm.prefix_cache import mm_prefix_cache_enabled
 from infinilm.llm.request import (
     FinishReason,
     InferenceRequest,
@@ -36,7 +37,11 @@ from infinilm.llm.request import (
 from infinilm.llm.sampling_params import SamplingParams
 from infinilm.llm.scheduler import Scheduler
 from infinilm.llm.static_scheduler import StaticScheduler
-from infinilm.multimodal.multimodal import resolve_multimodal_inputs
+from infinilm.multimodal.multimodal import (
+    attach_media_digests,
+    mm_bidirectional_media_kinds,
+    resolve_multimodal_inputs,
+)
 from infinilm.processors.basic_llm_processor import BasicLLMProcessor
 
 logger = logging.getLogger(__name__)
@@ -123,6 +128,8 @@ class LLMEngine:
         self._model_lock = threading.RLock()
         hf_config = read_hf_config(config.model_path)
         has_mamba_cache = model_uses_mamba_cache(hf_config)
+        # Media kinds whose span attends bidirectionally (empty for causal models).
+        self.mm_bidirectional_kinds = mm_bidirectional_media_kinds(hf_config)
         if (
             has_mamba_cache
             and config.enable_prefix_caching
@@ -836,6 +843,15 @@ class LLM:
                     video_ids=mm_inputs["video_urls"],
                     audio_ids=mm_inputs["audio_urls"],
                 )
+                if mm_prefix_cache_enabled():
+                    # Media-aware prefix caching keys multimodal blocks on the
+                    # decoded payload so a reused URL/path hits the same blocks
+                    # and identical placeholders over different bytes never collide.
+                    attach_media_digests(
+                        mm_index_mappings,
+                        mm_inputs,
+                        self.engine.mm_bidirectional_kinds,
+                    )
             else:
                 prompt = content
                 prompt_token_ids = self.engine.tokenize(prompt)
@@ -1357,6 +1373,15 @@ class AsyncLLMEngine:
                 video_ids=mm_inputs["video_urls"],
                 audio_ids=mm_inputs["audio_urls"],
             )
+            if mm_prefix_cache_enabled():
+                # Media-aware prefix caching keys multimodal blocks on the
+                # decoded payload so a reused URL/path hits the same blocks
+                # and identical placeholders over different bytes never collide.
+                attach_media_digests(
+                    mm_index_mappings,
+                    mm_inputs,
+                    self.engine.mm_bidirectional_kinds,
+                )
 
         sampling_params = _resolve_sampling_params(sampling_params, self.config)
 
