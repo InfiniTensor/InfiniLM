@@ -1,6 +1,6 @@
 #pragma once
 #include "execution/submit.hpp"
-#include "types.hpp"
+#include "score_buffer.hpp"
 #include <algorithm>
 #include <stdexcept>
 #if defined(__linux__) && __has_include(<infini/ops/hygon_sampling.h>)
@@ -13,16 +13,19 @@
 namespace infinilm::v2::sampling {
 
 #ifdef INFINILM_V2_HCU_SAMPLER
-inline auto provider() {
-    static auto fn = []() -> decltype(&infiniops_hcu_sample_v1) {
+inline auto provider(bool async = false) {
+    static auto handle = []() {
         const char *path = std::getenv("INFINI_HCU_SAMPLING_LIBRARY");
         auto handle = dlopen(path ? path : "libinfiniops_hcu_sampling.so", RTLD_NOW | RTLD_LOCAL);
         if (!handle && path) {
             throw std::runtime_error(dlerror());
         }
-        return handle ? reinterpret_cast<decltype(&infiniops_hcu_sample_v1)>(dlsym(handle, "infiniops_hcu_sample_v1")) : nullptr;
+        return handle;
     }();
-    return fn;
+    using Fn = decltype(&infiniops_hcu_sample_v1);
+    static auto sync_fn = handle ? reinterpret_cast<Fn>(dlsym(handle, "infiniops_hcu_sample_v1")) : nullptr;
+    static auto async_fn = handle ? reinterpret_cast<Fn>(dlsym(handle, "infiniops_hcu_sample_async_v1")) : nullptr;
+    return async ? async_fn : sync_fn;
 }
 #endif
 
@@ -42,7 +45,7 @@ inline bool required(const std::vector<SamplingRow> &rows) {
 // Executes outside the forward graph, on the executor's own stream. Offsets
 // select packed prefill tails when the model hasn't applied the gather itself.
 inline std::vector<TokenScore> sample(runtime::Runtime &rt, const runtime::Tensor &logits,
-                                      runtime::Tensor ids, const std::vector<SamplingRow> &rows, const int32_t *offsets = nullptr) {
+                                      runtime::Tensor ids, const std::vector<SamplingRow> &rows, const int32_t *offsets = nullptr, ScoreBuffer *pending = nullptr) {
 #ifdef INFINILM_V2_HCU_SAMPLER
     if (!available(rt.device().type()) || !logits->is_contiguous() || rows.empty() || ids->numel() != rows.size() || ids->dtype() != runtime::DataType::kInt64 || !ids->is_contiguous()) {
         throw std::invalid_argument("invalid V2 sampling device or tensors");
@@ -76,34 +79,19 @@ inline std::vector<TokenScore> sample(runtime::Runtime &rt, const runtime::Tenso
         throw std::invalid_argument("candidate count exceeds vocabulary");
     }
     int width = std::max(0, candidates);
-    std::vector<int32_t> top(rows.size() * width);
-    std::vector<float> report(candidates < 0 ? 0 : rows.size() * (3 + width));
-    if (auto err = provider()(rt.device().index(), rt.stream(), dtype, logits->data(), logits->numel() / vocab,
-                              vocab, rows.size(), params.data(), reinterpret_cast<int64_t *>(ids->data()), width,
-                              report.empty() ? nullptr : report.data(), top.data())) {
+    ScoreBuffer local;
+    const bool deferred = pending && candidates >= 0 && provider(true);
+    auto &buffer = deferred ? *pending : local;
+    if (candidates >= 0) {
+        buffer.prepare(rt, rows, width);
+    }
+    if (auto err = provider(deferred)(rt.device().index(), rt.stream(), dtype, logits->data(), logits->numel() / vocab,
+                                      vocab, rows.size(), params.data(), reinterpret_cast<int64_t *>(ids->data()), width,
+                                      candidates < 0 ? nullptr : buffer.values(), width ? buffer.ids() : nullptr)) {
         throw std::runtime_error(err);
     }
-    if (report.empty()) {
-        return {};
-    }
-    std::vector<TokenScore> scores(rows.size());
-    for (size_t i = 0; i < rows.size(); ++i) {
-        if (rows[i].top_logprobs < 0) {
-            continue;
-        }
-        auto p = report.begin() + i * (width + 3);
-        auto &s = scores[i];
-        s.logprob = p[0];
-        s.sampling_logprob = p[1];
-        s.support = rows[i].sampling_mask ? int(p[2]) : 0;
-        int n = std::max(s.support, rows[i].top_logprobs);
-        if (n > width) {
-            throw std::runtime_error("invalid sampling support size");
-        }
-        auto start = top.begin() + i * width;
-        s.ids.assign(start, start + n);
-        s.logprobs.assign(p + 3, p + 3 + n);
-    }
+    std::vector<TokenScore> scores;
+    local.collect(scores);
     return scores;
 #else
     throw std::runtime_error("no V2 sampling provider for this build");

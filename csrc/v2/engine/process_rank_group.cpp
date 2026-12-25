@@ -323,7 +323,7 @@ void serve_steps(RankExecutor &executor, int command, int completion) {
         if (drained.valid()) {
             drained.get();
         }
-        drained = completions.submit([=, ids = executor.output().output_ids, scores = executor.output().scores, root = rank.tp_rank == 0] {
+        drained = completions.submit([=, ids = executor.output().output_ids, scores = executor.output().scores, root = rank.tp_rank == 0]() mutable {
             try {
                 ticket->wait();
                 Packet result;
@@ -336,6 +336,7 @@ void serve_steps(RankExecutor &executor, int command, int completion) {
                         }
                         std::memcpy(tokens.data(), ids->data(), rows * sizeof(int64_t));
                     }
+                    ticket->ranks.front().score_buffer.collect(scores);
                     result.put(tokens);
                     result.put<uint8_t>(rows && !scores.empty());
                     if (rows) {

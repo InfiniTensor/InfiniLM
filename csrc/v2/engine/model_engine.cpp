@@ -426,6 +426,7 @@ SampleBatch ThreadRankGroup::collect(ExecutionHandle handle) {
     return ring_.collect(handle, [](Slot &slot) {
         if (slot.ticket) {
             slot.ticket->wait();
+            slot.ticket->ranks.front().score_buffer.collect(slot.scores);
         }
         SampleBatch result{read_ids(slot.ids, slot.rows), std::move(slot.scores)};
         slot.ids.reset();
@@ -708,6 +709,7 @@ ReplicaResults ThreadRankGroup::run_replicas(std::vector<StepPlan> plans) {
         if (inputs[i].total_sequence_lengths) {
             const auto &output = workers_[i * tp]->get_output();
             outputs.samples[i] = {read_ids(output.output_ids, inputs[i].total_sequence_lengths.value()->numel()), output.scores};
+            replica_tickets_[i]->ranks.front().score_buffer.collect(outputs.samples[i].scores);
         }
     }
     outputs.full_graph = replica_tickets_.front()->ranks.front().full_graph;

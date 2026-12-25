@@ -513,8 +513,15 @@ Example SGLang-style `POST /v1/chat/completions` body:
   signed 64-bit seed controls draws by output position, not batch order.
   Different batch shapes and prefix reuse can still change low-precision logits.
 - The Hygon provider runs on the executor stream after forward graph replay.
-  It sorts the vocabulary in FP32. Score requests copy compact results back
-  synchronously; unscored greedy requests use the original fast path.
+  Build it with the DTK HIP compiler (`hipcc`). Temperature-only batches
+  without top candidates sample in token-ID order without sorting. This
+  changes the mapping from seed to token compared with older providers, not
+  the intended distribution. Mixed batches preserve that order for unrestricted
+  draws even when other rows require sorting.
+- With an execution ticket and the async provider, compact logprobs are copied
+  to pinned host buffers and collected at the existing completion event. Older
+  providers and calls without tickets return scores synchronously. Unscored
+  greedy requests keep the original fast path.
 
 For tokenized prompts, `POST /generate` accepts a **single**, non-streaming
 request. Pass `text` instead of `input_ids` to tokenize server-side:

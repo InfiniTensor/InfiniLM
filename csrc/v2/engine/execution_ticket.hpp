@@ -3,6 +3,7 @@
 #include "../../runtime/runtime.hpp"
 #include "../../runtime/tensor.hpp"
 #include "../../runtime/utils.hpp"
+#include "../sampling/score_buffer.hpp"
 #include <infini/rt/device_guard.h>
 
 #include <array>
@@ -18,6 +19,7 @@ struct RankTicket {
     using Fields = std::array<const std::optional<Tensor> *, 10>;
     using Views = std::array<Tensor, 10>;
     std::shared_ptr<runtime::Memory> host, result, gpu;
+    sampling::ScoreBuffer score_buffer;
     Tensor resident_table;
     runtime::Shape resident_shape;
     size_t table_offset{}, upload_bytes{};

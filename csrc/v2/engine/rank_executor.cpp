@@ -553,7 +553,7 @@ void RankExecutor::run(const Input &local_args) {
                 std::vector<TokenScore> scores;
                 if (local_args.sampling_rows && sampling::required(*local_args.sampling_rows) && sampling::available(rank_info_.device.type())) {
                     scores = sampling::sample(*runtime_, logits, output_ids, *local_args.sampling_rows,
-                                              logits_are_last_token_only ? nullptr : input_offsets);
+                                              logits_are_last_token_only ? nullptr : input_offsets, local_args.v2_ticket ? &local_args.v2_ticket->ranks.front().score_buffer : nullptr);
                 } else if (batch_greedy) {
                     float random_val = 0.0f;
                     if (!local_args.random_values.has_value()) {
