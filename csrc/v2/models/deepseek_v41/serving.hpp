@@ -1,4 +1,5 @@
 #pragma once
+#include "../../sampling/sampler.hpp"
 
 #include "../../engine/completion_worker.hpp"
 #include "../../scheduler/event_loop.hpp"
@@ -30,10 +31,12 @@ struct ServingConfig {
 struct PackedBatch {
     const ScheduleBatch &batch;
     std::vector<int64_t> tokens, tails;
+    std::vector<SamplingRow> sampling_rows;
     explicit PackedBatch(const ScheduleBatch &b) : batch(b) {
         tokens.reserve(b.input_token_count);
         for (size_t row = 0; row < b.requests.size(); ++row) {
             const auto &r = *b.requests[row];
+            sampling_rows.push_back(r.sampling_row(b.ends.at(row)));
             size_t prompt = r.prompt_token_ids.size();
             for (auto j = r.num_computed_tokens; j < b.ends.at(row); ++j) {
                 tokens.push_back(j < prompt ? r.prompt_token_ids[j] : r.generated_token_ids.at(j - prompt));
@@ -84,7 +87,7 @@ public:
         }
     }
 
-    std::vector<int64_t> run(const PackedBatch &packed) {
+    SampleBatch run(const PackedBatch &packed) {
         auto &rt = *rt_;
         size_t rows = packed.tokens.size(), outputs = packed.tails.size();
         if (!model_ || tokens_->numel() != rows || tails_->numel() != outputs) {
@@ -101,9 +104,23 @@ public:
         rt.memcpyH2D(tokens_->data(), packed.tokens.data(), tokens_->nbytes(), false);
         rt.memcpyH2D(tails_->data(), packed.tails.data(), tails_->nbytes(), false);
         model_->forward(rt, tokens_, tails_);
-        const auto &ids = model_->greedy(rt);
-        std::vector<int64_t> result(outputs);
-        rt.memcpyD2H(result.data(), ids->data(), ids->nbytes());
+        SampleBatch result;
+        if (sampling::required(packed.sampling_rows)) {
+            // All ranks consume the next scheduler batch, so only rank zero
+            // needs to sample the reduced logits. Fence peers before reuse.
+            if (rank_.tp_rank == 0) {
+                auto ids = T::empty(rt, {outputs}, D::kInt64);
+                result.scores = sampling::sample(rt, model_->logits(), ids, packed.sampling_rows);
+                result.ids.resize(outputs);
+                rt.memcpyD2H(result.ids.data(), ids->data(), ids->nbytes());
+            } else {
+                rt.syncStream();
+            }
+        } else {
+            const auto &ids = model_->greedy(rt);
+            result.ids.resize(outputs);
+            rt.memcpyD2H(result.ids.data(), ids->data(), ids->nbytes());
+        }
         model_->step.submitted(packed.batch);
         return result;
     }
@@ -113,7 +130,7 @@ class ServingEngine {
     struct Worker {
         SerialWorker<void> thread;
         std::unique_ptr<ServingRank> rank;
-        std::vector<int64_t> result;
+        SampleBatch result;
         ~Worker() {
             thread.submit([this] { rank.reset(); }).wait();
         }
@@ -148,19 +165,19 @@ class ServingEngine {
     SampleBatch forward(const ScheduleBatch &batch) {
         PackedBatch packed(batch);
         dispatch([&](Worker &worker, size_t) { worker.result = worker.rank->run(packed); });
-        const auto &result = workers_.front()->result;
+        auto &result = workers_.front()->result;
         for (auto &worker : workers_) {
-            if (worker->result != result) {
+            if (!sampling::required(packed.sampling_rows) && worker->result.ids != result.ids) {
                 throw std::runtime_error("DeepSeek TP token disagreement");
             }
         }
-        return {std::move(result), {}};
+        return std::move(result);
     }
 
 public:
     Scheduler scheduler;
     EventLoop loop;
-    void validate_request(const std::vector<int64_t> &tokens, size_t limit, float temperature, float top_p, int top_k) const {
+    void validate_request(const std::vector<int64_t> &tokens, size_t limit, float temperature, float top_p, int top_k, int top_logprobs = -1, bool sampling_mask = false) const {
         const auto vocab = cfg_.text.at("vocab_size").get<int64_t>();
         if (std::any_of(tokens.begin(), tokens.end(), [vocab](auto id) { return id < 0 || id >= vocab; })) {
             throw std::invalid_argument("invalid DeepSeek input token");
@@ -168,8 +185,8 @@ public:
         if (tokens.size() > size_t(cfg_.context) || limit > size_t(cfg_.context) - tokens.size() + 1) {
             throw std::invalid_argument("request exceeds DeepSeek cache capacity");
         }
-        if (temperature > 0 && top_p > 0 && top_k != 1) {
-            throw std::invalid_argument("DeepSeek serving only supports greedy sampling");
+        if (top_logprobs > vocab || (sampling_mask && top_k > vocab) || ((top_logprobs >= 0 || (temperature > 0 && top_p > 0 && top_k != 1)) && !sampling::available(runtime::Device::Type::kHygon))) {
+            throw std::invalid_argument("invalid candidate count or unavailable sampling provider");
         }
     }
 

@@ -235,8 +235,8 @@ curl http://127.0.0.1:32141/v1/chat/completions -H 'Content-Type: application/js
 ```
 
 Use a plain text prompt. The tested path requires explicit
-request slots, eager threaded TP on one Hygon node, fixed page capacity and
-greedy sampling. It uses native sparse attention, not FlashAttention. V2
+request slots, eager threaded TP on one Hygon node and fixed page capacity.
+For non-greedy requests or logprobs, install the optional Hygon sampler below. It uses native sparse attention, not FlashAttention. V2
 leases a window slot for each active request (also its hash history and pair
 carry), plus separate primary and completed-pair pages. All ranks complete
 before the scheduler advances or releases a lease. Cross-request radix

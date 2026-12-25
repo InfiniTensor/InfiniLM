@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import torch
 
+from infinilm import _core as infinicore
 from infinilm.v2 import _native_v2
 from infinilm.v2.models.deepseek_v41 import AttentionCheckpoint
 
@@ -67,7 +68,7 @@ def load_engine(args):
         )
     context = min(config["max_position_embeddings"], args.num_blocks * args.block_size)
     logger.warning(
-        "DeepSeek V4.1: %d/%d layers, TP%d, %d slots, context %d, greedy, prefix reuse disabled, Engram %s",
+        "DeepSeek V4.1: %d/%d layers, TP%d, %d slots, context %d, prefix reuse disabled, Engram %s",
         depth,
         config["num_hidden_layers"],
         args.tp,
@@ -109,7 +110,10 @@ def load_engine(args):
         hf_config = args.model_config
         hf_generation_config = {}
         max_running_requests = slots
-        supports_stochastic_sampling = False
+        supports_logprobs = _native_v2.supports_logprobs(
+            infinicore.device("hygon", 0)._underlying.type
+        )
+        supports_stochastic_sampling = supports_logprobs
         eos_token_ids = [hf_config["eos_token_id"]]
 
     return Engine(

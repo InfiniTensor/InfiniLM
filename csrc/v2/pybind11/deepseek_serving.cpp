@@ -1,3 +1,4 @@
+#include "sample_event.hpp"
 #include "scheduler_engine.hpp"
 
 // The provisional DeepSeek ops are not part of the released SDK yet.
@@ -97,9 +98,9 @@ void bind_deepseek_serving_engine(py::module_ &module) {
         .def("close", [](Engine &e) { e.loop.close(); }, py::call_guard<py::gil_scoped_release>())
         .def("stats", [](Engine &e) { return e.scheduler.stats(); })
         .def("abort", [](Engine &e, std::string id) { return e.scheduler.abort(id); })
-        .def("submit", [](Engine &e, std::string id, std::vector<int64_t> prompt, size_t limit, std::vector<int64_t> eos, bool ignore, float temperature, float top_p, int top_k, double elapsed, std::string salt) {
-            e.validate_request(prompt, limit, temperature, top_p, top_k);
-            e.scheduler.submit(std::move(id), std::move(prompt), limit, std::move(eos), ignore, temperature, top_p, top_k, elapsed, std::move(salt)); })
+        .def("submit", [](Engine &e, std::string id, std::vector<int64_t> prompt, size_t limit, std::vector<int64_t> eos, bool ignore, float temperature, float top_p, int top_k, double elapsed, std::string salt, std::optional<int64_t> seed, int top_logprobs, bool sampling_mask) {
+            e.validate_request(prompt, limit, temperature, top_p, top_k, top_logprobs, sampling_mask);
+            e.scheduler.submit(std::move(id), std::move(prompt), limit, std::move(eos), ignore, temperature, top_p, top_k, elapsed, std::move(salt), seed, top_logprobs, sampling_mask); }, py::arg("request_id"), py::arg("prompt_token_ids"), py::arg("max_new_tokens"), py::arg("eos_token_ids"), py::arg("ignore_eos"), py::arg("temperature"), py::arg("top_p"), py::arg("top_k"), py::arg("server_pre_submit_ms"), py::arg("cache_salt"), py::arg("seed") = py::none(), py::arg("top_logprobs") = -1, py::arg("sampling_mask") = false)
         .def("poll", [](Engine &e, size_t count, size_t timeout) {
             std::vector<Scheduler::Event> events;
             {
@@ -108,15 +109,7 @@ void bind_deepseek_serving_engine(py::module_ &module) {
             }
             py::list result;
             for (const auto &event : events) {
-                py::dict item;
-                item["request_id"] = event.request_id;
-                item["token_id"] = event.token_id;
-                item["finished"] = event.finished;
-                item["finish_reason"] = event.finish_reason;
-                item["prompt_tokens"] = event.prompt_tokens;
-                item["completion_tokens"] = event.completion_tokens;
-                item["admission_to_first_schedule_ms"] = event.admission_to_first_schedule_ms;
-                result.append(item);
+                result.append(sample_event(event));
             }
             return result; });
 }
