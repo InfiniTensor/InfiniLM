@@ -23,7 +23,8 @@ void check_replay(Runtime &owner, rt::Stream borrowed, void *data) {
     owner.startGraphRecording(true);
     owner.addGraphOperator(std::make_shared<Call>([stream, data] {
         require(rt::MemsetAsync(data, 13, 512, stream) == rt::kSuccess);
-    }, true, false, borrowed));
+    },
+                                                  true, false, borrowed));
     auto graph = owner.stopGraphRecording();
     require(graph->execution_report().device_graph_segments == 1);
     for (int i = 0; i < 2; ++i) {

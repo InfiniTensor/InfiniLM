@@ -59,8 +59,12 @@ class _PagedDecodeMetadataBuffers:
         batch = len(requests)
         width = len(requests[0].block_table)
         if getattr(self, "_packed_shape", None) != (batch, width):
-            self._ids, self._tokens = self._empty([1, batch], infinicore.int64, self._np.int64)
-            self._tables, self._pages = self._empty([batch, width], infinicore.int32, self._np.int32)
+            self._ids, self._tokens = self._empty(
+                [1, batch], infinicore.int64, self._np.int64
+            )
+            self._tables, self._pages = self._empty(
+                [batch, width], infinicore.int32, self._np.int32
+            )
             self._packed_shape = (batch, width)
         self.update(requests[0].num_local_cached_tokens)
         for row, req in enumerate(requests):
@@ -68,11 +72,17 @@ class _PagedDecodeMetadataBuffers:
             self._pages[row] = req.block_table
             self._slot_mapping_values[row] = req.slot_mapping[0]
         return dict(
-            input_ids=self._ids, position_ids=self.position_ids,
-            past_kv_lengths=self.past_kv_lengths, total_kv_lengths=self.total_kv_lengths,
-            input_offsets=self.input_offsets, cu_seqlens=self.cu_seqlens,
-            block_tables=self._tables, slot_mapping=self.slot_mapping,
-            temperature=temperature, top_p=top_p, top_k=top_k,
+            input_ids=self._ids,
+            position_ids=self.position_ids,
+            past_kv_lengths=self.past_kv_lengths,
+            total_kv_lengths=self.total_kv_lengths,
+            input_offsets=self.input_offsets,
+            cu_seqlens=self.cu_seqlens,
+            block_tables=self._tables,
+            slot_mapping=self.slot_mapping,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
         )
 
     def update(self, past_seq_len: int):
@@ -166,7 +176,9 @@ def read_hf_config(model_path):
     if config_dict.get("architectures") == ["FM9GVText"]:
         config_dict.update(
             model_type="fm9gv",
-            checkpoint_file=os.path.realpath(os.path.join(model_path, "model.safetensors")),
+            checkpoint_file=os.path.realpath(
+                os.path.join(model_path, "model.safetensors")
+            ),
         )
 
     if config_dict.get("model_type") == "minicpm":

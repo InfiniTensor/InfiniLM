@@ -1,7 +1,6 @@
 from types import SimpleNamespace
 
 import pytest
-
 from infinilm.llm.sampling_params import SamplingParams
 from infinilm.processors.basic_llm_processor import BasicLLMProcessor
 from infinilm.processors.fm9gv_text_processor import FM9GVTextProcessor
@@ -24,11 +23,16 @@ def batch(size):
 def test_uses_mainline_packed_inputs(size, monkeypatch):
     scheduled = batch(size)
     processor = FM9GVTextProcessor.__new__(FM9GVTextProcessor)
-    monkeypatch.setattr(BasicLLMProcessor, "build_model_inputs", lambda self, output: {"batch": output})
+    monkeypatch.setattr(
+        BasicLLMProcessor, "build_model_inputs", lambda self, output: {"batch": output}
+    )
     assert processor.build_model_inputs(scheduled) == {"batch": scheduled}
 
 
-@pytest.mark.parametrize("case", ["batch", "decode", "cached", "chunk", "short", "sample", "limit", "eos", "stop"])
+@pytest.mark.parametrize(
+    "case",
+    ["batch", "decode", "cached", "chunk", "short", "sample", "limit", "eos", "stop"],
+)
 def test_unsupported_generation_fails_before_running(case):
     scheduled = batch(2 if case == "batch" else 4)
     req = scheduled.scheduled_requests[-1]
@@ -60,27 +64,44 @@ def test_single_step_decode(past, monkeypatch):
     for req in scheduled.scheduled_requests:
         req.num_local_cached_tokens = past
     processor = FM9GVTextProcessor.__new__(FM9GVTextProcessor)
-    monkeypatch.setattr(BasicLLMProcessor, "build_model_inputs", lambda self, output: {"batch": output})
+    monkeypatch.setattr(
+        BasicLLMProcessor, "build_model_inputs", lambda self, output: {"batch": output}
+    )
     assert processor.build_model_inputs(scheduled) == {"batch": scheduled}
 
 
 @pytest.mark.parametrize("enable_graph", [False, True])
 def test_single_step_execution_modes(enable_graph):
-    config = SimpleNamespace(cache_type="paged", block_size=128, enable_graph=enable_graph,
-                             enable_prefix_caching=False, draft_model_path=None,
-                             kv_transfer_config=None)
+    config = SimpleNamespace(
+        cache_type="paged",
+        block_size=128,
+        enable_graph=enable_graph,
+        enable_prefix_caching=False,
+        draft_model_path=None,
+        kv_transfer_config=None,
+    )
     FM9GVTextProcessor.validate_engine_config(config)
 
 
-@pytest.mark.parametrize("field, value", [
-    ("enable_prefix_caching", True), ("block_size", 256),
-    ("cache_type", "static"), ("draft_model_path", "draft"),
-    ("kv_transfer_config", SimpleNamespace(kv_connector="remote")),
-])
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("enable_prefix_caching", True),
+        ("block_size", 256),
+        ("cache_type", "static"),
+        ("draft_model_path", "draft"),
+        ("kv_transfer_config", SimpleNamespace(kv_connector="remote")),
+    ],
+)
 def test_invalid_plan_config(field, value):
-    config = SimpleNamespace(cache_type="paged", block_size=128, enable_graph=True,
-                             enable_prefix_caching=False, draft_model_path=None,
-                             kv_transfer_config=None)
+    config = SimpleNamespace(
+        cache_type="paged",
+        block_size=128,
+        enable_graph=True,
+        enable_prefix_caching=False,
+        draft_model_path=None,
+        kv_transfer_config=None,
+    )
     FM9GVTextProcessor.validate_engine_config(config)
     setattr(config, field, value)
     with pytest.raises(ValueError, match="paged cache"):
@@ -101,7 +122,9 @@ def test_reused_metadata_matches_paged_processor(size):
             req.block_table = [row, size + (row + past) % size]
             req.slot_mapping = [128 * req.block_table[1] + past - 128]
         args = (scheduled, 0.0, 1.0, 1)
-        ref = BasicLLMProcessor._build_model_input_from_batch_scheduler_output(processor, *args)
+        ref = BasicLLMProcessor._build_model_input_from_batch_scheduler_output(
+            processor, *args
+        )
         got = processor._build_model_input_from_batch_scheduler_output(*args)
         assert got.keys() == ref.keys()
         for key, expected in ref.items():

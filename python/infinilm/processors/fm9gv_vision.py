@@ -29,7 +29,8 @@ class FM9GVDeviceResampler(nn.Module):
         if resampler.query.device.type == "npu":
             # 310P matmul needs owned contiguous projection weights, not offset views.
             for name, weight, bias in zip(
-                ("q", "k", "v"), resampler.attn.in_proj_weight.chunk(3),
+                ("q", "k", "v"),
+                resampler.attn.in_proj_weight.chunk(3),
                 resampler.attn.in_proj_bias.chunk(3),
             ):
                 self.register_buffer(name + "_weight", weight.clone())
@@ -76,13 +77,16 @@ class FM9GVDeviceResampler(nn.Module):
         # patch_sizes stays on CPU to avoid per-slice scalar device reads.
         for index, (height, width) in enumerate(patch_sizes.tolist()):
             height, width = int(height), int(width)
-            feature = features[index, : height * width].T.reshape(
-                1, model.kv_dim, height, width
-            ).float()
+            feature = (
+                features[index, : height * width]
+                .T.reshape(1, model.kv_dim, height, width)
+                .float()
+            )
             scales = (
                 feature,
                 _interpolate_bilinear(
-                    feature, (height * 4, width * 4),
+                    feature,
+                    (height * 4, width * 4),
                 ),
             )
             keys, values = [], []
@@ -98,12 +102,18 @@ class FM9GVDeviceResampler(nn.Module):
                     if position_key not in self._positions:
                         side = int(model.pos_embed.shape[0] ** 0.5)
                         # Deterministic interpolation on NPU requires NCHW strides.
-                        position = model.pos_embed.float().reshape(
-                            1, side, side, -1
-                        ).permute(0, 3, 1, 2).contiguous()
-                        self._positions[position_key] = _interpolate_bilinear(
-                            position, (h, w)
-                        ).permute(0, 2, 3, 1).flatten(0, 2).to(dtype)
+                        position = (
+                            model.pos_embed.float()
+                            .reshape(1, side, side, -1)
+                            .permute(0, 3, 1, 2)
+                            .contiguous()
+                        )
+                        self._positions[position_key] = (
+                            _interpolate_bilinear(position, (h, w))
+                            .permute(0, 2, 3, 1)
+                            .flatten(0, 2)
+                            .to(dtype)
+                        )
                     pos = self._positions[position_key]
                 else:
                     pos = self.source.get_abs_pos(model.pos_embed, (h, w))
@@ -128,27 +138,37 @@ class FM9GVDeviceResampler(nn.Module):
                 ("q", "k", "v"), (query, torch.cat(key_list), torch.cat(value_list))
             ):
                 projection = F.linear(
-                    tensor, getattr(self, name + "_weight"), getattr(self, name + "_bias")
+                    tensor,
+                    getattr(self, name + "_weight"),
+                    getattr(self, name + "_bias"),
                 )
                 projected.append(
-                    projection.reshape(tensor.shape[0], tensor.shape[1], model.num_heads, -1)
-                    .transpose(1, 2).contiguous()
+                    projection.reshape(
+                        tensor.shape[0], tensor.shape[1], model.num_heads, -1
+                    )
+                    .transpose(1, 2)
+                    .contiguous()
                 )
             q, k, v = projected
             scores = torch.matmul(q * (q.shape[-1] ** -0.5), k.transpose(-1, -2))
             probabilities = scores.softmax(dim=-1, dtype=torch.float32).to(dtype)
-            output = torch.matmul(probabilities, v).transpose(1, 2).reshape(
-                batch_size, model.num_queries, model.kv_dim
+            output = (
+                torch.matmul(probabilities, v)
+                .transpose(1, 2)
+                .reshape(batch_size, model.num_queries, model.kv_dim)
             )
             output = model.attn.out_proj(output)
         else:
             # Preserve CPU BF16 projection layout for exact reference comparison.
             query = model.unfold(
-                query, spatial_size=(model.grid_size, model.grid_size),
-                kernel_size=1, stride=1,
+                query,
+                spatial_size=(model.grid_size, model.grid_size),
+                kernel_size=1,
+                stride=1,
             )
             output, _ = model.attn(
-                query.transpose(0, 1), torch.cat(key_list).transpose(0, 1),
+                query.transpose(0, 1),
+                torch.cat(key_list).transpose(0, 1),
                 torch.cat(value_list).transpose(0, 1),
             )
             output = output[0].reshape(batch_size, model.num_queries, -1)

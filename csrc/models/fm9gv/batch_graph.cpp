@@ -2,15 +2,15 @@
 
 #if __has_include(<infini/ascend/graph.hpp>)
 #include "prepare_state.hpp"
+#include <algorithm>
+#include <array>
 #include <fstream>
 #include <infini/ascend/graph.hpp>
 #include <infini/ops.h>
-#include <optional>
 #include <iostream>
 #include <limits>
-#include <algorithm>
-#include <array>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <stdexcept>
 
 namespace infinilm::models::fm9gv {
@@ -82,8 +82,8 @@ T embedding(const T &ids, const T &weight) {
     auto flat = ops::reshape(ids, {-1});
     auto out = ops::empty_matrix(ops::view(flat).size(0), ops::view(weight).size(1));
     submit<infini::ops::Embedding>(ops::view(flat), ops::view(weight),
-                                 std::optional<int64_t>{}, std::optional<double>{},
-                                 2.0, false, false, ops::view(out));
+                                   std::optional<int64_t>{}, std::optional<double>{},
+                                   2.0, false, false, ops::view(out));
     return out;
 }
 
@@ -100,7 +100,7 @@ T last_hidden(const T &x, int batch, int length) {
     auto out = ops::empty_matrix(batch, width);
     auto *start = static_cast<uint16_t *>(input.data()) + (length - 1) * width;
     infini::ops::Tensor last(start, {static_cast<size_t>(batch), width}, input.dtype(), input.device(),
-                            {static_cast<ptrdiff_t>(length * width), 1});
+                             {static_cast<ptrdiff_t>(length * width), 1});
     submit<infini::ops::Copy>(last, false, ops::view(out));
     return out;
 }
@@ -118,7 +118,7 @@ T residual_rms(T x, T &res, const T &weight) {
         return rms(x, weight, 1.e-5f);
     }
     submit<infini::ops::FusedAddRmsNorm>(ops::view(x), ops::view(res),
-        std::optional<infini::ops::Tensor>{ops::view(weight)}, 1.e-5f);
+                                         std::optional<infini::ops::Tensor>{ops::view(weight)}, 1.e-5f);
     return x;
 }
 
@@ -222,12 +222,14 @@ class NativeGraph final : public BatchGraph {
                 }
                 auto once = std::exchange(emit, {});
                 ops::record(storage, once);
-            }, true, false, ops::current_stream()));
+            },
+            true, false, ops::current_stream()));
         if (t == 1) {
             rt.addGraphOperator(std::make_shared<Call>([storage] {
                 ops::InferenceScope mode;
                 ops::check_slots(storage);
-            }, false, true));
+            },
+                                                       false, true));
         }
         g.graph = recording.finish();
         ops::finish_capture(storage);
@@ -287,7 +289,8 @@ private:
     static InfinilmModel::Output output(runtime::Runtime &rt, const Pass &pass, size_t batch) {
         return {runtime::Tensor::from_blob(ops::half_data(pass.logits, batch, vocab),
                                            {batch, 1, vocab}, runtime::DataType::kFloat16,
-                                           rt.device(), pass.logits), {}};
+                                           rt.device(), pass.logits),
+                {}};
     }
 
     struct Binding {

@@ -10,10 +10,10 @@ namespace infinilm::models::fm9gv {
 class FM9GVForConditionalGeneration final : public InfinilmModel, public engine::PagedPlanProvider {
 public:
     FM9GVForConditionalGeneration(runtime::Runtime &runtime,
-                                 std::shared_ptr<config::ModelConfig> config,
-                                 const engine::distributed::RankInfo &rank,
-                                 backends::AttentionBackend backend,
-                                 const layers::moe::EPConfig &ep);
+                                  std::shared_ptr<config::ModelConfig> config,
+                                  const engine::distributed::RankInfo &rank,
+                                  backends::AttentionBackend backend,
+                                  const layers::moe::EPConfig &ep);
     void process_weights_after_loading(runtime::Runtime &, bool) override;
     Output forward(const Input &input, global_state::ForwardContext &context) const override;
     std::unique_ptr<engine::PagedPlan> prepare_paged_plan(runtime::Runtime &runtime, size_t batch) const override;

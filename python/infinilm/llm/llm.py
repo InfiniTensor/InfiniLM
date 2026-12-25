@@ -845,8 +845,12 @@ class LLM:
             else:
                 prompt = content
                 if isinstance(prompt, list):
-                    if not prompt or any(type(token) is not int or token < 0 for token in prompt):
-                        raise ValueError("Expected a nonempty list of nonnegative token IDs")
+                    if not prompt or any(
+                        type(token) is not int or token < 0 for token in prompt
+                    ):
+                        raise ValueError(
+                            "Expected a nonempty list of nonnegative token IDs"
+                        )
                     prompt_token_ids = prompt.copy()
                     prompt = ""
                 else:

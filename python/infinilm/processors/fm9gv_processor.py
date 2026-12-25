@@ -1,7 +1,7 @@
 import gc
+import logging
 import os
 import time
-import logging
 from pathlib import Path
 
 import torch
@@ -14,7 +14,6 @@ from ..llm.static_scheduler import StaticSchedulerOutput
 from .basic_llm_processor import BasicLLMProcessor
 from .sentencepiece_processor import SentencePieceProcessor
 
-
 _IMAGE_PLACEHOLDER = "(<image>./</image>)"
 
 
@@ -23,9 +22,7 @@ class FM9GVProcessor(BasicLLMProcessor):
 
     def __init__(self, model_dir_path: str):
         self.model_dir_path = model_dir_path
-        self.config = AutoConfig.from_pretrained(
-            model_dir_path, trust_remote_code=True
-        )
+        self.config = AutoConfig.from_pretrained(model_dir_path, trust_remote_code=True)
         self.processor = AutoProcessor.from_pretrained(
             model_dir_path, trust_remote_code=True
         )
@@ -54,15 +51,22 @@ class FM9GVProcessor(BasicLLMProcessor):
                 with Image.open(warmup_image) as source:
                     image = source.convert("RGB")
                 prompt = self.apply_chat_template(
-                    [{"role": "user", "content": _IMAGE_PLACEHOLDER + "\nDescribe the image."}],
-                    add_generation_prompt=True, tokenize=False,
+                    [
+                        {
+                            "role": "user",
+                            "content": _IMAGE_PLACEHOLDER + "\nDescribe the image.",
+                        }
+                    ],
+                    add_generation_prompt=True,
+                    tokenize=False,
                 )
                 self(prompt, images=[image], return_tensors="pt")
             if self.vision_device.type == "npu":
                 torch.npu.synchronize(self.vision_device)
             logging.getLogger(__name__).info(
                 "FM9GV startup vision preparation completed in %.3fs (warmup_image=%s)",
-                time.perf_counter() - started, warmup_image,
+                time.perf_counter() - started,
+                warmup_image,
             )
 
     @override
@@ -108,7 +112,9 @@ class FM9GVProcessor(BasicLLMProcessor):
         )
         logging.getLogger(__name__).info(
             "FM9GV vision device=%s slices=%d input_tokens=%d elapsed=%.3fs",
-            self.vision_device, vision_embeddings.shape[0], input_ids.numel(),
+            self.vision_device,
+            vision_embeddings.shape[0],
+            input_ids.numel(),
             time.perf_counter() - vision_start,
         )
 
@@ -310,9 +316,7 @@ class FM9GVProcessor(BasicLLMProcessor):
                 mmap=True,
             )
         except TypeError:
-            state_dict = torch.load(
-                checkpoint, map_location="cpu", weights_only=True
-            )
+            state_dict = torch.load(checkpoint, map_location="cpu", weights_only=True)
         vpm_state = {
             key[len("vpm.") :]: value
             for key, value in state_dict.items()
@@ -341,7 +345,9 @@ class FM9GVProcessor(BasicLLMProcessor):
                 resampler.named_parameters()
             ):
                 if not torch.isfinite(parameter).all() or parameter.abs().max() > 65504:
-                    raise RuntimeError(f"FM9GV vision weight is unsafe for FP16: {name}")
+                    raise RuntimeError(
+                        f"FM9GV vision weight is unsafe for FP16: {name}"
+                    )
             vpm.to(device=self.vision_device, dtype=torch.float16).eval()
             resampler.to(device=self.vision_device, dtype=torch.float16).eval()
             resampler = FM9GVDeviceResampler(resampler).eval()
@@ -361,9 +367,7 @@ class FM9GVProcessor(BasicLLMProcessor):
             if not image_values:
                 raise RuntimeError("FM9G4B-V processor returned an empty image group")
             for slice_values in image_values:
-                all_pixel_values.append(
-                    slice_values.flatten(end_dim=1).permute(1, 0)
-                )
+                all_pixel_values.append(slice_values.flatten(end_dim=1).permute(1, 0))
         if isinstance(tgt_sizes, (list, tuple)):
             tgt_sizes = torch.cat(
                 [
@@ -414,9 +418,7 @@ class FM9GVProcessor(BasicLLMProcessor):
                         tgt_sizes=tgt_sizes[start:end],
                     ).last_hidden_state
                 )
-            vision_embedding = resampler(
-                torch.cat(hidden_states, dim=0), tgt_sizes
-            )
+            vision_embedding = resampler(torch.cat(hidden_states, dim=0), tgt_sizes)
 
         if vision_embedding.shape != (
             batch_size,
@@ -433,8 +435,6 @@ class FM9GVProcessor(BasicLLMProcessor):
 
         result = vision_embedding.to(torch.float16)
         if not torch.isfinite(result.float()).all():
-            raise RuntimeError(
-                "FM9G4B-V vision output overflows after FP16 conversion"
-            )
+            raise RuntimeError("FM9G4B-V vision output overflows after FP16 conversion")
         # InfiniCore.from_torch currently accepts CPU/CUDA tensors only.
         return result.cpu()
