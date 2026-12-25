@@ -451,6 +451,7 @@ class TestModel:
         prompt_token_segments=None,
         processed_multimodal_inputs=None,
         prompt_text=None,
+        optimizations=None,
     ) -> None:
         model_path = os.path.expanduser(model_path)
         self.draft_model_path = draft_model_path
@@ -460,6 +461,7 @@ class TestModel:
         self.tp = tp
         self.cache_config = cache_config
         self.enable_graph = enable_graph
+        self.optimizations = optimizations
         self.attn_backend = attn_backend
         self.use_mla = use_mla
         self.weight_load_mode = weight_load_mode
@@ -522,6 +524,7 @@ class TestModel:
                 top_p=top_p,
                 top_k=top_k,
                 enable_graph=enable_graph,
+                optimizations=optimizations,
                 attn_backend=attn_backend,
                 use_mla=use_mla,
                 weight_load_mode=weight_load_mode,
@@ -557,6 +560,7 @@ class TestModel:
             use_mla=use_mla,
             weight_load_mode=weight_load_mode,
             pre_transpose=pre_transpose,
+            optimizations=optimizations,
         )
         self.multimodal_inputs = convert_multimodal_inputs(
             model, self.processor, processed_multimodal_inputs
@@ -699,6 +703,7 @@ class TestModel:
                     top_p=top_p,
                     top_k=top_k,
                     enable_graph=self.enable_graph,
+                    optimizations=self.optimizations,
                     attn_backend=self.attn_backend,
                     use_mla=self.use_mla,
                     weight_load_mode=self.weight_load_mode,
@@ -970,6 +975,7 @@ if __name__ == "__main__":
         use_mla=cfg.use_mla,
         weight_load_mode=cfg.weight_load_mode,
         pre_transpose=cfg.pre_transpose,
+        optimizations=cfg.optimizations,
         moe_ep_backend=moe_ep_backend,
         moe_ep_size=ep,
         pp=cfg.pp,

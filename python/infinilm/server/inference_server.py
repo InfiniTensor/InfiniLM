@@ -17,7 +17,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from infinilm.base_config import BaseConfig
-from infinilm.config import KVTransferConfig
+from infinilm.config import KVTransferConfig, OptimizationConfig
 from infinilm.llm import AsyncLLMEngine, FinishReason, SamplingParams
 from infinilm.llm.request import RequestBudgetError
 from infinilm.moe_config import configure_moe_ep_backend
@@ -153,6 +153,7 @@ class InferenceServer:
         tool_call_parser: str = "none",
         chunked_prefill_size: int = 0,
         enable_mixed_batching: bool = False,
+        optimizations: OptimizationConfig | None = None,
     ):
         """Initialize inference server.
 
@@ -175,6 +176,7 @@ class InferenceServer:
             host: Server host address.
             port: Server port number.
             enable_graph: Whether to enable graph compiling.
+            optimizations: Per-engine model optimization overrides.
             attn_backend: Attention backend to use ('default', 'flash-attn').
             use_mla: Whether to use DeepSeek V2 MLA attention when supported.
             skip_load: Whether to skip loading model weights.
@@ -214,6 +216,7 @@ class InferenceServer:
         self.kv_transfer_config = kv_transfer_config
         self.enable_prefix_caching = enable_prefix_caching
         self.pre_transpose = pre_transpose
+        self.optimizations = optimizations
         if tool_call_parser != "none" and tool_call_parser not in TOOL_CALL_FORMATS:
             raise ValueError("Unsupported tool call parser")
         self.tool_call_parser = tool_call_parser
@@ -265,6 +268,7 @@ class InferenceServer:
                 kv_transfer_config=self.kv_transfer_config,
                 enable_prefix_caching=self.enable_prefix_caching,
                 pre_transpose=self.pre_transpose,
+                optimizations=self.optimizations,
                 chunked_prefill_size=self.chunked_prefill_size,
                 enable_mixed_batching=self.enable_mixed_batching,
             )
@@ -998,6 +1002,7 @@ def main():
         kv_transfer_config=kv_transfer_config,
         enable_prefix_caching=cfg.enable_prefix_caching,
         pre_transpose=cfg.pre_transpose,
+        optimizations=cfg.optimizations,
         tool_call_parser=cfg.tool_call_parser,
         chunked_prefill_size=cfg.chunked_prefill_size,
         enable_mixed_batching=cfg.enable_mixed_batching,

@@ -8,6 +8,7 @@
 #include "execution/submit.hpp"
 #include "runtime/runtime.hpp"
 #include <algorithm>
+#include <base/fused_qk_rms_norm.h>
 #include <cmath>
 #include <exception>
 #include <limits>
@@ -147,6 +148,32 @@ Qwen35Attention::Qwen35Attention(infinilm::runtime::Runtime &runtime,
     }
 }
 
+namespace {
+
+// Qwen4's attention normalizes q and k per head with separate weights. The
+// fused op does both in one launch; the shapes it needs are the same rank-3
+// views the separate norms used.
+std::pair<infinilm::runtime::Tensor, infinilm::runtime::Tensor>
+qk_rms_norm(infinilm::runtime::Runtime &runtime,
+            const infinilm::layers::RMSNorm &q_norm,
+            const infinilm::layers::RMSNorm &k_norm,
+            const infinilm::runtime::Tensor &q,
+            const infinilm::runtime::Tensor &k) {
+    const auto device = runtime.device().type();
+    if (!infini::ops::FusedQkRmsNorm::active_implementation_indices(device).empty()) {
+        auto q_out = infinilm::runtime::Tensor::empty(runtime, q->shape(), q->dtype());
+        auto k_out = infinilm::runtime::Tensor::empty(runtime, k->shape(), k->dtype());
+        infinilm::execution::submit<infini::ops::FusedQkRmsNorm>(
+            runtime, infini::ops::FusedQkRmsNorm::DefaultConfig(device),
+            q, k, q_norm.weight(), k_norm.weight(), static_cast<float>(q_norm.eps()),
+            q_out, k_out);
+        return {q_out, k_out};
+    }
+    return {q_norm.forward(runtime, q), k_norm.forward(runtime, k)};
+}
+
+} // namespace
+
 infinilm::runtime::Tensor Qwen35Attention::forward(const infinilm::runtime::Tensor &positions,
                                                    const infinilm::runtime::Tensor &hidden_states,
                                                    infinilm::global_state::ForwardContext &forward_context) const {
@@ -189,8 +216,10 @@ infinilm::runtime::Tensor Qwen35Attention::forward_static_(const infinilm::runti
 
     auto [q, gate, k, v] = qkv_proj_->forward_split(runtime, hidden_states_mutable);
 
-    auto q_reshaped = q_norm_->forward(runtime, q->view({batch_size * seq_len, num_attention_heads_, head_dim_}));
-    auto k_reshaped = k_norm_->forward(runtime, k->view({batch_size * seq_len, num_key_value_heads_, head_dim_}));
+    auto [q_reshaped, k_reshaped] = qk_rms_norm(
+        runtime, *q_norm_, *k_norm_,
+        q->view({batch_size * seq_len, num_attention_heads_, head_dim_}),
+        k->view({batch_size * seq_len, num_key_value_heads_, head_dim_}));
 
     std::tie(q_reshaped, k_reshaped) = mrope_->forward(runtime, q_reshaped, k_reshaped, position_ids);
 
@@ -216,8 +245,7 @@ infinilm::runtime::Tensor Qwen35Attention::forward_paged_(const infinilm::runtim
     auto q_reshaped = q->view({seq_len, num_attention_heads_, head_dim_});
     auto k_reshaped = k->view({seq_len, num_key_value_heads_, head_dim_});
     auto v_reshaped = v->view({seq_len, num_key_value_heads_, head_dim_});
-    q_reshaped = q_norm_->forward(runtime, q_reshaped);
-    k_reshaped = k_norm_->forward(runtime, k_reshaped);
+    std::tie(q_reshaped, k_reshaped) = qk_rms_norm(runtime, *q_norm_, *k_norm_, q_reshaped, k_reshaped);
 
     std::tie(q_reshaped, k_reshaped) = mrope_->forward(runtime, q_reshaped, k_reshaped, position_ids);
 

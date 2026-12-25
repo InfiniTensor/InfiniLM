@@ -20,7 +20,7 @@ import janus
 import numpy as np
 
 from infinilm import _core as infinicore
-from infinilm.config.engine_config import EngineConfig
+from infinilm.config import EngineConfig, OptimizationConfig
 from infinilm.config.kv_transfer import KVTransferConfig
 from infinilm.infer_engine import model_uses_mamba_cache, read_hf_config
 from infinilm.kv_connector import KVConnectorFactory, KVConnectorRole
@@ -721,6 +721,7 @@ class LLM:
         static_cache_capacity: int = 1,
         chunked_prefill_size: int = 0,
         enable_mixed_batching: bool = False,
+        optimizations: OptimizationConfig | None = None,
     ):
         """Initialize LLM.
 
@@ -740,6 +741,7 @@ class LLM:
             top_p: Default top-p sampling parameter.
             top_k: Default top-k sampling parameter.
             enable_graph: Whether to enable graph compiling.
+            optimizations: Per-engine model optimization overrides.
             attn_backend: Attention backend to use ('default', 'flash-attn').
             use_mla: Whether to use DeepSeek V2 MLA attention when supported.
             weight_load_mode: Weight loading mode across tensor-parallel workers.
@@ -773,6 +775,7 @@ class LLM:
             attn_backend=attn_backend,
             use_mla=use_mla,
             pre_transpose=pre_transpose,
+            optimizations=optimizations,
             weight_load_mode=weight_load_mode,
             skip_load=skip_load,
             enable_prefix_caching=enable_prefix_caching,
@@ -968,6 +971,7 @@ class AsyncLLMEngine:
         static_cache_capacity: int = 1,
         chunked_prefill_size: int = 0,
         enable_mixed_batching: bool = False,
+        optimizations: OptimizationConfig | None = None,
     ):
         """Initialize AsyncLLMEngine.
 
@@ -987,6 +991,7 @@ class AsyncLLMEngine:
             top_p: Default top-p sampling parameter.
             top_k: Default top-k sampling parameter.
             enable_graph: Whether to enable graph compiling.
+            optimizations: Per-engine model optimization overrides.
             attn_backend: Attention backend to use ('default', 'flash-attn').
             kv_connector: KV connector type ('MooncakeConnector').
             kv_role: Role in KV connector ('kv_producer' or 'kv_consumer').
@@ -1025,6 +1030,7 @@ class AsyncLLMEngine:
             kv_transfer_config=kv_transfer_config,
             use_mla=use_mla,
             pre_transpose=pre_transpose,
+            optimizations=optimizations,
             skip_load=skip_load,
             weight_load_mode=weight_load_mode,
             enable_prefix_caching=enable_prefix_caching,

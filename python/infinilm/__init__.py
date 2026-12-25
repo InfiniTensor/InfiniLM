@@ -1,5 +1,6 @@
 from . import _core as _core
 from . import base_config, cache, distributed, llm
+from .config import OptimizationConfig
 from .llm import (
     LLM,
     AsyncLLMEngine,
@@ -13,6 +14,7 @@ __all__ = [
     "cache",
     "llm",
     "base_config",
+    "OptimizationConfig",
     # LLM classes
     "LLM",
     "AsyncLLMEngine",

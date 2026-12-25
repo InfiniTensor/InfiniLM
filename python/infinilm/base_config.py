@@ -4,8 +4,17 @@ import json
 import os
 import shutil
 import warnings
+from dataclasses import fields
 
+from infinilm.config import OptimizationConfig
 from infinilm.moe_config import MOE_EP_BACKEND_HELP
+
+
+def _parse_bool(value: str) -> bool:
+    value = value.lower()
+    if value not in ("true", "false"):
+        raise argparse.ArgumentTypeError("expected true or false")
+    return value == "true"
 
 
 def parse_list(value: str):
@@ -77,6 +86,9 @@ class BaseConfig:
         self.enable_prefix_caching = self.args.enable_prefix_caching
         self.use_mla = self.args.use_mla
         self.pre_transpose = self.args.pre_transpose
+        self.optimizations = OptimizationConfig(
+            **{f.name: getattr(self.args, f.name) for f in fields(OptimizationConfig)}
+        )
         self.num_blocks = self.args.num_blocks
         self.chunked_prefill_size = self.args.chunked_prefill_size
         self.enable_mixed_batching = self.args.enable_mixed_batching
@@ -226,6 +238,19 @@ class BaseConfig:
             choices=["default", "paged-attn", "flash-attn"],
         )
         self.parser.add_argument("--enable-graph", action="store_true")
+        group = self.parser.add_argument_group(
+            "Model optimizations", "Omit a switch to keep its model default."
+        )
+        for option in fields(OptimizationConfig):
+            group.add_argument(
+                "--" + option.name.replace("_", "-"),
+                type=_parse_bool,
+                nargs="?",
+                const=True,
+                metavar="true|false",
+                default=None,
+                help=option.metadata["help"],
+            )
         self.parser.add_argument(
             "--pre-transpose",
             action="store_true",

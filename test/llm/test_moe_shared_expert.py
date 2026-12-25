@@ -9,6 +9,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 from infinilm import _core
+from infinilm.config import OptimizationConfig
 from infinilm.infer_engine import InferEngine
 from infinilm.llm.llm import LLM
 from infinilm.llm.sampling_params import SamplingParams
@@ -78,12 +79,11 @@ def _checkpoint(path, source):
         h = F.silu(x @ projection(prefix, "gate")) * (x @ projection(prefix, "up"))
         residual += routing[:, i : i + 1] * (h @ projection(prefix, "down"))
     save_file({k: v.bfloat16() for k, v in weights.items()}, path / "model.safetensors")
-    return config, F.rms_norm(residual, (512,), eps=config["rms_norm_eps"])
-
-
-def _run(path, config, shared, dense, transpose):
-    config.update(fuse_shared_expert_into_routed=shared, moe_fused_decode=dense)
     (path / "config.json").write_text(json.dumps(config))
+    return F.rms_norm(residual, (512,), eps=config["rms_norm_eps"])
+
+
+def _run(path, shared, dense, transpose):
     llm = LLM(
         model_path=str(path),
         device="cuda",
@@ -97,6 +97,9 @@ def _run(path, config, shared, dense, transpose):
         enable_graph=False,
         enable_prefix_caching=False,
         pre_transpose=transpose,
+        optimizations=OptimizationConfig(
+            fuse_shared_expert_into_routed=shared, moe_fused_decode=dense
+        ),
         attn_backend="flash-attn",
     )
     # Inspect all logits before sampling; one request per row fixes the MoE token count.
@@ -141,9 +144,9 @@ def test_moe_shared_expert(tmp_path, shared, dense, transpose):
     source = os.getenv("INFINILM_QWEN3_NEXT_MODEL")
     if not source:
         pytest.skip("Set INFINILM_QWEN3_NEXT_MODEL to a Qwen3-Next checkpoint.")
-    config, reference = _checkpoint(tmp_path, Path(source))
+    reference = _checkpoint(tmp_path, Path(source))
     # Dense decode accepts up to 16 rows; 17 must take the grouped path.
-    for actual in _run(tmp_path, config, shared, dense, transpose):
+    for actual in _run(tmp_path, shared, dense, transpose):
         expected = reference[: len(actual)]
         # Allow BF16 rounding in the projections, TP reduction and final norm.
         torch.testing.assert_close(actual, expected, atol=0.025, rtol=0.005)

@@ -613,6 +613,7 @@ def main():
             cfg.enable_paged_attn,
             cfg.enable_graph,
             cfg.attn,
+            optimizations=cfg.optimizations,
         )
     else:
         raise ValueError(f"Unsupported backend: {cfg.backend}")
