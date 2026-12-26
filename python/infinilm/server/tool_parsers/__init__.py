@@ -238,6 +238,10 @@ class ToolCallParser:
         self.schemas = schemas
         self.mode = "reasoning_content" if thinking else "content"
         self.buffer = ""
+        # Index into `self.buffer` from which the tool end marker has already
+        # been searched. Only the newly appended suffix (plus one marker's
+        # overlap for markers split across feeds) needs rechecking.
+        self._end_search = 0
         self.calls = []
         self.choice = choice
         self.parallel = parallel
@@ -338,12 +342,21 @@ class ToolCallParser:
                 and self.buffer.lstrip().startswith("{")
             ):
                 self.mode = "tool"
+                self._end_search = 0
             if self.mode == "tool":
-                end = (
-                    self.buffer.find(self.end) + len(self.end)
-                    if self.end
-                    else len(self.buffer)
-                )
+                if self.parser in _PARAMETER_BLOCKS:
+                    # The parameter scan below computes `end` from scratch.
+                    # Avoid a full-buffer `find(self.end)` here: on a long
+                    # in-flight tool call it would rescan the whole growing
+                    # buffer once per chunk (quadratic) for a value that is
+                    # immediately overwritten.
+                    end = 0
+                else:
+                    end = (
+                        self.buffer.find(self.end) + len(self.end)
+                        if self.end
+                        else len(self.buffer)
+                    )
                 if self.parser == "hermes":
                     body = self.buffer[len(self.start) :].lstrip()
                     try:
@@ -366,6 +379,20 @@ class ToolCallParser:
                         raise AgentProtocolError("Malformed JSON tool call")
                     end += len(self.end)
                 if self.parser in _PARAMETER_BLOCKS:
+                    # A tool call can only be complete once its end marker has
+                    # arrived. Without it the scan below cannot produce an end
+                    # position and always breaks, so skip the regex entirely:
+                    # re-running `.*?` over a growing buffer on every chunk is
+                    # quadratic for a long parameter value. Search for the
+                    # marker incrementally, overlapping by one marker length so
+                    # a marker split across two feeds is still detected.
+                    found_end = self.buffer.find(
+                        self.end, max(0, self._end_search - (len(self.end) - 1))
+                    )
+                    if found_end < 0:
+                        self._end_search = len(self.buffer)
+                        break
+                    self._end_search = found_end + len(self.end)
                     parameter = _PARAMETER_BLOCKS[self.parser]
                     matches = re.finditer(
                         parameter + "|" + re.escape(self.end), self.buffer, re.S
@@ -424,6 +451,7 @@ class ToolCallParser:
                     if self.mode == "reasoning_content":
                         raise AgentProtocolError("Tool call inside reasoning")
                     self.mode = "tool"
+                    self._end_search = 0
                 else:
                     self.buffer = self.buffer[len(marker) :]
                     if marker in self.ignored:
