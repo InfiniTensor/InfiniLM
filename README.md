@@ -110,6 +110,9 @@ LM 不隐式构建依赖栈，也不安装 Core 的独立 Python runtime。
       python python/infinilm/server/inference_server.py --device [cpu | nvidia | qy | metax | moore | iluvatar | ali | cambricon | hygon] --model=<path/to/model-dir> --max-new-tokens=MAX_TOKENS --max-batch-size=MAX_BATCH --tp=NDEV --temperature=TEMP --top-p=TOP_P --top-k=TOP_K --host=HOST --port=PORT
       ```
     
+    - 服务默认仅监听 `127.0.0.1`，不要求 API 密钥。若需远程访问，请显式指定 `--host`；`--host 0.0.0.0` 会监听所有 IPv4 接口，请限制网络访问并配置 TLS。
+    - 设置 `--api-key <key>` 后，除 `/health` 外的请求均需携带 `Authorization: Bearer <key>` 请求头。通过 Python 创建服务时，使用关键字参数 `InferenceServer(model_path, api_key=key)`。
+
     - 单卡示例：
       ```bash
       CUDA_VISIBLE_DEVICES=0 python python/infinilm/server/inference_server.py --device nvidia --model=/models/9G7B_MHA/ --max-new-tokens=100 --max-batch-size=32 --tp=1 --temperature=1.0 --top-p=0.8 --top-k=1

@@ -4,6 +4,7 @@ import ast
 import asyncio
 import copy
 import importlib.util
+import inspect
 import json
 import sys
 import types
@@ -710,7 +711,7 @@ class FakeEngine:
         )
 
 
-def make_client(text=XML, parser="qwen3_coder"):
+def load_server_class():
     stubs = {}
     for name in [
         "infinilm",
@@ -751,11 +752,42 @@ def make_client(text=XML, parser="qwen3_coder"):
     module = load_module(
         "inference_server_under_test", SERVER / "inference_server.py", stubs
     )
-    server = module.InferenceServer("/models/Qwen3.8-27B", tool_call_parser=parser)
+    return module.InferenceServer
+
+
+def make_client(text=XML, parser="qwen3_coder"):
+    server_cls = load_server_class()
+    server = server_cls("/models/Qwen3.8-27B", tool_call_parser=parser)
     server.engine = FakeEngine(text)
     app = FastAPI()
     server._register_routes(app)
     return TestClient(app), server
+
+
+def test_server_preserves_positional_arguments_after_port():
+    server_cls = load_server_class()
+    params = inspect.signature(server_cls).parameters
+    port = list(params).index("port")
+    args = [p.default for p in list(params.values())[1 : port + 1]]
+    server = server_cls("model", *args, True, "flash-attn")
+    assert server.enable_graph is True
+    assert server.attn_backend == "flash-attn"
+    assert server.api_key is None
+    assert params["api_key"].kind == inspect.Parameter.KEYWORD_ONLY
+
+
+def test_server_optional_api_key():
+    server_cls = load_server_class()
+    local = server_cls("model")
+    assert local.host == "127.0.0.1"
+    assert TestClient(local._create_app()).get("/v1/models").status_code == 200
+
+    server = server_cls("model", api_key="test-key")
+    client = TestClient(server._create_app())
+    assert client.get("/health").status_code == 200
+    assert client.get("/v1/models").status_code == 401
+    headers = {"Authorization": "Bearer test-key"}
+    assert client.get("/v1/models", headers=headers).status_code == 200
 
 
 @pytest.mark.parametrize("stream", [False, True])
