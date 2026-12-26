@@ -1223,78 +1223,51 @@ class Scheduler:
 
         total_required_blocks = 0
 
-        # Calculate blocks needed for running requests
+        # Calculate remaining unallocated blocks needed by running requests.
         running_queue_size = self.running_queue.sync_q.qsize()
         for _ in range(running_queue_size):
             req = self.running_queue.sync_q.get()
-            if self.chunked_prefill_size is not None:
-                remaining_tokens = (
-                    req.sampling_params.max_tokens - req.get_num_generated_tokens()
-                )
-                num_blocks_needed = (
-                    remaining_tokens + self.block_size - 1
-                ) // self.block_size
-            else:
-                total_sequence_length = (
-                    req.get_prompt_length() + req.sampling_params.max_tokens
-                )
-                num_blocks_needed = (
-                    total_sequence_length + self.block_size - 1
-                ) // self.block_size
-            total_required_blocks += num_blocks_needed
+            total_required_blocks += self._get_prefill_extra_blocks(req)
             self.running_queue.sync_q.put(req)
 
-        # Reserve capacity for incomplete chunked requests in the
-        # waiting queue: they already hold blocks for earlier chunks
-        # and will need more to finish their prompt and decode. Without
-        # this, several chunked requests can each pass admission and
-        # together hold every free block, deadlocking the scheduler.
+        # Reserve capacity for queued requests that already hold blocks
+        # (incomplete chunked prefills or retried remote-KV requests) so newly
+        # admitted requests cannot consume the remaining pool and deadlock them.
         waiting_queue_size = self.waiting_queue.sync_q.qsize()
         for _ in range(waiting_queue_size):
             other = self.waiting_queue.sync_q.get()
             self.waiting_queue.sync_q.put(other)
-            if other is request or not other.chunked_prefill_pending:
+            if other is request or (
+                not other.chunked_prefill_pending and not other.block_table
+            ):
                 continue
-            total_for_completion = (
-                other.get_prompt_length()
-                + other.sampling_params.max_tokens
-                + self.block_size
-                - 1
-            ) // self.block_size
-            total_required_blocks += max(
-                total_for_completion - len(other.block_table),
-                0,
-            )
+            total_required_blocks += self._get_prefill_extra_blocks(other)
 
-        if self.chunked_prefill_size is None:
-            for paused_request in self._paused_running_requests:
-                paused_sequence_length = (
-                    paused_request.get_prompt_length()
-                    + paused_request.sampling_params.max_tokens
-                )
-                total_required_blocks += (
-                    paused_sequence_length + self.block_size - 1
-                ) // self.block_size
+        for paused_request in self._paused_running_requests:
+            total_required_blocks += self._get_prefill_extra_blocks(paused_request)
 
-        # Calculate blocks needed for the new request
-        total_length = request.get_prompt_length() - num_local_computed_tokens
-        total_length += request.sampling_params.max_tokens
+        # Calculate unallocated blocks needed for the new request.
+        total_length = max(
+            request.get_prompt_length()
+            - num_local_computed_tokens
+            + request.sampling_params.max_tokens,
+            0,
+        )
         num_blocks_needed = (total_length + self.block_size - 1) // self.block_size
         total_required_blocks += num_blocks_needed
 
-        # Include decode headroom for WAITING_FOR_REMOTE_KVS requests, which
+        # Include decode headroom for `WAITING_FOR_REMOTE_KVS` requests, which
         # hold prompt blocks but will also need decode blocks once promoted.
         total_required_blocks += self.pending_kv_decode_blocks
 
         # Include decode headroom for requests accepted earlier in this batch.
         total_required_blocks += current_prefill_extra_blocks
 
+        usable_blocks = self.cache_manager.get_total_usable_blocks()
         if self.chunked_prefill_size is not None:
-            return total_required_blocks <= self.cache_manager.get_total_usable_blocks()
+            return total_required_blocks <= usable_blocks
 
-        admission_limit = (
-            self.cache_manager.num_blocks - self._kv_admission_reserve_blocks
-        )
+        admission_limit = usable_blocks - self._kv_admission_reserve_blocks
         return total_required_blocks <= admission_limit
 
     def _get_prefill_extra_blocks(self, request: InferenceRequest) -> int:
