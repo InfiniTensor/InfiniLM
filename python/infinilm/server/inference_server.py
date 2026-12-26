@@ -142,7 +142,6 @@ class InferenceServer:
         top_k: int = 1,
         host: str = "127.0.0.1",
         port: int = 8000,
-        api_key: Optional[str] = None,
         enable_graph: bool = False,
         attn_backend: str = "default",
         use_mla: bool = False,
@@ -155,6 +154,8 @@ class InferenceServer:
         tool_call_parser: str = "none",
         chunked_prefill_size: int = 0,
         enable_mixed_batching: bool = False,
+        *,
+        api_key: Optional[str] = None,
     ):
         """Initialize inference server.
 
@@ -183,6 +184,7 @@ class InferenceServer:
             weight_load_mode: Weight loading mode across tensor-parallel workers.
             ignore_eos: Whether to ignore EOS tokens during generation.
             kv_transfer_config: Optional configuration for the KV transfer mechanism.
+            api_key: Optional Bearer token required for all routes except /health.
         """
         self.model_path = model_path
         # vLLM-like served model id: directory name of model_path
@@ -303,7 +305,8 @@ class InferenceServer:
                 # server; every other endpoint requires a Bearer API key.
                 if request.url.path == "/health":
                     return await call_next(request)
-                scheme, _, token = request.headers.get("authorization", "").partition(" ")
+                authorization = request.headers.get("authorization", "")
+                scheme, _, token = authorization.partition(" ")
                 if scheme.lower() != "bearer" or not secrets.compare_digest(
                     token, api_key
                 ):
