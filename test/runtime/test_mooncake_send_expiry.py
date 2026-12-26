@@ -105,13 +105,6 @@ class _Sock:
         self.sent.append(parts)
 
 
-class _ForbiddenEngine:
-    """Fails the test if a revoked transfer reaches the transfer engine."""
-
-    def __getattr__(self, name):
-        raise AssertionError(f"revoked transfer touched engine.{name}")
-
-
 def _producer():
     worker = object.__new__(MooncakeConnectorWorker)
     worker.async_zmq_ctx = types.SimpleNamespace(term=lambda: None)
@@ -123,6 +116,8 @@ def _producer():
     worker.finished_sending_reqs = set()
     worker.kv_caches_base_addr = [1000, 2000]
     worker.block_len = 64
+    worker.engine = _Engine()
+    worker._sender_executor = None
     worker._encoder = msgspec.msgpack.Encoder()
     return worker
 
@@ -155,37 +150,50 @@ def _responses(sock):
     return [_decoder.decode(parts[1]) for parts in sock.sent]
 
 
+async def _pull(worker, req_blocks):
+    worker.sender_loop = asyncio.get_running_loop()
+    sock = _Sock()
+    # A missing reply must not stall the test for the production timeout.
+    await asyncio.wait_for(
+        worker.send_kv_to_decode(b"consumer", sock, _pull_meta(req_blocks)),
+        timeout=5,
+    )
+    return _responses(sock)
+
+
 def test_expired_send_is_revoked_when_reported_to_scheduler():
     worker = _producer()
     worker.reqs_need_send["xfer-1"] = _send_meta(
         "p-1", "xfer-1", [3], time.perf_counter() - 1
     )
 
+    worker.reqs_need_send["xfer-1"].sending = 1
+    assert asyncio.run(worker.fetch_finished_sending_reqs()) == set()
+    worker.reqs_need_send["xfer-1"].sending = 0
     assert asyncio.run(worker.fetch_finished_sending_reqs()) == {"p-1"}
     # The scheduler will now free these blocks, so the send entry must be gone
     # and later address construction must be refused.
     assert "xfer-1" not in worker.reqs_need_send
     assert "xfer-1" in worker._revoked_send_transfers
-    # The same request is not reported again on every later fetch.
-    assert asyncio.run(worker.fetch_finished_sending_reqs()) == set()
+    # Check again beyond the original 480-second retry interval.
+    with mock.patch.object(worker_module, "time") as clock:
+        clock.perf_counter.return_value = time.perf_counter() + 481
+        assert asyncio.run(worker.fetch_finished_sending_reqs()) == set()
 
 
 def test_late_pull_after_expiry_fails_without_touching_released_blocks():
     worker = _producer()
-    worker.engine = _ForbiddenEngine()
     worker.reqs_need_send["xfer-1"] = _send_meta(
         "p-1", "xfer-1", [3], time.perf_counter() - 1
     )
     assert asyncio.run(worker.fetch_finished_sending_reqs()) == {"p-1"}
 
-    sock = _Sock()
-    asyncio.run(
-        worker.send_kv_to_decode(
-            b"consumer", sock, _pull_meta({"d-1": ("xfer-1", [0])})
-        )
-    )
-
-    responses = _responses(sock)
+    with mock.patch.object(
+        worker, "_build_transfer_params", wraps=worker._build_transfer_params
+    ) as build:
+        responses = asyncio.run(_pull(worker, {"d-1": ("xfer-1", [0])}))
+        assert worker.engine.calls == []
+        build.assert_not_called()
     assert len(responses) == 1
     assert responses[0].status == MooncakeXferResponseStatus.FINISH
     assert responses[0].reqs_ids == ["d-1"]
@@ -194,25 +202,14 @@ def test_late_pull_after_expiry_fails_without_touching_released_blocks():
 
 
 def test_live_pull_still_transfers_from_the_producer_blocks():
-    async def scenario():
-        worker = _producer()
-        worker.engine = _Engine()
-        worker.sender_loop = asyncio.get_running_loop()
-        worker._sender_executor = None
-        worker.reqs_need_send["xfer-1"] = _send_meta(
-            "p-1", "xfer-1", [3], time.perf_counter() + 60
-        )
-        sock = _Sock()
-        await worker.send_kv_to_decode(
-            b"consumer", sock, _pull_meta({"d-1": ("xfer-1", [0])})
-        )
-        return worker, sock
-
-    worker, sock = asyncio.run(scenario())
+    worker = _producer()
+    worker.reqs_need_send["xfer-1"] = _send_meta(
+        "p-1", "xfer-1", [3], time.perf_counter() + 60
+    )
+    responses = asyncio.run(_pull(worker, {"d-1": ("xfer-1", [0])}))
     assert worker.engine.calls == [
         ("consumer-host:12345", [1192, 2192], [5000, 6000], [64, 64])
     ]
-    responses = _responses(sock)
     assert len(responses) == 1
     assert responses[0].status == MooncakeXferResponseStatus.FINISH
     assert responses[0].reqs_statues == [MooncakeXferReqStatus.SUCCESS]
@@ -221,30 +218,20 @@ def test_live_pull_still_transfers_from_the_producer_blocks():
 
 
 def test_pull_reports_revoked_and_live_transfers_separately():
-    async def scenario():
-        worker = _producer()
-        worker.engine = _Engine()
-        worker.sender_loop = asyncio.get_running_loop()
-        worker._sender_executor = None
-        worker.reqs_need_send["xfer-live"] = _send_meta(
-            "p-live", "xfer-live", [2], time.perf_counter() + 60
+    worker = _producer()
+    worker.reqs_need_send["xfer-live"] = _send_meta(
+        "p-live", "xfer-live", [2], time.perf_counter() + 60
+    )
+    worker.reqs_need_send["xfer-dead"] = _send_meta(
+        "p-dead", "xfer-dead", [3], time.perf_counter() - 1
+    )
+    assert asyncio.run(worker.fetch_finished_sending_reqs()) == {"p-dead"}
+    responses = asyncio.run(
+        _pull(
+            worker,
+            {"d-dead": ("xfer-dead", [0]), "d-live": ("xfer-live", [4])},
         )
-        worker._revoked_send_transfers["xfer-dead"] = time.perf_counter() + 900
-        sock = _Sock()
-        await worker.send_kv_to_decode(
-            b"consumer",
-            sock,
-            _pull_meta(
-                {
-                    "d-dead": ("xfer-dead", [0]),
-                    "d-live": ("xfer-live", [4]),
-                }
-            ),
-        )
-        return worker, sock
-
-    worker, sock = asyncio.run(scenario())
-    responses = _responses(sock)
+    )
     assert [response.status for response in responses] == [
         MooncakeXferResponseStatus.CONTINUE,
         MooncakeXferResponseStatus.FINISH,
@@ -261,16 +248,23 @@ def test_pull_reports_revoked_and_live_transfers_separately():
 
 def test_revoked_transfer_is_not_resurrected_by_late_metadata():
     worker = _producer()
-    worker._revoked_send_transfers["xfer-1"] = time.perf_counter() + 900
+    worker.reqs_need_send["xfer-1"] = _send_meta(
+        "p-1", "xfer-1", [3], time.perf_counter() - 1
+    )
+    assert asyncio.run(worker.fetch_finished_sending_reqs()) == {"p-1"}
     metadata = types.SimpleNamespace(
         reqs_to_send={
-            "p-1": ("xfer-1", [3]),
+            "p-1": ("xfer-1", []),
             "p-2": ("xfer-live", []),
         },
-        reqs_not_processed={"xfer-1"},
+        reqs_not_processed=set(),
     )
     asyncio.run(worker.record_send_reqs(metadata))
-
+    assert "xfer-1" not in worker.reqs_need_send
+    assert "xfer-live" in worker.reqs_need_send
+    metadata.reqs_to_send = {"p-1": ("xfer-1", [3])}
+    metadata.reqs_not_processed = {"xfer-1"}
+    asyncio.run(worker.record_send_reqs(metadata))
     assert "xfer-1" not in worker.reqs_need_send
     assert "xfer-live" in worker.reqs_need_send
 
@@ -301,14 +295,17 @@ def test_receiver_treats_revoked_reply_as_a_failed_receive():
 
 def test_tombstone_expires_after_retention_window():
     worker = _producer()
-    revoked_at = time.perf_counter() + 900
-    worker._revoked_send_transfers["xfer-old"] = revoked_at
-    worker._revoked_send_transfers["xfer-recent"] = revoked_at + 900
-    with mock.patch.object(
-        worker_module.time,
-        "perf_counter",
-        side_effect=lambda: revoked_at + 1,
-    ):
+    worker.reqs_need_send["xfer-old"] = _send_meta("p-old", "xfer-old", [1], 99)
+    with mock.patch.object(worker_module, "time") as clock:
+        clock.perf_counter.return_value = 100
+        assert asyncio.run(worker.fetch_finished_sending_reqs()) == {"p-old"}
+        worker.reqs_need_send["xfer-recent"] = _send_meta(
+            "p-recent", "xfer-recent", [2], 998
+        )
+        clock.perf_counter.return_value = 999
+        assert asyncio.run(worker.fetch_finished_sending_reqs()) == {"p-recent"}
+        assert set(worker._revoked_send_transfers) == {"xfer-old", "xfer-recent"}
+        clock.perf_counter.return_value = 1000
         assert asyncio.run(worker.fetch_finished_sending_reqs()) == set()
         assert set(worker._revoked_send_transfers) == {"xfer-recent"}
 
