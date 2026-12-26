@@ -56,10 +56,15 @@ def _request_nll(
             "service did not return token_logprobs; enable echo and logprobs on /v1/completions"
         )
 
-    usage = data.get("usage", {})
+    usage = data.get("usage") or {}
     prompt_tokens = usage.get("prompt_tokens")
     if prompt_tokens is None:
-        prompt_tokens = len(logprobs) - max_tokens
+        # max_tokens is only a limit: generation may stop early or be skipped.
+        completion_tokens = usage.get("completion_tokens")
+        if completion_tokens is None:
+            # Preserve the old estimate only when neither count is available.
+            completion_tokens = max_tokens
+        prompt_tokens = len(logprobs) - completion_tokens
 
     if prompt_tokens < 2 or len(logprobs) < prompt_tokens:
         raise RuntimeError(

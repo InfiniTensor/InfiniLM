@@ -78,6 +78,26 @@ class TestPPLService(unittest.TestCase):
             timeout=1,
         )
 
+    def test_request_nll_without_prompt_count(self):
+        for usage, generated, max_tokens in [
+            ({"completion_tokens": 1}, [-99.0], 3),
+            ({"completion_tokens": 0}, [], 1),
+            (None, [-99.0], 1),
+            ({}, [-99.0], 1),
+        ]:
+            with self.subTest(usage=usage, max_tokens=max_tokens):
+                choice = {
+                    "logprobs": {"token_logprobs": [None, -0.25, -0.5] + generated},
+                }
+                session = Mock()
+                session.post.return_value = FakeResponse(
+                    {"choices": [choice], "usage": usage}
+                )
+                nll, count = module._request_nll(
+                    session, "http://service", {}, "model", "prompt", max_tokens, 1.0, 1
+                )
+                self.assertEqual((nll, count), (0.75, 2))
+
     def test_request_nll_rejects_missing_logprobs(self):
         session = Mock()
         session.post.return_value = FakeResponse({"choices": [{"logprobs": {}}]})
