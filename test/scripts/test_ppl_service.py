@@ -82,8 +82,8 @@ class TestPPLService(unittest.TestCase):
         for usage, generated, max_tokens in [
             ({"completion_tokens": 1}, [-99.0], 3),
             ({"completion_tokens": 0}, [], 1),
-            (None, [-99.0], 1),
-            ({}, [-99.0], 1),
+            (None, [], 0),
+            ({}, [], 0),
         ]:
             with self.subTest(usage=usage, max_tokens=max_tokens):
                 choice = {
@@ -97,6 +97,24 @@ class TestPPLService(unittest.TestCase):
                     session, "http://service", {}, "model", "prompt", max_tokens, 1.0, 1
                 )
                 self.assertEqual((nll, count), (0.75, 2))
+
+    def test_request_nll_rejects_ambiguous_prompt_length(self):
+        choice = {"logprobs": {"token_logprobs": [None, -0.25, -0.5]}}
+        for fields in [
+            {},
+            {"usage": None},
+            {"usage": {}},
+            {"usage": {"total_tokens": 3}},
+        ]:
+            with self.subTest(fields=fields):
+                session = Mock()
+                session.post.return_value = FakeResponse(
+                    {"choices": [choice], **fields}
+                )
+                with self.assertRaisesRegex(RuntimeError, "--max-tokens 0"):
+                    module._request_nll(
+                        session, "http://service", {}, "model", "prompt", 1, 1.0, 1
+                    )
 
     def test_request_nll_rejects_missing_logprobs(self):
         session = Mock()

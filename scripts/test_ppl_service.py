@@ -59,11 +59,16 @@ def _request_nll(
     usage = data.get("usage") or {}
     prompt_tokens = usage.get("prompt_tokens")
     if prompt_tokens is None:
-        # max_tokens is only a limit: generation may stop early or be skipped.
+        # `max_tokens` is an upper bound, not the actual completion length.
         completion_tokens = usage.get("completion_tokens")
         if completion_tokens is None:
-            # Preserve the old estimate only when neither count is available.
-            completion_tokens = max_tokens
+            if max_tokens != 0:
+                raise RuntimeError(
+                    "Cannot separate prompt and completion logprobs without "
+                    "`usage.prompt_tokens` or `usage.completion_tokens`. "
+                    "Use `--max-tokens 0` if the service supports prompt-only scoring."
+                )
+            completion_tokens = 0
         prompt_tokens = len(logprobs) - completion_tokens
 
     if prompt_tokens < 2 or len(logprobs) < prompt_tokens:
@@ -134,7 +139,12 @@ def parse_args():
     parser.add_argument("--split", default="test")
     parser.add_argument("--limit", type=int, default=0, help="0 evaluates all windows")
     parser.add_argument("--text-file", default=None)
-    parser.add_argument("--max-tokens", type=int, default=1)
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=1,
+        help="Use 0 for prompt-only scoring if the service omits token counts.",
+    )
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--timeout", type=float, default=120.0)
     return parser.parse_args()
