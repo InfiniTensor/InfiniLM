@@ -427,12 +427,29 @@ bool Runtime::isGraphRecording() const {
 
 void Runtime::startGraphRecording(bool require_device_graph) {
     graph_manager_->start_recording(require_device_graph);
+    graph_manager_->scratch_.reset();
     try {
         device_memory_allocator_->begin_pin_mode();
     } catch (...) {
         graph_manager_->cancel_recording();
         throw;
     }
+}
+
+std::shared_ptr<Memory> Runtime::acquireGraphScratch(size_t bytes) {
+    assertOwnerThread();
+    if (!isGraphRecording()) {
+        throw std::logic_error("graph scratch requires an active recording");
+    }
+    if (!bytes) {
+        return {};
+    }
+    auto scratch = graph_manager_->scratch_.lock();
+    if (!scratch || scratch->size() < bytes) {
+        scratch = allocateMemory(bytes);
+        graph_manager_->scratch_ = scratch;
+    }
+    return scratch;
 }
 
 void Runtime::addGraphOperator(std::shared_ptr<::infinilm::execution::graph::RecordedCall> op) {

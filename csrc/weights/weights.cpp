@@ -189,22 +189,42 @@ void ModelWeights::load_parameter(Runtime &runtime, const std::string &name, con
         resolve(name).load(runtime, source);
     } catch (const std::exception &e) { throw std::runtime_error("Error loading parameter '" + name + "': " + e.what()); }
 }
+Weight *ModelWeights::find_batch_weight(const std::string &name, size_t offset) {
+    // Match collect(): a child can shadow a local dotted name and the last
+    // matching subtree wins. Single-weight resolve() uses different rules.
+    Weight *result = nullptr;
+    if (!local_weights_.empty()) {
+        auto it = local_weights_.find(name.substr(offset));
+        if (it != local_weights_.end()) {
+            result = &it->second;
+        }
+    }
+    for (const auto &[key, child] : child_weights_) {
+        const size_t end = offset + key.size();
+        if (end < name.size() && name[end] == '.' && name.compare(offset, key.size(), key) == 0) {
+            if (auto *weight = child->find_batch_weight(name, end + 1)) {
+                result = weight;
+            }
+        }
+    }
+    return result;
+}
+
 void ModelWeights::load_parameters_no_sync(Runtime &runtime,
                                            const std::unordered_map<std::string, Tensor> &sources, bool strict) {
     loading_allowed(runtime);
-    auto bindings = state_dict();
     LoadBatch batch(runtime);
     try {
         for (const auto &[name, source] : sources) {
-            auto binding = bindings.find(name);
-            if (binding == bindings.end()) {
+            auto *binding = find_batch_weight(name, 0);
+            if (!binding) {
                 if (strict) {
                     throw std::runtime_error("Weight '" + name + "' not found in model");
                 }
                 continue;
             }
             try {
-                binding->second.load_into(runtime, source, &batch);
+                binding->load_into(runtime, source, &batch);
             } catch (const std::exception &e) { throw std::runtime_error("Error loading parameter '" + name + "': " + e.what()); }
         }
         batch.drain();

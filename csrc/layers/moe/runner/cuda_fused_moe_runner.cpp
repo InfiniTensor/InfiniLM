@@ -14,6 +14,10 @@
 #include <string>
 #include <utility>
 
+namespace infini::ops {
+class MoeW8A8;
+}
+
 namespace infinilm::layers::moe {
 
 CudaFusedMoeRunner::CudaFusedMoeRunner(size_t num_local_experts,
@@ -26,6 +30,16 @@ CudaFusedMoeRunner::CudaFusedMoeRunner(size_t num_local_experts,
       align_block_size_(align_block_size) {}
 
 namespace {
+
+template <typename Op, typename... Tensors>
+void submit_w8a8(runtime::Runtime &runtime, const Tensors &...tensors) {
+    if constexpr (execution::has_interface<Op>) {
+        execution::submit<Op>(runtime, execution::RecordingPolicy::AllowHostReplay,
+                              Op::DefaultConfig(runtime.device().type()), tensors...);
+    } else {
+        throw std::runtime_error("W8A8 MoE requires an InfiniOps SDK built with moe_w8_a8");
+    }
+}
 
 bool same_device(const infinilm::runtime::Tensor &tensor, const infinilm::runtime::Device &device) {
     return tensor && tensor->device().type() == device.type() && tensor->device().index() == device.index();
@@ -109,6 +123,25 @@ CombineInput CudaFusedMoeRunner::run(infinilm::runtime::Runtime &runtime,
     CudaFusedMoeRunnerInput runner_input;
     const bool recording = runtime.isGraphRecording();
     try {
+        if (weights.w13_scale || weights.w2_scale) {
+            if (!weights.w13_scale || !weights.w2_scale || weights.packed_b13 || weights.packed_b2
+                || !weights.has_packed_dense_weights() || dispatch_output.expert_map) {
+                throw std::invalid_argument("W8A8 MoE expects local packed weights and scales without bias");
+            }
+            const auto &x = dispatch_output.hidden_states;
+            const auto &topk = dispatch_output.topk_output;
+            auto &out = workspace.fused_moe_output;
+            // Like other layer outputs, this tensor belongs to the current
+            // invocation, including when recording a new graph.
+            out = runtime::Tensor::empty(runtime, x->shape(), x->dtype());
+            workspace.fused_moe_output_tokens_capacity = x->size(0);
+            // The quantized operator builds its own routing order.
+            submit_w8a8<infini::ops::MoeW8A8>(
+                runtime, out, x, weights.packed_w13, weights.packed_w2,
+                weights.w13_scale, weights.w2_scale, topk.topk_weights, topk.topk_ids);
+            INFINILM_TRACE_OP(MoeW8A8, out);
+            return CombineInput{CombineInputFormat::Standard, out, topk, {}};
+        }
         runner_input = prepare_runner_input(runtime, dispatch_output, workspace);
         auto runner_output = run_fused_core(runtime, runner_input, weights, workspace);
         return CombineInput{

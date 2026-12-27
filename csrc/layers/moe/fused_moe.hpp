@@ -17,6 +17,7 @@ public:
     FusedMoE(infinilm::runtime::Runtime &, std::shared_ptr<config::ModelConfig>,
              const engine::distributed::RankInfo &, const EPConfig &, size_t layer_id = 0);
 
+    // W8A8 returns an owned output. Dense output borrows workspace storage.
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
                                       const infinilm::runtime::Tensor &hidden_states,
                                       const TopKOutput &topk_output,

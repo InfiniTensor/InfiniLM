@@ -49,6 +49,17 @@ def _write_shard(path, entries, metadata=_MISSING_METADATA):
 
 
 class RawCheckpointLoadingTest(unittest.TestCase):
+    def test_fm9g_alias_uses_sentencepiece_and_embedding_scale(self):
+        from infinilm.processors.processor import get_processor_class
+
+        self.assertIs(get_processor_class("fm9g7b"), get_processor_class("fm9g"))
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.json"
+            config.write_text(json.dumps({"model_type": "fm9g7b", "scale_emb": 2.0}))
+            self.assertEqual(loading._get_scale_emb(directory), 2.0)
+            config.write_text(json.dumps({"model_type": "fm9g7b"}))
+            self.assertEqual(loading._get_scale_emb(directory), 1.0)
+
     def test_qwen35_final_norm_offset_preserves_gated_norm(self):
         config = {"text_config": {"linear_key_head_dim": 2, "linear_num_key_heads": 1}}
         gated_key = "model.language_model.layers.0.linear_attn.norm.weight"

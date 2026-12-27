@@ -87,7 +87,20 @@ public:
     size_t get_rotary_dim() const;
 
     QuantConfig get_quant_config() const {
-        QuantConfig config(config_json.value("quantization_config", nlohmann::json{}));
+        auto quant = config_json.value("quantization_config", nlohmann::json{});
+        // Qwen3MoE validates the mixed NN/TN layouts in its factory. Both
+        // groups share the regular compressed-tensors W8A8 quantizer.
+        if (quant.is_object() && quant.value("format", "") == "iluvatar-mixed"
+            && config_json.value("model_type", "") == "qwen3_moe") {
+            quant["format"] = "int-quantized";
+        }
+        // V4 owns its mixed W4A8/W8A8/W8A16 layout. Its model factory
+        // validates the full checkpoint before constructing any weights.
+        if (config_json.value("model_type", "") == "deepseek_v4"
+            && quant.is_object() && quant.value("format", "") == "iluvatar-mixed") {
+            quant = nullptr;
+        }
+        QuantConfig config(quant);
         if (kv_cache_dtype_) {
             config.set_kv_quant_scheme(*kv_cache_dtype_);
         }

@@ -92,7 +92,14 @@ infinilm::runtime::Tensor FusedMoE::forward(infinilm::runtime::Runtime &runtime,
     }
     auto dispatch_output = dispatcher_->dispatch(runtime, hidden_states, topk_output, workspace_);
     auto combine_input = runner_->run(runtime, dispatch_output, weights, workspace_);
-    return dispatcher_->combine(runtime, combine_input, workspace_);
+    auto output = dispatcher_->combine(runtime, combine_input, workspace_);
+    if (weights.w13_scale) {
+        // W8A8 combines in place. Detach only after submission succeeds so
+        // the workspace keeps the output alive on the exception path.
+        workspace_.fused_moe_output = {};
+        workspace_.fused_moe_output_tokens_capacity = 0;
+    }
+    return output;
 }
 
 } // namespace infinilm::layers::moe

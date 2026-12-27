@@ -26,7 +26,7 @@ def _get_scale_emb(model_path: str) -> float:
         raise FileNotFoundError(f"config.json not found at {config_path}")
     with open(config_path, "r") as f:
         config = json.load(f)
-    if config.get("model_type") not in ("fm9g", "minicpm"):
+    if config.get("model_type") not in ("fm9g", "fm9g7b", "minicpm"):
         return 1.0
     return config.get("scale_emb", 1.0)
 

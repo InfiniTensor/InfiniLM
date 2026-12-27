@@ -84,8 +84,13 @@ infinilm::runtime::Tensor PagedAttentionImpl::forward(const AttentionLayer &laye
         infini::ops::FlashAttnWithKvcacheConfig kv_config(kv_bound);
         kv_config.set_implementation_index(infini::ops::Config::kAutomaticImplementation);
         const std::optional<infinilm::runtime::Tensor> kv_none;
+        // Iluvatar decode uses its workspace only during the submitted stream work.
+        using infinilm::execution::RecordingPolicy;
+        const auto policy = runtime.device().type() == infinilm::runtime::Device::Type::kIluvatar
+                              ? RecordingPolicy::DeviceOnlyStreamScratch
+                              : RecordingPolicy::DeviceOnly;
         infinilm::execution::submit<infini::ops::FlashAttnWithKvcache>(
-            runtime, infinilm::execution::RecordingPolicy::DeviceOnly, kv_config,
+            runtime, policy, kv_config,
             kv_query, k_total, v_total, kv_none, kv_none, kv_none, kv_none,
             std::optional<infinilm::runtime::Tensor>{total_sequence_lengths.value()}, kv_none, kv_none,
             std::optional<infinilm::runtime::Tensor>{block_tables.value()}, kv_none,

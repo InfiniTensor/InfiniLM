@@ -458,7 +458,9 @@ std::vector<infinilm::runtime::Tensor> RankWorker::get_kv_cache() {
         throw std::runtime_error("RankWorker stopped; cannot get_cache_vec");
     }
 
-    ASSERT(forward_context_.kv_cache_vec.size() > 0 && "RankWorker::get_kv_cache(): kv_cache_vec is empty");
+    if (forward_context_.kv_cache_vec.empty()) {
+        throw std::logic_error("get_kv_cache requires a materialized KV cache");
+    }
 
     return forward_context_.kv_cache_vec;
 }
