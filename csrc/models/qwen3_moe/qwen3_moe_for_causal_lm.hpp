@@ -12,7 +12,14 @@ using Qwen3MoeDecoderLayer = infinilm::layers::causal_lm_templates::TextDecoderL
 
 using Qwen3MoeModel = infinilm::layers::causal_lm_templates::TextModel<Qwen3MoeDecoderLayer>;
 
-using Qwen3MoeForCausalLM = infinilm::layers::causal_lm_templates::TextCausalLM<Qwen3MoeModel>;
+class Qwen3MoeForCausalLM : public infinilm::layers::causal_lm_templates::TextCausalLM<Qwen3MoeModel> {
+public:
+    Qwen3MoeForCausalLM(std::shared_ptr<config::ModelConfig> config, const infinicore::Device &device);
+    Output forward(const Input &input) const override;
+
+private:
+    bool tp_vocab_;
+};
 
 std::shared_ptr<infinilm::config::ModelConfig> create_qwen3_moe_model_config(std::shared_ptr<infinilm::config::ModelConfig> model_config);
 

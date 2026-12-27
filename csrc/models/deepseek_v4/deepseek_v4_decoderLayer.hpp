@@ -52,14 +52,14 @@ public:
                        bool is_scale,
                        const infinicore::Tensor &tensor);
     infinicore::Tensor forward(infinicore::Tensor residual,
-                               const std::vector<int64_t> &positions,
+                               const RopePositions &positions,
                                const std::vector<int64_t> &token_ids,
                                const std::vector<size_t> &req_offsets,
                                const std::vector<size_t> &req_slots,
                                size_t slot_cap) const;
     infinicore::Tensor combine_main(infinicore::Tensor hidden) const;
     void cache_draft_context(const infinicore::Tensor &main_x,
-                             const std::vector<int64_t> &positions,
+                             const RopePositions &positions,
                              const std::vector<size_t> &req_offsets,
                              const std::vector<size_t> &req_slots,
                              size_t slot_cap) const;

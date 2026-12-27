@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace infinilm::models::deepseek_v4 {
@@ -185,9 +186,27 @@ infinicore::Tensor make_rope_cache(size_t max_pos,
                                    double theta,
                                    const infinicore::Device &device);
 
+// Owned by one forward on one rank. Q and inverse RoPE share the expanded
+// indices; KV and the fused kernel use one index per token.
+class RopePositions {
+public:
+    explicit RopePositions(std::vector<int64_t> ids) : host(std::move(ids)) {}
+
+    const std::vector<int64_t> host;
+    infinicore::Tensor indices(size_t heads, const infinicore::Device &device) const;
+
+private:
+    mutable infinicore::Tensor per_token_;
+    mutable infinicore::Tensor per_head_;
+};
+
+bool device_select_index_blocks(const infinicore::Tensor &x, const infinicore::Tensor &logits,
+                                const RopePositions &positions, size_t off, size_t rows, size_t blocks,
+                                size_t topk, size_t base, infinicore::Tensor &ids, infinicore::Tensor &invalid);
+
 // x is [tokens, heads, dim] or [tokens, dim]. RoPE covers the last rope_dim lanes.
 infinicore::Tensor apply_rope(const infinicore::Tensor &x,
-                              const std::vector<int64_t> &positions,
+                              const RopePositions &positions,
                               const infinicore::Tensor &cos_sin,
                               size_t nope_dim,
                               size_t rope_dim,

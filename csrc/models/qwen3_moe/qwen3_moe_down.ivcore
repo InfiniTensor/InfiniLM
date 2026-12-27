@@ -1,0 +1,50 @@
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+
+namespace infinilm::models::qwen3_moe {
+
+// A single wave handles one route and 64 output channels. Broadcast the
+// quantized row to all 16 matrix rows and distribute the epilogue over all lanes.
+static __global__ void decode_down96(__nv_bfloat16 *out, const int8_t *x, const int8_t *w,
+                                     const float *sx, const float *sw, const int *sorted, const int *ids) {
+    using Vec = int __attribute__((ext_vector_type(4)));
+    using Bytes = signed char __attribute__((ext_vector_type(8)));
+    const int row = blockIdx.y, dst = sorted[row], expert = ids[dst];
+    const int pos = threadIdx.x % 16, group = threadIdx.x / 16;
+    const int col = blockIdx.x * 64;
+    const auto *a = w + (expert * 128 + pos) * 4096 + col + group * 16;
+    const auto *b = x + row * 128 + group * 4;
+    Vec acc[4] = {};
+#pragma unroll
+    for (int k = 0; k < 96; k += 32) {
+        const Vec lo = *reinterpret_cast<const Vec *>(a + k * 4096);
+        const Vec hi = *reinterpret_cast<const Vec *>(a + (k + 16) * 4096);
+        const int2 v = make_int2(*reinterpret_cast<const int *>(b + k),
+                                 *reinterpret_cast<const int *>(b + k + 16));
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int2 u = make_int2(lo[j], hi[j]);
+            acc[j] = __ivcorex_matrix_mad_i32x4_i8x8(
+                __builtin_bit_cast(Bytes, u), __builtin_bit_cast(Bytes, v), acc[j]);
+        }
+    }
+    // Every position has identical accumulators. Assign each group of
+    // four consecutive lanes a distinct quartet of matrix outputs.
+    const int c = col + pos * 4 + group;
+    const auto sum = acc[pos % 4][pos / 4];
+    // Match the vendor W2 rounding order at BF16 ties.
+    const float value = float(sum) * sw[expert * 4096 + c] * sx[row];
+    out[dst * 4096 + c] = __float2bfloat16_rn(value);
+}
+
+int w8a8_decode_down(void *out, const void *x, const void *w, const void *sx, const void *sw,
+                     const void *sorted, const void *ids, size_t rows, void *stream) {
+    decode_down96<<<dim3(64, rows), 64, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<__nv_bfloat16 *>(out), static_cast<const int8_t *>(x), static_cast<const int8_t *>(w),
+        static_cast<const float *>(sx), static_cast<const float *>(sw), static_cast<const int *>(sorted),
+        static_cast<const int *>(ids));
+    return cudaGetLastError();
+}
+
+} // namespace infinilm::models::qwen3_moe

@@ -18,11 +18,18 @@ namespace infinilm::models::qwen3_moe {
 class Qwen3MoeExperts : public infinicore::nn::Module {
 public:
     Qwen3MoeExperts(std::shared_ptr<infinilm::config::ModelConfig> model_config,
-                    const infinicore::Device &device);
+                    const infinicore::Device &device, bool w8a8 = false);
 
     infinicore::Tensor forward(const infinicore::Tensor &hidden_states,
                                const infinicore::Tensor &top_k_index,
                                const infinicore::Tensor &top_k_weights) const;
+
+private:
+    void init_w8a8(const infinicore::Device &device, int tp_rank);
+    infinicore::Tensor forward_w8a8(const infinicore::Tensor &hidden_states,
+                                    const infinicore::Tensor &top_k_index,
+                                    const infinicore::Tensor &top_k_weights) const;
+    infinicore::Tensor w1_scale_, w2_scale_, decode_order_;
 
 protected:
     INFINICORE_NN_PARAMETER(w1);

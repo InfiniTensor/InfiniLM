@@ -45,6 +45,15 @@
     pip install -e .
     ```
 
+  - 天数 ivcore11 设备可单独安装 DeepSeek V4 融合内核。需要 CoreX 的 clang++，默认工具链目录为 `/usr/local/corex`，可用 `CUDA_HOME` 指定 CoreX 安装目录。
+
+    ```bash
+    xmake build dsv4_kernels
+    xmake install dsv4_kernels
+    ```
+
+    默认构建跳过此目标。安装后，新进程会从 `_infinilm` 所在目录加载 `libdsv4_kernels.so`。若设置 `INFINILM_KERNEL_LIB`，则只尝试加载该变量指定的库，加载失败时使用通用实现。
+
   - 单次推理测试
     - llama示例
     ```bash

@@ -1,0 +1,71 @@
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+
+namespace infinilm::models::qwen3_moe {
+
+// Six blocks per sorted route. Each half has 96 live columns and 32
+// zeros in the existing padded NN tensor. Fill both tails in place.
+static __global__ void decode_gate32(__nv_bfloat16 *out, const int8_t *x, const int8_t *w,
+                                     const float *sx, const float *sw, const int *sorted, const int *ids) {
+    constexpr int hidden = 4096, cols = 256;
+    const int row = blockIdx.y, expert = ids[sorted[row]];
+    const int tile = blockIdx.x % 3;
+    const int col = blockIdx.x / 3 * 128 + tile * 32;
+    const int tid = threadIdx.x;
+    if (tile == 0 && tid < 32) {
+        out[row * cols + col + 96 + tid] = __float2bfloat16_rn(0.f);
+    }
+
+    // Transpose a 4x4 patch into four signed dot products. Each group
+    // covers four columns; 64 lanes in the group partition K exactly.
+    const int group = tid % 8 * 4, part = tid / 8;
+    const auto *weight = w + expert * hidden * cols + col + group;
+    int sum[4] = {};
+#pragma unroll 4
+    for (int k = part * 4; k < hidden; k += 256) {
+        const int v = *reinterpret_cast<const int *>(x + row * hidden + k);
+        const auto *a = reinterpret_cast<const int *>(weight + k * cols);
+#pragma unroll
+        for (int i = 0; i < 4; i += 2) {
+            const int mask = i ? 0x7362 : 0x5140;
+            const int ab = __byte_perm(a[0], a[64], mask);
+            const int cd = __byte_perm(a[128], a[192], mask);
+            sum[i] = __dp4a(v, int(__byte_perm(ab, cd, 0x5410)), sum[i]);
+            sum[i + 1] = __dp4a(v, int(__byte_perm(ab, cd, 0x7632)), sum[i + 1]);
+        }
+    }
+
+    __shared__ int partial[32][65];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        partial[group + j][part] = sum[j];
+    }
+    __syncthreads();
+    const int lane = tid % 16, channel = tid / 16;
+    int dot = 0;
+#pragma unroll
+    for (int j = 0; j < 64; j += 16) {
+        dot += partial[channel][lane + j];
+    }
+#pragma unroll
+    for (int step = 8; step; step /= 2) {
+        dot += __shfl_down_sync(0xffffffff, dot, step, 16);
+    }
+    if (lane == 0) {
+        const int c = col + channel;
+        const float value = float(dot) * sw[expert * cols + c] * sx[row];
+        out[row * cols + c] = __float2bfloat16_rn(value);
+    }
+}
+
+int w8a8_decode_gate(void *out, const void *x, const void *w, const void *sx, const void *sw,
+                     const void *sorted, const void *ids, size_t rows, void *stream) {
+    decode_gate32<<<dim3(6, rows), 512, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<__nv_bfloat16 *>(out), static_cast<const int8_t *>(x), static_cast<const int8_t *>(w),
+        static_cast<const float *>(sx), static_cast<const float *>(sw), static_cast<const int *>(sorted),
+        static_cast<const int *>(ids));
+    return cudaGetLastError();
+}
+
+} // namespace infinilm::models::qwen3_moe

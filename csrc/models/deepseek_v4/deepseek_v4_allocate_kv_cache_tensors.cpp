@@ -2,6 +2,7 @@
 
 #include "../../global_state/global_state.hpp"
 #include "deepseek_v4_common.hpp"
+#include "deepseek_v4_indexer.hpp"
 #include "infinicore/context/context.hpp"
 
 #include <algorithm>
@@ -84,6 +85,13 @@ std::vector<infinicore::Tensor> deepseek_v4_allocate_kv_cache_tensors(
                 {layout.num_slots * cmp_slot_cap, head_dim}, dtype, device);
             kv_cache_vec[base + kStateCacheSlot] = infinicore::Tensor::zeros(
                 {capacity, width * 2}, infinicore::DataType::F32, device);
+            if (ratio == 4 && visible_index_blocks(layout.slot_cap - 1) > text_config->get<size_t>("index_topk")) {
+                const size_t dim = text_config->get<size_t>("index_head_dim");
+                kv_cache_vec[base + kIndexCacheSlot] = infinicore::Tensor::zeros(
+                    {layout.num_slots * cmp_slot_cap, dim}, dtype, device);
+                kv_cache_vec[base + kIndexStateSlot] = infinicore::Tensor::zeros(
+                    {capacity, state_width(ratio, dim) * 2}, infinicore::DataType::F32, device);
+            }
         }
     }
     infinicore::context::syncStream();

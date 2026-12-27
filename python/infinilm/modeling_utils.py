@@ -11,7 +11,6 @@ import torch
 from safetensors import safe_open
 from tqdm import tqdm
 
-
 _DEEPSEEK_V4_FP32_SUFFIXES = (
     ".weight_scale",
     ".attn_sink",
@@ -227,6 +226,9 @@ def load_model_state_dict_by_file(
 
     model_type = model.hf_config.get("model_type", "")
     preserve_fp32_suffixes = (".e_score_correction_bias",)
+    quant_config = model.hf_config.get("quantization_config") or {}
+    if quant_config.get("quant_method") == "compressed-tensors":
+        preserve_fp32_suffixes += (".weight_scale",)
     if model_type == "kimi_k3":
         preserve_fp32_suffixes += (".A_log", ".dt_bias")
     if model_type == "deepseek_v4":

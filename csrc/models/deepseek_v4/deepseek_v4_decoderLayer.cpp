@@ -115,7 +115,7 @@ infinicore::Tensor DeepseekV4DecoderLayer::combine_main(infinicore::Tensor hidde
 }
 
 void DeepseekV4DecoderLayer::cache_draft_context(const infinicore::Tensor &main_x,
-                                                 const std::vector<int64_t> &positions,
+                                                 const RopePositions &positions,
                                                  const std::vector<size_t> &req_offsets,
                                                  const std::vector<size_t> &req_slots,
                                                  size_t slot_cap) const {
@@ -185,7 +185,7 @@ std::vector<int64_t> DeepseekV4DecoderLayer::sample_dspark_blocks(infinicore::Te
 }
 
 infinicore::Tensor DeepseekV4DecoderLayer::forward(infinicore::Tensor residual,
-                                                   const std::vector<int64_t> &positions,
+                                                   const RopePositions &positions,
                                                    const std::vector<int64_t> &token_ids,
                                                    const std::vector<size_t> &req_offsets,
                                                    const std::vector<size_t> &req_slots,

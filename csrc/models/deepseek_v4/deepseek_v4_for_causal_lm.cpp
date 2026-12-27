@@ -17,6 +17,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace infinilm::models::deepseek_v4 {
 namespace {
@@ -220,7 +221,8 @@ infinilm::InfinilmModel::Output DeepseekV4ForCausalLM::forward(const Input &inpu
         throw std::runtime_error("deepseek_v4: `input_ids` and `position_ids` are required");
     }
     const auto token_ids = download_i64(input.input_ids.value());
-    const auto positions = download_i64(input.position_ids.value());
+    const RopePositions rope_positions(download_i64(input.position_ids.value()));
+    const auto &positions = rope_positions.host;
     if (token_ids.empty() || token_ids.size() != positions.size()) {
         throw std::runtime_error("deepseek_v4: `input_ids` and `position_ids` must have the same length");
     }
@@ -272,7 +274,7 @@ infinilm::InfinilmModel::Output DeepseekV4ForCausalLM::forward(const Input &inpu
     };
     for (size_t i = 0; i < layers_.size(); ++i) {
         try {
-            residual = layers_[i]->forward(residual, positions, token_ids, req_offsets, req_slots, effective_slot_cap);
+            residual = layers_[i]->forward(residual, rope_positions, token_ids, req_offsets, req_slots, effective_slot_cap);
         } catch (const std::exception &err) {
             throw std::runtime_error("deepseek_v4 layer " + std::to_string(i) + ": " + err.what());
         }
@@ -360,8 +362,9 @@ infinilm::InfinilmModel::Output DeepseekV4ForCausalLM::forward(const Input &inpu
             block_hidden = block_hidden->view({block_hidden->numel() / block_hidden->size(block_hidden->ndim() - 1),
                                                block_hidden->size(block_hidden->ndim() - 1)});
         }
+        const RopePositions draft_positions(std::move(block_positions));
         for (const auto &layer : mtp_) {
-            block_hidden = layer->forward(block_hidden, block_positions, block_ids, draft_offsets, req_slots, effective_slot_cap);
+            block_hidden = layer->forward(block_hidden, draft_positions, block_ids, draft_offsets, req_slots, effective_slot_cap);
         }
         const auto sampled = mtp_.back()->sample_dspark_blocks(block_hidden, anchors, dspark_block_size_, *head_);
         return make_cpu_i64(sampled, {num_reqs, bs + 1});
@@ -369,14 +372,14 @@ infinilm::InfinilmModel::Output DeepseekV4ForCausalLM::forward(const Input &inpu
 
     static const bool legacy_mtp = std::getenv("INFINI_DSV4_MTP_LEGACY") != nullptr;
     const bool has_dspark_ctx = dspark_block_size_ > 0 && mtp_.size() >= 3
-                                && target_hidden.size() == dspark_target_layers_.size();
+                             && target_hidden.size() == dspark_target_layers_.size();
 
     if (!input.sample_all_positions && has_dspark_ctx) {
         // Prefill or single-token decode: cache context KV into MTP layers and immediately draft the next block.
         auto main_hidden = target_hidden.size() == 1 ? target_hidden[0] : infinicore::op::cat(target_hidden, 1);
         auto main_x = mtp_.front()->combine_main(main_hidden);
         for (const auto &layer : mtp_) {
-            layer->cache_draft_context(main_x, positions, req_offsets, req_slots, effective_slot_cap);
+            layer->cache_draft_context(main_x, rope_positions, req_offsets, req_slots, effective_slot_cap);
         }
         const double metric_cache = metric_lap();
         const bool can_draft = is_decode_batch || (!legacy_mtp && logits->size(0) == num_reqs);
@@ -471,8 +474,9 @@ infinilm::InfinilmModel::Output DeepseekV4ForCausalLM::forward(const Input &inpu
                                                 : infinicore::op::cat(slices, 0)->contiguous();
             }
             auto main_x = mtp_.front()->combine_main(acc_hidden);
+            const RopePositions accepted_positions(std::move(acc_positions));
             for (const auto &layer : mtp_) {
-                layer->cache_draft_context(main_x, acc_positions, acc_offsets, req_slots, effective_slot_cap);
+                layer->cache_draft_context(main_x, accepted_positions, acc_offsets, req_slots, effective_slot_cap);
             }
 
             // Immediately draft the next multi-branch block for all B requests (3 MTP layers only).

@@ -1,0 +1,67 @@
+// Link with qwen3_moe_gate.ivcore on ivcore11.
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+#include <cstring>
+#include <cstdio>
+#include <memory>
+#include <stdexcept>
+
+namespace infinilm::models::qwen3_moe {
+int w8a8_decode_gate(void *, const void *, const void *, const void *, const void *, const void *, const void *, size_t, void *);
+}
+
+static void check(int status) {
+    if (status != cudaSuccess) {
+        throw std::runtime_error(cudaGetErrorString(static_cast<cudaError_t>(status)));
+    }
+}
+
+struct Sample {
+    int8_t w[8][4096][256], x[8][4096];
+    float sw[8][256], sx[8];
+    int order[8], ids[8];
+    uint16_t out[8][256];
+};
+
+int main() try {
+    auto s = std::make_unique<Sample>();
+    std::memset(s->out, 0xff, sizeof(s->out));
+    for (int r = 0; r < 8; ++r) {
+        s->order[r] = (5 * r + 3) % 8;
+        s->ids[s->order[r]] = r;
+        s->sx[r] = r ? r * 0.03125f : 0x1.1e74c2p-7f;
+        s->x[r][0] = 112;
+        s->x[r][4095] = 15;
+        for (int c = 0; c < 256; ++c) {
+            if (c % 128 < 96) {
+                s->w[r][0][c] = 127 - c % 251;
+                s->w[r][4095][c] = r + 1;
+                s->sw[r][c] = c ? 0.125f : 0x1.accdbap-10f;
+            }
+        }
+    }
+    Sample *d;
+    check(cudaMalloc(reinterpret_cast<void **>(&d), sizeof(Sample)));
+    check(cudaMemcpy(d, s.get(), sizeof(Sample), cudaMemcpyHostToDevice));
+    check(infinilm::models::qwen3_moe::w8a8_decode_gate(d->out, d->x, d->w, d->sx, d->sw, d->order, d->ids, 8, nullptr));
+    check(cudaMemcpy(s->out, d->out, sizeof(s->out), cudaMemcpyDeviceToHost));
+    check(cudaFree(d));
+
+    // W1 keeps the sorted row order. At the first tie, swapping the
+    // weight and input scale multiplications would round to 0x3e51.
+    for (int r = 0; r < 8; ++r) {
+        for (int c = 0; c < 256; ++c) {
+            const int sum = 112 * s->w[r][0][c] + 15 * s->w[r][4095][c];
+            const auto expected = __float2bfloat16_rn(float(sum) * s->sw[r][c] * s->sx[r]);
+            if (s->out[r][c] != __bfloat16_as_ushort(expected) || (!r && !c && s->out[r][c] != 0x3e50)) {
+                std::fprintf(stderr, "row=%d col=%d mismatch\n", r, c);
+                return 1;
+            }
+        }
+    }
+    return 0;
+} catch (const std::exception &e) {
+    std::fprintf(stderr, "%s\n", e.what());
+    return 1;
+}

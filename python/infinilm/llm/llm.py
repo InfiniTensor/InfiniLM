@@ -71,6 +71,14 @@ class LLMEngine:
                 "--disable-prefix-caching."
             )
 
+        # V4 stores compressed keys and unfinished blocks in a request slot.
+        # Reusing KV pages alone cannot restore that state.
+        if hf_config["model_type"] == "deepseek_v4" and config.enable_prefix_caching:
+            raise RuntimeError(
+                "DeepSeek V4 does not support prefix caching. Set "
+                "enable_prefix_caching=False or use --disable-prefix-caching."
+            )
+
         if config.pipeline_parallel_size > 1 and config.pipeline_parallel_stage != 0:
             raise ValueError(
                 "LLMEngine can only run pipeline stage 0; launch non-host nodes "
@@ -177,9 +185,7 @@ class LLMEngine:
 
         metric_timer = os.environ.get("INFINI_METRIC_TIMER")
         metric_start = time.perf_counter() if metric_timer else 0.0
-        _nvtx_range_push(
-            "e2e_prefill" if scheduler_output.is_prefill else "e2e_decode"
-        )
+        _nvtx_range_push("e2e_prefill" if scheduler_output.is_prefill else "e2e_decode")
         try:
             runner_output = self.model_runner.execute_model(scheduler_output)
         finally:

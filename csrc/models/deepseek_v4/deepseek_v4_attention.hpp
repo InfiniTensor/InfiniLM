@@ -12,7 +12,10 @@
 
 namespace infinilm::models::deepseek_v4 {
 
-// The compressor keeps a BF16 state. Overlap (`coff` = 2) is used when `compress_ratio` is 4.
+class RopePositions;
+struct CompressionInput;
+
+// The compressor keeps FP32 state. Overlap (`coff` = 2) is used when `compress_ratio` is 4.
 class DeepseekV4Compressor : public infinicore::nn::Module {
 public:
     DeepseekV4Compressor(size_t hidden_size,
@@ -22,17 +25,20 @@ public:
                          const infinicore::DataType &dtype,
                          const infinicore::Device &device);
 
-    std::pair<infinicore::Tensor, infinicore::Tensor> project(infinicore::Tensor hidden) const;
-    infinicore::Tensor ape() const { return ape_; }
-    infinicore::Tensor norm_weight() const { return norm_->weight(); }
+    void append(const CompressionInput &input, const infinicore::Tensor &state_cache,
+                const infinicore::Tensor &compressed_cache, bool fp32_projection) const;
     int compress_ratio() const { return compress_ratio_; }
     size_t head_dim() const { return head_dim_; }
-    size_t state_width() const { return state_width_; }
 
 private:
     int compress_ratio_{0};
     size_t head_dim_{0};
     size_t state_width_{0};
+    mutable std::vector<float> compress_norm_weight_;
+    mutable std::vector<float> compress_ape_;
+    mutable infinicore::Tensor compress_norm_dev_;
+    mutable infinicore::Tensor compress_inv_freq_dev_;
+    double eps_;
     INFINICORE_NN_PARAMETER(ape);
     INFINICORE_NN_MODULE(infinicore::nn::RMSNorm, norm);
     INFINICORE_NN_MODULE(infinilm::nn::Linear, wkv);
@@ -45,7 +51,13 @@ public:
                       const infinicore::Device &device,
                       int compress_ratio);
 
+    const DeepseekV4Compressor &compressor() const { return *compressor_; }
+    infinicore::Tensor select(const CompressionInput &input, const RopePositions &positions,
+                              const infinicore::Tensor &qa, const infinicore::Tensor &rope_cache,
+                              const infinicore::Tensor &keys, size_t topk) const;
+
 private:
+    size_t heads_;
     INFINICORE_NN_MODULE(infinilm::nn::Linear, wq_b);
     INFINICORE_NN_MODULE(infinilm::nn::Linear, weights_proj);
     INFINICORE_NN_MODULE(DeepseekV4Compressor, compressor);
@@ -58,15 +70,16 @@ public:
                         int compress_ratio,
                         size_t layer_idx);
 
+    void process_weights_after_loading() override;
     infinicore::Tensor forward(infinicore::Tensor hidden,
-                               const std::vector<int64_t> &positions,
+                               const RopePositions &rope_positions,
                                const std::vector<size_t> &req_offsets,
                                const std::vector<size_t> &req_slots,
                                size_t slot_cap) const;
     // Write this layer's sliding-window KV for `hidden` at `positions`.
     // DSpark prefill uses the projected target hidden here and skips the block.
     void cache_context_kv(infinicore::Tensor hidden,
-                          const std::vector<int64_t> &positions,
+                          const RopePositions &rope_positions,
                           const std::vector<size_t> &req_offsets,
                           const std::vector<size_t> &req_slots,
                           size_t slot_cap) const;
@@ -79,20 +92,17 @@ private:
     size_t rope_dim_{0};
     size_t local_groups_{0};
     size_t o_lora_{0};
+    bool wo_a_w8a16_{false};
+    infinicore::Tensor wo_a_dequantized_;
     int compress_ratio_{0};
     int sliding_window_{128};
-    int index_topk_{512};
+    size_t index_topk_{512};
     double eps_{1e-6};
     double rope_theta_{10000.0};
     double compress_rope_theta_{160000.0};
     float scale_{1.0f};
     std::vector<float> rope_inv_freq_;
     mutable infinicore::Tensor rope_cache_;
-    mutable std::vector<uint8_t> compressed_valid_;
-    mutable std::vector<float> compress_norm_weight_;
-    mutable std::vector<float> compress_ape_;
-    mutable infinicore::Tensor compress_norm_dev_;
-    mutable infinicore::Tensor compress_inv_freq_dev_;
     INFINICORE_NN_PARAMETER(attn_sink);
     INFINICORE_NN_MODULE(infinicore::nn::RMSNorm, q_norm);
     INFINICORE_NN_MODULE(infinicore::nn::RMSNorm, kv_norm);

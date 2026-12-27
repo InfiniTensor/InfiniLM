@@ -1,0 +1,71 @@
+// Link with qwen3_moe_down.ivcore on ivcore11.
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+#include <cstring>
+#include <cstdio>
+#include <memory>
+#include <stdexcept>
+
+namespace infinilm::models::qwen3_moe {
+int w8a8_decode_down(void *, const void *, const void *, const void *, const void *, const void *, const void *, size_t, void *);
+}
+
+static void check(int status) {
+    if (status != cudaSuccess) {
+        throw std::runtime_error(cudaGetErrorString(static_cast<cudaError_t>(status)));
+    }
+}
+
+struct Sample {
+    int8_t w[8][128][4096], x[16][128];
+    float sw[8][4096], sx[16];
+    int order[16], ids[16];
+    uint16_t out[16][4096];
+};
+
+int main() try {
+    auto s = std::make_unique<Sample>();
+    for (int rows : {8, 16}) {
+        std::memset(s->out, 0xff, sizeof(s->out));
+        for (int r = 0; r < rows; ++r) {
+            const int expert = r * 8 / rows;
+            const int dst = (5 * expert + 3) % 8 + (r % (rows / 8)) * 8;
+            s->order[r] = dst;
+            s->ids[dst] = expert;
+            s->sx[r] = r ? r * 0.03125f : 0x1.1e74c2p-7f;
+            s->x[r][0] = 112;
+            s->x[r][95] = 15;
+        }
+        for (int e = 0; e < 8; ++e) {
+            for (int c = 0; c < 4096; ++c) {
+                s->w[e][0][c] = 127 - c % 251;
+                s->w[e][95][c] = e + 1;
+                s->sw[e][c] = c ? 0.125f : 0x1.accdbap-10f;
+            }
+        }
+        Sample *d;
+        check(cudaMalloc(reinterpret_cast<void **>(&d), sizeof(Sample)));
+        check(cudaMemcpy(d, s.get(), sizeof(Sample), cudaMemcpyHostToDevice));
+        check(infinilm::models::qwen3_moe::w8a8_decode_down(d->out, d->x, d->w, d->sx, d->sw, d->order, d->ids, rows, nullptr));
+        check(cudaMemcpy(s->out, d->out, sizeof(s->out), cudaMemcpyDeviceToHost));
+        check(cudaFree(d));
+
+        for (int r = 0; r < rows; ++r) {
+            const int dst = s->order[r], e = s->ids[dst];
+            for (int c = 0; c < 4096; ++c) {
+                const int sum = 112 * s->w[e][0][c] + 15 * s->w[e][95][c];
+                // r=c=0: 14239 * sw * sx rounds to 0x3e50, both other orders give 0x3e51.
+                const auto expected = __float2bfloat16_rn(float(sum) * s->sw[e][c] * s->sx[r]);
+                if (s->out[dst][c] != __bfloat16_as_ushort(expected)) {
+                    std::fprintf(stderr, "rows=%d row=%d col=%d mismatch\n", rows, r, c);
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+} catch (const std::exception &e) {
+    std::fprintf(stderr, "%s\n", e.what());
+    return 1;
+}
