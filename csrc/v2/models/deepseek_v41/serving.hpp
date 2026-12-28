@@ -90,17 +90,23 @@ public:
     SampleBatch run(const PackedBatch &packed) {
         auto &rt = *rt_;
         size_t rows = packed.tokens.size(), outputs = packed.tails.size();
+        auto provider = rows > outputs ? SparsePrefill::enabled() : nullptr;
         if (!model_ || tokens_->numel() != rows || tails_->numel() != outputs) {
             model_.reset();
             auto layout = cfg_.layout();
             layout.rows = int(rows);
             layout.groups = int(outputs);
-            model_ = std::make_unique<TextModelBucket>(rt, cfg_.text, rank_, cache_, layout, 32,
+            // Bound the extra gathered KV bank to 128 MiB for 512x512 BF16.
+            size_t tile = provider ? 256 : 32;
+            model_ = std::make_unique<TextModelBucket>(rt, cfg_.text, rank_, cache_, layout, tile,
                                                        cfg_.context, weights_.local_rope, weights_.compressed_rope, weights_.text, outputs);
             tokens_ = T::empty(rt, {rows}, D::kInt64);
             tails_ = T::empty(rt, {outputs}, D::kInt64);
         }
         model_->step.stage(rt, packed.batch);
+        if (provider) {
+            model_->step.bucket.attention.sparse.bind_prefill(provider, *std::max_element(packed.batch.ends.begin(), packed.batch.ends.end()));
+        }
         rt.memcpyH2D(tokens_->data(), packed.tokens.data(), tokens_->nbytes(), false);
         rt.memcpyH2D(tails_->data(), packed.tails.data(), tails_->nbytes(), false);
         model_->forward(rt, tokens_, tails_);

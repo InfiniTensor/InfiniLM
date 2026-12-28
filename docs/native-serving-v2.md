@@ -222,6 +222,19 @@ RAM for loading and the OS. Each rank maps only its own shard. Hashing,
 lookup, reduction and gating still run on the device. Only unreplicated
 shards with all-reduce lookup are supported.
 
+For **optional eager HCU prefill** build the matching InfiniOps
+`providers/hygon_sparse` library and compile V2 against its headers. Set
+`INFINI_HCU_SPARSE_LIBRARY` to its absolute path before starting the service.
+Unset it for the native implementation. A configured library must load.
+This is independent of the W4A8 quantization provider and uses the existing
+TP layout. Batches with multiple input tokens for any request use sparse
+FlashMLA (via the wheel's Python binding) and LightOp FP4 index scores.
+Decode-only and graph execution stay native. Compact candidate scoring and
+dense tiles exceeding the provider's scratch limit use native scoring.
+LightOp accumulates in FP32; close top-k ties can differ from BF16 rounding.
+The larger tiles reserve up to 128 MiB of gathered KV scratch per rank at
+the 1214 dimensions, plus score and provider workspaces.
+
 Reduced GPU-resident example:
 
 ```bash

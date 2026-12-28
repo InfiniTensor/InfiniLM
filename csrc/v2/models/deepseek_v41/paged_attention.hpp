@@ -4,6 +4,7 @@
 #include "attention_ops.hpp"
 #include "global_cache.hpp"
 #include "index_selection.hpp"
+#include "sparse_prefill.hpp"
 #include <base/paged_index_scores.h>
 #include <base/sparse_gather_map.h>
 
@@ -27,6 +28,8 @@ class PagedAttention {
     Tensor scores_, physical_, joint_;
     int selected_by_{-1};
     bool published_{false};
+    const SparsePrefill *provider_{nullptr};
+    size_t live_context_{0};
 
 public:
     PagedAttention(runtime::Runtime &rt, const StatePlan &plan, const nlohmann::json &text,
@@ -42,6 +45,11 @@ public:
     }
 
     size_t extra_rows() const { return tile_ * k_; }
+    void bind_prefill(const SparsePrefill *provider, size_t max_end) {
+        provider_ = provider;
+        live_context_ = max_end;
+    }
+    const SparsePrefill *provider() const { return provider_; }
     const Tensor &positions() const { return selection_.positions(); }
     const Tensor &candidates() const { return selection_.candidates(); }
     void begin_batch() {
@@ -74,16 +82,28 @@ public:
             throw std::logic_error("missing candidate blocks");
         }
         size_t width = compact ? candidate_width : limit;
+        // LightOp works on request-major K, not a compact candidate list.
+        // Bound the dense scratch separately from the model's context cap.
+        size_t live = (live_context_ + spec.ratio - 1) / spec.ratio;
+        size_t aligned = ((live + 3) / 4) * 4;
+        bool vendor_scores = provider_ && !compact && aligned && aligned <= width && view.pages->size(0) <= 65535 && aligned * view.pages->size(0) <= (1u << 22);
+        if (vendor_scores) {
+            width = aligned;
+        }
         for (size_t offset = 0; offset < rows_; offset += tile_) {
             size_t n = std::min(tile_, rows_ - offset);
             auto slice = [&](const Tensor &x) { return x->narrow({{0, offset, n}}); };
             auto lengths = slice(view.lengths), requests = slice(view.requests);
             if (score) {
                 auto slab = scores_->narrow({{0, 0, n * width}})->view({n, width});
-                auto blocks = compact ? std::make_optional(slice(selection_.candidates())) : std::nullopt;
-                using Score = infini::ops::PagedIndexScores;
-                execution::submit<Score>(rt, execution::RecordingPolicy::DeviceOnly, Score::DefaultConfig(rt.device().type()),
-                                         slice(index_query), slice(weights), keys, view.pages, requests, lengths, blocks, view.page_size, block_, slab);
+                if (vendor_scores) {
+                    provider_->score(rt, slice(index_query), slice(weights), keys, view.pages, requests, lengths, view.page_size, slab);
+                } else {
+                    auto blocks = compact ? std::make_optional(slice(selection_.candidates())) : std::nullopt;
+                    using Score = infini::ops::PagedIndexScores;
+                    execution::submit<Score>(rt, execution::RecordingPolicy::DeviceOnly, Score::DefaultConfig(rt.device().type()),
+                                             slice(index_query), slice(weights), keys, view.pages, requests, lengths, blocks, view.page_size, block_, slab);
+                }
                 selection_.select(rt, layer, slab, lengths, compact, offset);
             }
             auto physical = physical_->narrow({{0, 0, n * k_}});
@@ -92,10 +112,14 @@ public:
             execution::submit<Map>(rt, execution::RecordingPolicy::DeviceOnly, Map::DefaultConfig(rt.device().type()),
                                    slice(window.indices()), slice(selection_.positions()), view.pages, requests, lengths, view.page_size,
                                    int64_t(keys->size(0)), int64_t(window.local_rows()), physical, joint);
-            auto packed = window.bank()->narrow({{0, window.local_rows(), n * k_}})->view({n * k_, query->size(2)});
-            cache.gather_kv(rt, layer, physical, packed);
             auto y = slice(out);
-            sparse_attention(rt, slice(query), window.bank(), joint, sink, y);
+            if (provider_) {
+                provider_->attend(rt, slice(query), window.bank(), joint, sink, y, window.local_rows(), physical, cache.packed_kv(layer));
+            } else {
+                auto packed = window.bank()->narrow({{0, window.local_rows(), n * k_}})->view({n * k_, query->size(2)});
+                cache.gather_kv(rt, layer, physical, packed);
+                sparse_attention(rt, slice(query), window.bank(), joint, sink, y);
+            }
         }
         selected_by_ = spec.index_source;
         if (layer == plan_.candidate_source) {

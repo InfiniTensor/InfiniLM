@@ -65,6 +65,8 @@ public:
         if (spec.ratio) {
             sparse.forward(rt, layer, cache, rows.view, window, projections.index_query(),
                            projections.head_weights(), projections.query(), w.sink, out);
+        } else if (auto provider = sparse.provider()) {
+            provider->attend(rt, projections.query(), window.bank(), window.indices(), w.sink, out, window.local_rows());
         } else {
             sparse_attention(rt, projections.query(), window.bank(), window.indices(), w.sink, out);
         }
