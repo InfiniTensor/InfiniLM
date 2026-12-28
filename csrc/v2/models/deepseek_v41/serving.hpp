@@ -104,6 +104,7 @@ public:
             tails_ = T::empty(rt, {outputs}, D::kInt64);
         }
         model_->step.stage(rt, packed.batch);
+        model_->step.bucket.mhc = rows > outputs ? HcuMhc::enabled() : nullptr;
         if (provider) {
             model_->step.bucket.attention.sparse.bind_prefill(provider, *std::max_element(packed.batch.ends.begin(), packed.batch.ends.end()));
         }

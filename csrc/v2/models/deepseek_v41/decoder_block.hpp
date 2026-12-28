@@ -1,6 +1,7 @@
 #pragma once
 #include "../../../engine/distributed/communication_group.hpp"
 #include "engram.hpp"
+#include "hcu_mhc.hpp"
 #include "hyper_connections.hpp"
 #include "rank_attention.hpp"
 #include "text_router.hpp"
@@ -16,6 +17,7 @@ struct DecoderLayer {
     std::optional<runtime::Tensor> shared;
     std::optional<EngramLayer> engram;
     std::optional<ChannelQuant::Experts> channel;
+    std::shared_ptr<void> mhc_plan{};
 };
 
 // Residual streams and delayed coefficients outlive the per-layer scratch.
@@ -57,6 +59,7 @@ class DecoderBucket {
 public:
     RankAttention attention;
     EngramWorkspace engram;
+    const HcuMhc *mhc = nullptr;
 
     DecoderBucket(runtime::Runtime &rt, const nlohmann::json &c, const Rank &rank, WindowLayout layout,
                   size_t tile, size_t max_context)
@@ -100,7 +103,13 @@ public:
             throw std::invalid_argument("Incorrect DeepSeek expert ownership");
         }
         DecoderState effective{engram.inject(rt, rank_, layer.index, layer.engram, in.streams), in.mixes};
-        prepare(rt, layer.attn_hc, effective, intermediate_, layer.attn_norm);
+        if (mhc) {
+            HyperConnections::collapse(rt, effective.streams, effective.mixes, collapsed_);
+            mhc->project(rt, layer.mhc_plan, layer.attn_hc, layer.ffn_hc, layer.ffn_norm, effective.streams, intermediate_.mixes);
+            run<infini::ops::RmsNorm>(rt, collapsed_, layer.attn_norm, layer.attn_hc.rms_eps, norm_);
+        } else {
+            prepare(rt, layer.attn_hc, effective, intermediate_, layer.attn_norm);
+        }
         attention.attend(rt, layer.index, layer.attention, cache, batch, norm_, heads_);
         attention.finish(rt, layer.attention, batch, heads_, attention_);
         if (rank_.tp_size > 1) {
@@ -108,9 +117,13 @@ public:
             reduce(rt, fp32_);
             run<infini::ops::Cast>(rt, fp32_, attention_);
         }
-        HyperConnections::finish(rt, effective.streams, intermediate_.mixes, attention_, intermediate_.streams);
-
-        prepare(rt, layer.ffn_hc, intermediate_, out, layer.ffn_norm);
+        if (mhc) {
+            mhc->boundary(layer.mhc_plan, layer.ffn_hc, effective.streams, attention_, intermediate_.mixes,
+                          layer.ffn_norm, intermediate_.streams, out.mixes, norm_);
+        } else {
+            HyperConnections::finish(rt, effective.streams, intermediate_.mixes, attention_, intermediate_.streams);
+            prepare(rt, layer.ffn_hc, intermediate_, out, layer.ffn_norm);
+        }
         run<infini::ops::Cast>(rt, norm_, fp32_);
         run<infini::ops::Gemm>(rt, fp32_, layer.gate, std::optional<T>{}, std::optional<float>{1.f},
                                std::optional<float>{0.f}, std::optional<int>{0}, std::optional<int>{1}, logits_);
