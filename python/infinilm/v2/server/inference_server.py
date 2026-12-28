@@ -29,6 +29,13 @@ from infinilm.infer_engine import (
 from infinilm.modeling_utils import load_model_state_dict_by_file, parse_dtype
 from infinilm.v2 import _native_v2
 from infinilm.v2.server.detokenizer import DecoderFactory
+from infinilm.v2.server.sampling import (
+    ScoreOptions,
+    chat_score,
+    generation_metadata,
+    normalize_generate,
+    token_formatter,
+)
 from infinilm.v2.server.serving_policy import resolve_defaults, validate_backends
 
 logger = logging.getLogger("infinilm.server.native_v2")
@@ -112,6 +119,7 @@ class NativeModelEngine(_native_v2.NativeServingEngine):
 
         device_name = "cuda" if args.device in ("nvidia", "cuda") else args.device
         device = infinicore.device(device_name, 0)
+        self.supports_logprobs = _native_v2.supports_logprobs(device._underlying.type)
         self.supports_stochastic_sampling = _native_v2.supports_stochastic_sampling(
             device._underlying.type
         )
@@ -272,7 +280,7 @@ class NativeServer:
             self.sampling_defaults[name] = fallback if value is None else value
         if not self.engine.supports_stochastic_sampling:
             logger.warning(
-                "No TopKTopPSamplingFromLogits provider on %s: unspecified sampling "
+                "No stochastic sampling provider on %s: unspecified sampling "
                 "uses greedy decoding; explicit non-greedy requests are rejected.",
                 args.device,
             )
@@ -453,6 +461,7 @@ class NativeServer:
                 ],
             }
 
+        @app.post("/generate")
         @app.post("/v1/chat/completions")
         async def chat_completions(http_request: Request):
             if self.execution_failed:
@@ -470,6 +479,14 @@ class NativeServer:
                 raise HTTPException(504, "Request deadline exceeded") from None
             finally:
                 self.reading_requests -= 1
+            native = http_request.url.path.endswith("/generate")
+            input_ids = None
+            if native:
+                body, input_ids = normalize_generate(body)
+                if input_ids is not None and any(
+                    not 0 <= i < self.vocab_size for i in input_ids
+                ):
+                    raise HTTPException(400, "Invalid input token ID")
             if body.get("messages") is not None and (
                 not isinstance(body["messages"], list)
                 or not body["messages"]
@@ -477,7 +494,9 @@ class NativeServer:
             ):
                 raise HTTPException(400, "messages must be a nonempty list of objects")
             try:
-                prompt_token_ids = self.tokenize(body)
+                prompt_token_ids = (
+                    input_ids if input_ids is not None else self.tokenize(body)
+                )
             except (TemplateError, ValueError, TypeError, IndexError, KeyError) as exc:
                 raise HTTPException(400, "Cannot tokenize request") from exc
             max_tokens = self.option(
@@ -510,11 +529,12 @@ class NativeServer:
             )
             top_p = self.option(body, "top_p", self.sampling_defaults["top_p"])
             top_k = self.option(body, "top_k", self.sampling_defaults["top_k"])
-            if not isinstance(
-                temperature, (int, float)
-            ) or not 0 <= temperature < float("inf"):
+            if (
+                type(temperature) not in (int, float)
+                or not 0 <= temperature <= 3.4028234e38
+            ):
                 raise HTTPException(400, "temperature must be finite and nonnegative")
-            if not isinstance(top_p, (int, float)) or not 0 <= top_p <= 1:
+            if type(top_p) not in (int, float) or not 0 <= top_p <= 1:
                 raise HTTPException(400, "top_p must be between 0 and 1")
             if type(top_k) is not int or (top_k != -1 and not 1 <= top_k <= 2**31 - 1):
                 raise HTTPException(400, "top_k must be -1 or positive")
@@ -534,6 +554,14 @@ class NativeServer:
                         400, "This device build has no stochastic sampling provider"
                     )
                 temperature = 0.0
+            options = ScoreOptions.parse(
+                body,
+                self.option,
+                self.vocab_size,
+                top_k,
+                getattr(self.engine, "supports_logprobs", False),
+            )
+            format_token = token_formatter(self.tokenizer) if options.enabled else None
             stream = body.get("stream", False)
             if not isinstance(stream, bool) or not isinstance(
                 body.get("cache_salt", ""), str
@@ -568,6 +596,9 @@ class NativeServer:
                     top_k,
                     (time.perf_counter() - admitted_at) * 1000.0,
                     body.get("cache_salt", ""),
+                    options.seed,
+                    options.native_top,
+                    options.mask,
                 )
             except ValueError as exc:
                 self.request_queues.pop(request_id, None)
@@ -599,7 +630,7 @@ class NativeServer:
                     delta = decoder.step(token_id) if token_id >= 0 else ""
                     if event["finished"]:
                         delta += decoder.finish()
-                    elif not delta:
+                    elif not delta and not options.enabled:
                         continue
                     chunk = {
                         "id": request_id,
@@ -613,6 +644,10 @@ class NativeServer:
                             }
                         ],
                     }
+                    if options.enabled and token_id >= 0:
+                        chunk["choices"][0]["logprobs"] = {
+                            "content": [chat_score(event, options, format_token)]
+                        }
                     yield "data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n"
                 if include_usage:
                     usage_chunk = {
@@ -662,12 +697,15 @@ class NativeServer:
                 self.interrupt(request_id, 499, "Client disconnected")
 
             generated = []
+            scored = []
             final_event = None
             watcher = asyncio.create_task(watch_disconnect())
             try:
                 async for event in self.generate_events(request_id, queue):
                     if int(event["token_id"]) >= 0:
                         generated.append(int(event["token_id"]))
+                        if options.native_top >= 0:
+                            scored.append(event)
                     final_event = event
             finally:
                 watcher.cancel()
@@ -678,6 +716,37 @@ class NativeServer:
                     500, "native scheduler returned no completion event"
                 )
             content = self.tokenizer.decode(generated, skip_special_tokens=True)
+            fields = {}
+            if options.meta:
+                reason = final_event["finish_reason"]
+                stop = (
+                    {"type": "length", "length": len(generated)}
+                    if reason == "length"
+                    else {
+                        "type": reason,
+                        "matched": generated[-1] if generated else None,
+                    }
+                )
+                meta = {
+                    "id": request_id,
+                    "finish_reason": stop,
+                    "prompt_tokens": len(prompt_token_ids),
+                    "completion_tokens": len(generated),
+                }
+                meta.update(generation_metadata(scored, options, format_token, native))
+                if native:
+                    return JSONResponse(
+                        {"text": content, "output_ids": generated, "meta_info": meta}
+                    )
+                fields["meta_info"] = meta
+            if options.enabled:
+                fields["logprobs"] = {
+                    "content": [chat_score(e, options, format_token) for e in scored]
+                }
+            if options.prompt_ids:
+                fields["prompt_token_ids"] = prompt_token_ids
+            if options.token_ids:
+                fields["response_token_ids"] = generated
             return JSONResponse(
                 {
                     "id": request_id,
@@ -688,6 +757,7 @@ class NativeServer:
                             "index": 0,
                             "message": {"role": "assistant", "content": content},
                             "finish_reason": final_event["finish_reason"],
+                            **fields,
                         }
                     ],
                     "usage": {

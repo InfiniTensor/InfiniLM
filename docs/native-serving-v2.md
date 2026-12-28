@@ -466,10 +466,79 @@ also overrides launcher `--ignore-eos`. The V2 output fallback is
 over `max_tokens`. This is not a claim of support for arbitrary SGLang stop
 strings, stop token lists, penalties, or sampling extensions.
 
-If the installed InfiniOps build has no `TopKTopPSamplingFromLogits`
-provider for the device, V2 logs a startup warning and uses greedy decoding
+If neither `SampleFromLogits` nor `TopKTopPSamplingFromLogits` is
+available for the device, V2 logs a startup warning and uses greedy decoding
 when no sampling values are specified. Explicit non-greedy sampling
 settings return HTTP 400 before admission; they do not stop the scheduler.
+
+### Rollout sampling and output logprobs
+
+Build InfiniOps with `WITH_TORCH=ON` and `WITH_HYGON=ON` or `WITH_NVIDIA=ON`.
+Include `sample_from_logits` in selective operator builds. Install matching
+headers and libraries before building V2. No separate sampler library is
+required. V2 checks device dispatch for score support; the existing ID-only
+sampling path remains available when the scored operator is absent.
+
+```bash
+# In the InfiniOps checkout with Python bindings (or use --devices nvidia)
+python -m pytest -q tests/test_sample_from_logits.py --devices hygon
+# Start V2 normally, then from InfiniLM:
+python test/native/v2/sampling_http.py --base-url http://127.0.0.1:30000
+```
+
+Example SGLang-style `POST /v1/chat/completions` body:
+
+```json
+{
+  "messages": [{"role": "user", "content": "Explain prefix caching."}],
+  "max_tokens": 512, "temperature": 0.8, "top_k": 32, "top_p": 0.95,
+  "seed": 42, "logprobs": true, "top_logprobs": 5,
+  "return_token_ids": true, "return_meta_info": true,
+  "return_sampling_mask": true, "sampling_logprobs_mode": "selected"
+}
+```
+
+- `choices[0].logprobs.content` contains one entry per generated ID, including
+  any terminating EOS. Each has `token`, `bytes`, `logprob` and `top_logprobs`.
+  Streaming supports this field too. Token IDs and metadata require non-streaming.
+  `return_token_ids` returns `prompt_token_ids` and `response_token_ids` on the choice.
+- Standard scores use the temperature-scaled distribution **before** truncation
+  (unscaled logits for greedy). For the actual rollout policy after top-k and
+  nucleus filtering, read `choices[0].meta_info.output_token_sampling_logprobs`
+  with the above mask options. The default `selected` returns one logprob per
+  token; `support` returns one per retained candidate, aligned with
+  `output_token_sampling_mask`. A greedy draw has behavior logprob zero.
+- Limit `top_logprobs` to 256. Sampling masks require a bounded `top_k` of
+  1–256. Ordinary sampling allows unrestricted `top_k: -1`. The optional
+  signed 64-bit seed controls draws by output position, not batch order.
+  Different batch shapes and prefix reuse can still change low-precision logits.
+- The sampler runs on the executor stream after forward graph replay.
+  Temperature-only batches
+  without top candidates sample in token-ID order without sorting. This
+  changes the mapping from seed to token compared with older providers, not
+  the intended distribution. Mixed batches preserve that order for unrestricted
+  draws even when other rows require sorting.
+- With an execution ticket, V2 copies compact scores and candidate IDs to
+  pinned host memory and collects them at the existing completion event.
+  Calls without tickets return scores synchronously. Unscored
+  greedy requests keep the original fast path.
+
+For tokenized prompts, `POST /generate` accepts a **single**, non-streaming
+request. Pass `text` instead of `input_ids` to tokenize server-side:
+
+```json
+{
+  "input_ids": [123, 456],
+  "sampling_params": {"max_new_tokens": 64, "temperature": 0.8,
+                      "top_k": 32, "top_p": 0.95, "sampling_seed": 42},
+  "return_logprob": true, "top_logprobs_num": 5, "return_text_in_logprobs": true
+}
+```
+
+Read `output_ids`, `meta_info.output_token_logprobs` and
+`meta_info.output_top_logprobs` (entries are [logprob, token ID, text or null]).
+Sampling mask options also work here without `return_meta_info`. This subset
+does not provide prompt scoring, penalties or arbitrary token-ID scoring.
 
 ## Goals and boundaries
 

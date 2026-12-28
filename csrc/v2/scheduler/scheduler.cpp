@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <random>
 #include <stdexcept>
 #include <tuple>
 #include <utility>
@@ -36,7 +37,7 @@ void Scheduler::submit(
     float temperature,
     float top_p,
     int top_k,
-    double server_pre_submit_ms, std::string cache_salt) {
+    double server_pre_submit_ms, std::string cache_salt, std::optional<int64_t> seed, int top_logprobs, bool sampling_mask) {
     if (request_id.empty() || prompt_token_ids.empty()) {
         throw std::invalid_argument("request_id and prompt_token_ids must be nonempty");
     }
@@ -45,7 +46,7 @@ void Scheduler::submit(
     }
     if (!std::isfinite(temperature) || temperature < 0.0f || !std::isfinite(top_p)
         || top_p < 0.0f || top_p > 1.0f || top_k <= 0 || !std::isfinite(server_pre_submit_ms)
-        || server_pre_submit_ms < 0.0) {
+        || server_pre_submit_ms < 0.0 || top_logprobs < -1 || top_logprobs > 256 || (sampling_mask && (top_logprobs < 0 || top_k > 256))) {
         throw std::invalid_argument("invalid sampling parameters");
     }
     const std::size_t maximum_blocks = 1 + (prompt_token_ids.size() + max_new_tokens - 2) / block_size_;
@@ -57,6 +58,14 @@ void Scheduler::submit(
     request->eos_token_ids = std::move(eos_token_ids);
     request->ignore_eos = ignore_eos;
     request->temperature = temperature;
+    request->top_logprobs = top_logprobs;
+    request->sampling_mask = sampling_mask;
+    if (seed) {
+        request->sampling_seed = uint64_t(*seed);
+    } else if (temperature > 0 && top_k != 1 && top_p > 0) {
+        thread_local std::mt19937_64 rng(std::random_device{}());
+        request->sampling_seed = rng();
+    }
     request->top_p = top_p;
     request->top_k = top_k;
     request->admitted_at = Clock::now();
@@ -288,7 +297,7 @@ void Scheduler::process_batch_result(
     const std::int64_t *token_ids,
     Clock::duration preparation_time,
     Clock::duration forward_time,
-    Clock::duration scheduling_gap, bool has_successor) {
+    Clock::duration scheduling_gap, bool has_successor, const std::vector<TokenScore> &scores) {
     std::lock_guard<std::mutex> lock(scheduler_mutex_);
     ++forward_steps_;
     if (batch.has_prefill()) {
@@ -355,7 +364,7 @@ void Scheduler::process_batch_result(
             hit_eos ? "stop" : (hit_length ? "length" : ""),
             request->prompt_token_ids.size(),
             request->generated_token_ids.size(),
-            admission_delay});
+            admission_delay, request->top_logprobs >= 0 ? std::optional<TokenScore>(scores.at(row)) : std::nullopt});
 
         if (finished) {
             retire_request_locked(request, false, has_successor);

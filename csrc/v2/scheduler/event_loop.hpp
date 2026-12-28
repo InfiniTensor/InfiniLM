@@ -10,7 +10,7 @@ public:
     EventLoop(Scheduler &scheduler, engine::RankGroup &group, bool tickets)
         : scheduler_(scheduler), group_(group), tickets_(tickets) {}
     ~EventLoop() { close(); }
-    using ReplicaForward = std::function<std::vector<int64_t>(const ScheduleBatch &)>;
+    using ReplicaForward = std::function<SampleBatch(const ScheduleBatch &)>;
     void set_replica_forward(ReplicaForward forward) { replica_forward_ = std::move(forward); }
     void connect_nodes(const engine::NodeConfig &nodes, size_t groups) {
         steps_ = std::make_unique<StepCoordinator>(nodes.count, nodes.rank, groups, nodes.step_peers);

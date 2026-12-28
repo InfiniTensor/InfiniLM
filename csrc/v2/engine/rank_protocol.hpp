@@ -82,10 +82,13 @@ inline Packet encode(uint64_t sequence, const StepPlan &p) {
     out.put(p.source_rows);
     out.put(p.replica_tokens);
     out.put<uint8_t>(p.global_has_prefill);
-    for (const auto &[temperature, top_p, top_k] : p.sampling_rows) {
-        out.put(temperature);
-        out.put(top_p);
-        out.put(top_k);
+    for (const auto &r : p.sampling_rows) {
+        out.put(r.temperature);
+        out.put(r.top_p);
+        out.put(r.top_k);
+        out.put(r.uniform);
+        out.put(r.top_logprobs);
+        out.put<uint8_t>(r.sampling_mask);
     }
     return out;
 }
@@ -120,7 +123,7 @@ inline StepPlan decode(Packet &in, uint64_t sequence) {
         auto temperature = in.get<float>();
         auto top_p = in.get<float>();
         auto top_k = in.get<int>();
-        p.sampling_rows.emplace_back(temperature, top_p, top_k);
+        p.sampling_rows.push_back({temperature, top_p, top_k, in.get<float>(), in.get<int>(), bool(in.get<uint8_t>())});
     }
     in.finish();
     return p;

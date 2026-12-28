@@ -21,7 +21,7 @@ public:
     size_t replica_count() const override { return dp_; }
     size_t decode_bucket(size_t rows) const override;
     Submission submit(StepPlan plan) override;
-    std::vector<int64_t> collect(ExecutionHandle handle) override;
+    SampleBatch collect(ExecutionHandle handle) override;
     ReplicaResults run_replicas(std::vector<StepPlan> plans) override;
 
 private:

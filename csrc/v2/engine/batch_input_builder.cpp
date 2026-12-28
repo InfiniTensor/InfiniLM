@@ -97,7 +97,7 @@ engine::StepPlan BatchInputBuilder::build(const ScheduleBatch &batch, std::size_
     }
     plan.sampling_rows.reserve(batch.requests.size());
     for (const auto &request : batch.requests) {
-        plan.sampling_rows.emplace_back(request->temperature, request->top_p, request->top_k);
+        plan.sampling_rows.push_back(request->sampling_row(batch.ends.at(plan.sampling_rows.size())));
     }
     return plan;
 }

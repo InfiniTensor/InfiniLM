@@ -5,7 +5,7 @@
 
 namespace infinilm::v2 {
 
-std::vector<int64_t> NativeServingEngine::forward_replicas(const ScheduleBatch &batch) {
+SampleBatch NativeServingEngine::forward_replicas(const ScheduleBatch &batch) {
     const auto dp = group_->replica_count();
     auto parts = batch.empty() ? std::vector<ReplicaBatch>(dp) : split_replicas(batch, dp);
     std::vector<size_t> counts;
@@ -52,11 +52,19 @@ std::vector<int64_t> NativeServingEngine::forward_replicas(const ScheduleBatch &
         input.replica_tokens = counts;
     }
     auto outputs = group_->run_replicas(std::move(inputs));
-    std::vector<int64_t> result(batch.requests.size());
+    SampleBatch result;
+    result.ids.resize(batch.requests.size());
     for (size_t i = 0; i < dp; ++i) {
-        const auto &tokens = outputs.ids[i];
+        auto &part = outputs.samples[i];
+        if (!part.scores.empty() && result.scores.empty()) {
+            result.scores.resize(batch.requests.size());
+        }
         for (size_t row = 0; row < parts[i].original_rows.size(); ++row) {
-            result[parts[i].original_rows[row]] = tokens[row];
+            auto dst = parts[i].original_rows[row];
+            result.ids[dst] = part.ids.at(row);
+            if (!part.scores.empty()) {
+                result.scores[dst] = std::move(part.scores.at(row));
+            }
         }
     }
     if (!prefill && !parts.front().batch.empty() && outputs.full_graph) {

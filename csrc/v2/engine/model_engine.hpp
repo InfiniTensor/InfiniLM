@@ -56,7 +56,7 @@ public:
     std::vector<std::string> state_dict_keys();
 
     Submission submit(StepPlan plan) override;
-    std::vector<int64_t> collect(ExecutionHandle handle) override;
+    SampleBatch collect(ExecutionHandle handle) override;
 
     void compile();
 
@@ -86,6 +86,7 @@ private:
     struct Slot {
         std::shared_ptr<ExecutionTicket> ticket;
         runtime::Tensor ids;
+        std::vector<TokenScore> scores;
         size_t rows{};
     };
     ExecutionRing<Slot> ring_;

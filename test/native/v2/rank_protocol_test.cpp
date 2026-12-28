@@ -20,7 +20,7 @@ int main() {
     plan.table_version = 17;
     plan.table_width = 1;
     plan.pages = {0, 1};
-    plan.sampling_rows = {{0, 1, 1}, {0.6f, 0.9f, 32}};
+    plan.sampling_rows = {{0, 1, 1}, {0.6f, 0.9f, 32, 0.76f, 5, true}};
     plan.replica_tokens = {3, 0};
     plan.global_has_prefill = true;
     auto message = ipc::encode(10, plan);
