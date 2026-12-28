@@ -4,11 +4,29 @@
 #include "runtime/tensor.hpp"
 
 #include <cstdint>
+#include <exception>
 #include <limits>
 #include <stdexcept>
 #include <vector>
 
 namespace infinilm::engine {
+
+// Host inputs are borrowed until the stream drains, even if a later copy fails.
+template <typename Runtime, typename Submit>
+void copy_paged_graph_inputs(Runtime &runtime, Submit submit) {
+    try {
+        submit();
+    } catch (...) {
+        try {
+            runtime.syncStream();
+        } catch (...) {
+            // Releasing the caller's buffers without proof of completion is unsafe.
+            std::terminate();
+        }
+        throw;
+    }
+    runtime.syncStream();
+}
 
 // One decode token per request, each in a different physical block. Never let
 // concurrent warmup requests write the same slot. Unused table entries are -1.
