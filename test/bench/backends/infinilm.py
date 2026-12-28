@@ -17,6 +17,7 @@ class InfiniLMBenchmark(BaseBenchmark):
         enable_paged_attn=False,
         enable_graph=False,
         attn_backend="default",
+        tp_parallel_lm_head=None,
     ):
         from infinilm import LLM
 
@@ -64,6 +65,7 @@ class InfiniLMBenchmark(BaseBenchmark):
             num_blocks=128,
             block_size=256,
             enable_graph=enable_graph,
+            tp_parallel_lm_head=tp_parallel_lm_head,
             attn_backend=attn_backend,
         )
         self.processor = self.model.engine.processor

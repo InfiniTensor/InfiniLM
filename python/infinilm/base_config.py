@@ -8,6 +8,13 @@ import warnings
 from infinilm.moe_config import MOE_EP_BACKEND_HELP
 
 
+def _parse_bool(value: str) -> bool:
+    value = value.lower()
+    if value not in ("true", "false"):
+        raise argparse.ArgumentTypeError("expected true or false")
+    return value == "true"
+
+
 def parse_list(value: str):
     """Parse parse_list argument: can be a single int or a list of ints.
 
@@ -77,6 +84,7 @@ class BaseConfig:
         self.enable_prefix_caching = self.args.enable_prefix_caching
         self.use_mla = self.args.use_mla
         self.pre_transpose = self.args.pre_transpose
+        self.tp_parallel_lm_head = self.args.tp_parallel_lm_head
         self.num_blocks = self.args.num_blocks
         self.chunked_prefill_size = self.args.chunked_prefill_size
         self.enable_mixed_batching = self.args.enable_mixed_batching
@@ -226,6 +234,15 @@ class BaseConfig:
             choices=["default", "paged-attn", "flash-attn"],
         )
         self.parser.add_argument("--enable-graph", action="store_true")
+        self.parser.add_argument(
+            "--tp-parallel-lm-head",
+            type=_parse_bool,
+            nargs="?",
+            const=True,
+            default=None,
+            metavar="true|false",
+            help="Shard the LM head across TP ranks. Omit to use the model default.",
+        )
         self.parser.add_argument(
             "--pre-transpose",
             action="store_true",
