@@ -22,7 +22,7 @@ still requires a supported model, device, layout and parallel configuration.
 | CLI switch | Effect |
 |---|---|
 | `--tp-parallel-lm-head` | Shard the output projection on supported `TextCausalLM` models and gather logits. Requires TP > 1, a valid communicator, an evenly divisible vocabulary and compatible output dtype. Qwen3.5 supports this. Qwen3-Next uses its own replicated head. |
-| `--pack-gdn-input-projections` | Pack the GDN input projections at load time. This uses additional weight storage. |
+| `--pack-gdn-input-projections` | Load dense GDN input projections directly into one weight matrix for a single GEMM. Clover keeps separate projections. |
 | `--gdn-fused-output-gate` | Fuse GDN normalization and output gating when available. |
 | `--fuse-shared-expert-into-routed` | Include the shared expert in routed execution on compatible MoE models with EP disabled. Clover always keeps its separate shared MLP. |
 | `--moe-fused-decode` | Use dense MoE kernels for eligible small batches. Unsupported shapes keep the grouped path. |

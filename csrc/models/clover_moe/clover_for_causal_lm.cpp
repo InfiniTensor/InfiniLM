@@ -133,6 +133,8 @@ std::shared_ptr<config::ModelConfig> create_clover_config(std::shared_ptr<config
     // Clover masks and caches routed experts separately. Its shared MLP must
     // remain available for every token, including diffusion preview steps.
     json["fuse_shared_expert_into_routed"] = false;
+    // Clover projects A/B separately and can skip them during preview.
+    json["pack_gdn_input_projections"] = false;
     json["norm_topk_prob"] = true;
     json["position_id_axes"] = 1;
     json["rope_parameters"]["mrope_section"] = {16, 8, 8};

@@ -233,7 +233,6 @@ Qwen3NextGatedDeltaNet::Qwen3NextGatedDeltaNet(
         throw std::invalid_argument(
             "Qwen3NextGatedDeltaNet: unsupported `output_gate_type` '" + output_gate_type + "'.");
     }
-    pack_input_projections_ = model_config->get_or<bool>("pack_gdn_input_projections", false);
     fused_output_gate_ = model_config->get_or<bool>("gdn_fused_output_gate", true);
     output_gate_sigmoid_ = output_gate_type == "sigmoid";
     auto quantization_method = model_config->get_quantization_method();
@@ -241,20 +240,39 @@ Qwen3NextGatedDeltaNet::Qwen3NextGatedDeltaNet(
         conv1d_ = std::make_shared<Qwen3NextCausalConv1D>(
             runtime, model_config, layer_idx, rank_info, attention_backend, ep_config);
         this->bind_child("conv1d", conv1d_);
-        auto register_fn = [this](const std::string &n, infinilm::weights::Weight p) { this->bind_weight(n, std::move(p)); };
-        in_proj_qkv_ = std::make_shared<layers::linear::QKVParallelLinear>(
-            runtime, hidden_size, linear_key_head_dim, linear_key_head_dim, linear_value_head_dim,
-            linear_num_key_heads, linear_num_key_heads, linear_num_value_heads, false, false, false,
-            "in_proj_q", "in_proj_k", "in_proj_v", register_fn, quantization_method, dtype, rank_info);
-        in_proj_z_ = std::make_shared<layers::linear::ColumnParallelLinear>(
-            runtime, hidden_size, value_dim, false, dtype, tp_rank, tp_size);
-        this->bind_child("in_proj_z", in_proj_z_);
-        in_proj_a_ = std::make_shared<layers::linear::ColumnParallelLinear>(
-            runtime, hidden_size, linear_num_value_heads, false, dtype, tp_rank, tp_size);
-        this->bind_child("in_proj_a", in_proj_a_);
-        in_proj_b_ = std::make_shared<layers::linear::ColumnParallelLinear>(
-            runtime, hidden_size, linear_num_value_heads, false, dtype, tp_rank, tp_size);
-        this->bind_child("in_proj_b", in_proj_b_);
+        if (model_config->get_or<bool>("pack_gdn_input_projections", false)
+            && quantization_method->get_quant_scheme() == infinilm::quantization::QuantScheme::NONE) {
+            // Load each TP shard directly into the rows consumed by the single GEMM.
+            const size_t rows = 2 * (local_key_dim_ + local_value_dim_ + local_num_value_heads_);
+            in_proj_qkvzab_ = infinilm::runtime::Tensor::empty_parameter(runtime, {rows, hidden_size}, dtype);
+            size_t offset = 0;
+            auto bind_rows = [&](const std::string &name, size_t count, size_t num_shards = 0) {
+                auto view = in_proj_qkvzab_->narrow({{0, offset, count}});
+                this->bind_weight(name, infinilm::weights::Weight(view, 0, tp_rank, tp_size, num_shards));
+                offset += count;
+            };
+            bind_rows("in_proj_q.weight", local_key_dim_);
+            bind_rows("in_proj_k.weight", local_key_dim_, linear_num_key_heads);
+            bind_rows("in_proj_v.weight", local_value_dim_, linear_num_value_heads);
+            bind_rows("in_proj_z.weight", local_value_dim_);
+            bind_rows("in_proj_a.weight", local_num_value_heads_);
+            bind_rows("in_proj_b.weight", local_num_value_heads_);
+        } else {
+            auto register_fn = [this](const std::string &n, infinilm::weights::Weight p) { this->bind_weight(n, std::move(p)); };
+            in_proj_qkv_ = std::make_shared<layers::linear::QKVParallelLinear>(
+                runtime, hidden_size, linear_key_head_dim, linear_key_head_dim, linear_value_head_dim,
+                linear_num_key_heads, linear_num_key_heads, linear_num_value_heads, false, false, false,
+                "in_proj_q", "in_proj_k", "in_proj_v", register_fn, quantization_method, dtype, rank_info);
+            in_proj_z_ = std::make_shared<layers::linear::ColumnParallelLinear>(
+                runtime, hidden_size, value_dim, false, dtype, tp_rank, tp_size);
+            this->bind_child("in_proj_z", in_proj_z_);
+            in_proj_a_ = std::make_shared<layers::linear::ColumnParallelLinear>(
+                runtime, hidden_size, linear_num_value_heads, false, dtype, tp_rank, tp_size);
+            this->bind_child("in_proj_a", in_proj_a_);
+            in_proj_b_ = std::make_shared<layers::linear::ColumnParallelLinear>(
+                runtime, hidden_size, linear_num_value_heads, false, dtype, tp_rank, tp_size);
+            this->bind_child("in_proj_b", in_proj_b_);
+        }
         dt_bias_ = infinilm::weights::Weight(runtime, {linear_num_value_heads}, dtype, 0, tp_rank, tp_size);
         this->bind_weight("dt_bias", dt_bias_);
         A_log_ = infinilm::weights::Weight(runtime, {linear_num_value_heads}, dtype, 0, tp_rank, tp_size);
@@ -272,41 +290,6 @@ Qwen3NextGatedDeltaNet::Qwen3NextGatedDeltaNet(
         } catch (...) { std::terminate(); }
         std::rethrow_exception(failure);
     }
-}
-
-void Qwen3NextGatedDeltaNet::process_weights_after_loading(
-    infinilm::runtime::Runtime &runtime, bool /*pre_transpose*/) {
-    runtime.assertOwnerThread();
-    if (!pack_input_projections_) {
-        return;
-    }
-    // Children keep their native [`out_local`, hidden] weights: `weight()` is
-    // the registered parameter, which is also what the projection reads.
-    // Stacking the output rows lets one `Gemm` produce the same per-feature dot
-    // products as the four separate projections.
-    const auto qkv = in_proj_qkv_->weight();
-    const auto z = in_proj_z_->weight();
-    const auto a = in_proj_a_->weight();
-    const auto b = in_proj_b_->weight();
-    const size_t hidden = in_proj_qkv_->in_features();
-    for (const auto &part : {qkv, z, a, b}) {
-        if (!part || part->ndim() != 2 || part->size(1) != hidden
-            || part->dtype() != qkv->dtype() || part->device() != runtime.device()) {
-            throw std::invalid_argument("Qwen3NextGatedDeltaNet: unexpected in-projection weight layout.");
-        }
-    }
-    in_proj_qkv_dim_ = qkv->size(0);
-    in_proj_z_dim_ = z->size(0);
-    in_proj_a_dim_ = a->size(0);
-    in_proj_b_dim_ = b->size(0);
-    const size_t total = in_proj_qkv_dim_ + in_proj_z_dim_ + in_proj_a_dim_ + in_proj_b_dim_;
-    in_proj_qkvzab_ = infinilm::runtime::Tensor::empty(runtime, {total, hidden}, qkv->dtype());
-    size_t offset = 0;
-    for (const auto &part : {qkv, z, a, b}) {
-        in_proj_qkvzab_->narrow({{0, offset, part->size(0)}})->copy_from(runtime, part);
-        offset += part->size(0);
-    }
-    runtime.syncStream();
 }
 
 bool Qwen3NextGatedDeltaNet::can_use_rms_norm_gate_mul(
@@ -350,10 +333,12 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
             throw std::logic_error("Qwen3NextGatedDeltaNet: merged in-projection returned no output.");
         }
         const size_t last = merged->ndim() - 1;
-        qkv = merged->narrow({{last, 0, in_proj_qkv_dim_}});
-        z = merged->narrow({{last, in_proj_qkv_dim_, in_proj_z_dim_}});
-        a = merged->narrow({{last, in_proj_qkv_dim_ + in_proj_z_dim_, in_proj_a_dim_}});
-        b = merged->narrow({{last, in_proj_qkv_dim_ + in_proj_z_dim_ + in_proj_a_dim_, in_proj_b_dim_}});
+        const size_t qkv_dim = 2 * local_key_dim_ + local_value_dim_;
+        const size_t ab_offset = qkv_dim + local_value_dim_;
+        qkv = merged->narrow({{last, 0, qkv_dim}});
+        z = merged->narrow({{last, qkv_dim, local_value_dim_}});
+        a = merged->narrow({{last, ab_offset, local_num_value_heads_}});
+        b = merged->narrow({{last, ab_offset + local_num_value_heads_, local_num_value_heads_}});
     } else {
         qkv = in_proj_qkv_->forward(runtime, hidden_states_mutable);
         z = in_proj_z_->forward(runtime, hidden_states_mutable);
