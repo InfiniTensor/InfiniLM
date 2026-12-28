@@ -12,7 +12,7 @@ from infinilm.llm.sampling_params import SamplingParams
 from infinilm.moe_config import configure_moe_ep_backend
 
 
-def _load(variable, *, static=False, graph=False):
+def _load(variable, *, static=False, graph=False, num_blocks=256):
     path = os.getenv(variable)
     if not path:
         pytest.skip(f"Set {variable} to run the full-model regression.")
@@ -27,7 +27,7 @@ def _load(variable, *, static=False, graph=False):
         max_batch_size=1 if static else 8,
         static_cache_capacity=1,
         max_tokens=600,
-        num_blocks=256,
+        num_blocks=num_blocks,
         block_size=256,
         chunked_prefill_size=0 if static else 256,
         attn_backend="default" if static else "flash-attn",

@@ -569,7 +569,8 @@ void MambaForCausalLM::reset_cache(
     if (auto static_config = dynamic_cast<const cache::StaticKVCacheConfig *>(cache_config)) {
         max_batch_size = static_config->max_batch_size();
     } else if (auto paged_config = dynamic_cast<const cache::PagedKVCacheConfig *>(cache_config)) {
-        max_batch_size = paged_config->num_blocks();
+        // Paged row 0 is the initial state; even a single block needs a writable row.
+        max_batch_size = std::max<size_t>(2, paged_config->num_blocks());
     }
     const auto &dtype = model_config_->get_dtype();
     cache_vec.reserve(num_layers * 2);
