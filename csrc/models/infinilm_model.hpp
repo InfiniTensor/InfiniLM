@@ -93,10 +93,13 @@ public:
         return model_config_;
     }
 
-    // Opt in only when all request state touched by prepare lives in the
-    // ordinary ForwardContext KV caches. Recurrent/vision/MLA models must
-    // provide their own write-set contract before graph preparation is enabled.
+    // Opt in only if the compiler can restore all KV and recurrent writes.
     virtual bool supports_kv_only_prepare() const { return false; }
+
+    // Extra pools share the recurrent row indices for snapshots and graph preparation.
+    virtual std::vector<infinilm::runtime::Tensor> recurrent_state_pools() const {
+        return {};
+    }
 
     void process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
     // Validation consumes worker-owned values; no implicit rank/config snapshot.

@@ -305,14 +305,13 @@ class InferEngine(_infinilm.InferEngine):
         # InternLM3's config.json has eos_token_id=2, while
         # generation_config.json has eos_token_id=[2, 128131].
         # Following this priority ensures we always get the authoritative value.
-        eos_token_id = (
-            self.hf_generation_config.get("eos_token_id")
-            or self.hf_config.get("eos_token_id")
-            or []
-        )
-        if isinstance(eos_token_id, int):
-            eos_token_id = [eos_token_id]
-        return eos_token_id
+        for config in (self.hf_generation_config, self.hf_config):
+            eos_token_id = config.get("eos_token_id")
+            if isinstance(eos_token_id, int):
+                return [eos_token_id]
+            if eos_token_id:
+                return eos_token_id
+        return []
 
     def __call__(self, *args, **kwargs):
         return self.forward(*args, **kwargs)

@@ -1157,25 +1157,22 @@ void RankWorker::thread_loop() {
                 try {
                     runtime_->assertOwnerThread();
                     const auto [src_row, dst_row] = local_mamba_copy;
-                    const size_t n = std::min(forward_context_.ssm_state_vec.size(),
-                                              forward_context_.conv_state_vec.size());
-                    for (size_t layer = 0; layer < n; ++layer) {
-                        // Non-mamba layers hold default-constructed (empty)
-                        // entries in these vectors; operator-> on them would
-                        // dereference a null impl. Copy only live pools.
-                        const auto &ssm = forward_context_.ssm_state_vec[layer];
-                        const auto &conv = forward_context_.conv_state_vec[layer];
-                        if (!ssm || !conv) {
-                            continue;
+                    // Snapshot and restore every pool indexed by the same request row.
+                    const auto copy_rows = [&](const auto &pools) {
+                        for (const auto &pool : pools) {
+                            if (!pool) {
+                                continue;
+                            }
+                            if (src_row >= pool->size(0) || dst_row >= pool->size(0)) {
+                                throw std::out_of_range("Recurrent snapshot row is out of range.");
+                            }
+                            pool->narrow({{0, dst_row, 1}})
+                                ->copy_from(*runtime_, pool->narrow({{0, src_row, 1}}));
                         }
-                        // dst_row <- src_row: copy_from reads its argument.
-                        // Tensor holds TensorImpl; narrow/copy_from live on
-                        // the impl (operator->), matching the model code.
-                        ssm->narrow({{0, dst_row, 1}})
-                            ->copy_from(ssm->narrow({{0, src_row, 1}}));
-                        conv->narrow({{0, dst_row, 1}})
-                            ->copy_from(conv->narrow({{0, src_row, 1}}));
-                    }
+                    };
+                    copy_rows(forward_context_.ssm_state_vec);
+                    copy_rows(forward_context_.conv_state_vec);
+                    copy_rows(model_->recurrent_state_pools());
                     runtime_->syncStream();
                 } catch (...) {
                     fail("copy_mamba_state", std::current_exception());

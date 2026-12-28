@@ -71,7 +71,8 @@ public:
                backends::AttentionBackend attention_backend,
                const layers::moe::EPConfig &ep_config);
     infinilm::runtime::Tensor forward(const infinilm::InfinilmModel::Input &input,
-                                      const global_state::ForwardContext &forward_context) const;
+                                      const global_state::ForwardContext &forward_context,
+                                      bool static_cache) const;
 
 private:
     size_t routing_channels_;
