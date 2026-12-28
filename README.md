@@ -4,11 +4,11 @@
 
 本项目是基于 [`InfiniCore`](https://github.com/InfiniTensor/InfiniCore) 的推理引擎。
 
-当前版本依赖[`InfiniCore v0.2.9`](https://github.com/InfiniTensor/InfiniCore/releases/tag/v0.2.9)版本。
+本分支使用 `third_party/InfiniCore` 固定的版本。天数 ivcore11 请按[构建说明](docs/iluvatar.md)安装，包含 DeepSeek V4 融合内核。
 
 ## 使用方式
 #### 一、编译并安装 `InfiniCore`
-编译并安装 `InfiniCore`， 详情见 InfiniCore的 [`README`](https://github.com/InfiniTensor/InfiniCore) :
+克隆本分支后，按 [InfiniCore 构建说明](third_party/InfiniCore/README.md)安装子模块中的版本。
 
 - 注意根据提示设置好 `INFINI_ROOT` 环境变量（默认为 `$HOME/.infini`）
 - 根据硬件平台，选择 xmake 构建配置
@@ -23,7 +23,7 @@
     由于仓库中含有子模块，所以在克隆时请添加 `--recursive` 或 `--recurse-submodules`，如：
 
     ```shell
-    git clone --recursive https://github.com/InfiniTensor/InfiniLM.git
+    git clone --recursive -b optimize-iluvatar-inference https://github.com/InfiniTensor/InfiniLM.git
     ```
 
     或者在普通克隆后进行更新：
