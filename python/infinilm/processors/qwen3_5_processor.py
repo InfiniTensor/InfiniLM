@@ -11,8 +11,11 @@ from .recurrent_inputs import append_recurrent_state_inputs
 
 
 class Qwen35Processor(BasicLLMProcessor):
+    _model_name = "Qwen3.5"
+
     def __init__(self, model_dir_path: str):
         self.pixel_values_dtype = None
+        self.image_min_pixels = 3136
         config_path = os.path.join(model_dir_path, "config.json")
         if os.path.exists(config_path):
             with open(config_path, "r") as f:
@@ -59,14 +62,16 @@ class Qwen35Processor(BasicLLMProcessor):
             )
 
         if self.processor is None:
-            raise RuntimeError("Qwen3.5 multimodal processor is not available")
+            raise RuntimeError(
+                f"{self._model_name} multimodal processor is not available"
+            )
 
         media_kwargs = {}
         if images:
             media_kwargs["images"] = images
             images_kwargs = dict(kwargs.pop("images_kwargs", {}) or {})
             image_size = dict(images_kwargs.get("size", {}) or {})
-            image_size.setdefault("shortest_edge", 3136)
+            image_size.setdefault("shortest_edge", self.image_min_pixels)
             image_size.setdefault("longest_edge", 2000000)
             images_kwargs["size"] = image_size
             kwargs["images_kwargs"] = images_kwargs
@@ -151,7 +156,7 @@ class Qwen35Processor(BasicLLMProcessor):
                     normalized_content.append({"type": "video"})
                 else:
                     raise NotImplementedError(
-                        f"Unsupported Qwen3.5 content type: {item_type}"
+                        f"Unsupported {self._model_name} content type: {item_type}"
                     )
 
             normalized_conversation.append(
@@ -240,7 +245,9 @@ class Qwen35Processor(BasicLLMProcessor):
         if bounds.ndim == 3 and bounds.shape[0] == 1:
             bounds = bounds.squeeze(0)
         if bounds.ndim != 2 or bounds.shape[-1] != 2:
-            raise RuntimeError("Qwen3.5 image_bound must have shape [num_images, 2]")
+            raise RuntimeError(
+                f"{self._model_name} image_bound must have shape [num_images, 2]"
+            )
         return bounds.to(dtype=torch.int64)
 
     def _mrope_position_metadata(self, req):
@@ -252,7 +259,9 @@ class Qwen35Processor(BasicLLMProcessor):
             return None
         grids = self._as_grid_list(processed_inputs["image_grid_thw"])
         if len(grids) != bounds.shape[0]:
-            raise RuntimeError("Qwen3.5 image grid count does not match image bounds")
+            raise RuntimeError(
+                f"{self._model_name} image grid count does not match image bounds"
+            )
         return bounds, grids
 
     def _compute_mrope_delta(self, req) -> int:
@@ -269,7 +278,7 @@ class Qwen35Processor(BasicLLMProcessor):
             start = int(bound[0].item())
             end = int(bound[1].item())
             if start < cursor or end < start or end > seq_len:
-                raise RuntimeError("Qwen3.5 image_bound is invalid")
+                raise RuntimeError(f"{self._model_name} image_bound is invalid")
 
             text_len = start - cursor
             if text_len > 0:
@@ -285,7 +294,7 @@ class Qwen35Processor(BasicLLMProcessor):
                 or grid_w % self.spatial_merge_size != 0
             ):
                 raise RuntimeError(
-                    "Qwen3.5 image grid must be divisible by spatial_merge_size"
+                    f"{self._model_name} image grid must be divisible by spatial_merge_size"
                 )
             llm_grid_h = grid_h // self.spatial_merge_size
             llm_grid_w = grid_w // self.spatial_merge_size
@@ -353,7 +362,9 @@ class Qwen35Processor(BasicLLMProcessor):
                 + current_pos
             )
             if temporal_pos.numel() != end - start:
-                raise RuntimeError("Qwen3.5 image token span does not match image grid")
+                raise RuntimeError(
+                    f"{self._model_name} image token span does not match image grid"
+                )
             full_pos[:, start:end] = torch.stack(
                 [temporal_pos, height_pos, width_pos], dim=0
             )
@@ -377,23 +388,30 @@ class Qwen35Processor(BasicLLMProcessor):
 
         from .. import _core as infinicore
 
+        if not scheduler_output.is_prefill:
+            # All three M-RoPE axes advance together after the visual prefix.
+            positions = [
+                req.get_total_length() - 1 + self._mrope_delta(req)
+                for req in scheduler_output.scheduled_requests
+            ]
+            if positions:
+                model_inputs["position_ids"] = infinicore.from_list(
+                    [positions] * 3, dtype=infinicore.int64
+                )
+            return
+
         position_chunks = []
         for req in scheduler_output.scheduled_requests:
-            if scheduler_output.is_prefill:
-                self._update_request_mrope_delta(req)
-                num_cached = req.num_local_cached_tokens
-                compute_len = (
-                    req.num_scheduled_tokens
-                    if req.num_scheduled_tokens is not None
-                    else len(req.get_input_tokens()) - num_cached
-                )
-                position_chunks.append(
-                    self._build_mrope_position_ids(req, num_cached, compute_len)
-                )
-            else:
-                current_position = req.get_total_length() - 1 + self._mrope_delta(req)
-                pos = torch.tensor([current_position], dtype=torch.int64)
-                position_chunks.append(pos.view(1, 1).expand(3, -1))
+            self._update_request_mrope_delta(req)
+            num_cached = req.num_local_cached_tokens
+            compute_len = (
+                req.num_scheduled_tokens
+                if req.num_scheduled_tokens is not None
+                else len(req.get_input_tokens()) - num_cached
+            )
+            position_chunks.append(
+                self._build_mrope_position_ids(req, num_cached, compute_len)
+            )
 
         if position_chunks:
             model_inputs["position_ids"] = infinicore.from_torch(
@@ -441,7 +459,7 @@ class Qwen35Processor(BasicLLMProcessor):
             bounds = processed_inputs.get("image_bound")
             if grid_thw is None or bounds is None:
                 raise RuntimeError(
-                    "Qwen3.5 image input requires image_grid_thw and image_bound"
+                    f"{self._model_name} image input requires image_grid_thw and image_bound"
                 )
 
             grids = self._as_grid_list(grid_thw)
@@ -453,16 +471,16 @@ class Qwen35Processor(BasicLLMProcessor):
                 bounds = bounds.squeeze(0)
             if bounds.ndim != 2 or bounds.shape[-1] != 2:
                 raise RuntimeError(
-                    "Qwen3.5 image_bound must have shape [num_images, 2]"
+                    f"{self._model_name} image_bound must have shape [num_images, 2]"
                 )
             if len(pixels) != len(grids) or len(pixels) != bounds.shape[0]:
-                raise RuntimeError("Qwen3.5 image input count mismatch")
+                raise RuntimeError(f"{self._model_name} image input count mismatch")
 
             num_cached = req.num_local_cached_tokens
             partial_cached = (bounds[:, 0] < num_cached) & (bounds[:, 1] > num_cached)
             if partial_cached.any().item():
                 raise RuntimeError(
-                    "Qwen3.5 does not support partially cached image spans"
+                    f"{self._model_name} does not support partially cached image spans"
                 )
 
             for image_idx, (pixel, grid) in enumerate(zip(pixels, grids)):
@@ -477,7 +495,9 @@ class Qwen35Processor(BasicLLMProcessor):
             if len(pixel_values) != len(image_grid_thw) or len(pixel_values) != len(
                 image_bound
             ):
-                raise RuntimeError("Qwen3.5 multimodal input count mismatch")
+                raise RuntimeError(
+                    f"{self._model_name} multimodal input count mismatch"
+                )
             pixel_values = [
                 infinicore.from_torch(
                     (t if isinstance(t, torch.Tensor) else torch.as_tensor(t)).to(
@@ -528,7 +548,7 @@ class Qwen35Processor(BasicLLMProcessor):
 
             if image_idx >= len(image_ids):
                 raise RuntimeError(
-                    "The number of Qwen3.5 image token spans exceeds image inputs"
+                    f"The number of {self._model_name} image token spans exceeds image inputs"
                 )
             mm_token_index_list.append(
                 {
@@ -541,6 +561,6 @@ class Qwen35Processor(BasicLLMProcessor):
 
         if image_idx != len(image_ids):
             raise RuntimeError(
-                "The number of Qwen3.5 image token spans does not match image inputs"
+                f"The number of {self._model_name} image token spans does not match image inputs"
             )
         return mm_token_index_list

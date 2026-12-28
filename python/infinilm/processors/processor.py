@@ -79,6 +79,7 @@ _BUILTIN_PROCESSORS = {
     "mistral": ("sentencepiece_processor", "MistralProcessor"),
     "qwen3_5": ("qwen3_5_processor", "Qwen35Processor"),
     "qwen3_5_moe": ("qwen3_5_processor", "Qwen35Processor"),
+    "qwen4_moe": ("qwen4_processor", "Qwen4Processor"),
     "qwen3_next": ("qwen3_next_processor", "Qwen3NextProcessor"),
     "videonsa": ("videonsa_processor", "VideoNSAProcessor"),
 }

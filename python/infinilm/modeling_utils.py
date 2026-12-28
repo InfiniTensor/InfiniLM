@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import glob
 import json
+import logging
 import math
 import os
 import re
@@ -13,6 +14,8 @@ from tqdm import tqdm
 
 from . import _core as infinicore
 from ._safetensors_mmap import SafeTensorsMmap
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     import torch
@@ -304,6 +307,17 @@ def load_model_state_dict_by_file(
     already_loaded_keys = []
     embed_tokens_torch_unscaled = None
     remapper = _WEIGHT_REMAPPER.get(model_type)
+    if remapper is _remap_qwen4_moe:
+        text_config = model.hf_config.get("text_config", model.hf_config)
+        if text_config.get("indexer_n_heads"):
+            logger.warning(
+                "Qwen4 uses dense attention and skips the QSA indexer weights "
+                "(indexer_budget=%s, indexer_compress_ratio=%s). "
+                "Long contexts can attend to additional tokens and produce "
+                "different outputs from sparse attention.",
+                text_config.get("indexer_budget"),
+                text_config.get("indexer_compress_ratio"),
+            )
     is_qwen35 = remapper in (_remap_qwen3_5, _remap_qwen3_5_moe)
     is_baichuan2 = remapper is _remap_baichuan and _is_baichuan2(model.hf_config)
     tie_embedding_key = (
@@ -329,6 +343,7 @@ def load_model_state_dict_by_file(
                 _remap_qwen3_5,
                 _remap_qwen3_5_moe,
                 _remap_clover_moe,
+                _remap_qwen4_moe,
                 _remap_kimi_k3,
             )
             or (
@@ -1335,6 +1350,49 @@ def _remap_clover_moe(state_dict, config, *, defer_tie=False):
     return _remap_qwen3_5_moe(state_dict, wrapped, defer_tie=defer_tie)
 
 
+def _remap_qwen4_moe(state_dict, config, *, defer_tie=False):
+    """Adapt Qwen4-MoE hyper-connection weights and packed experts."""
+    state_dict = _remap_qwen3_5_moe(state_dict, config, defer_tie=defer_tie)
+
+    text_config = config.get("text_config", config)
+    hc_count = text_config.get("hc_count", 4)
+    hidden_size = text_config.get("hidden_size", 2048)
+    ple_norms = (
+        ".ple.norm_key.weight",
+        ".ple.norm_query.weight",
+        ".ple.norm_conv.weight",
+    )
+    remapped = {}
+    for key, tensor in state_dict.items():
+        if key.startswith("model.language_model."):
+            key = "model." + key[len("model.language_model.") :]
+        # The shared remapper already removes MTP. Dense attention consumes
+        # the regular Q/K/V projections but has no QSA block selector.
+        if ".self_attn.indexer." in key:
+            continue
+
+        # PLE keeps checkpoint deltas because its gate adds one in FP32.
+        hc_norm = key.endswith("hc_norm.weight")
+        if hc_norm:
+            tensor = _offset_qwen_norm_weight(tensor)
+        if (hc_norm or key.endswith(ple_norms)) and tuple(tensor.shape) == (
+            hc_count * hidden_size,
+        ):
+            prefix = key.removesuffix(".weight")
+            for group in range(hc_count):
+                start = group * hidden_size
+                part = (
+                    tensor.narrow(0, start, hidden_size)
+                    if hasattr(tensor, "narrow")
+                    else tensor[start : start + hidden_size]
+                )
+                remapped[f"{prefix}_{group}.weight"] = part.contiguous()
+        else:
+            remapped[key] = tensor
+
+    return remapped
+
+
 _WEIGHT_REMAPPER = {
     "glm4": _remap_glm4,
     "chatglm": _remap_chatglm,
@@ -1345,6 +1403,7 @@ _WEIGHT_REMAPPER = {
     "qwen3_5": _remap_qwen3_5,
     "qwen3_5_moe": _remap_qwen3_5_moe,
     "clover_moe": _remap_clover_moe,
+    "qwen4_moe": _remap_qwen4_moe,
     "qwen3_next": _remap_qwen3_next,
     "kimi_k3": _remap_kimi_k3,
 }
