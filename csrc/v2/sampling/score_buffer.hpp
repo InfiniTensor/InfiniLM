@@ -1,26 +1,43 @@
 #pragma once
 #include "../../runtime/runtime.hpp"
+#include "../../runtime/tensor.hpp"
+#include "../../runtime/utils.hpp"
 #include "types.hpp"
 #include <algorithm>
 #include <stdexcept>
 
 namespace infinilm::v2::sampling {
 
-// One reusable pinned destination per in-flight execution slot. The sampler
-// enqueues its copies before the rank's ID copy and completion event.
+// Keep both ends of the score transfer alive through ticket completion.
 class ScoreBuffer {
-    std::shared_ptr<runtime::Memory> host_;
+    std::shared_ptr<runtime::Memory> host_, device_;
     std::vector<SamplingRow> rows_;
     int width_{};
 
 public:
-    void prepare(runtime::Runtime &rt, const std::vector<SamplingRow> &rows, int width) {
+    void prepare(runtime::Runtime &rt, const std::vector<SamplingRow> &rows, int width,
+                 std::optional<runtime::Tensor> &values, std::optional<runtime::Tensor> &ids) {
         const size_t bytes = rows.size() * ((3 + width) * sizeof(float) + width * sizeof(int32_t));
         if (!host_ || host_->size() < bytes) {
             host_ = rt.allocatePinnedHostMemory(bytes);
         }
+        if (!device_ || device_->size() < bytes) {
+            device_ = rt.allocateMemory(bytes);
+        }
         rows_ = rows;
         width_ = width;
+        const auto n = static_cast<size_t>(width);
+        values = runtime::Tensor::from_blob(device_->data(), {rows.size(), 3 + n},
+                                            runtime::DataType::kFloat32, rt.device(), device_);
+        if (width) {
+            ids = runtime::Tensor::from_blob(device_->data() + values.value()->nbytes(), {rows.size(), n},
+                                             runtime::DataType::kInt32, rt.device(), device_);
+        }
+    }
+    void download(runtime::Runtime &rt) {
+        const size_t bytes = rows_.size() * ((3 + width_) * sizeof(float) + width_ * sizeof(int32_t));
+        INFINILM_CHECK_ERROR(infini::rt::runtime::MemcpyAsync(host_->data(), device_->data(), bytes,
+                                                              infini::rt::runtime::kMemcpyDeviceToHost, rt.stream()));
     }
     float *values() { return reinterpret_cast<float *>(host_->data()); }
     int32_t *ids() { return reinterpret_cast<int32_t *>(values() + rows_.size() * (width_ + 3)); }

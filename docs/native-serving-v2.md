@@ -466,22 +466,22 @@ also overrides launcher `--ignore-eos`. The V2 output fallback is
 over `max_tokens`. This is not a claim of support for arbitrary SGLang stop
 strings, stop token lists, penalties, or sampling extensions.
 
-If neither the optional Hygon sampler nor a native InfiniOps sampling provider is
+If neither `SampleFromLogits` nor `TopKTopPSamplingFromLogits` is
 available for the device, V2 logs a startup warning and uses greedy decoding
 when no sampling values are specified. Explicit non-greedy sampling
 settings return HTTP 400 before admission; they do not stop the scheduler.
 
-### Hygon rollout sampling and output logprobs
+### Rollout sampling and output logprobs
 
-Build the optional provider inside the same DTK/PyTorch environment as the
-server. Install the matching InfiniOps headers before building V2. For an
-out-of-tree build, expose the library to the server **and its rank workers**:
+Build InfiniOps with `WITH_TORCH=ON` and `WITH_HYGON=ON` or `WITH_NVIDIA=ON`.
+Include `sample_from_logits` in selective operator builds. Install matching
+headers and libraries before building V2. No separate sampler library is
+required. V2 checks device dispatch for score support; the existing ID-only
+sampling path remains available when the scored operator is absent.
 
 ```bash
-# In the InfiniOps checkout
-bash providers/hygon_sampling/build.sh
-export INFINI_HCU_SAMPLING_LIBRARY="$PWD/libinfiniops_hcu_sampling.so"
-python -m pytest -q tests/test_hygon_sampling_provider.py
+# In the InfiniOps checkout with Python bindings (or use --devices nvidia)
+python -m pytest -q tests/test_sample_from_logits.py --devices hygon
 # Start V2 normally, then from InfiniLM:
 python test/native/v2/sampling_http.py --base-url http://127.0.0.1:30000
 ```
@@ -512,15 +512,15 @@ Example SGLang-style `POST /v1/chat/completions` body:
   1–256. Ordinary sampling allows unrestricted `top_k: -1`. The optional
   signed 64-bit seed controls draws by output position, not batch order.
   Different batch shapes and prefix reuse can still change low-precision logits.
-- The Hygon provider runs on the executor stream after forward graph replay.
-  Build it with the DTK HIP compiler (`hipcc`). Temperature-only batches
+- The sampler runs on the executor stream after forward graph replay.
+  Temperature-only batches
   without top candidates sample in token-ID order without sorting. This
   changes the mapping from seed to token compared with older providers, not
   the intended distribution. Mixed batches preserve that order for unrestricted
   draws even when other rows require sorting.
-- With an execution ticket and the async provider, compact logprobs are copied
-  to pinned host buffers and collected at the existing completion event. Older
-  providers and calls without tickets return scores synchronously. Unscored
+- With an execution ticket, V2 copies compact scores and candidate IDs to
+  pinned host memory and collects them at the existing completion event.
+  Calls without tickets return scores synchronously. Unscored
   greedy requests keep the original fast path.
 
 For tokenized prompts, `POST /generate` accepts a **single**, non-streaming
