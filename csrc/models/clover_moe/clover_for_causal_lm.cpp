@@ -130,6 +130,9 @@ std::shared_ptr<config::ModelConfig> create_clover_config(std::shared_ptr<config
     if (json.at("model_type") != "clover_moe" || json.at("block_size") != 32 || json.at("linear_key_head_dim") != 128 || json.at("linear_value_head_dim") != 128 || json.at("linear_conv_kernel_dim") != 4 || json.at("num_experts") != 256 || json.at("num_experts_per_tok") != 8) {
         throw std::invalid_argument("Unsupported Clover architecture.");
     }
+    // Clover masks and caches routed experts separately. Its shared MLP must
+    // remain available for every token, including diffusion preview steps.
+    json["fuse_shared_expert_into_routed"] = false;
     json["norm_topk_prob"] = true;
     json["position_id_axes"] = 1;
     json["rope_parameters"]["mrope_section"] = {16, 8, 8};

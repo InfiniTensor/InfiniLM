@@ -1,6 +1,7 @@
 #include "cuda_fused_moe_runner.hpp"
 
 #include "../../../execution/submit.hpp"
+#include "runtime/dtype.hpp"
 #include "runtime/runtime.hpp"
 #include <base/moe_decode_dense.h>
 
@@ -38,10 +39,14 @@ bool CudaFusedMoeRunner::can_fuse_decode(const DispatchOutput &dispatch_output,
     const auto &topk_output = dispatch_output.topk_output;
     const auto &ids = topk_output.topk_ids;
     const auto &topk_weights = topk_output.topk_weights;
+    // CUDA MoeDecodeDense stages one FP16/BF16 hidden row in shared memory.
+    constexpr size_t max_shared_bytes = 48 * 1024;
     return fused_decode_ && weights.has_packed_dense_weights()
         && !weights.packed_b13 && !weights.packed_b2 && !dispatch_output.expert_map
         && hidden_states && ids && topk_weights && hidden_states->ndim() == 2
         && !infini::ops::MoeDecodeDense::active_implementation_indices(hidden_states->device().type()).empty()
+        && (hidden_states->dtype() == runtime::DataType::kFloat16 || hidden_states->dtype() == runtime::DataType::kBFloat16)
+        && hidden_size_ <= max_shared_bytes / runtime::dsize(hidden_states->dtype())
         && hidden_states->size(0) > 0 && hidden_states->size(0) <= 16
         && hidden_states->size(1) == hidden_size_ && hidden_size_ % 256 == 0
         && intermediate_size_per_partition_ % 256 == 0
