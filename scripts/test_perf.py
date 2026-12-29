@@ -117,8 +117,17 @@ class ImageCollector:
 
 
 async def benchmark_user(
-    client, semaphore, queue, results, user_id, verbose, image_collector=None
+    client,
+    semaphore,
+    queue,
+    results,
+    user_id,
+    verbose,
+    image_collector=None,
+    *,
+    request_usage=True,
 ):
+    options = {"stream_options": {"include_usage": True}} if request_usage else {}
     while True:
         async with semaphore:
             task_id = await queue.get()
@@ -154,13 +163,20 @@ async def benchmark_user(
                     model=MODEL,
                     messages=messages,
                     stream=True,
+                    **options,
                 )
 
                 first_token_time = None
-                total_tokens = 0
+                usage_tokens = None
                 answer_chunks = []
 
                 async for chunk in stream:
+                    usage = getattr(chunk, "usage", None)
+                    if (
+                        usage is not None
+                        and getattr(usage, "completion_tokens", None) is not None
+                    ):
+                        usage_tokens = usage.completion_tokens
                     if not chunk.choices:
                         continue
                     delta = chunk.choices[0].delta.content
@@ -168,10 +184,12 @@ async def benchmark_user(
                         if first_token_time is None:
                             first_token_time = time.time()
                         answer_chunks.append(delta)
-                        total_tokens += 1
-                    if chunk.choices[0].finish_reason is not None:
-                        break
 
+                # Usage can follow `finish_reason`. Without it, the number of
+                # nonempty content chunks is only an estimate.
+                total_tokens = (
+                    usage_tokens if usage_tokens is not None else len(answer_chunks)
+                )
                 end_time = time.time()
 
                 ttft = first_token_time - start_time if first_token_time else None
@@ -214,7 +232,7 @@ async def benchmark_user(
                 queue.task_done()
 
 
-async def run_benchmark(verbose=False, image_collector=None):
+async def run_benchmark(verbose=False, image_collector=None, *, request_usage=True):
     client = AsyncOpenAI(base_url=API_URL, api_key="default")
     semaphore = asyncio.Semaphore(CONCURRENCY)
     queue = asyncio.Queue()
@@ -227,7 +245,14 @@ async def run_benchmark(verbose=False, image_collector=None):
     users = [
         asyncio.create_task(
             benchmark_user(
-                client, semaphore, queue, results, user_id, verbose, image_collector
+                client,
+                semaphore,
+                queue,
+                results,
+                user_id,
+                verbose,
+                image_collector,
+                request_usage=request_usage,
             )
         )
         for user_id in range(CONCURRENCY)
@@ -237,6 +262,12 @@ async def run_benchmark(verbose=False, image_collector=None):
     await queue.join()
     await asyncio.gather(*users)
     end_time = time.time()
+
+    if not results:
+        raise RuntimeError(
+            "All benchmark requests failed. Use `--verbose` to see request errors. "
+            "If the server rejects `stream_options`, use `--no-stream-options`."
+        )
 
     total_elapsed_time = end_time - start_time
     tokens_list = [r[0] for r in results if r and r[0] is not None]
@@ -274,7 +305,10 @@ async def run_benchmark(verbose=False, image_collector=None):
     print(sep)
     print(f"{'Average latency':<{width_label}}: {avg_latency:.2f} s")
     print(f"{'Average TTFT':<{width_label}}: {avg_ttft:.2f} s")
-    print(f"{'Avg time per token':<{width_label}}: {avg_ms_per_token:.2f} ms/token")
+    per_token = (
+        f"{avg_ms_per_token:.2f} ms/token" if avg_ms_per_token is not None else "N/A"
+    )
+    print(f"{'Avg time per token':<{width_label}}: {per_token}")
     print(
         f"{'Avg Token generation speed':<{width_label}}: {avg_tokens_per_second:.2f} tokens/s"
     )
@@ -283,6 +317,12 @@ async def run_benchmark(verbose=False, image_collector=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--verbose", action="store_true")
+    parser.add_argument(
+        "--no-stream-options",
+        action="store_true",
+        help="Omit stream_options for older servers. Without usage, token counts "
+        "are estimated from content chunks.",
+    )
     parser.add_argument("--image-dir", type=str, default=None)
     parser.add_argument("--mm-port", type=str, default=None)
     parser.add_argument("--api-url", type=str, default="127.0.0.1:8000")
@@ -296,4 +336,8 @@ if __name__ == "__main__":
     if args.image_dir is not None:
         image_collector = ImageCollector(args.image_dir, port=args.mm_port)
 
-    asyncio.run(run_benchmark(args.verbose, image_collector))
+    asyncio.run(
+        run_benchmark(
+            args.verbose, image_collector, request_usage=not args.no_stream_options
+        )
+    )
