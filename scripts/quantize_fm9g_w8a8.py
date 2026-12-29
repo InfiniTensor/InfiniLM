@@ -119,4 +119,3 @@ if __name__ == "__main__":
     if not args.source or not args.output:
         parser.error("Provide SOURCE OUTPUT or set BF16_MODEL and W8_MODEL")
     convert(args.source, args.output, args.reference)
-
