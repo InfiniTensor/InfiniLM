@@ -369,6 +369,7 @@ struct BatchMetadata {
     bool uniform_decode_positions{};
     std::optional<CompressedStoreRows> c4_prefill_store;
     bool pack_mhc_prefill{};
+    bool tile_short_mhc{};
     Tensor packed_decode_metadata;
     bool fresh_swa_only{};
     bool short_context_engine{};
@@ -770,7 +771,11 @@ BatchMetadata make_batch(Runtime &rt, bool packed_int4_, const InfinilmModel::In
                              && !input.mtp_graph_direct_commit && rows >= 128
                              && env_enabled("INFINILM_DSV4_COMPACT_PREFILL_STORE")
                              && !env_enabled("INFINILM_DSV4_STAGE_MTP_C128");
-    if (fresh_mtp || packed_prefill_store) {
+    bool short_prefill = ordinary_graph && !packed_int4_ && !packed_decode && !classic_mtp_target && !is_mtp
+                      && !input.rollback_v4_cache && !input.mtp_scratch_step && !input.mtp_graph_direct_commit
+                      && rows == 2048 && query_offsets.size() == 17
+                      && env_enabled("INFINILM_DSV4_PREFILL_16X128");
+    if (fresh_mtp || packed_prefill_store || short_prefill) {
         const auto fresh = [&](const auto *pos) {
             bool ok = true;
             for_each_request(query_offsets, [&](const RequestRows &part) {
@@ -784,6 +789,9 @@ BatchMetadata make_batch(Runtime &rt, bool packed_int4_, const InfinilmModel::In
                              : fresh(reinterpret_cast<const int32_t *>(positions->data()));
         fresh_mtp = fresh_mtp && valid;
         packed_prefill_store = packed_prefill_store && valid;
+        // With 16 spans totalling 2048 rows, the fresh check (each >= 128)
+        // implies exactly 128 rows per request and a zero starting position.
+        short_prefill = short_prefill && valid;
     }
     const bool optimize_prefill = fresh_mtp || (!packed_int4_ && !packed_decode && !classic_mtp_target && !is_mtp);
     const bool bucket_pages = ordinary_graph && packed_decode && !classic_mtp_target && !is_mtp
@@ -1037,6 +1045,15 @@ BatchMetadata make_batch(Runtime &rt, bool packed_int4_, const InfinilmModel::In
         if (batch.fresh_short_reduce) {
             batch.scatter_attn_prefill = false;
         }
+    }
+    if (short_prefill) {
+        // Preserve FP32 reduction and truncation. Combine independent rows
+        // while keeping attention indices and cache updates request-local.
+        batch.fresh_short_reduce = true;
+        batch.scatter_attn_prefill = false;
+        batch.packed_compressor_projection = true;
+        batch.tile_short_mhc = env_enabled("INFINILM_DSV4_SHORT_MHC_TILES");
+        batch.pack_mhc_prefill = batch.pack_mhc_prefill || batch.tile_short_mhc;
     }
     // Eager Iluvatar prompts share token-local projection launches. Keep
     // offset-dependent cache updates and sparse lengths request-local.
@@ -2104,7 +2121,7 @@ HyperConnectionMix run_mhc(Runtime &rt, bool packed_int4_, const Tensor &x, cons
             submit_mix(x, out.activation, out.post, out.combination);
             return out;
         }
-        if (batch.fresh_short_pack && rows % 1024 == 0) {
+        if ((batch.fresh_short_pack || batch.tile_short_mhc) && rows % 1024 == 0) {
             for (size_t offset = 0; offset < rows; offset += 1024) {
                 const RequestRows part{offset, 1024};
                 submit_mix(part.slice(x), part.slice(out.activation),
