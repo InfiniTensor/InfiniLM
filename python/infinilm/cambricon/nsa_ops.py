@@ -1,10 +1,15 @@
-"""InfiniOps Python interface bound directly to InfiniLM VideoNSA's sibling libvideonsa.so."""
+"""Bindings to the bundled VideoNSA BANG kernels. See examples/cambricon/mamba_videonsa."""
+
 import ctypes
 from pathlib import Path
+
 import torch
 from torch.nn import functional as F
 
-_SO_PATH = Path(__file__).resolve().parents[3]/"examples/cambricon/mamba_videonsa/libvideonsa.so"
+_SO_PATH = (
+    Path(__file__).resolve().parents[3]
+    / "examples/cambricon/mamba_videonsa/libvideonsa.so"
+)
 _LIB = ctypes.CDLL(str(_SO_PATH))
 
 _qpack = _LIB.pack_query
@@ -26,12 +31,6 @@ _GEOMETRY = {}
 _STREAM_POOLS = {}
 
 
-class NsaSelectBlockTables:
-    @staticmethod
-    def active_implementation_indices(device_type: str):
-        return [0] if device_type == "cambricon" else []
-
-
 def _masks(device, t0: int, r: int, c: int):
     key = (device, t0, r, c)
     cached = _GEOMETRY.get(key)
@@ -43,7 +42,9 @@ def _masks(device, t0: int, r: int, c: int):
     return cached
 
 
-def nsa_select_block_tables(q, k, lse, scale: float, tables, ctx, stream=None, implementation_index: int = 0):
+def nsa_select_block_tables(
+    q, k, lse, scale: float, tables, ctx, stream=None, implementation_index: int = 0
+):
     t, h, d = q.shape
     c, hk, _ = k.shape
     assert h == 64 and hk == 4 and d == 128 and c >= 32 and implementation_index == 0
@@ -59,21 +60,26 @@ def nsa_select_block_tables(q, k, lse, scale: float, tables, ctx, stream=None, i
             raise RuntimeError("libvideonsa.so pack_query launch failed")
         query = dest.view(hk, n * 16, d)
         work = torch.bmm(query, ks[:, :, :cut]).view(hk, n, 16, cut)
-        work.mul_(scale).sub_(lse[first : first + n].view(n, hk, 16).permute(1, 0, 2).unsqueeze(-1)).exp_()
+        work.mul_(scale).sub_(
+            lse[first : first + n].view(n, hk, 16).permute(1, 0, 2).unsqueeze(-1)
+        ).exp_()
         # Omitted columns are strictly in the future. Pad after the FP32 head reduction.
         imp = work.sum(2)
         if cut < c:
-            imp = F.pad(imp, (0,c-cut),value=0.0)
+            imp = F.pad(imp, (0, c - cut), value=0.0)
         future, current = _masks(q.device, first, n, c)
         imp.masked_fill_(future[None], 0.0).masked_fill_(current[None], 16.0)
         ids = torch.topk(imp.permute(1, 0, 2), 32, dim=-1).indices.contiguous()
-        if _pack_exact(stream, ids.data_ptr(), tables.data_ptr(), ctx.data_ptr(), first, n, t):
+        if _pack_exact(
+            stream, ids.data_ptr(), tables.data_ptr(), ctx.data_ptr(), first, n, t
+        ):
             raise RuntimeError("libvideonsa.so pack_exact launch failed")
     return tables, ctx
 
 
 def nsa_parallel_selection(q, k, v, table, ctx, scale: float, concurrent: bool = True):
     import torch_mlu_ops as tmo
+
     t, h, d = q.shape
     hk = k.shape[1]
     g = h // hk
@@ -97,9 +103,21 @@ def nsa_parallel_selection(q, k, v, table, ctx, scale: float, concurrent: bool =
             st.wait_stream(parent)
         with torch.mlu.stream(st):
             tmo.single_query_cached_kv_attn(
-                qs[head], kc[head], vc[head], os_buf[head], table[head], ctx[head],
-                None, None, None, 64 * table.size(-1), -1, -1, scale,
-                out_dtype=q.dtype, compute_dtype=torch.float,
+                qs[head],
+                kc[head],
+                vc[head],
+                os_buf[head],
+                table[head],
+                ctx[head],
+                None,
+                None,
+                None,
+                64 * table.size(-1),
+                -1,
+                -1,
+                scale,
+                out_dtype=q.dtype,
+                compute_dtype=torch.float,
             )
     if concurrent:
         for st in streams:
