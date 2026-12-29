@@ -270,6 +270,7 @@ class LLMEngine:
                         model_supports_state_snapshots(hf_config)
                     ),
                     num_mamba_cache_blocks=num_mamba_cache_blocks,
+                    uniform_prefill_lengths=hf_config.get("model_type") == "mamba",
                     enable_prefix_caching=config.enable_prefix_caching,
                     nsa_owner_pool_epoch=(
                         model_engine.get_nsa_pool_epoch()
@@ -371,6 +372,7 @@ class LLMEngine:
                         model_supports_state_snapshots(hf_config)
                     ),
                     num_mamba_cache_blocks=num_mamba_cache_blocks,
+                    uniform_prefill_lengths=hf_config.get("model_type") == "mamba",
                     enable_prefix_caching=config.enable_prefix_caching,
                     nsa_owner_pool_epoch=(
                         model_engine.get_nsa_pool_epoch()
@@ -483,6 +485,7 @@ class LLMEngine:
                         model_supports_state_snapshots(hf_config)
                     ),
                     num_mamba_cache_blocks=num_mamba_cache_blocks,
+                    uniform_prefill_lengths=hf_config.get("model_type") == "mamba",
                     enable_prefix_caching=config.enable_prefix_caching,
                     nsa_owner_pool_epoch=(
                         model_engine.get_nsa_pool_epoch()
@@ -611,6 +614,7 @@ class LLMEngine:
                         model_supports_state_snapshots(hf_config)
                     ),
                     num_mamba_cache_blocks=num_mamba_cache_blocks,
+                    uniform_prefill_lengths=hf_config.get("model_type") == "mamba",
                     enable_prefix_caching=config.enable_prefix_caching,
                     nsa_owner_pool_epoch=(
                         model_engine.get_nsa_pool_epoch()

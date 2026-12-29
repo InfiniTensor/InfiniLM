@@ -113,6 +113,28 @@ class ChunkedPrefillSchedTest(unittest.TestCase):
                 self.assertTrue(all("," not in phase for phase in prefills))
             else:
                 self.assertEqual(prefills, ["P:a,b", "P:c"])
+
+    def test_uniform_prefill_defers_only_different_lengths(self):
+        # Mamba needs a rectangular scan. Equal lengths must still batch.
+        for uniform, expected in ((True, ["a", "b"]), (False, ["a", "b", "c"])):
+            with self.subTest(uniform=uniform):
+                scheduler = make_scheduler(uniform_prefill_lengths=uniform)
+                requests = [make_request("a", 8), make_request("b", 8), make_request("c", 5)]
+                for request in requests:
+                    scheduler.add_request(request)
+                batch = scheduler.schedule()
+                self.assertTrue(batch.is_prefill)
+                self.assertEqual(
+                    [r.request_id for r in batch.scheduled_requests], expected
+                )
+
+    def test_uniform_prefill_mixed_lengths_finish(self):
+        scheduler = make_scheduler(uniform_prefill_lengths=True)
+        requests = [make_request("a", 7), make_request("b", 15), make_request("c", 7)]
+        for request in requests:
+            scheduler.add_request(request)
+        self.assertTrue(run_scheduler(scheduler, requests))
+
     if _v4_profile == "dynamic_offset":
 
         def test_paged_prefill_replays_generated_tokens_after_preemption(self):
