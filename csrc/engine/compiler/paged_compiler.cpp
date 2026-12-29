@@ -732,7 +732,8 @@ void PagedCompiler::compile() {
                     }
                     bound_lengths = lengths;
                     return {lengths, lengths->data()};
-                });
+                }, runtime_.device().type() == infinilm::runtime::Device::Type::kHygon
+                   && model_config && model_config->get<std::string>("model_type") == "qwen3_moe");
                 barrier_->wait();
 
                 auto packed_qli = query_length == 2 && !draft
