@@ -1,0 +1,1005 @@
+// MLU580-X4 (mtp_613) quantization research implementation.
+// The operator harness uses mode 3 for contiguous B32/K1024 inputs.
+// Other exported modes retain their evaluation implementations.
+#include <bang.h>
+#include <cnrt.h>
+#include <stdint.h>
+
+namespace m10_qdq_mtp613_v5 {
+
+constexpr int MaxCols = 8192;
+constexpr int SingleCap = 24576;   // 24x1024 or 6x4096 or 3x8192 (keeps 816/732x1024 on ping-pong!)
+constexpr int PipeCap1024 = 17408; // 17x1024
+constexpr int PipeCapGen = 14336;  // generic ping-pong cap for H > 1024
+constexpr int DqCap = 20480;       // 20x1024 or 5x4096 or 2x8192
+constexpr int MaxTileRows = 32;
+
+// 320 KB flat NRAM arena (< 480 KB per-core NRAM on mtp_613 -> zero LDRAM spill)
+__nram__ __attribute__((aligned(128))) uint8_t nram_arena[320 * 1024];
+
+// Per-Cluster SRAM for Union1 MPU->IPU broadcast and cooperative reduction
+__mlu_shared__ __attribute__((aligned(128))) float sram_vec[MaxCols];
+__mlu_shared__ __attribute__((aligned(128))) float sram_half_max[256];
+
+struct RowSlice {
+    int first;
+    int count;
+};
+
+__mlu_func__ inline RowSlice partition_rows(int rows, int tid, int ntasks) {
+    const int base = rows / ntasks;
+    const int rem = rows % ntasks;
+    RowSlice s;
+    if (tid < rem) {
+        s.count = base + 1;
+        s.first = tid * (base + 1);
+    } else {
+        s.count = base;
+        s.first = rem * (base + 1) + (tid - rem) * base;
+    }
+    return s;
+}
+
+__mlu_func__ inline void quant_compute_core(
+    const bfloat16_t *in_ptr, const float *smooth_ptr, float *val_f32, float *mag_f32,
+    int8_t *q_ptr, float *s_ptr, float *inv_f32, int cnt, int hid) {
+    const int elems = cnt * hid;
+    __bang_bfloat162float(val_f32, const_cast<bfloat16_t *>(in_ptr), elems);
+    if (cnt == 1) {
+        __bang_mul(val_f32, val_f32, const_cast<float *>(smooth_ptr), hid);
+    } else {
+        __bang_cycle_mul(val_f32, val_f32, const_cast<float *>(smooth_ptr), elems, hid);
+    }
+    __bang_abs(mag_f32, val_f32, elems);
+    __asm__ volatile("argmax.seg.value.nram.f32 [%[dst]], [%[src]], %[size], %[h];\n\t"
+                     :
+                     : [dst] "r"(s_ptr), [src] "r"(mag_f32),
+                       [size] "r"(hid), [h] "r"(cnt));
+    __bang_mul_scalar(s_ptr, s_ptr, (float)(1.0f / 127.0f), cnt);
+    __cn_vector_rcp_f32_rn(cnt, inv_f32, s_ptr);
+    __asm__ volatile(
+        "mult.scalar.group.nram.crn.s8.f32 [%[dst]], [%[src]], [%[scalars]], %[channel], %[groups], .dstpos(0);\n\t"
+        :
+        : [dst] "r"(q_ptr), [src] "r"(val_f32), [scalars] "r"(inv_f32),
+          [channel] "r"(hid), [groups] "r"(cnt));
+    __sync_compute();
+}
+
+template <int H, int SmallTile>
+__mlu_global__ void KernelBlockSyncSmallFixed(const bfloat16_t *x, const float *channel_smooth,
+                                              int8_t *q_out, float *out_scale, int rows) {
+    if (__is_mpu()) {
+        return;
+    }
+    float *smooth = reinterpret_cast<float *>(nram_arena + 0);
+    float *val_f32 = reinterpret_cast<float *>(nram_arena + 32 * 1024);
+    bfloat16_t *in_bf16 = reinterpret_cast<bfloat16_t *>(nram_arena + 128 * 1024);
+    float *mag_f32 = reinterpret_cast<bfloat16_t *>(nram_arena + 128 * 1024) ? reinterpret_cast<float *>(nram_arena + 128 * 1024) : nullptr;
+    int8_t *out_i8 = reinterpret_cast<int8_t *>(nram_arena + 128 * 1024);
+    float *scale_f32 = reinterpret_cast<float *>(nram_arena + 224 * 1024);
+    float *inv_f32 = scale_f32 + 64;
+
+    const int first0 = taskId * SmallTile;
+    if (first0 >= rows) {
+        return;
+    }
+    const int cnt0 = (rows - first0 < SmallTile) ? (rows - first0) : SmallTile;
+    __memcpy_async(smooth, channel_smooth, H * sizeof(float), GDRAM2NRAM);
+    __memcpy_async(in_bf16, x + (size_t)first0 * H, cnt0 * H * sizeof(bfloat16_t), GDRAM2NRAM);
+    __sync_io();
+
+    for (int first = first0; first < rows; first += taskDim * SmallTile) {
+        const int cnt = (rows - first < SmallTile) ? (rows - first) : SmallTile;
+        const int elems = cnt * H;
+        if (first > first0) {
+            __memcpy_async(in_bf16, x + (size_t)first * H, elems * sizeof(bfloat16_t), GDRAM2NRAM);
+            __sync_io();
+        }
+        quant_compute_core(in_bf16, smooth, val_f32, mag_f32, out_i8, scale_f32, inv_f32, cnt, H);
+        __memcpy_async(q_out + (size_t)first * H, out_i8, elems * sizeof(int8_t), NRAM2GDRAM);
+        __memcpy_async(out_scale + first, scale_f32, cnt * sizeof(float), NRAM2GDRAM);
+    }
+    __sync_io();
+}
+
+__mlu_global__ void KernelBlockSyncSmallGen(const bfloat16_t *x, const float *channel_smooth,
+                                            int8_t *q_out, float *out_scale,
+                                            int rows, int hidden, int small_tile) {
+    if (__is_mpu()) {
+        return;
+    }
+    float *smooth = reinterpret_cast<float *>(nram_arena + 0);
+    float *val_f32 = reinterpret_cast<float *>(nram_arena + 32 * 1024);
+    bfloat16_t *in_bf16 = reinterpret_cast<bfloat16_t *>(nram_arena + 128 * 1024);
+    float *mag_f32 = reinterpret_cast<float *>(nram_arena + 128 * 1024);
+    int8_t *out_i8 = reinterpret_cast<int8_t *>(nram_arena + 128 * 1024);
+    float *scale_f32 = reinterpret_cast<float *>(nram_arena + 224 * 1024);
+    float *inv_f32 = scale_f32 + 64;
+
+    const int first0 = taskId * small_tile;
+    if (first0 >= rows) {
+        return;
+    }
+    const int cnt0 = (rows - first0 < small_tile) ? (rows - first0) : small_tile;
+    __memcpy_async(smooth, channel_smooth, hidden * sizeof(float), GDRAM2NRAM);
+    __memcpy_async(in_bf16, x + (size_t)first0 * hidden, cnt0 * hidden * sizeof(bfloat16_t), GDRAM2NRAM);
+    __sync_io();
+
+    for (int first = first0; first < rows; first += taskDim * small_tile) {
+        const int cnt = (rows - first < small_tile) ? (rows - first) : small_tile;
+        const int elems = cnt * hidden;
+        if (first > first0) {
+            __memcpy_async(in_bf16, x + (size_t)first * hidden, elems * sizeof(bfloat16_t), GDRAM2NRAM);
+            __sync_io();
+        }
+        quant_compute_core(in_bf16, smooth, val_f32, mag_f32, out_i8, scale_f32, inv_f32, cnt, hidden);
+        __memcpy_async(q_out + (size_t)first * hidden, out_i8, elems * sizeof(int8_t), NRAM2GDRAM);
+        __memcpy_async(out_scale + first, scale_f32, cnt * sizeof(float), NRAM2GDRAM);
+    }
+    __sync_io();
+}
+
+__mlu_global__ void KernelBlockSingleTile(const bfloat16_t *x, const float *channel_smooth,
+                                          int8_t *q_out, float *out_scale, int rows, int hidden) {
+    if (__is_mpu()) {
+        return;
+    }
+    const RowSlice s = partition_rows(rows, taskId, taskDim);
+    if (s.count <= 0) {
+        return;
+    }
+    float *smooth = reinterpret_cast<float *>(nram_arena + 0);
+    float *val_f32 = reinterpret_cast<float *>(nram_arena + 32 * 1024);
+    bfloat16_t *in_bf16 = reinterpret_cast<bfloat16_t *>(nram_arena + 128 * 1024);
+    float *mag_f32 = reinterpret_cast<float *>(nram_arena + 128 * 1024);
+    int8_t *out_i8 = reinterpret_cast<int8_t *>(nram_arena + 128 * 1024);
+    float *scale_f32 = reinterpret_cast<float *>(nram_arena + 224 * 1024);
+    float *inv_f32 = scale_f32 + 64;
+
+    const int elems = s.count * hidden;
+    __memcpy_async(smooth, channel_smooth, hidden * sizeof(float), GDRAM2NRAM);
+    __memcpy_async(in_bf16, x + (size_t)s.first * hidden, elems * sizeof(bfloat16_t), GDRAM2NRAM);
+    __sync_io();
+    quant_compute_core(in_bf16, smooth, val_f32, mag_f32, out_i8, scale_f32, inv_f32, s.count, hidden);
+    __memcpy_async(q_out + (size_t)s.first * hidden, out_i8, elems * sizeof(int8_t), NRAM2GDRAM);
+    __memcpy_async(out_scale + s.first, scale_f32, s.count * sizeof(float), NRAM2GDRAM);
+    __sync_io();
+}
+
+__mlu_global__ void KernelBlockPipe1024(const bfloat16_t *x, const float *channel_smooth,
+                                        int8_t *q_out, float *out_scale, int rows) {
+    if (__is_mpu()) {
+        return;
+    }
+    constexpr int H = 1024;
+    constexpr int Tile = 17;
+    const RowSlice s = partition_rows(rows, taskId, taskDim);
+    if (s.count <= 0) {
+        return;
+    }
+
+    float *smooth = reinterpret_cast<float *>(nram_arena + 0);
+    bfloat16_t *in_ping = reinterpret_cast<bfloat16_t *>(nram_arena + 4 * 1024);
+    bfloat16_t *in_pong = reinterpret_cast<bfloat16_t *>(nram_arena + 38 * 1024);
+    float *val_f32 = reinterpret_cast<float *>(nram_arena + 72 * 1024);
+    float *mag_f32 = reinterpret_cast<float *>(nram_arena + 140 * 1024);
+    int8_t *out_ping = reinterpret_cast<int8_t *>(nram_arena + 208 * 1024);
+    int8_t *out_pong = reinterpret_cast<int8_t *>(nram_arena + 225 * 1024);
+    float *scale_ping = reinterpret_cast<float *>(nram_arena + 242 * 1024);
+    float *scale_pong = scale_ping + 64;
+    float *inv_f32 = scale_ping + 128;
+
+    const int full_tiles = s.count / Tile;
+    const int tail_count = s.count % Tile;
+    const int tail_first = s.first + full_tiles * Tile;
+    const int head_count = full_tiles > 0 ? Tile : tail_count;
+
+    __memcpy_async(smooth, channel_smooth, H * sizeof(float), GDRAM2NRAM);
+    __memcpy_async(in_ping, x + (size_t)s.first * H, head_count * H * sizeof(bfloat16_t), GDRAM2NRAM);
+    __sync_io();
+
+    for (int t = 0; t < full_tiles; ++t) {
+        const int first = s.first + t * Tile;
+        const bool ping = (t & 1) == 0;
+        bfloat16_t *cur_in = ping ? in_ping : in_pong;
+        bfloat16_t *nxt_in = ping ? in_pong : in_ping;
+        int8_t *cur_q = ping ? out_ping : out_pong;
+        float *cur_s = ping ? scale_ping : scale_pong;
+        const bool nxt_full = (t + 1) < full_tiles;
+        const bool has_nxt = nxt_full || (tail_count > 0);
+        if (nxt_full) {
+            __memcpy_async(nxt_in, x + (size_t)(first + Tile) * H, Tile * H * sizeof(bfloat16_t), GDRAM2NRAM);
+        } else if (tail_count > 0) {
+            __memcpy_async(nxt_in, x + (size_t)tail_first * H, tail_count * H * sizeof(bfloat16_t), GDRAM2NRAM);
+        }
+        quant_compute_core(cur_in, smooth, val_f32, mag_f32, cur_q, cur_s, inv_f32, Tile, H);
+        if (has_nxt) {
+            __sync_io();
+        }
+        __memcpy_async(q_out + (size_t)first * H, cur_q, Tile * H * sizeof(int8_t), NRAM2GDRAM);
+        __memcpy_async(out_scale + first, cur_s, Tile * sizeof(float), NRAM2GDRAM);
+    }
+
+    if (tail_count > 0) {
+        const bool ping = (full_tiles & 1) == 0;
+        bfloat16_t *tail_in = ping ? in_ping : in_pong;
+        int8_t *tail_q = ping ? out_ping : out_pong;
+        float *tail_s = ping ? scale_ping : scale_pong;
+        quant_compute_core(tail_in, smooth, val_f32, mag_f32, tail_q, tail_s, inv_f32, tail_count, H);
+        __memcpy_async(q_out + (size_t)tail_first * H, tail_q, tail_count * H * sizeof(int8_t), NRAM2GDRAM);
+        __memcpy_async(out_scale + tail_first, tail_s, tail_count * sizeof(float), NRAM2GDRAM);
+    }
+    __sync_io();
+}
+
+__mlu_global__ void KernelBlockPipeGen(const bfloat16_t *x, const float *channel_smooth,
+                                       int8_t *q_out, float *out_scale, int rows, int hidden, int tile) {
+    if (__is_mpu()) {
+        return;
+    }
+    const RowSlice s = partition_rows(rows, taskId, taskDim);
+    if (s.count <= 0) {
+        return;
+    }
+
+    float *smooth = reinterpret_cast<float *>(nram_arena + 0);
+    bfloat16_t *in_ping = reinterpret_cast<bfloat16_t *>(nram_arena + 32 * 1024);
+    bfloat16_t *in_pong = reinterpret_cast<bfloat16_t *>(nram_arena + 60 * 1024);
+    float *val_f32 = reinterpret_cast<float *>(nram_arena + 88 * 1024);
+    float *mag_f32 = reinterpret_cast<float *>(nram_arena + 144 * 1024);
+    int8_t *out_ping = reinterpret_cast<int8_t *>(nram_arena + 200 * 1024);
+    int8_t *out_pong = reinterpret_cast<int8_t *>(nram_arena + 214 * 1024);
+    float *scale_ping = reinterpret_cast<float *>(nram_arena + 228 * 1024);
+    float *scale_pong = scale_ping + 64;
+    float *inv_f32 = scale_ping + 128;
+
+    const int full_tiles = s.count / tile;
+    const int tail_count = s.count % tile;
+    const int tail_first = s.first + full_tiles * tile;
+    const int head_count = full_tiles > 0 ? tile : tail_count;
+
+    __memcpy_async(smooth, channel_smooth, hidden * sizeof(float), GDRAM2NRAM);
+    __memcpy_async(in_ping, x + (size_t)s.first * hidden, head_count * hidden * sizeof(bfloat16_t), GDRAM2NRAM);
+    __sync_io();
+
+    for (int t = 0; t < full_tiles; ++t) {
+        const int first = s.first + t * tile;
+        const bool ping = (t & 1) == 0;
+        bfloat16_t *cur_in = ping ? in_ping : in_pong;
+        bfloat16_t *nxt_in = ping ? in_pong : in_ping;
+        int8_t *cur_q = ping ? out_ping : out_pong;
+        float *cur_s = ping ? scale_ping : scale_pong;
+        const bool nxt_full = (t + 1) < full_tiles;
+        const bool has_nxt = nxt_full || (tail_count > 0);
+        if (nxt_full) {
+            __memcpy_async(nxt_in, x + (size_t)(first + tile) * hidden, tile * hidden * sizeof(bfloat16_t), GDRAM2NRAM);
+        } else if (tail_count > 0) {
+            __memcpy_async(nxt_in, x + (size_t)tail_first * hidden, tail_count * hidden * sizeof(bfloat16_t), GDRAM2NRAM);
+        }
+        quant_compute_core(cur_in, smooth, val_f32, mag_f32, cur_q, cur_s, inv_f32, tile, hidden);
+        if (has_nxt) {
+            __sync_io();
+        }
+        __memcpy_async(q_out + (size_t)first * hidden, cur_q, tile * hidden * sizeof(int8_t), NRAM2GDRAM);
+        __memcpy_async(out_scale + first, cur_s, tile * sizeof(float), NRAM2GDRAM);
+    }
+
+    if (tail_count > 0) {
+        const bool ping = (full_tiles & 1) == 0;
+        bfloat16_t *tail_in = ping ? in_ping : in_pong;
+        int8_t *tail_q = ping ? out_ping : out_pong;
+        float *tail_s = ping ? scale_ping : scale_pong;
+        quant_compute_core(tail_in, smooth, val_f32, mag_f32, tail_q, tail_s, inv_f32, tail_count, hidden);
+        __memcpy_async(q_out + (size_t)tail_first * hidden, tail_q, tail_count * hidden * sizeof(int8_t), NRAM2GDRAM);
+        __memcpy_async(out_scale + tail_first, tail_s, tail_count * sizeof(float), NRAM2GDRAM);
+    }
+    __sync_io();
+}
+
+__mlu_global__ void KernelUnion1SingleTile(const bfloat16_t *x, const float *channel_smooth,
+                                           int8_t *q_out, float *out_scale, int rows, int hidden) {
+    if (__is_mpu()) {
+        __memcpy(sram_vec, channel_smooth, hidden * sizeof(float), GDRAM2SRAM);
+        __sync();
+        __sync_cluster();
+        return;
+    }
+    float *smooth = reinterpret_cast<float *>(nram_arena + 0);
+    float *val_f32 = reinterpret_cast<float *>(nram_arena + 32 * 1024);
+    bfloat16_t *in_bf16 = reinterpret_cast<bfloat16_t *>(nram_arena + 128 * 1024);
+    float *mag_f32 = reinterpret_cast<float *>(nram_arena + 128 * 1024);
+    int8_t *out_i8 = reinterpret_cast<int8_t *>(nram_arena + 128 * 1024);
+    float *scale_f32 = reinterpret_cast<float *>(nram_arena + 224 * 1024);
+    float *inv_f32 = scale_f32 + 64;
+
+    const int worker = (taskIdX & 3) * (int)taskDimY + (int)taskIdY;
+    const RowSlice s = partition_rows(rows, worker, (int)(taskDimX * taskDimY));
+    const int elems = s.count * hidden;
+    if (s.count > 0) {
+        __memcpy_async(in_bf16, x + (size_t)s.first * hidden, elems * sizeof(bfloat16_t), GDRAM2NRAM);
+    }
+    __sync_cluster();
+    if (s.count <= 0) {
+        return;
+    }
+    __memcpy_async(smooth, sram_vec, hidden * sizeof(float), SRAM2NRAM);
+    __sync_io();
+    quant_compute_core(in_bf16, smooth, val_f32, mag_f32, out_i8, scale_f32, inv_f32, s.count, hidden);
+    __memcpy_async(q_out + (size_t)s.first * hidden, out_i8, elems * sizeof(int8_t), NRAM2GDRAM);
+    __memcpy_async(out_scale + s.first, scale_f32, s.count * sizeof(float), NRAM2GDRAM);
+    __sync_io();
+}
+
+__mlu_global__ void KernelUnion1HalfRow4096(const bfloat16_t *x, const float *channel_smooth,
+                                            int8_t *q_out, float *out_scale, int rows) {
+    if (__is_mpu()) {
+        __memcpy(sram_vec, channel_smooth, 4096 * sizeof(float), GDRAM2SRAM);
+        __sync();
+        __sync_cluster();
+        __sync_cluster();
+        return;
+    }
+    float *smooth = reinterpret_cast<float *>(nram_arena + 0);
+    float *val_f32 = reinterpret_cast<float *>(nram_arena + 32 * 1024);
+    bfloat16_t *in_bf16 = reinterpret_cast<bfloat16_t *>(nram_arena + 128 * 1024);
+    float *mag_f32 = reinterpret_cast<float *>(nram_arena + 128 * 1024);
+    int8_t *out_i8 = reinterpret_cast<int8_t *>(nram_arena + 128 * 1024);
+    float *scale_f32 = reinterpret_cast<float *>(nram_arena + 224 * 1024);
+    float *inv_f32 = scale_f32 + 64;
+    float *pair_max = scale_f32 + 128;
+
+    const int local_core = taskId & 3;
+    const int half_id = local_core & 1;
+    const int row = taskId >> 1;
+    const int col_off = half_id * 2048;
+
+    if (row < rows) {
+        __memcpy(in_bf16, x + (size_t)row * 4096 + col_off, 2048 * sizeof(bfloat16_t), GDRAM2NRAM);
+        __bang_bfloat162float(val_f32, in_bf16, 2048);
+        __sync_compute();
+    }
+    __sync_cluster();
+
+    if (row < rows) {
+        __memcpy(smooth, sram_vec + col_off, 2048 * sizeof(float), SRAM2NRAM);
+        __bang_mul(val_f32, val_f32, smooth, 2048);
+        __bang_abs(mag_f32, val_f32, 2048);
+        __asm__ volatile("argmax.seg.value.nram.f32 [%[dst]], [%[src]], %[size], %[h];\n\t"
+                         :
+                         : [dst] "r"(scale_f32), [src] "r"(mag_f32),
+                           [size] "r"(2048), [h] "r"(1));
+        __sync_compute();
+        __memcpy(sram_half_max + local_core, scale_f32, sizeof(float), NRAM2SRAM);
+        __sync_io();
+    }
+    __sync_cluster();
+
+    if (row < rows) {
+        __memcpy(pair_max, sram_half_max + (local_core & 2), 2 * sizeof(float), SRAM2NRAM);
+        __asm__ volatile("argmax.seg.value.nram.f32 [%[dst]], [%[src]], %[size], %[h];\n\t"
+                         :
+                         : [dst] "r"(scale_f32), [src] "r"(pair_max),
+                           [size] "r"(2), [h] "r"(1));
+        __bang_mul_scalar(scale_f32, scale_f32, (float)(1.0f / 127.0f), 1);
+        __cn_vector_rcp_f32_rn(1, inv_f32, scale_f32);
+        __asm__ volatile(
+            "mult.scalar.group.nram.crn.s8.f32 [%[dst]], [%[src]], [%[scalars]], %[channel], %[groups], .dstpos(0);\n\t"
+            :
+            : [dst] "r"(out_i8), [src] "r"(val_f32), [scalars] "r"(inv_f32),
+              [channel] "r"(2048), [groups] "r"(1));
+        __sync_compute();
+        __memcpy_async(q_out + (size_t)row * 4096 + col_off, out_i8, 2048 * sizeof(int8_t), NRAM2GDRAM);
+        if (half_id == 0) {
+            __memcpy_async(out_scale + row, scale_f32, sizeof(float), NRAM2GDRAM);
+        }
+        __sync_io();
+    }
+}
+
+__mlu_global__ void KernelUnion1QuarterRow4096(const bfloat16_t *x, const float *channel_smooth,
+                                               int8_t *q_out, float *out_scale, int rows) {
+    if (__is_mpu()) {
+        __sync_cluster();
+        return;
+    }
+    float *smooth = reinterpret_cast<float *>(nram_arena + 0);
+    float *val_f32 = reinterpret_cast<float *>(nram_arena + 16 * 1024);
+    bfloat16_t *in_bf16 = reinterpret_cast<bfloat16_t *>(nram_arena + 128 * 1024);
+    float *mag_f32 = reinterpret_cast<float *>(nram_arena + 128 * 1024);
+    int8_t *out_i8 = reinterpret_cast<int8_t *>(nram_arena + 128 * 1024);
+    float *scale_f32 = reinterpret_cast<float *>(nram_arena + 224 * 1024);
+    float *inv_f32 = scale_f32 + 64;
+    float *qmax_nram = scale_f32 + 128;
+
+    const int q = taskId & 3;
+    const int r0 = (taskId >> 2) * 2;
+    const int cnt = (r0 >= rows) ? 0 : ((rows - r0 >= 2) ? 2 : 1);
+    const int col_off = q * 1024;
+
+    if (cnt > 0) {
+        __memcpy_async(smooth, channel_smooth + col_off, 1024 * sizeof(float), GDRAM2NRAM);
+        __memcpy_async(in_bf16, x + (size_t)r0 * 4096 + col_off,
+                       1024 * sizeof(bfloat16_t), GDRAM2NRAM,
+                       1024 * sizeof(bfloat16_t), 4096 * sizeof(bfloat16_t), cnt - 1);
+        __sync_io();
+        const int elems = cnt * 1024;
+        __bang_bfloat162float(val_f32, in_bf16, elems);
+        if (cnt == 1) {
+            __bang_mul(val_f32, val_f32, smooth, 1024);
+        } else {
+            __bang_cycle_mul(val_f32, val_f32, smooth, elems, 1024);
+        }
+        __bang_abs(mag_f32, val_f32, elems);
+        __asm__ volatile("argmax.seg.value.nram.f32 [%[dst]], [%[src]], %[size], %[h];\n\t"
+                         :
+                         : [dst] "r"(scale_f32), [src] "r"(mag_f32),
+                           [size] "r"(1024), [h] "r"(cnt));
+        __sync_compute();
+        __memcpy(sram_half_max + q, scale_f32, sizeof(float), NRAM2SRAM,
+                 4 * sizeof(float), sizeof(float), cnt - 1);
+        __sync_io();
+    }
+    __sync_cluster();
+
+    if (cnt > 0) {
+        __memcpy(qmax_nram, sram_half_max, cnt * 4 * sizeof(float), SRAM2NRAM);
+        __asm__ volatile("argmax.seg.value.nram.f32 [%[dst]], [%[src]], %[size], %[h];\n\t"
+                         :
+                         : [dst] "r"(scale_f32), [src] "r"(qmax_nram),
+                           [size] "r"(4), [h] "r"(cnt));
+        __bang_mul_scalar(scale_f32, scale_f32, (float)(1.0f / 127.0f), cnt);
+        __cn_vector_rcp_f32_rn(cnt, inv_f32, scale_f32);
+        __asm__ volatile(
+            "mult.scalar.group.nram.crn.s8.f32 [%[dst]], [%[src]], [%[scalars]], %[channel], %[groups], .dstpos(0);\n\t"
+            :
+            : [dst] "r"(out_i8), [src] "r"(val_f32), [scalars] "r"(inv_f32),
+              [channel] "r"(1024), [groups] "r"(cnt));
+        __sync_compute();
+        __memcpy_async(q_out + (size_t)r0 * 4096 + col_off, out_i8,
+                       1024 * sizeof(int8_t), NRAM2GDRAM,
+                       4096 * sizeof(int8_t), 1024 * sizeof(int8_t), cnt - 1);
+        if (q == 0) {
+            __memcpy_async(out_scale + r0, scale_f32, cnt * sizeof(float), NRAM2GDRAM);
+        }
+        __sync_io();
+    }
+}
+
+// Mode 8: Cluster-Interleaved Union1 SRAM-Broadcast 3-Row Ping-Pong for H=4096 (e.g. [138, 4096])
+// Overlaps Tile t+1 GDRAM read AND Tile t-1 GDRAM write behind Tile t VFU compute, while MPU broadcasts 16KB smooth!
+template <int Tile>
+__mlu_global__ void KernelUnion1Pipe4096(const bfloat16_t *x, const float *channel_smooth,
+                                         int8_t *q_out, float *out_scale, int rows) {
+    constexpr int H = 4096;
+    if (__is_mpu()) {
+        __memcpy(sram_vec, channel_smooth, H * sizeof(float), GDRAM2SRAM);
+        __sync();
+        __sync_cluster();
+        return;
+    }
+    // Layout for Tile <= 4 (4 * 4096 = 16,384 elems):
+    // [0..16KB): smooth, [16..48KB): in_ping, [48..80KB): in_pong,
+    // [80..144KB): val_f32, [144..208KB): mag_f32, [208..224KB): out_ping, [224..240KB): out_pong
+    float *smooth = reinterpret_cast<float *>(nram_arena + 0);
+    bfloat16_t *in_ping = reinterpret_cast<bfloat16_t *>(nram_arena + 16 * 1024);
+    bfloat16_t *in_pong = reinterpret_cast<bfloat16_t *>(nram_arena + 48 * 1024);
+    float *val_f32 = reinterpret_cast<float *>(nram_arena + 80 * 1024);
+    float *mag_f32 = reinterpret_cast<float *>(nram_arena + 144 * 1024);
+    int8_t *out_ping = reinterpret_cast<int8_t *>(nram_arena + 208 * 1024);
+    int8_t *out_pong = reinterpret_cast<int8_t *>(nram_arena + 224 * 1024);
+    float *scale_ping = reinterpret_cast<float *>(nram_arena + 240 * 1024);
+    float *scale_pong = scale_ping + 64;
+    float *inv_f32 = scale_ping + 128;
+
+    const int worker = (taskIdX & 3) * (int)taskDimY + (int)taskIdY;
+    const RowSlice s = partition_rows(rows, worker, (int)(taskDimX * taskDimY));
+    const int full_tiles = s.count / Tile;
+    const int tail_count = s.count % Tile;
+    const int tail_first = s.first + full_tiles * Tile;
+    const int head_count = full_tiles > 0 ? Tile : tail_count;
+
+    if (head_count > 0) {
+        __memcpy_async(in_ping, x + (size_t)s.first * H, head_count * H * sizeof(bfloat16_t), GDRAM2NRAM);
+    }
+    __sync_cluster();
+    if (s.count <= 0) {
+        return;
+    }
+
+    __memcpy_async(smooth, sram_vec, H * sizeof(float), SRAM2NRAM);
+    __sync_io();
+
+    for (int t = 0; t < full_tiles; ++t) {
+        const int first = s.first + t * Tile;
+        const bool ping = (t & 1) == 0;
+        bfloat16_t *cur_in = ping ? in_ping : in_pong;
+        bfloat16_t *nxt_in = ping ? in_pong : in_ping;
+        int8_t *cur_q = ping ? out_ping : out_pong;
+        float *cur_s = ping ? scale_ping : scale_pong;
+        const bool nxt_full = (t + 1) < full_tiles;
+        const bool has_nxt = nxt_full || (tail_count > 0);
+        if (nxt_full) {
+            __memcpy_async(nxt_in, x + (size_t)(first + Tile) * H, Tile * H * sizeof(bfloat16_t), GDRAM2NRAM);
+        } else if (tail_count > 0) {
+            __memcpy_async(nxt_in, x + (size_t)tail_first * H, tail_count * H * sizeof(bfloat16_t), GDRAM2NRAM);
+        }
+        quant_compute_core(cur_in, smooth, val_f32, mag_f32, cur_q, cur_s, inv_f32, Tile, H);
+        if (has_nxt || t > 0) {
+            __sync_io();
+        }
+        __memcpy_async(q_out + (size_t)first * H, cur_q, Tile * H * sizeof(int8_t), NRAM2GDRAM);
+        __memcpy_async(out_scale + first, cur_s, Tile * sizeof(float), NRAM2GDRAM);
+    }
+
+    if (tail_count > 0) {
+        const bool ping = (full_tiles & 1) == 0;
+        bfloat16_t *tail_in = ping ? in_ping : in_pong;
+        int8_t *tail_q = ping ? out_ping : out_pong;
+        float *tail_s = ping ? scale_ping : scale_pong;
+        quant_compute_core(tail_in, smooth, val_f32, mag_f32, tail_q, tail_s, inv_f32, tail_count, H);
+        if (full_tiles > 0) {
+            __sync_io();
+        }
+        __memcpy_async(q_out + (size_t)tail_first * H, tail_q, tail_count * H * sizeof(int8_t), NRAM2GDRAM);
+        __memcpy_async(out_scale + tail_first, tail_s, tail_count * sizeof(float), NRAM2GDRAM);
+    }
+    __sync_io();
+}
+
+// Mode 9: Cluster-Interleaved Union1 SRAM-Broadcast Ping-Pong for H=1024 (both [32, 1024] and [732/816, 1024])
+__mlu_global__ void KernelUnion1Pipe1024(const bfloat16_t *x, const float *channel_smooth,
+                                         int8_t *q_out, float *out_scale, int rows) {
+    constexpr int H = 1024;
+    constexpr int Tile = 17;
+    if (__is_mpu()) {
+        __memcpy(sram_vec, channel_smooth, H * sizeof(float), GDRAM2SRAM);
+        __sync();
+        __sync_cluster();
+        return;
+    }
+    float *smooth = reinterpret_cast<float *>(nram_arena + 0);
+    bfloat16_t *in_ping = reinterpret_cast<bfloat16_t *>(nram_arena + 4 * 1024);
+    bfloat16_t *in_pong = reinterpret_cast<bfloat16_t *>(nram_arena + 38 * 1024);
+    float *val_f32 = reinterpret_cast<float *>(nram_arena + 72 * 1024);
+    float *mag_f32 = reinterpret_cast<float *>(nram_arena + 140 * 1024);
+    int8_t *out_ping = reinterpret_cast<int8_t *>(nram_arena + 208 * 1024);
+    int8_t *out_pong = reinterpret_cast<int8_t *>(nram_arena + 225 * 1024);
+    float *scale_ping = reinterpret_cast<float *>(nram_arena + 242 * 1024);
+    float *scale_pong = scale_ping + 64;
+    float *inv_f32 = scale_ping + 128;
+
+    const int worker = (taskIdX & 3) * (int)taskDimY + (int)taskIdY;
+    const RowSlice s = partition_rows(rows, worker, (int)(taskDimX * taskDimY));
+    const int full_tiles = s.count / Tile;
+    const int tail_count = s.count % Tile;
+    const int tail_first = s.first + full_tiles * Tile;
+    const int head_count = full_tiles > 0 ? Tile : tail_count;
+
+    if (head_count > 0) {
+        __memcpy_async(in_ping, x + (size_t)s.first * H, head_count * H * sizeof(bfloat16_t), GDRAM2NRAM);
+    }
+    __sync_cluster();
+    if (s.count <= 0) {
+        return;
+    }
+
+    __memcpy_async(smooth, sram_vec, H * sizeof(float), SRAM2NRAM);
+    __sync_io();
+
+    for (int t = 0; t < full_tiles; ++t) {
+        const int first = s.first + t * Tile;
+        const bool ping = (t & 1) == 0;
+        bfloat16_t *cur_in = ping ? in_ping : in_pong;
+        bfloat16_t *nxt_in = ping ? in_pong : in_ping;
+        int8_t *cur_q = ping ? out_ping : out_pong;
+        float *cur_s = ping ? scale_ping : scale_pong;
+        const bool nxt_full = (t + 1) < full_tiles;
+        const bool has_nxt = nxt_full || (tail_count > 0);
+        if (nxt_full) {
+            __memcpy_async(nxt_in, x + (size_t)(first + Tile) * H, Tile * H * sizeof(bfloat16_t), GDRAM2NRAM);
+        } else if (tail_count > 0) {
+            __memcpy_async(nxt_in, x + (size_t)tail_first * H, tail_count * H * sizeof(bfloat16_t), GDRAM2NRAM);
+        }
+        quant_compute_core(cur_in, smooth, val_f32, mag_f32, cur_q, cur_s, inv_f32, Tile, H);
+        if (has_nxt || t > 0) {
+            __sync_io();
+        }
+        __memcpy_async(q_out + (size_t)first * H, cur_q, Tile * H * sizeof(int8_t), NRAM2GDRAM);
+        __memcpy_async(out_scale + first, cur_s, Tile * sizeof(float), NRAM2GDRAM);
+    }
+
+    if (tail_count > 0) {
+        const bool ping = (full_tiles & 1) == 0;
+        bfloat16_t *tail_in = ping ? in_ping : in_pong;
+        int8_t *tail_q = ping ? out_ping : out_pong;
+        float *tail_s = ping ? scale_ping : scale_pong;
+        quant_compute_core(tail_in, smooth, val_f32, mag_f32, tail_q, tail_s, inv_f32, tail_count, H);
+        if (full_tiles > 0) {
+            __sync_io();
+        }
+        __memcpy_async(q_out + (size_t)tail_first * H, tail_q, tail_count * H * sizeof(int8_t), NRAM2GDRAM);
+        __memcpy_async(out_scale + tail_first, tail_s, tail_count * sizeof(float), NRAM2GDRAM);
+    }
+    __sync_io();
+}
+
+// Mode 10: Union1 Quarter-Row General H=4096 (up to 36 rows/cluster)
+__mlu_global__ void KernelUnion1QuarterAll4096(const bfloat16_t *x, const float *channel_smooth,
+                                               int8_t *q_out, float *out_scale, int rows, int num_clusters) {
+    if (__is_mpu()) {
+        __sync_cluster();
+        return;
+    }
+    float *smooth = reinterpret_cast<float *>(nram_arena + 0);
+    float *val_f32 = reinterpret_cast<float *>(nram_arena + 4 * 1024);
+    bfloat16_t *in_bf16 = reinterpret_cast<bfloat16_t *>(nram_arena + 152 * 1024);
+    float *mag_scratch = reinterpret_cast<float *>(nram_arena + 152 * 1024);
+    int8_t *out_i8 = reinterpret_cast<int8_t *>(nram_arena + 152 * 1024);
+    float *scale_f32 = reinterpret_cast<float *>(nram_arena + 300 * 1024);
+    float *inv_f32 = scale_f32 + 64;
+    float *qmax_nram = scale_f32 + 128;
+
+    const int q = taskIdX & 3;
+    const int cl_id = taskIdY;
+    const RowSlice s = partition_rows(rows, cl_id, num_clusters);
+    const int cnt = s.count;
+    const int col_off = q * 1024;
+
+    if (cnt > 0) {
+        __memcpy_async(smooth, channel_smooth + col_off, 1024 * sizeof(float), GDRAM2NRAM);
+        __memcpy_async(in_bf16, x + (size_t)s.first * 4096 + col_off,
+                       1024 * sizeof(bfloat16_t), GDRAM2NRAM,
+                       1024 * sizeof(bfloat16_t), 4096 * sizeof(bfloat16_t), cnt - 1);
+        __sync_io();
+        const int elems = cnt * 1024;
+        __bang_bfloat162float(val_f32, in_bf16, elems);
+        if (cnt == 1) {
+            __bang_mul(val_f32, val_f32, smooth, 1024);
+        } else {
+            __bang_cycle_mul(val_f32, val_f32, smooth, elems, 1024);
+        }
+        __bang_abs(mag_scratch, val_f32, elems);
+        __asm__ volatile("argmax.seg.value.nram.f32 [%[dst]], [%[src]], %[size], %[h];\n\t"
+                         :
+                         : [dst] "r"(scale_f32), [src] "r"(mag_scratch),
+                           [size] "r"(1024), [h] "r"(cnt));
+        __sync_compute();
+        __memcpy(sram_half_max + q, scale_f32, sizeof(float), NRAM2SRAM,
+                 4 * sizeof(float), sizeof(float), cnt - 1);
+        __sync_io();
+    }
+    __sync_cluster();
+
+    if (cnt > 0) {
+        __memcpy(qmax_nram, sram_half_max, cnt * 4 * sizeof(float), SRAM2NRAM);
+        __asm__ volatile("argmax.seg.value.nram.f32 [%[dst]], [%[src]], %[size], %[h];\n\t"
+                         :
+                         : [dst] "r"(scale_f32), [src] "r"(qmax_nram),
+                           [size] "r"(4), [h] "r"(cnt));
+        __bang_mul_scalar(scale_f32, scale_f32, (float)(1.0f / 127.0f), cnt);
+        __cn_vector_rcp_f32_rn(cnt, inv_f32, scale_f32);
+        __asm__ volatile(
+            "mult.scalar.group.nram.crn.s8.f32 [%[dst]], [%[src]], [%[scalars]], %[channel], %[groups], .dstpos(0);\n\t"
+            :
+            : [dst] "r"(out_i8), [src] "r"(val_f32), [scalars] "r"(inv_f32),
+              [channel] "r"(1024), [groups] "r"(cnt));
+        __sync_compute();
+        __memcpy_async(q_out + (size_t)s.first * 4096 + col_off, out_i8,
+                       1024 * sizeof(int8_t), NRAM2GDRAM,
+                       4096 * sizeof(int8_t), 1024 * sizeof(int8_t), cnt - 1);
+        if (q == 0) {
+            __memcpy_async(out_scale + s.first, scale_f32, cnt * sizeof(float), NRAM2GDRAM);
+        }
+        __sync_io();
+    }
+}
+
+__mlu_global__ void KernelDequantBlock(const int32_t *acc, const float *a_scale,
+                                       const float *w_scale, bfloat16_t *out,
+                                       int rows, int cols) {
+    if (__is_mpu()) {
+        return;
+    }
+    const RowSlice s = partition_rows(rows, taskId, taskDim);
+    if (s.count <= 0) {
+        return;
+    }
+
+    float *ws_nram = reinterpret_cast<float *>(nram_arena + 0);
+    int32_t *in_i32 = reinterpret_cast<int32_t *>(nram_arena + 32 * 1024);
+    float *val_f32 = reinterpret_cast<float *>(nram_arena + 112 * 1024);
+    bfloat16_t *out_bf16 = reinterpret_cast<bfloat16_t *>(nram_arena + 192 * 1024);
+    float *as_nram = reinterpret_cast<float *>(nram_arena + 232 * 1024);
+
+    __memcpy_async(ws_nram, w_scale, cols * sizeof(float), GDRAM2NRAM);
+    int tile = DqCap / cols;
+    if (tile > MaxTileRows) {
+        tile = MaxTileRows;
+    }
+    if (tile < 1) {
+        tile = 1;
+    }
+
+    for (int off = 0; off < s.count; off += tile) {
+        const int first = s.first + off;
+        const int cnt = (s.count - off < tile) ? (s.count - off) : tile;
+        const int elems = cnt * cols;
+        __memcpy_async(in_i32, acc + (size_t)first * cols, elems * sizeof(int32_t), GDRAM2NRAM);
+        __memcpy_async(as_nram, a_scale + first, cnt * sizeof(float), GDRAM2NRAM);
+        __sync_io();
+        __bang_int322float(val_f32, in_i32, elems, 0);
+        if (cnt == 1) {
+            __bang_mul_scalar(val_f32, val_f32, as_nram[0], cols);
+            __bang_mul(val_f32, val_f32, ws_nram, cols);
+        } else {
+            for (int r = 0; r < cnt; ++r) {
+                __bang_mul_scalar(val_f32 + r * cols, val_f32 + r * cols, as_nram[r], cols);
+            }
+            __bang_cycle_mul(val_f32, val_f32, ws_nram, elems, cols);
+        }
+        __bang_float2bfloat16_rn(out_bf16, val_f32, elems);
+        __sync_compute();
+        __memcpy_async(out + (size_t)first * cols, out_bf16, elems * sizeof(bfloat16_t), NRAM2GDRAM);
+    }
+    __sync_io();
+}
+
+void query_hw(int *out_cl, int *out_mc) {
+    static thread_local int cached_device = -1, cached_cl = 0, cached_mc = 0;
+    int dev = -1;
+    *out_cl = 0;
+    *out_mc = 0;
+    if (cnrtGetDevice(&dev) != cnrtSuccess) {
+        return;
+    }
+    if (dev != cached_device) {
+        int cl = 0, mc = 0;
+        if (cnrtDeviceGetAttribute(&cl, cnrtAttrClusterCount, dev) != cnrtSuccess || cl <= 0) {
+            return;
+        }
+        if (cnrtDeviceGetAttribute(&mc, cnrtAttrMcorePerCluster, dev) != cnrtSuccess || mc <= 0) {
+            return;
+        }
+        cached_device = dev;
+        cached_cl = cl;
+        cached_mc = mc;
+    }
+    *out_cl = cached_cl;
+    *out_mc = cached_mc;
+}
+
+struct QuantShapeRule {
+    int rows;
+    int hidden;
+    int mode;
+};
+
+static QuantShapeRule g_rules[64];
+static int g_num_rules = 0;
+
+int lookup_quant_mode(int rows, int hidden) {
+    for (int i = 0; i < g_num_rules; ++i) {
+        if (g_rules[i].rows == rows && g_rules[i].hidden == hidden) {
+            return g_rules[i].mode;
+        }
+    }
+    if (hidden == 1024 && rows <= 64) {
+        return 9;
+    }
+    if (hidden == 4096 && rows <= 8) {
+        return 10;
+    }
+    if (hidden == 4096 && rows <= 256) {
+        return 8;
+    }
+    return 9;
+}
+
+template <int SmallTile>
+int launch_sync_small(cnrtQueue_t q, const bfloat16_t *in, const float *sm,
+                      int8_t *out, float *sc, int rows, int hidden, int total_cores) {
+    if (SmallTile * hidden > SingleCap) {
+        return -2;
+    }
+    const int blocks = (rows + SmallTile - 1) / SmallTile;
+    const unsigned int s_tasks = (unsigned int)(blocks < total_cores ? blocks : total_cores);
+    cnrtDim3_t sdim = {s_tasks, 1, 1};
+    if (hidden == 1024) {
+        KernelBlockSyncSmallFixed<1024, SmallTile><<<sdim, cnrtFuncTypeBlock, q>>>(in, sm, out, sc, rows);
+    } else if (hidden == 4096) {
+        KernelBlockSyncSmallFixed<4096, SmallTile><<<sdim, cnrtFuncTypeBlock, q>>>(in, sm, out, sc, rows);
+    } else if (hidden == 8192 && SmallTile <= 3) {
+        KernelBlockSyncSmallFixed<8192, SmallTile><<<sdim, cnrtFuncTypeBlock, q>>>(in, sm, out, sc, rows);
+    } else {
+        KernelBlockSyncSmallGen<<<sdim, cnrtFuncTypeBlock, q>>>(in, sm, out, sc, rows, hidden, SmallTile);
+    }
+    return (int)cnrtGetLastError();
+}
+
+} // namespace m10_qdq_mtp613_v5
+
+extern "C" int get_mtp613_hw_topology(int *out_clusters, int *out_mcores) {
+    int cl = 0, mc = 0;
+    m10_qdq_mtp613_v5::query_hw(&cl, &mc);
+    if (out_clusters) {
+        *out_clusters = cl;
+    }
+    if (out_mcores) {
+        *out_mcores = mc;
+    }
+    return cl * mc;
+}
+
+extern "C" void set_mtp613_quant_mode(int rows, int hidden, int mode) {
+    using namespace m10_qdq_mtp613_v5;
+    for (int i = 0; i < g_num_rules; ++i) {
+        if (g_rules[i].rows == rows && g_rules[i].hidden == hidden) {
+            g_rules[i].mode = mode;
+            return;
+        }
+    }
+    if (g_num_rules < 64) {
+        g_rules[g_num_rules++] = {rows, hidden, mode};
+    }
+}
+
+extern "C" int run_mtp613_scaled_quant_mode(void *queue, const void *input, const float *smooth,
+                                            int8_t *output, float *output_scale,
+                                            int rows, int hidden, int mode) {
+    using namespace m10_qdq_mtp613_v5;
+    if (!input || !smooth || !output || !output_scale || rows < 1 || rows > 16384 || hidden < 64 || hidden > MaxCols || (hidden % 64) != 0) {
+        return -1;
+    }
+    int cl = 0, mc = 0;
+    query_hw(&cl, &mc);
+    if (cl <= 0 || mc <= 0) {
+        return -2;
+    }
+    const int total_cores = cl * mc;
+    cnrtQueue_t q = (cnrtQueue_t)queue;
+    const bfloat16_t *in_ptr = (const bfloat16_t *)input;
+
+    if (mode == 0) {
+        return launch_sync_small<1>(q, in_ptr, smooth, output, output_scale, rows, hidden, total_cores);
+    }
+    if (mode == 1) {
+        return launch_sync_small<2>(q, in_ptr, smooth, output, output_scale, rows, hidden, total_cores);
+    }
+    if (mode == 2) {
+        return launch_sync_small<4>(q, in_ptr, smooth, output, output_scale, rows, hidden, total_cores);
+    }
+    if (mode == 3) {
+        return launch_sync_small<8>(q, in_ptr, smooth, output, output_scale, rows, hidden, total_cores);
+    }
+
+    if (mode == 4) {
+        const unsigned int active = (unsigned int)(rows < total_cores ? rows : total_cores);
+        cnrtDim3_t dim = {active, 1, 1};
+        const int max_per_task = (rows + (int)active - 1) / (int)active;
+        const int single_tile_cap = SingleCap / hidden;
+        if (max_per_task <= single_tile_cap && max_per_task <= MaxTileRows) {
+            KernelBlockSingleTile<<<dim, cnrtFuncTypeBlock, q>>>(in_ptr, smooth, output, output_scale, rows, hidden);
+        } else if (hidden == 1024) {
+            KernelBlockPipe1024<<<dim, cnrtFuncTypeBlock, q>>>(in_ptr, smooth, output, output_scale, rows);
+        } else {
+            int tile = PipeCapGen / hidden;
+            if (tile > MaxTileRows) {
+                tile = MaxTileRows;
+            }
+            if (tile < 1) {
+                tile = 1;
+            }
+            KernelBlockPipeGen<<<dim, cnrtFuncTypeBlock, q>>>(in_ptr, smooth, output, output_scale, rows, hidden, tile);
+        }
+        return (int)cnrtGetLastError();
+    }
+
+    if (mode == 5) {
+        if (mc != 4) {
+            return -2;
+        }
+        int need_clusters = (rows + 3) / 4;
+        if (need_clusters < 1) {
+            need_clusters = 1;
+        }
+        if (need_clusters > cl) {
+            need_clusters = cl;
+        }
+        const int u_tasks = need_clusters * 4;
+        const int max_per_task = (rows + u_tasks - 1) / u_tasks;
+        if (max_per_task * hidden > SingleCap || max_per_task > MaxTileRows) {
+            return -2;
+        }
+        cnrtDim3_t udim = {4, (unsigned int)need_clusters, 1};
+        KernelUnion1SingleTile<<<udim, cnrtFuncTypeUnion1, q>>>(in_ptr, smooth, output, output_scale, rows, hidden);
+        return (int)cnrtGetLastError();
+    }
+
+    if (mode == 6) {
+        if (mc != 4 || hidden != 4096 || rows > cl * 2) {
+            return -2;
+        }
+        int need_clusters = (rows + 1) / 2;
+        if (need_clusters < 1) {
+            need_clusters = 1;
+        }
+        cnrtDim3_t udim = {(unsigned int)(need_clusters * 4), 1, 1};
+        KernelUnion1HalfRow4096<<<udim, cnrtFuncTypeUnion1, q>>>(in_ptr, smooth, output, output_scale, rows);
+        return (int)cnrtGetLastError();
+    }
+
+    if (mode == 7) {
+        if (mc != 4 || hidden != 4096 || rows > cl * 2) {
+            return -2;
+        }
+        int need_clusters = (rows + 1) / 2;
+        if (need_clusters < 1) {
+            need_clusters = 1;
+        }
+        cnrtDim3_t udim = {(unsigned int)(need_clusters * 4), 1, 1};
+        KernelUnion1QuarterRow4096<<<udim, cnrtFuncTypeUnion1, q>>>(in_ptr, smooth, output, output_scale, rows);
+        return (int)cnrtGetLastError();
+    }
+
+    if (mode == 8) {
+        if (mc != 4 || hidden != 4096) {
+            return -2;
+        }
+        cnrtDim3_t udim = {4, (unsigned int)cl, 1};
+        KernelUnion1Pipe4096<3><<<udim, cnrtFuncTypeUnion1, q>>>(in_ptr, smooth, output, output_scale, rows);
+        return (int)cnrtGetLastError();
+    }
+
+    if (mode == 9) {
+        if (mc != 4 || hidden != 1024) {
+            return -2;
+        }
+        cnrtDim3_t udim = {4, (unsigned int)cl, 1};
+        KernelUnion1Pipe1024<<<udim, cnrtFuncTypeUnion1, q>>>(in_ptr, smooth, output, output_scale, rows);
+        return (int)cnrtGetLastError();
+    }
+
+    if (mode == 10) {
+        if (mc != 4 || hidden != 4096 || rows > cl * 36) {
+            return -2;
+        }
+        cnrtDim3_t udim = {4, (unsigned int)cl, 1};
+        KernelUnion1QuarterAll4096<<<udim, cnrtFuncTypeUnion1, q>>>(in_ptr, smooth, output, output_scale, rows, cl);
+        return (int)cnrtGetLastError();
+    }
+
+    return -1;
+}
+
+extern "C" int run_mtp613_scaled_quant(void *queue, const void *input, const float *smooth,
+                                       int8_t *output, float *output_scale, int rows, int hidden) {
+    const int mode = m10_qdq_mtp613_v5::lookup_quant_mode(rows, hidden);
+    return run_mtp613_scaled_quant_mode(queue, input, smooth, output, output_scale, rows, hidden, mode);
+}
+
+extern "C" int run_mtp613_dequant_epilogue(void *queue, const int32_t *acc, const float *a_scale,
+                                           const float *w_scale, void *out, int rows, int cols) {
+    using namespace m10_qdq_mtp613_v5;
+    if (!acc || !a_scale || !w_scale || !out || rows < 1 || rows > 16384 || cols < 64 || cols > MaxCols || (cols % 64) != 0) {
+        return -1;
+    }
+    int cl = 0, mc = 0;
+    query_hw(&cl, &mc);
+    const int total_cores = cl * mc;
+    if (total_cores <= 0) {
+        return -2;
+    }
+    int min_rows_per_block = 4096 / cols;
+    if (min_rows_per_block < 1) {
+        min_rows_per_block = 1;
+    }
+    int blocks = (rows + min_rows_per_block - 1) / min_rows_per_block;
+    if (blocks < 1) {
+        blocks = 1;
+    }
+    unsigned int active = (unsigned int)(blocks < total_cores ? blocks : total_cores);
+    cnrtDim3_t dim = {active, 1, 1};
+    KernelDequantBlock<<<dim, cnrtFuncTypeBlock, (cnrtQueue_t)queue>>>(
+        acc, a_scale, w_scale, (bfloat16_t *)out, rows, cols);
+    return (int)cnrtGetLastError();
+}
