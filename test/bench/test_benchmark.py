@@ -613,6 +613,7 @@ def main():
             cfg.enable_paged_attn,
             cfg.enable_graph,
             cfg.attn,
+            tp_parallel_lm_head=cfg.tp_parallel_lm_head,
         )
     else:
         raise ValueError(f"Unsupported backend: {cfg.backend}")

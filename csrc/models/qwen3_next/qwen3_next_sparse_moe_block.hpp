@@ -45,7 +45,7 @@ public:
                             size_t layer_idx,
                             const engine::distributed::RankInfo &rank_info,
                             backends::AttentionBackend attention_backend,
-                            const layers::moe::EPConfig &ep_config);
+                            const layers::moe::EPConfig &ep_config, bool allow_expert_fusion = true);
 
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
                                       const infinilm::runtime::Tensor &hidden_states) const;

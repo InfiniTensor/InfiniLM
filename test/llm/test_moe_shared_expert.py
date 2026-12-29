@@ -15,7 +15,7 @@ from infinilm.llm.sampling_params import SamplingParams
 from safetensors.torch import save_file
 
 
-def _checkpoint(path, source):
+def _checkpoint(path, source, shared_width, overrides):
     # Zero attention and an identity LM head expose the normalized MoE residual.
     config = json.loads((source / "config.json").read_text())
     config.update(
@@ -27,7 +27,7 @@ def _checkpoint(path, source):
         hidden_size=512,
         vocab_size=512,
         moe_intermediate_size=512,
-        shared_expert_intermediate_size=512,
+        shared_expert_intermediate_size=shared_width,
         num_attention_heads=4,
         num_key_value_heads=2,
         head_dim=128,
@@ -35,6 +35,7 @@ def _checkpoint(path, source):
         bos_token_id=510,
         norm_topk_prob=True,
     )
+    config.update(overrides)
     for name in ("tokenizer.json", "tokenizer_config.json", "merges.txt", "vocab.json"):
         if (source / name).exists():
             (path / name).symlink_to(source / name)
@@ -69,7 +70,9 @@ def _checkpoint(path, source):
     residual = x.clone()
 
     def projection(prefix, name):
-        w = (torch.randn(512, 512, generator=generator) / 512**0.5).bfloat16()
+        width = shared_width if prefix.endswith("shared_expert") else 512
+        shape = (512, width) if name == "down" else (width, 512)
+        w = (torch.randn(*shape, generator=generator) / shape[1] ** 0.5).bfloat16()
         weights[f"{prefix}.{name}_proj.weight"] = w
         return w.float().T
 
@@ -78,12 +81,11 @@ def _checkpoint(path, source):
         h = F.silu(x @ projection(prefix, "gate")) * (x @ projection(prefix, "up"))
         residual += routing[:, i : i + 1] * (h @ projection(prefix, "down"))
     save_file({k: v.bfloat16() for k, v in weights.items()}, path / "model.safetensors")
-    return config, F.rms_norm(residual, (512,), eps=config["rms_norm_eps"])
-
-
-def _run(path, config, shared, dense, transpose):
-    config.update(fuse_shared_expert_into_routed=shared, moe_fused_decode=dense)
     (path / "config.json").write_text(json.dumps(config))
+    return F.rms_norm(residual, (512,), eps=config["rms_norm_eps"])
+
+
+def _run(path, transpose):
     llm = LLM(
         model_path=str(path),
         device="cuda",
@@ -127,23 +129,26 @@ def _run(path, config, shared, dense, transpose):
         llm.close()
 
 
+# A different shared width requires a separate shared MLP.
 @pytest.mark.parametrize(
-    ("shared", "dense", "transpose"),
+    "shared_width,overrides",
     [
-        pytest.param(False, False, False, id="separate"),
-        pytest.param(False, True, False, id="dense-only"),
-        pytest.param(True, False, False, id="shared-only"),
-        pytest.param(True, True, False, id="shared-dense"),
-        pytest.param(True, True, True, id="shared-dense-transposed"),
+        pytest.param(512, {}, id="fused"),
+        pytest.param(768, {}, id="separate"),
+        pytest.param(
+            512, {"fuse_shared_expert_into_routed": False}, id="disable-shared"
+        ),
+        pytest.param(512, {"moe_fused_decode": False}, id="disable-decode"),
     ],
 )
-def test_moe_shared_expert(tmp_path, shared, dense, transpose):
+@pytest.mark.parametrize("transpose", [False, True])
+def test_moe_shared_expert(tmp_path, shared_width, overrides, transpose):
     source = os.getenv("INFINILM_QWEN3_NEXT_MODEL")
     if not source:
         pytest.skip("Set INFINILM_QWEN3_NEXT_MODEL to a Qwen3-Next checkpoint.")
-    config, reference = _checkpoint(tmp_path, Path(source))
+    reference = _checkpoint(tmp_path, Path(source), shared_width, overrides)
     # Dense decode accepts up to 16 rows; 17 must take the grouped path.
-    for actual in _run(tmp_path, config, shared, dense, transpose):
+    for actual in _run(tmp_path, transpose):
         expected = reference[: len(actual)]
         # Allow BF16 rounding in the projections, TP reduction and final norm.
         torch.testing.assert_close(actual, expected, atol=0.025, rtol=0.005)

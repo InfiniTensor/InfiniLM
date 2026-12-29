@@ -131,7 +131,7 @@ def model_uses_mamba_cache(config: dict) -> bool:
     )
 
 
-def read_hf_config(model_path):
+def read_hf_config(model_path, *, tp_parallel_lm_head: bool | None = None):
     config_path = os.path.join(model_path, "config.json")
     with open(config_path, "r") as f:
         config_dict = json.load(f)
@@ -162,6 +162,10 @@ def read_hf_config(model_path):
         config_dict.setdefault("tie_word_embeddings", True)
     config_dict = _normalize_videonsa_config(config_dict)
 
+    if tp_parallel_lm_head is not None:
+        if not isinstance(tp_parallel_lm_head, bool):
+            raise TypeError("tp_parallel_lm_head must be a bool or None")
+        config_dict["tp_parallel_lm_head"] = tp_parallel_lm_head
     return config_dict
 
 
@@ -229,8 +233,11 @@ class InferEngine(_infinilm.InferEngine):
         moe_ep_backend="disabled",
         moe_ep_size=1,
         pre_transpose=False,
+        tp_parallel_lm_head: bool | None = None,
     ):
-        self.hf_config = read_hf_config(model_path)
+        self.hf_config = read_hf_config(
+            model_path, tp_parallel_lm_head=tp_parallel_lm_head
+        )
         self.hf_generation_config = read_hf_generation_config(model_path)
         self.position_id_axes = _infer_position_id_axes(self.hf_config)
         self.hf_config["position_id_axes"] = self.position_id_axes

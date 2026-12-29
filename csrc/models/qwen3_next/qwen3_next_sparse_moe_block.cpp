@@ -79,13 +79,13 @@ bool can_fuse_shared_expert(const std::shared_ptr<infinilm::config::ModelConfig>
                             const layers::moe::EPConfig &ep_config,
                             infinilm::runtime::Device::Type device_type) {
     const auto quantization = model_config->get_quantization_method();
-    return model_config->get_or<bool>("fuse_shared_expert_into_routed", false)
+    return model_config->get_or<bool>("fuse_shared_expert_into_routed", true)
         && !infini::ops::MoeAppendSharedRoute::active_implementation_indices(device_type).empty()
         && ep_config.backend == layers::moe::EPBackend::Disabled
         && model_config->get<size_t>("shared_expert_intermediate_size")
                == model_config->get<size_t>("moe_intermediate_size")
         && quantization
-        && !infinilm::quantization::is_w4(quantization->get_quant_scheme());
+        && quantization->get_quant_scheme() == infinilm::quantization::QuantScheme::NONE;
 }
 
 } // namespace
@@ -95,7 +95,7 @@ Qwen3NextSparseMoeBlock::Qwen3NextSparseMoeBlock(
     std::shared_ptr<infinilm::config::ModelConfig> model_config,
     size_t layer_idx, const engine::distributed::RankInfo &rank_info,
     backends::AttentionBackend attention_backend,
-    const layers::moe::EPConfig &ep_config) {
+    const layers::moe::EPConfig &ep_config, bool allow_expert_fusion) {
     runtime.assertOwnerThread();
     if (runtime.isGraphRecording() || !model_config || rank_info.device != runtime.device()
         || rank_info.tp_size <= 0 || rank_info.tp_rank < 0 || rank_info.tp_rank >= rank_info.tp_size
@@ -105,7 +105,7 @@ Qwen3NextSparseMoeBlock::Qwen3NextSparseMoeBlock(
     try {
         gate_ = std::make_shared<infinilm::layers::moe::TopKRouter>(runtime, model_config);
         this->bind_child("gate", gate_);
-        fuse_shared_expert_ = can_fuse_shared_expert(model_config, ep_config, runtime.device().type());
+        fuse_shared_expert_ = allow_expert_fusion && can_fuse_shared_expert(model_config, ep_config, runtime.device().type());
         spdlog::info(
             "Qwen3NextSparseMoeBlock layer {}: shared expert {}",
             layer_idx,
@@ -132,7 +132,7 @@ Qwen3NextSparseMoeBlock::Qwen3NextSparseMoeBlock(
         }
         fused_moe_ = std::make_shared<infinilm::layers::moe::FusedMoE>(
             runtime, model_config, rank_info, ep_config, layer_idx, fuse_shared_expert_ ? 1 : 0,
-            model_config->get_or<bool>("moe_fused_decode", false));
+            allow_expert_fusion && model_config->get_or<bool>("moe_fused_decode", true));
         this->bind_child("fused_moe", fused_moe_);
         if (!fuse_shared_expert_) {
             shared_expert_ = std::make_shared<Qwen3NextSharedExpert>(runtime, model_config, rank_info, attention_backend, ep_config);

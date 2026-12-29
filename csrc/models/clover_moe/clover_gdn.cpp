@@ -11,7 +11,7 @@ namespace infinilm::models::clover_moe {
 CloverGatedDeltaNet::CloverGatedDeltaNet(runtime::Runtime &runtime, std::shared_ptr<config::ModelConfig> config,
                                          size_t layer, const engine::distributed::RankInfo &rank,
                                          backends::AttentionBackend backend, const layers::moe::EPConfig &ep)
-    : Qwen3NextGatedDeltaNet(runtime, config, layer, rank, backend, ep),
+    : Qwen3NextGatedDeltaNet(runtime, config, layer, rank, backend, ep, /*pack_projections=*/false),
       tp_rank_(rank.tp_rank), tp_size_(rank.tp_size),
       full_key_dim_(local_key_dim_ * tp_size_), full_value_dim_(local_value_dim_ * tp_size_) {
     try {

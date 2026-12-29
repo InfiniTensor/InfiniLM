@@ -11,7 +11,7 @@ namespace infinilm::models::clover_moe {
 CloverSparseMoe::CloverSparseMoe(runtime::Runtime &runtime, std::shared_ptr<config::ModelConfig> config,
                                  size_t layer, const engine::distributed::RankInfo &rank,
                                  backends::AttentionBackend backend, const layers::moe::EPConfig &ep)
-    : Qwen3NextSparseMoeBlock(runtime, config, layer, rank, backend, ep),
+    : Qwen3NextSparseMoeBlock(runtime, config, layer, rank, backend, ep, /*allow_expert_fusion=*/false),
       coreset_(config->get_or<bool>("moe_block_coreset_enabled", true)),
       top_p_(config->get_or<double>("moe_block_coreset_top_p", 0.9)),
       top_k_(config->get<size_t>("num_experts_per_tok")) {

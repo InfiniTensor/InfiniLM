@@ -153,6 +153,7 @@ class InferenceServer:
         tool_call_parser: str = "none",
         chunked_prefill_size: int = 0,
         enable_mixed_batching: bool = False,
+        tp_parallel_lm_head: bool | None = None,
     ):
         """Initialize inference server.
 
@@ -175,6 +176,7 @@ class InferenceServer:
             host: Server host address.
             port: Server port number.
             enable_graph: Whether to enable graph compiling.
+            tp_parallel_lm_head: Override the model default for TP sharding of the LM head.
             attn_backend: Attention backend to use ('default', 'flash-attn').
             use_mla: Whether to use DeepSeek V2 MLA attention when supported.
             skip_load: Whether to skip loading model weights.
@@ -214,6 +216,7 @@ class InferenceServer:
         self.kv_transfer_config = kv_transfer_config
         self.enable_prefix_caching = enable_prefix_caching
         self.pre_transpose = pre_transpose
+        self.tp_parallel_lm_head = tp_parallel_lm_head
         if tool_call_parser != "none" and tool_call_parser not in TOOL_CALL_FORMATS:
             raise ValueError("Unsupported tool call parser")
         self.tool_call_parser = tool_call_parser
@@ -265,6 +268,7 @@ class InferenceServer:
                 kv_transfer_config=self.kv_transfer_config,
                 enable_prefix_caching=self.enable_prefix_caching,
                 pre_transpose=self.pre_transpose,
+                tp_parallel_lm_head=self.tp_parallel_lm_head,
                 chunked_prefill_size=self.chunked_prefill_size,
                 enable_mixed_batching=self.enable_mixed_batching,
             )
@@ -998,6 +1002,7 @@ def main():
         kv_transfer_config=kv_transfer_config,
         enable_prefix_caching=cfg.enable_prefix_caching,
         pre_transpose=cfg.pre_transpose,
+        tp_parallel_lm_head=cfg.tp_parallel_lm_head,
         tool_call_parser=cfg.tool_call_parser,
         chunked_prefill_size=cfg.chunked_prefill_size,
         enable_mixed_batching=cfg.enable_mixed_batching,
