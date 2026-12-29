@@ -122,6 +122,11 @@ class LLMEngine:
         self._async_abort_owner = False
         self._model_lock = threading.RLock()
         hf_config = read_hf_config(config.model_path)
+        if config.cache_type == "static" and hf_config.get("model_type") == "qwen4_moe":
+            raise ValueError(
+                "Qwen4 requires paged cache for recurrent state indices. "
+                "Use `cache_type='paged'` or `--enable-paged-attn`."
+            )
         has_mamba_cache = model_uses_mamba_cache(hf_config)
         if (
             config.cache_type == "paged"
