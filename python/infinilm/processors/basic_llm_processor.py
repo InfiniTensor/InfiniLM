@@ -1,21 +1,50 @@
+from __future__ import annotations
+
 from itertools import accumulate
+from typing import TYPE_CHECKING
 
 from typing_extensions import override
 
 from infinilm._v4_profile import PROFILE as _v4_profile
 
-from ..llm.scheduler import SchedulerOutput
-from ..llm.static_scheduler import StaticSchedulerOutput
 from .processor import InfinilmProcessor
+
+if TYPE_CHECKING:
+    from ..llm.scheduler import SchedulerOutput
+    from ..llm.static_scheduler import StaticSchedulerOutput
 
 
 class BasicLLMProcessor(InfinilmProcessor):
     def __init__(self, model_dir_path: str):
+        import json
+        from pathlib import Path
+
         from transformers import AutoTokenizer
 
-        self.tokenizer = AutoTokenizer.from_pretrained(
-            model_dir_path, trust_remote_code=True
-        )
+        # A converted FM9G checkpoint uses Qwen2 layers but keeps its original
+        # SentencePiece-style tokenizer. Preserve the serialized backend.
+        root = Path(model_dir_path)
+        meta = root / "tokenizer_config.json"
+        model_config = root / "config.json"
+        if (
+            meta.is_file()
+            and (root / "tokenizer.json").is_file()
+            and model_config.is_file()
+            and json.loads(meta.read_text(encoding="utf-8")).get("tokenizer_class")
+            == "LlamaTokenizerFast"
+            and json.loads(model_config.read_text(encoding="utf-8")).get("model_type")
+            == "qwen2"
+        ):
+            from transformers import PreTrainedTokenizerFast
+
+            self.fm9g_decode_stream = True
+            self.tokenizer = PreTrainedTokenizerFast.from_pretrained(
+                model_dir_path, local_files_only=True
+            )
+        else:
+            self.tokenizer = AutoTokenizer.from_pretrained(
+                model_dir_path, trust_remote_code=True
+            )
 
     if _v4_profile == "dynamic_offset":
 
@@ -93,6 +122,10 @@ class BasicLLMProcessor(InfinilmProcessor):
         **kwargs,
     ) -> dict:
         """Process a batch of data and return a dictionary of model inputs."""
+        # Importing the engine during processor registration would form a cycle.
+        from ..llm.scheduler import SchedulerOutput
+        from ..llm.static_scheduler import StaticSchedulerOutput
+
         if isinstance(scheduler_output, StaticSchedulerOutput):
             return self._build_model_input_from_static_scheduler_output(
                 scheduler_output, temperature, top_p, top_k

@@ -1580,6 +1580,17 @@ class LLMEngine:
                             break
                         delta = self.processor.decode_piece(req, token_id)
                         holds_back = False
+                    elif getattr(self.processor, "fm9g_decode_stream", False):
+                        # The FM9G decoder strips the first space of a sequence.
+                        # Keep that boundary per request and buffer UTF-8 fragments.
+                        if req.is_finished() or req.is_aborted():
+                            break
+                        if not hasattr(req, "_fm9g_stream"):
+                            from tokenizers.decoders import DecodeStream
+                            req._fm9g_stream = DecodeStream(skip_special_tokens=False)
+                        piece = req._fm9g_stream.step(self.tokenizer.backend_tokenizer, int(token_id))
+                        delta = piece or ""
+                        holds_back = piece is None
                     else:
                         # Decode a prospective token without changing request state.
                         # Abort finalization may run while tokenizer.decode executes.
