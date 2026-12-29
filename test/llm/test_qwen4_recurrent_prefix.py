@@ -20,11 +20,12 @@ def test_qwen4_static_rejected_before_model_loading(tmp_path):
 
 
 def _qwen4_batches(*, graph):
-    llm = _load("INFINILM_QWEN4_MODEL", graph=graph)
+    llm = _load("INFINILM_QWEN4_MODEL", graph=graph, max_tokens=2560)
     batches = {}
     try:
         if graph:
-            _check_prefix(llm, False)
+            # The suffix after eight pages crosses the QSA selection boundary.
+            _check_prefix(llm, False, prefix_blocks=8)
         native = InferEngine.__bases__[0]
         forward = native.forward
         reports = []

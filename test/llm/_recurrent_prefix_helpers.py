@@ -12,7 +12,7 @@ from infinilm.llm.sampling_params import SamplingParams
 from infinilm.moe_config import configure_moe_ep_backend
 
 
-def _load(variable, *, static=False, graph=False, num_blocks=256):
+def _load(variable, *, static=False, graph=False, num_blocks=256, max_tokens=600):
     path = os.getenv(variable)
     if not path:
         pytest.skip(f"Set {variable} to run the full-model regression.")
@@ -26,7 +26,7 @@ def _load(variable, *, static=False, graph=False, num_blocks=256):
         cache_type="static" if static else "paged",
         max_batch_size=1 if static else 8,
         static_cache_capacity=1,
-        max_tokens=600,
+        max_tokens=max_tokens,
         num_blocks=num_blocks,
         block_size=256,
         chunked_prefill_size=0 if static else 256,
@@ -44,12 +44,12 @@ def _generate(llm, prompts, length=8):
     return [list(o.outputs[0].token_ids) for o in outputs]
 
 
-def _check_prefix(llm, static):
+def _check_prefix(llm, static, *, prefix_blocks=1):
     engine = llm.engine
     scheduler = engine.scheduler
-    width = 16 if static else 256
+    width = 16 if static else 256 * prefix_blocks
     prefix = engine.tokenize(
-        " The history of mathematics is rich in discoveries." * 50
+        " The history of mathematics is rich in discoveries." * (50 * prefix_blocks)
     )[:width]
     assert len(prefix) == width
     prompts = {

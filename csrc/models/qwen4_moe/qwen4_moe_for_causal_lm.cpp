@@ -348,6 +348,7 @@ void Qwen4MoeTextModel::reset_cache(
     if (cache_config != nullptr) {
         cache::validate_cache_runtime(forward_context.require_runtime(), rank_info);
     }
+    forward_context.paged_aux_cache.clear();
     forward_context.kv_cache_vec.clear();
     forward_context.conv_state_vec.clear();
     forward_context.ssm_state_vec.clear();
@@ -360,6 +361,17 @@ void Qwen4MoeTextModel::reset_cache(
     forward_context.kv_cache_vec = std::move(cache_vectors.kv_cache_tensors);
     forward_context.conv_state_vec = std::move(cache_vectors.conv_state_tensors);
     forward_context.ssm_state_vec = std::move(cache_vectors.ssm_state_tensors);
+    if (model_config_->get_or<int>("indexer_n_heads", 0) > 0) {
+        for (const auto &kv : forward_context.kv_cache_vec) {
+            auto &aux = forward_context.paged_aux_cache.emplace_back();
+            if (kv) {
+                if (kv->ndim() != 5 || kv->size(2) % 4 != 0) {
+                    throw std::invalid_argument("QSA requires pages divisible by the compression ratio");
+                }
+                aux = infinilm::runtime::Tensor::empty(forward_context.require_runtime(), {kv->size(1), kv->size(2), 136}, kv->dtype());
+            }
+        }
+    }
     // PLE state shares the recurrent pool depth, so its pools must exist
     // before a graph warmup can touch them.
     for (size_t i = 0; i < layers_.size(); ++i) {

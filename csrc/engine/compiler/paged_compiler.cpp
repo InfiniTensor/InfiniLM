@@ -22,7 +22,6 @@
 namespace infinilm::engine {
 namespace {
 
-constexpr size_t kMediumDecodePages = 16;
 constexpr size_t kShortDecodeBlockTableWidth = 8;
 constexpr size_t kShortDecodeBlockSize = 256;
 constexpr size_t kShortDecodeMaxSequenceLength = kShortDecodeBlockTableWidth * kShortDecodeBlockSize;
@@ -364,9 +363,9 @@ void PagedCompiler::compile() {
             }
         };
 
-        // Avoid splitting short Qwen4 attention over the entire KV pool. Retain
+        // Keep Qwen4 batches within the dense QSA budget (8 x 256 tokens). Retain
         // the general graph for larger requests and honor explicit width overrides.
-        const bool capture_medium = graph_blocks_per_request > kMediumDecodePages
+        const bool capture_medium = graph_blocks_per_request > kShortDecodeBlockTableWidth
                                  && paged_config->block_size() == kShortDecodeBlockSize
                                  && graph_config_.attention_backend == backends::AttentionBackend::FLASH_ATTN
                                  && graph_config_.pp_size == 1 && model_config
@@ -377,10 +376,10 @@ void PagedCompiler::compile() {
             candidate_decode.emplace(
                 std::make_pair(b, size_t{0}),
                 capture_decode(b, graph_blocks_per_request, candidate_holder, 0));
-            if (capture_medium && b <= 8) {
+            if (capture_medium && b > 1 && b <= 8) {
                 candidate_decode.emplace(
-                    std::make_pair(b, kMediumDecodePages * kShortDecodeBlockSize),
-                    capture_decode(b, kMediumDecodePages, candidate_holder, 0));
+                    std::make_pair(b, kShortDecodeBlockTableWidth * kShortDecodeBlockSize),
+                    capture_decode(b, kShortDecodeBlockTableWidth, candidate_holder, 0));
             }
         }
 
@@ -527,9 +526,9 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
     }
 
     if (!use_short_decode_graph && input.logical_kv_upper_bound == 0
-        && block_per_req > 0 && block_per_req <= kMediumDecodePages) {
+        && block_per_req > 0 && block_per_req <= kShortDecodeBlockTableWidth) {
         auto medium = compiled_map_decode_.find(
-            std::make_pair(batch_size, kMediumDecodePages * kShortDecodeBlockSize));
+            std::make_pair(batch_size, kShortDecodeBlockTableWidth * kShortDecodeBlockSize));
         if (medium != compiled_map_decode_.end()
             && is_cpu_contiguous_tensor(input.total_sequence_lengths,
                                         infinilm::runtime::DataType::kInt32, {batch_size})) {

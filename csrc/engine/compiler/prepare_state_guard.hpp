@@ -133,7 +133,12 @@ inline std::vector<infinilm::runtime::Tensor> paged_prepare_views(
         throw std::invalid_argument("paged prepare requires at least one KV cache");
     }
     std::vector<infinilm::runtime::Tensor> views;
-    views.reserve(active_layers);
+    views.reserve(active_layers + context.paged_aux_cache.size());
+    for (const auto &cache : context.paged_aux_cache) {
+        if (cache) {
+            views.push_back(cache->narrow({{0, 0, prepare_blocks}, {1, 0, token_count}}));
+        }
+    }
     for (const auto &cache : context.kv_cache_vec) {
         if (cache) {
             views.push_back(cache->narrow({{1, 0, prepare_blocks}, {2, 0, token_count}}));

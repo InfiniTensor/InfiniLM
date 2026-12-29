@@ -307,17 +307,6 @@ def load_model_state_dict_by_file(
     already_loaded_keys = []
     embed_tokens_torch_unscaled = None
     remapper = _WEIGHT_REMAPPER.get(model_type)
-    if remapper is _remap_qwen4_moe:
-        text_config = model.hf_config.get("text_config", model.hf_config)
-        if text_config.get("indexer_n_heads"):
-            logger.warning(
-                "Qwen4 uses dense attention and skips the QSA indexer weights "
-                "(indexer_budget=%s, indexer_compress_ratio=%s). "
-                "Long contexts can attend to additional tokens and produce "
-                "different outputs from sparse attention.",
-                text_config.get("indexer_budget"),
-                text_config.get("indexer_compress_ratio"),
-            )
     is_qwen35 = remapper in (_remap_qwen3_5, _remap_qwen3_5_moe)
     is_baichuan2 = remapper is _remap_baichuan and _is_baichuan2(model.hf_config)
     tie_embedding_key = (
@@ -1366,11 +1355,6 @@ def _remap_qwen4_moe(state_dict, config, *, defer_tie=False):
     for key, tensor in state_dict.items():
         if key.startswith("model.language_model."):
             key = "model." + key[len("model.language_model.") :]
-        # The shared remapper already removes MTP. Dense attention consumes
-        # the regular Q/K/V projections but has no QSA block selector.
-        if ".self_attn.indexer." in key:
-            continue
-
         # PLE keeps checkpoint deltas because its gate adds one in FP32.
         hc_norm = key.endswith("hc_norm.weight")
         if hc_norm:

@@ -251,8 +251,13 @@ infinilm::runtime::Tensor Qwen35Attention::forward_paged_(const infinilm::runtim
 
     std::tie(q_reshaped, k_reshaped) = mrope_->forward(runtime, q_reshaped, k_reshaped, position_ids);
 
-    auto attn_output = attn_->forward(q_reshaped, k_reshaped, v_reshaped, forward_context);
+    auto attn_output = attend_paged(position_ids, hidden_states, q_reshaped, k_reshaped, v_reshaped, forward_context);
     infinilm::layers::attention::detail::apply_output_gate(runtime, attn_output, gate, true);
     return o_proj_->forward(runtime, attn_output);
+}
+infinilm::runtime::Tensor Qwen35Attention::attend_paged(const infinilm::runtime::Tensor &positions, const infinilm::runtime::Tensor &hidden,
+                                                        infinilm::runtime::Tensor &q, infinilm::runtime::Tensor &k, infinilm::runtime::Tensor &v,
+                                                        infinilm::global_state::ForwardContext &context) const {
+    return attn_->forward(q, k, v, context);
 }
 } // namespace infinilm::models::qwen3_5

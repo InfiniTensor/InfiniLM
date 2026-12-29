@@ -122,6 +122,8 @@ struct ForwardContext {
     bool pre_transpose{false};
     AttentionMetadata attn_metadata;
     MambaMetadata mamba_metadata;
+    // Optional per-layer state addressed by the same physical pages as KV.
+    std::vector<infinilm::runtime::Tensor> paged_aux_cache;
     MultiModalMetadata mm_metadata;
     bool diffusion_preview{false};
     size_t diffusion_block_size{32};
