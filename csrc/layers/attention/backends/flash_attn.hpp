@@ -41,12 +41,12 @@ public:
                                       infinilm::runtime::Runtime &runtime,
                                       bool pre_transpose = false) const;
 
-    std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> do_kv_cache_update(const AttentionLayer &layer,
-                                                                                        const infinilm::runtime::Tensor key,
-                                                                                        const infinilm::runtime::Tensor value,
-                                                                                        infinilm::runtime::Tensor &kv_cache,
-                                                                                        const infinilm::runtime::Tensor slot_mapping,
-                                                                                        infinilm::runtime::Runtime &runtime) const;
+    static std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> do_kv_cache_update(
+        const infinilm::runtime::Tensor key,
+        const infinilm::runtime::Tensor value,
+        infinilm::runtime::Tensor &kv_cache,
+        const infinilm::runtime::Tensor slot_mapping,
+        infinilm::runtime::Runtime &runtime);
 
 private:
     size_t num_heads_;

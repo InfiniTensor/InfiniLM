@@ -166,14 +166,12 @@ tokenizer-verified token counts; ITL and throughput remain chunk-based estimates
 
 ## Qwen4-35B-A3B with paged attention
 
-> **Long-context limitation.** InfiniLM uses dense causal attention in the
-> Qwen4 attention layers and skips the Qwen Sparse Attention (QSA) indexer.
-> With `indexer_budget=2048` and `indexer_compress_ratio=4`, QSA selects up
-> to 512 complete groups plus the unfinished tail. At 2,052 visible tokens
-> in one sequence, QSA first excludes a complete group. Dense attention
-> still reads every visible token, so outputs and latency can differ.
-> Count cached tokens, image tokens and the current query in that sequence.
-> Prefill chunking does not reset this count.
+Qwen4-35B-A3B uses Qwen Sparse Attention (QSA) with BF16 paged KV
+on NVIDIA SM80 or newer. The indexer selects 512 complete four-token
+groups and keeps any unfinished tail. Up to 2,051 visible tokens, the
+selected set is identical to causal attention. Short batches can use
+FlashAttention while still recording the keys needed for longer contexts.
+Visibility includes cached tokens, image tokens and the current query.
 
 For a checkpoint using Qwen4's XML function and parameter tags, select
 `qwen3_coder`. This example targets two 80 GB NVIDIA A100 GPUs. Set

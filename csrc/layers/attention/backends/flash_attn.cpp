@@ -66,7 +66,7 @@ infinilm::runtime::Tensor FlashAttentionImpl::forward(const AttentionLayer &laye
     }
 
     // 1. update paged kv cache
-    auto [k_total, v_total] = do_kv_cache_update(layer, key, value, kv_cache, slot_mapping.value(), runtime);
+    auto [k_total, v_total] = do_kv_cache_update(key, value, kv_cache, slot_mapping.value(), runtime);
 
     // 2. Compute attention
     auto attn_output = infinilm::runtime::Tensor::empty(
@@ -122,12 +122,12 @@ infinilm::runtime::Tensor FlashAttentionImpl::forward(const AttentionLayer &laye
     return attn_output->view({1, seq_len, num_heads_ * head_dim_});
 }
 
-std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> FlashAttentionImpl::do_kv_cache_update(const AttentionLayer &layer,
-                                                                                                        const infinilm::runtime::Tensor key,
-                                                                                                        const infinilm::runtime::Tensor value,
-                                                                                                        infinilm::runtime::Tensor &kv_cache,
-                                                                                                        const infinilm::runtime::Tensor slot_mapping,
-                                                                                                        infinilm::runtime::Runtime &runtime) const {
+std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> FlashAttentionImpl::do_kv_cache_update(
+    const infinilm::runtime::Tensor key,
+    const infinilm::runtime::Tensor value,
+    infinilm::runtime::Tensor &kv_cache,
+    const infinilm::runtime::Tensor slot_mapping,
+    infinilm::runtime::Runtime &runtime) {
     auto k_cache_layer = kv_cache->narrow({{0, 0, 1}})->squeeze(0);
     auto v_cache_layer = kv_cache->narrow({{0, 1, 1}})->squeeze(0);
     const auto &paged_mapping = slot_mapping;

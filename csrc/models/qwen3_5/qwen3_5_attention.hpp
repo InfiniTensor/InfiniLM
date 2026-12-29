@@ -46,6 +46,9 @@ private:
                                              infinilm::global_state::ForwardContext &forward_context) const;
 
 protected:
+    virtual infinilm::runtime::Tensor attend_paged(const infinilm::runtime::Tensor &positions, const infinilm::runtime::Tensor &hidden,
+                                                   infinilm::runtime::Tensor &q, infinilm::runtime::Tensor &k, infinilm::runtime::Tensor &v,
+                                                   infinilm::global_state::ForwardContext &context) const;
     std::shared_ptr<Qwen35FusedQKVLinear> qkv_proj_;
     std::shared_ptr<infinilm::layers::linear::RowParallelLinear> o_proj_;
     std::shared_ptr<infinilm::layers::RMSNorm> q_norm_;

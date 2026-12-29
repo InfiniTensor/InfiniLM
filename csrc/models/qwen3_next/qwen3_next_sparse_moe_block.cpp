@@ -186,25 +186,26 @@ infinilm::runtime::Tensor Qwen3NextSparseMoeBlock::forward(infinilm::runtime::Ru
         infinilm::runtime::Tensor selected_experts;
         infinilm::runtime::Tensor gate_logit;
         infinilm::runtime::Tensor router_logits;
-        if (merged_gate_weight_ && tokens == 1) {
+        const bool shared_route_fused = gate_->can_route_shared()
+                                     && !infini::ops::TopkSoftmaxSharedRoute::active_implementation_indices(runtime.device().type()).empty();
+        // Only the fused router accepts padded multi-row logits. Keep the
+        // standalone router and append operation on contiguous projections.
+        if (merged_gate_weight_ && (tokens == 1 || (tokens == 2 && shared_route_fused))) {
             auto both = infinilm::layers::linear::dense_projection(
                 runtime, hidden_states_reshaped, merged_gate_weight_, std::nullopt, 1.0F, std::nullopt, false);
-            // Slice the row as 1-D and re-view each half: a [1, 1] column slice of the
-            // [1, padded] projection keeps the padded row stride, so it is not
-            // contiguous, which `MoeAppendSharedRoute` requires of `shared_weight`.
-            const auto row = both->view({merged_gate_weight_->size(0)});
-            router_logits = row->narrow({{0, 0, local_experts_}})->view({1, local_experts_});
-            gate_logit = row->narrow({{0, local_experts_, 1}})->view({1, 1});
+            if (tokens == 2) {
+                router_logits = both->narrow({{1, 0, local_experts_}});
+                gate_logit = both->narrow({{1, local_experts_, 1}});
+            } else {
+                const auto row = both->view({merged_gate_weight_->size(0)});
+                router_logits = row->narrow({{0, 0, local_experts_}})->view({1, local_experts_});
+                gate_logit = row->narrow({{0, local_experts_, 1}})->view({1, 1});
+            }
         } else {
             router_logits = infinilm::layers::linear::dense_projection(
                 runtime, hidden_states_reshaped, gate_->weight_tensor(), std::nullopt, 1.0F);
             gate_logit = shared_expert_gate_->forward(runtime, hidden_states_reshaped);
         }
-        // `MoeAppendSharedRoute` requires a contiguous shared weight; the
-        // merged-gate fast path re-views its slice as 1-D for exactly this.
-        const bool shared_route_fused = !infini::ops::TopkSoftmaxSharedRoute::active_implementation_indices(runtime.device().type()).empty()
-                                     && gate_->can_route_shared()
-                                     && gate_logit->is_contiguous();
         if (shared_route_fused) {
             // The topk softmax also appends the always-selected shared expert,
             // so there is no separate routing-table launch.
