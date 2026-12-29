@@ -5,6 +5,7 @@
 #include "../models/model_factory.hpp"
 #include "../weights/weights.hpp"
 #include "compiler/paged_compiler.hpp"
+#include "compiler/owned_decode.hpp"
 #include "compiler/paged_decode_bucket.hpp"
 #include "compiler/static_batching_compiler.hpp"
 #include "deepseek_v4_metadata.hpp"
@@ -705,6 +706,16 @@ void RankWorker::thread_loop() {
         std::unordered_map<size_t, infinilm::runtime::Tensor> mtp_target_buffers;
         std::unordered_map<size_t, infinilm::runtime::Tensor> mtp_single_draft_offsets;
 
+        OwnedDecode owned_decode;
+        const auto model_kind = model_config_->get<std::string>("model_type");
+        const bool recurrent_decode = model_kind == "mamba";
+        const auto *image_mode = std::getenv("INFINILM_VIDEONSA_IMAGE_FLASH");
+        const bool use_owned_decode = enable_graph_compiling_ && rank_info_.pp_size == 1
+            && rank_info_.tp_size == 1 && rank_info_.device.type() == runtime::Device::Type::kHygon
+            && attention_backend_ == backends::AttentionBackend::FLASH_ATTN
+            && (recurrent_decode || (model_kind == "videonsa" && nsa_pool_epoch_
+                && image_mode && std::string_view(image_mode) == "1"));
+
         // Main loop: wait for jobs or exit
         while (true) {
             Command local_cmd = Command::INIT;
@@ -1131,7 +1142,7 @@ void RankWorker::thread_loop() {
                                                           && std::getenv("INFINILM_DSV4_MTP_VERIFY_GRAPH") != nullptr;
                             if (!classic_mtp && !prime_mtp && (!local_args.sample_all_positions || lookup_verify_graph)
                                 && (!local_args.target_hidden_states || lookup_draft_graph)
-                                && enable_graph_compiling_ && rank_info_.pp_size == 1) {
+                                && enable_graph_compiling_ && !use_owned_decode && rank_info_.pp_size == 1) {
                                 GraphCompiler::Compiled compiled{nullptr, nullptr};
                                 {
                                     // Only dynamic W8A8 plans stage graph metadata on device.
@@ -1271,7 +1282,9 @@ void RankWorker::thread_loop() {
                                 forward_context_.model_decode_greedy = forward_context_.model_decode_barrier && effective_args.input_offsets && effective_args.input_offsets.value() && parameter_greedy();
                                 forward_context_.mtp_snapshot_barrier = effective_args.rollback_v4_cache ? barrier_ : nullptr;
                                 forward_context_.mtp_graph_barrier = mtp_graph_candidate ? barrier_ : nullptr;
-                                auto model_output = model_->forward(model_args, forward_context_);
+                                auto model_output = use_owned_decode
+                                    ? owned_decode.run(*model_, forward_context_, model_args, effective_args, recurrent_decode)
+                                    : model_->forward(model_args, forward_context_);
                                 graph_execution = std::move(model_output.graph_execution);
                                 if (model_output.output_ids) {
                                     output_ = Output{};
@@ -1960,6 +1973,7 @@ void RankWorker::thread_loop() {
                         }
                         nsa_drain_required_ = true; // covers new allocation/initialization work
                     }
+                    owned_decode.clear(*runtime_);
                     compiler_.reset();
                     static_decode_metadata_.reset();
                     finite_paged_decode_profile_.reset();
@@ -2030,7 +2044,8 @@ void RankWorker::thread_loop() {
                     }
                     if (enable_graph_compiling_ && rank_info_.pp_size == 1) {
                         compiler_.reset();
-                        const bool model_graphs = model_->prepare_graphs(forward_context_);
+                        owned_decode.clear(*runtime_);
+                        const bool model_graphs = use_owned_decode || model_->prepare_graphs(forward_context_);
                         if (!model_graphs && dynamic_cast<const cache::StaticKVCacheConfig *>(model_->get_cache_config())) {
                             compiler_ = std::make_unique<StaticBatchingCompiler>(model_, barrier_, *runtime_, forward_context_);
                         } else if (!model_graphs && dynamic_cast<const cache::PagedKVCacheConfig *>(model_->get_cache_config())) {
