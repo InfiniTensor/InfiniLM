@@ -3128,8 +3128,10 @@ private:
         if (!decode_shared_experts_.weights || decode_shared_experts_.weights->size(0) < rows) {
             const std::vector<float> ones(rows, 1.0f);
             const std::vector<int64_t> zeros(rows, 0);
-            auto weights = Tensor::empty(rt, {rows, 1}, DataType::kFloat32);
-            auto indices = Tensor::empty(rt, {rows, 1}, DataType::kInt64);
+            // These constants survive plan switches. Pool scratch addresses can
+            // still be written by older graphs during replay.
+            auto weights = Tensor::empty_parameter(rt, {rows, 1}, DataType::kFloat32);
+            auto indices = Tensor::empty_parameter(rt, {rows, 1}, DataType::kInt64);
             rt.memcpyH2D(weights->data(), ones.data(), weights->nbytes(), false);
             rt.memcpyH2D(indices->data(), zeros.data(), indices->nbytes(), false);
             decode_shared_experts_ = {std::move(weights), std::move(indices)};
