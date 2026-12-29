@@ -10,6 +10,11 @@ using Qwen3NextModel = infinilm::layers::causal_lm_templates::TextModel<Qwen3Nex
 
 class Qwen3NextForCausalLM : public InfinilmModel {
 public:
+    // Only paged preparation restores the convolution and SSM warmup rows.
+    bool supports_kv_only_prepare() const override {
+        return dynamic_cast<const cache::PagedKVCacheConfig *>(get_cache_config()) != nullptr;
+    }
+
     Qwen3NextForCausalLM(infinilm::runtime::Runtime &runtime,
                          std::shared_ptr<infinilm::config::ModelConfig> model_config,
                          const engine::distributed::RankInfo &rank_info,
