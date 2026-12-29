@@ -24,6 +24,8 @@ Qwen3MoeTopKRouter::Qwen3MoeTopKRouter(infinilm::runtime::Runtime &runtime, std:
         size_t hidden_size = model_config->get<size_t>("hidden_size");
         size_t num_experts = model_config->get<size_t>("num_experts");
         num_experts_per_tok_ = model_config->get<size_t>("num_experts_per_tok");
+        supports_graph_ = runtime.device().type() == infinilm::runtime::Device::Type::kIluvatar
+                       && model_config->get_quant_scheme() == quantization::QuantScheme::COMPRESSED_TENSOR_W8A8I8;
         norm_topk_prob_ = model_config->get<bool>("norm_topk_prob");
 
         ASSERT((num_experts > 0) && (num_experts_per_tok_ > 0) && (num_experts_per_tok_ <= num_experts));
@@ -51,7 +53,7 @@ void Qwen3MoeTopKRouter::validate_runtime(infinilm::runtime::Runtime &runtime, c
     if (!hidden_states || hidden_states->device() != runtime.device() || weight_->device() != runtime.device()) {
         throw std::invalid_argument("Legacy MoE router input/weight device mismatch");
     }
-    if (runtime.isGraphRecording()) {
+    if (runtime.isGraphRecording() && !supports_graph_) {
         throw std::logic_error("Legacy MoE requires eager execution");
     }
 }
@@ -74,7 +76,10 @@ std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> Qwen3MoeTopKRou
             logits, std::optional<infinilm::runtime::Tensor>{},
             std::optional<infinilm::runtime::Tensor>{}, norm_topk_prob_, scores, indices, scratch);
         INFINILM_TRACE_OP(MoeTopkSoftmax, scores);
-        runtime.syncStream();
+        // A recorded submission retains its tensors and workspace for replay.
+        if (!runtime.isGraphRecording()) {
+            runtime.syncStream();
+        }
         return std::make_tuple(scores, indices);
     } catch (...) {
         if (runtime.isGraphRecording()) {

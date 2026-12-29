@@ -5,6 +5,7 @@
 本项目是基于 [`InfiniCore`](https://github.com/InfiniTensor/InfiniCore) 的推理引擎。
 
 当前版本依赖 `third_party/InfiniCore` 固定的 InfiniRT/InfiniOps/InfiniCCL 子模块。
+天数 ivcore11 请按[构建说明](docs/iluvatar.md)安装依赖并编译 InfiniLM。
 
 InfiniLM 的 `csrc/runtime` 管理 owning Tensor/Memory 和 worker Runtime；
 `csrc/execution` 管理 graph/trace，并直接调用公共 InfiniOps API。
@@ -28,7 +29,7 @@ LM 不隐式构建依赖栈，也不安装 Core 的独立 Python runtime。
     由于仓库中含有子模块，所以在克隆时请添加 `--recursive` 或 `--recurse-submodules`，如：
 
     ```shell
-    git clone --recursive https://github.com/InfiniTensor/InfiniLM.git
+    git clone --recursive -b support-iluvatar-inference https://github.com/InfiniTensor/InfiniLM.git
     ```
 
     或者在普通克隆后进行更新：
@@ -40,20 +41,11 @@ LM 不隐式构建依赖栈，也不安装 Core 的独立 Python runtime。
   - 安装 InfiniLM Python 包
     ```bash
       export INFINI_ROOT=/absolute/path/to/coherent-prefix
-      xmake f -y -m release --cxx11-abi=0 --capability-profile=release
+      xmake f -y -m release --cxx11-abi=0
       pip install -e . --no-build-isolation
     ```
 
-    使用 CoreX PyTorch 时，需要让 InfiniLM 与 PyTorch/InfiniCore
-    使用相同的 libstdc++ ABI（以下为 ABI 0 示例；ABI 1 前缀需对应改为 1）：
-
-    ```bash
-    export INFINILM_CXX11_ABI=0
-    xmake f -y -m release --cxx11-abi=0 --capability-profile=release
-    pip install -e . --no-build-isolation
-    ```
-
-    release profile 要求实际生成的公共 Ops API；bootstrap profile 会拒绝被排除的能力。
+    `--cxx11-abi` 必须与安装前缀中的依赖一致。DeepSeek V4 的 ATen 库单独使用 PyTorch 的 ABI。
     打包从同一前缀读取依赖；ELF 依赖检查需要 `readelf`。
     可选 Torch checkpoint 兼容路径需要安装 `torch-compat`。
 

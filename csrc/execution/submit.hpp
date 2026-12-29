@@ -16,9 +16,18 @@
 
 namespace infinilm::execution {
 
+// The generated InfiniOps header defines only the interfaces enabled in the SDK.
+template <typename T, typename = void>
+inline constexpr bool has_interface = false;
+
+template <typename T>
+inline constexpr bool has_interface<T, std::void_t<decltype(sizeof(T))>> = true;
+
 enum class RecordingPolicy { AllowHostReplay,
                              DeviceOnly,
-                             HostOnly };
+                             HostOnly,
+                             DeviceOnlyStreamScratch,
+                             AllowHostReplayStreamScratch };
 
 namespace detail {
 
@@ -163,9 +172,16 @@ void submit(infinilm::runtime::Runtime &runtime, RecordingPolicy policy,
     auto instance = std::shared_ptr<infini::ops::Operator<OpsKey>>{
         std::apply([&](const auto &...values) { return OpsKey::Make(config, values...); }, views)};
     const auto bytes = instance->workspace_size_in_bytes();
-    auto workspace = bytes ? runtime.allocateMemory(bytes) : std::shared_ptr<infinilm::runtime::Memory>{};
-    auto recorded = std::make_tuple(detail::snapshot(runtime, args)...);
+    const bool allow_host = policy == RecordingPolicy::AllowHostReplay || policy == RecordingPolicy::HostOnly || policy == RecordingPolicy::AllowHostReplayStreamScratch;
+    const bool stream_scratch = policy == RecordingPolicy::DeviceOnlyStreamScratch || policy == RecordingPolicy::AllowHostReplayStreamScratch;
     const bool capture_safe = policy != RecordingPolicy::HostOnly && instance->capture_safe();
+    std::shared_ptr<infinilm::runtime::Memory> workspace;
+    if (bytes) {
+        workspace = capture_safe && stream_scratch
+                      ? runtime.acquireGraphScratch(bytes)
+                      : runtime.allocateMemory(bytes);
+    }
+    auto recorded = std::make_tuple(detail::snapshot(runtime, args)...);
     std::function<bool(const infini::ops::HostInputLookup &)> prepare_capture;
     if (!capture_safe && policy != RecordingPolicy::HostOnly) {
         if (auto prepared = std::dynamic_pointer_cast<infini::ops::CapturePreparation>(instance)) {
@@ -176,13 +192,13 @@ void submit(infinilm::runtime::Runtime &runtime, RecordingPolicy policy,
     }
     runtime.addGraphOperator(std::make_shared<infinilm::execution::graph::RecordedCall>(
         [recorded = std::move(recorded), instance = std::move(instance),
-         workspace = std::move(workspace), owner = runtime.shared_from_this()](infini::ops::Handle &handle) mutable {
+         workspace = std::move(workspace), bytes, owner = runtime.shared_from_this()](infini::ops::Handle &handle) mutable {
             owner->assertOwnerThread();
             infini::rt::DeviceGuard guard{owner->device().type(), owner->device().index(), true};
             handle.set_stream(owner->stream());
             if (workspace) {
                 handle.set_workspace(workspace->data());
-                handle.set_workspace_size_in_bytes(workspace->size());
+                handle.set_workspace_size_in_bytes(bytes);
             }
             const auto values = std::apply([](const auto &...args) {
                 return std::make_tuple(detail::view(args)...);
@@ -190,7 +206,7 @@ void submit(infinilm::runtime::Runtime &runtime, RecordingPolicy policy,
                                            recorded);
             std::apply([&](const auto &...args) { (*instance)(handle, args...); }, values);
         },
-        capture_safe, policy != RecordingPolicy::DeviceOnly, std::move(prepare_capture)));
+        capture_safe, allow_host, std::move(prepare_capture)));
 }
 
 template <class OpsKey, class... Args>

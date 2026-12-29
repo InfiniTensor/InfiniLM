@@ -25,6 +25,7 @@ protected:
     infinilm::runtime::Runtime *runtime_borrowed_{nullptr}; // explicit constructor borrows retained caller owner.
     size_t num_experts_per_tok_{0};
     bool norm_topk_prob_{false};
+    bool supports_graph_{false};
 };
 
 } // namespace infinilm::models::qwen3_moe

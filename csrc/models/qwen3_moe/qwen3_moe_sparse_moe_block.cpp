@@ -38,17 +38,22 @@ infinilm::runtime::Tensor Qwen3MoeSparseMoeBlock::forward(
     const auto weights = experts_->moe_weights(runtime);
     ASSERT(hidden_states->ndim() == 3);
     const auto shape = hidden_states->shape();
-    infinilm::runtime::Tensor flattened, routing_weights, selected_experts, borrowed, independent, result;
+    infinilm::runtime::Tensor flattened, routing_weights, selected_experts, output, independent, result;
     infinilm::layers::moe::TopKOutput topk;
     try {
         flattened = hidden_states->view({shape[0] * shape[1], shape[2]});
         std::tie(routing_weights, selected_experts) = gate_->forward(runtime, flattened);
         topk = {routing_weights, selected_experts, infinilm::runtime::Tensor()};
-        borrowed = fused_moe_->forward(runtime, flattened, topk, weights);
-        independent = infinilm::runtime::Tensor::empty(runtime, borrowed->shape(), borrowed->dtype());
-        independent->copy_from(runtime, borrowed);
-        result = independent->view({shape[0], shape[1], shape[2]});
-        runtime.syncStream();
+        output = fused_moe_->forward(runtime, flattened, topk, weights);
+        if (!weights.w13_scale) {
+            independent = infinilm::runtime::Tensor::empty(runtime, output->shape(), output->dtype());
+            independent->copy_from(runtime, output);
+            output = independent;
+        }
+        result = output->view({shape[0], shape[1], shape[2]});
+        if (!runtime.isGraphRecording()) {
+            runtime.syncStream();
+        }
         return result;
     } catch (...) {
         if (runtime.isGraphRecording()) {

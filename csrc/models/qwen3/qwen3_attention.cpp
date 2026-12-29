@@ -7,6 +7,12 @@
 #include "../models_registry.hpp"
 #include <exception>
 
+// The generated operator list includes the base header only for exported interfaces.
+// Keep NVIDIA on its explicit opt-in even when the SDK also targets Iluvatar.
+#if defined(INFINI_OPS_HAS_FUSED_QK_NORM) || defined(INFINI_OPS_BASE_FUSED_QK_NORM_H_)
+#define INFINILM_QWEN3_HAS_FUSED_QK_NORM
+#endif
+
 namespace infinilm::models::qwen3 {
 
 Qwen3Attention::Qwen3Attention(infinilm::runtime::Runtime &runtime, std::shared_ptr<config::ModelConfig> model_config,
@@ -51,8 +57,13 @@ Qwen3Attention::Qwen3Attention(infinilm::runtime::Runtime &runtime, std::shared_
 
         q_norm_ = this->bind_child("q_norm", std::make_shared<std::remove_reference_t<decltype(*q_norm_)>>(runtime, head_dim_, rms_norm_eps, dtype));
         k_norm_ = this->bind_child("k_norm", std::make_shared<std::remove_reference_t<decltype(*k_norm_)>>(runtime, head_dim_, rms_norm_eps, dtype));
+#if defined(INFINILM_QWEN3_HAS_FUSED_QK_NORM)
+        bool packed_qk = device_.type() == infinilm::runtime::Device::Type::kIluvatar;
 #if defined(INFINI_OPS_HAS_FUSED_QK_NORM)
-        use_fused_qk_norm_ = device_.type() == infinilm::runtime::Device::Type::kNvidia && head_dim_ == 128 && dtype == infinilm::runtime::DataType::kBFloat16 && !infini::ops::FusedQkNorm::active_implementation_indices(device_.type()).empty();
+        packed_qk = packed_qk || device_.type() == infinilm::runtime::Device::Type::kNvidia;
+#endif
+        use_fused_qk_norm_ = packed_qk && head_dim_ == 128 && dtype == infinilm::runtime::DataType::kBFloat16
+                          && !infini::ops::FusedQkNorm::active_implementation_indices(device_.type()).empty();
 #endif
 #if defined(INFINI_OPS_HAS_FUSED_QK_RMS_NORM)
         use_fused_qk_rms_norm_ = device_.type() == infinilm::runtime::Device::Type::kNvidia && head_dim_ == 128 && dtype == infinilm::runtime::DataType::kBFloat16 && num_attention_heads_ == 16 && num_key_value_heads_ == 8 && !infini::ops::FusedQkRmsNorm::active_implementation_indices(device_.type()).empty();
@@ -104,7 +115,7 @@ infinilm::runtime::Tensor Qwen3Attention::forward_static_(const infinilm::runtim
                                                batch_size * seq_len)
         :
 #endif
-#if defined(INFINI_OPS_HAS_FUSED_QK_NORM)
+#if defined(INFINILM_QWEN3_HAS_FUSED_QK_NORM)
         use_fused_qk_norm_
             ? forward_split_fused_qk_(*forward_context.runtime,
                                       qkv_proj_->forward(*forward_context.runtime, hidden_states_mutable),
@@ -173,7 +184,7 @@ infinilm::runtime::Tensor Qwen3Attention::forward_paged_(const infinilm::runtime
                                                seq_len)
         :
 #endif
-#if defined(INFINI_OPS_HAS_FUSED_QK_NORM)
+#if defined(INFINILM_QWEN3_HAS_FUSED_QK_NORM)
         use_fused_qk_norm_
             ? forward_split_fused_qk_(*forward_context.runtime,
                                       qkv_proj_->forward(*forward_context.runtime, hidden_states_mutable),
@@ -216,7 +227,7 @@ infinilm::runtime::Tensor Qwen3Attention::forward_paged_(const infinilm::runtime
     return output;
 }
 
-#if defined(INFINI_OPS_HAS_FUSED_QK_NORM)
+#if defined(INFINILM_QWEN3_HAS_FUSED_QK_NORM)
 
 std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor, infinilm::runtime::Tensor>
 Qwen3Attention::forward_split_fused_qk_(infinilm::runtime::Runtime &runtime,

@@ -21,6 +21,7 @@ public:
              const engine::distributed::RankInfo &, const EPConfig &, size_t layer_id = 0,
              size_t extra_local_experts = 0, bool fused_decode = false);
 
+    // W8A8 returns an owned output. Dense output borrows workspace storage.
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
                                       const infinilm::runtime::Tensor &hidden_states,
                                       const TopKOutput &topk_output,

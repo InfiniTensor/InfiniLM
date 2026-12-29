@@ -32,6 +32,9 @@ private:
     std::shared_ptr<Graph> graph_;
     std::thread::id capture_owner_;
     bool recording_ = false;
+    // Only the recording owner accesses this cache. Recorded calls own the storage.
+    std::weak_ptr<::infinilm::runtime::Memory> scratch_;
+    friend class ::infinilm::runtime::Runtime;
 };
 
 } // namespace infinilm::execution::graph

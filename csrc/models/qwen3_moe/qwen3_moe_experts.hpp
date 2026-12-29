@@ -31,6 +31,10 @@ protected:
     size_t hidden_size_{0};
     size_t intermediate_size_per_partition_{0};
     int tp_size_{1};
+
+private:
+    void init_w8a8(infinilm::runtime::Runtime &runtime, int tp_rank);
+    infinilm::weights::Weight w1_scale_, w2_scale_;
 };
 
 } // namespace infinilm::models::qwen3_moe

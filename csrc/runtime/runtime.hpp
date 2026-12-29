@@ -68,6 +68,8 @@ public:
     ::infinilm::execution::graph::GraphManager::CaptureState graphCaptureState() const;
     bool isGraphRecording() const;
     void startGraphRecording(bool require_device_graph = false);
+    // Temporary storage for capture-safe operations ordered on stream().
+    std::shared_ptr<Memory> acquireGraphScratch(size_t bytes);
     void addGraphOperator(std::shared_ptr<::infinilm::execution::graph::RecordedCall> op);
     std::shared_ptr<::infinilm::execution::graph::Graph> stopGraphRecording(const infini::ops::HostInputLookup &host_input = {});
     void cancelGraphRecording() noexcept;

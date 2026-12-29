@@ -146,6 +146,16 @@ target("_infinilm")
 
     add_files("csrc/**.cpp|runtime/**.cpp")
     add_files("csrc/**.cc|runtime/**.cc|execution/graph/graph.cc|execution/trace/op_trace.cc")
+    -- Optional Iluvatar build. The ATen adapter uses LibTorch's own C++
+    -- ABI in a separate shared library with a narrow C interface.
+    remove_files("csrc/models/deepseek_v4/aten/*.cpp")
+    local dsv4_root = os.getenv("INFINILM_DSV4_ROOT")
+    if dsv4_root and dsv4_root ~= "" then
+        add_linkdirs(dsv4_root)
+        add_links("infinilm_dsv4")
+    else
+        remove_files("csrc/models/deepseek_v4/*.cpp")
+    end
 
     set_installdir("python")
     on_install(function (target)
@@ -167,7 +177,7 @@ target("test_rank_barrier")
     end
 target_end()
 
-for _, name in ipairs({"operator_tuning", "tensor_empty_view", "paged_input_copy"}) do
+for _, name in ipairs({"operator_tuning", "tensor_empty_view", "graph_scratch"}) do
     target("test_" .. name)
         set_default(false)
         set_kind("binary")
@@ -180,6 +190,15 @@ for _, name in ipairs({"operator_tuning", "tensor_empty_view", "paged_input_copy
         end
     target_end()
 end
+
+target("test_shard_loading")
+    set_default(false)
+    set_kind("binary")
+    set_languages("cxx17")
+    add_deps("infinilm_runtime")
+    add_includedirs("csrc")
+    add_files("test/native/shard_loading_test.cpp", "csrc/weights/weights.cpp")
+target_end()
 
 target("test_post_load_traversal")
     set_default(false)
