@@ -1,4 +1,5 @@
 #include "videonsa_vision.hpp"
+#include <base/mrope.h>
 #include "../../execution/tensor_expressions.hpp"
 #include "../../layers/linear/dense.hpp"
 #include "../../layers/mlp/fused_activation.hpp"
@@ -72,10 +73,23 @@ VideoNSAVisionAttention::VideoNSAVisionAttention(infinilm::runtime::Runtime &run
 
 infinilm::runtime::Tensor VideoNSAVisionAttention::forward(infinilm::runtime::Runtime &runtime,
                                                            const infinilm::runtime::Tensor &hidden_states,
-                                                           const std::vector<int64_t> *cu_window_seqlens) const {
+                                                           const SpatialRoPE &rope, const std::vector<int64_t> *cu_window_seqlens) const {
     const size_t seq_len = hidden_states->size(0);
     auto hidden = const_cast<infinilm::runtime::Tensor &>(hidden_states);
     auto qkv = qkv_->forward(runtime, hidden)->view({seq_len, 3, num_heads_, head_dim_});
+
+    if (rope.positions) {
+        // Q and K are adjacent strided views. Rotate each pair in place
+        // before either the full-frame or windowed attention computation.
+        auto flat = qkv->view({seq_len, 3 * hidden_size_});
+        auto q = flat->narrow({{1, 0, hidden_size_}});
+        auto k = flat->narrow({{1, hidden_size_, hidden_size_}});
+        const int dim = static_cast<int>(head_dim_);
+        infinilm::execution::submit<infini::ops::Mrope>(
+            runtime, infinilm::execution::RecordingPolicy::HostOnly,
+            infini::ops::Mrope::DefaultConfig(runtime.device().type()),
+            q, k, rope.cos, rope.sin, rope.positions, dim, dim, 0, dim / 4, dim / 4, false, q, k);
+    }
 
     auto run_dense = [&](size_t start, size_t len) -> infinilm::runtime::Tensor {
         auto q = qkv->narrow({{0, start, len}, {1, 0, 1}})->squeeze(1)->permute({1, 0, 2})->contiguous(runtime);
@@ -233,10 +247,10 @@ VideoNSAVisionBlock::VideoNSAVisionBlock(infinilm::runtime::Runtime &runtime, co
 
 infinilm::runtime::Tensor VideoNSAVisionBlock::forward(infinilm::runtime::Runtime &runtime,
                                                        const infinilm::runtime::Tensor &hidden_states,
-                                                       const std::vector<int64_t> *cu_window_seqlens) const {
+                                                       const SpatialRoPE &rope, const std::vector<int64_t> *cu_window_seqlens) const {
     auto residual = hidden_states;
     auto x = norm1_->forward(runtime, hidden_states);
-    x = attn_->forward(runtime, x, cu_window_seqlens);
+    x = attn_->forward(runtime, x, rope, cu_window_seqlens);
     {
         auto ops_output = infinilm::runtime::Tensor::empty(runtime, x->shape(), x->dtype());
         infinilm::execution::submit<infini::ops::Add>(
@@ -304,6 +318,11 @@ VideoNSAVisionModel::VideoNSAVisionModel(infinilm::runtime::Runtime &runtime, co
         throw std::logic_error("VideoNSAVisionModel construction requires eager Runtime");
     }
     try {
+        const size_t heads = config.value("num_heads", 16);
+        if (!heads || hidden_size_ % heads) {
+            throw std::invalid_argument("Invalid VideoNSA vision head count");
+        }
+        vision_head_dim_ = hidden_size_ / heads;
         if (config.contains("fullatt_block_indexes")) {
             for (const auto &idx : config["fullatt_block_indexes"]) {
                 fullatt_block_indexes_.insert(idx.get<size_t>());
@@ -367,6 +386,8 @@ VideoNSAVisionModel::WindowMetadata VideoNSAVisionModel::build_window_metadata_(
                             }
                             const int64_t merged_idx = merged_offset + t * llm_h * llm_w + h * llm_w + w;
                             for (size_t u = 0; u < spatial_merge_unit_; ++u) {
+                                meta.rows.push_back(h * spatial_merge_size_ + u / spatial_merge_size_);
+                                meta.cols.push_back(w * spatial_merge_size_ + u % spatial_merge_size_);
                                 meta.patch_order.push_back(merged_idx * static_cast<int64_t>(spatial_merge_unit_) + static_cast<int64_t>(u));
                             }
                             ++merged_in_window;
@@ -422,9 +443,14 @@ infinilm::runtime::Tensor VideoNSAVisionModel::forward(infinilm::runtime::Runtim
         throw std::runtime_error("VideoNSAVisionModel: window metadata does not match patch sequence length");
     }
     hidden_states = gather_rows_(runtime, hidden_states, window_meta.patch_order);
+    SpatialRoPE rope{};
+    if (image_flash_enabled()) {
+        rope = make_spatial_rope(runtime, window_meta.rows, window_meta.cols,
+                                 vision_head_dim_, hidden_states->dtype());
+    }
     for (size_t i = 0; i < blocks_.size(); ++i) {
         const auto *cu_segments = fullatt_block_indexes_.count(i) > 0 ? &window_meta.cu_full_seqlens : &window_meta.cu_window_seqlens;
-        hidden_states = blocks_[i]->forward(runtime, hidden_states, cu_segments);
+        hidden_states = blocks_[i]->forward(runtime, hidden_states, rope, cu_segments);
     }
     auto merged = merger_->forward(runtime, hidden_states);
     return gather_rows_(runtime, merged, window_meta.reverse_order);

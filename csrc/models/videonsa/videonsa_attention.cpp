@@ -1,4 +1,5 @@
 #include "videonsa_attention.hpp"
+#include "videonsa_vision.hpp"
 #include "../../execution/paged_cache_checks.hpp"
 #include "../../execution/submit.hpp"
 #include "../../execution/tensor_expressions.hpp"
@@ -12,6 +13,8 @@
 #include <base/gemm.h>
 #include <base/reshape_and_cache_flash.h>
 #include <cmath>
+#include <cstdlib>
+#include <string_view>
 #include <cstdint>
 #include <exception>
 #include <limits>
@@ -22,6 +25,16 @@
 namespace infinilm::models::videonsa {
 
 namespace {
+
+// Image requests also use dense FlashAttention for their text tokens.
+// Prefill and single-token decode share the same paged KV history.
+bool text_flash_enabled() {
+    static const bool enabled = [] {
+        const char *value = std::getenv("INFINILM_VIDEONSA_TEXT_FLASH");
+        return value && std::string_view(value) == "1";
+    }();
+    return enabled || image_flash_enabled();
+}
 
 constexpr size_t kNsaBlockSize = 64;
 constexpr int kNsaSelectBlocks = 4;
@@ -47,7 +60,7 @@ std::pair<infinilm::runtime::Tensor, infinilm::runtime::Tensor> build_mrope_cach
                                                                                   size_t rotary_dim,
                                                                                   double theta,
                                                                                   const infinilm::runtime::DataType &dtype,
-                                                                                  const infinilm::runtime::Device &device) {
+                                                                                  const infinilm::runtime::Device &device, size_t axes = 1) {
     runtime.assertOwnerThread();
     if (runtime.device() != device) {
         throw std::invalid_argument("VideoNSA MRoPE cache Runtime and device must agree");
@@ -59,9 +72,12 @@ std::pair<infinilm::runtime::Tensor, infinilm::runtime::Tensor> build_mrope_cach
     const size_t numel = max_seq_len * cache_dim;
     std::vector<float> sin_data(numel);
     std::vector<float> cos_data(numel);
+    // Spatial RoPE restarts the frequency sequence on each axis.
+    const size_t width = cache_dim / axes;
     for (size_t pos = 0; pos < max_seq_len; ++pos) {
         for (size_t dim_idx = 0; dim_idx < cache_dim; ++dim_idx) {
-            const float inv_freq = 1.0f / std::pow(static_cast<float>(theta), 2.0f * static_cast<float>(dim_idx) / static_cast<float>(rotary_dim));
+            const float inv_freq = 1.0f / std::pow(static_cast<float>(theta),
+                                                   static_cast<float>(dim_idx % width) / width);
             const float angle = static_cast<float>(pos) * inv_freq;
             const size_t offset = pos * cache_dim + dim_idx;
             sin_data[offset] = std::sin(angle);
@@ -260,6 +276,34 @@ infinilm::runtime::Tensor local_head_gates(const infinilm::runtime::Tensor &gate
 
 } // namespace
 
+bool image_flash_enabled() {
+    static const bool enabled = [] {
+        const char *v = std::getenv("INFINILM_VIDEONSA_IMAGE_FLASH");
+        return v && std::string_view(v) == "1";
+    }();
+    return enabled;
+}
+
+SpatialRoPE make_spatial_rope(infinilm::runtime::Runtime &runtime,
+                              const std::vector<int64_t> &rows,
+                              const std::vector<int64_t> &cols,
+                              size_t head_dim, infinilm::runtime::DataType dtype) {
+    if (rows.empty() || rows.size() != cols.size() || head_dim == 0 || head_dim % 4) {
+        throw std::invalid_argument("Invalid vision grid or spatial rotary dimension");
+    }
+    const auto n = rows.size();
+    const auto extent = 1 + std::max(*std::max_element(rows.begin(), rows.end()),
+                                    *std::max_element(cols.begin(), cols.end()));
+    // Zero temporal channels, followed by row and column channels.
+    std::vector<int64_t> axes(3 * n, 0);
+    std::copy(rows.begin(), rows.end(), axes.begin() + n);
+    std::copy(cols.begin(), cols.end(), axes.begin() + 2 * n);
+    auto p = infinilm::runtime::Tensor::empty(runtime, {3, n}, infinilm::runtime::DataType::kInt64);
+    runtime.memcpyH2D(p->data(), axes.data(), axes.size() * sizeof(int64_t), false);
+    auto tables = build_mrope_cache(runtime, extent, head_dim, 10000.0, dtype, runtime.device(), 2);
+    return {p, tables.second, tables.first};
+}
+
 VideoNSAAttention::VideoNSAAttention(infinilm::runtime::Runtime &runtime,
                                      std::shared_ptr<infinilm::config::ModelConfig> model_config,
                                      size_t layer_idx, const engine::distributed::RankInfo &rank,
@@ -319,6 +363,29 @@ infinilm::runtime::Tensor VideoNSAAttention::forward(const infinilm::runtime::Te
                         && hidden_states->size(1) == attn_metadata.total_sequence_lengths.value()->shape()[0];
     if (is_paged && (!forward_context.runtime || !forward_context.nsa_owner || forward_context.nsa_owner->runtime != forward_context.runtime || forward_context.nsa_owner->invocation != nsa_prepared_invocation_)) {
         throw std::invalid_argument("NSA raw write requires complete worker/model preflight");
+    }
+    if (is_flash_attn && text_flash_enabled()) {
+        if (has_visual_ranges || !has_paged_metadata) {
+            throw std::invalid_argument("VideoNSA dense Flash Attention requires paged inputs without video");
+        }
+        if (image_flash_enabled() && mm_metadata.image_req_ids && !mm_metadata.image_req_ids->empty()) {
+            // The ordinary text path uses only axis zero. Preserve all three
+            // axes for the image tokens and still submit the paged FA backend.
+            const size_t n = hidden_states->size(1);
+            if (positions->ndim() != 2 || positions->size(0) != 3 || positions->size(1) != n) {
+                throw std::invalid_argument("VideoNSA image prefill requires three position axes");
+            }
+            auto hidden = hidden_states;
+            auto [q, k, v] = qkv_proj_->forward_split(runtime, hidden);
+            auto rotated = apply_mrope(runtime, q->view({n, num_attention_heads_, head_dim_}),
+                                      k->view({n, num_key_value_heads_, head_dim_}), positions,
+                                      mrope_cos_cache_.value(), mrope_sin_cache_.value(),
+                                      head_dim_, mrope_rotary_dim_, mrope_section_, mrope_interleaved_);
+            auto values = v->view({n, num_key_value_heads_, head_dim_});
+            auto result = attn_->forward(rotated.first, rotated.second, values, forward_context);
+            return o_proj_->forward(runtime, result);
+        }
+        return infinilm::layers::attention::Attention::forward(positions, hidden_states, forward_context);
     }
     const bool can_use_paged_decode_nsa = is_paged && has_paged_metadata && is_decode;
     if (can_use_paged_decode_nsa && !nsa_prepared_tail_) {
@@ -586,7 +653,8 @@ void VideoNSAAttention::prepare_paged_owner(global_state::ForwardContext &contex
     nsa_raw_lease_ = raw;
     nsa_prepared_invocation_ = proof.invocation;
     nsa_prepared_tail_ = false;
-    if (!proof.one_tail) {
+    // No compressed lane may be claimed for raw-cache-only reads.
+    if (!proof.one_tail || (attention_backend_ == backends::AttentionBackend::FLASH_ATTN && text_flash_enabled())) {
         nsa_lane_.revoke();
         return;
     } // prefill writes invalidate, never seed

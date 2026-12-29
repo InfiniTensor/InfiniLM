@@ -11,6 +11,18 @@
 
 namespace infinilm::models::videonsa {
 
+struct SpatialRoPE {
+    infinilm::runtime::Tensor positions;
+    infinilm::runtime::Tensor cos;
+    infinilm::runtime::Tensor sin;
+};
+
+bool image_flash_enabled();
+SpatialRoPE make_spatial_rope(infinilm::runtime::Runtime &runtime,
+                              const std::vector<int64_t> &rows,
+                              const std::vector<int64_t> &cols,
+                              size_t head_dim, infinilm::runtime::DataType dtype);
+
 class VideoNSAPatchEmbed : public infinilm::weights::ModelWeights {
 public:
     VideoNSAPatchEmbed(infinilm::runtime::Runtime &runtime, const nlohmann::json &config,
@@ -32,7 +44,7 @@ public:
 
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
                                       const infinilm::runtime::Tensor &hidden_states,
-                                      const std::vector<int64_t> *cu_window_seqlens = nullptr) const;
+                                      const SpatialRoPE &rope, const std::vector<int64_t> *cu_window_seqlens = nullptr) const;
 
 private:
     size_t hidden_size_;
@@ -65,7 +77,7 @@ public:
 
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
                                       const infinilm::runtime::Tensor &hidden_states,
-                                      const std::vector<int64_t> *cu_window_seqlens = nullptr) const;
+                                      const SpatialRoPE &rope, const std::vector<int64_t> *cu_window_seqlens = nullptr) const;
 
 private:
     std::shared_ptr<infinilm::layers::RMSNorm> norm1_;
@@ -104,6 +116,8 @@ public:
 private:
     struct WindowMetadata {
         std::vector<int64_t> patch_order;
+        std::vector<int64_t> rows;
+        std::vector<int64_t> cols;
         std::vector<int64_t> reverse_order;
         std::vector<int64_t> cu_window_seqlens;
         std::vector<int64_t> cu_full_seqlens;
@@ -115,6 +129,7 @@ private:
                                            const infinilm::runtime::Tensor &hidden_states,
                                            const std::vector<int64_t> &row_order) const;
 
+    size_t vision_head_dim_;
     size_t depth_;
     size_t hidden_size_;
     size_t patch_size_;
