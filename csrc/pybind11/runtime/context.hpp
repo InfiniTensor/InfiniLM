@@ -3,9 +3,12 @@
 #include <pybind11/pybind11.h>
 
 #include <cstdint>
+#include <stdexcept>
+#include <string>
 
 #include "runtime/context.hpp"
 #include "runtime/runtime.hpp"
+#include <infiniccl/infiniccl.h>
 
 namespace py = pybind11;
 
@@ -27,8 +30,26 @@ inline void bind(py::module &m) {
         "Get the current stream as an integer handle");
 
     // Synchronization
-    m.def("sync_stream", []() { currentRuntime()->syncStream(); }, "Synchronize the current stream");
-    m.def("sync_device", []() { currentRuntime()->syncDevice(); }, "Synchronize the current device");
+    m.def(
+        "sync_stream", []() { currentRuntime()->syncStream(); }, "Synchronize the current stream");
+    m.def(
+        "sync_device", []() { currentRuntime()->syncDevice(); }, "Synchronize the current device");
+
+    // CCL capability: whether the backend requires every rank to see all
+    // peer devices for p2p (no per-rank visible-device isolation). Constant
+    // per build; queryable before any communicator exists.
+    m.def(
+        "ccl_requires_full_peer_device_visibility",
+        []() {
+            int requires_full_visibility = 0;
+            const auto status = infinicclRequiresFullPeerDeviceVisibility(&requires_full_visibility);
+            if (status != infinicclSuccess) {
+                throw std::runtime_error(
+                    "infinicclRequiresFullPeerDeviceVisibility failed with status " + std::to_string(static_cast<int>(status)));
+            }
+            return requires_full_visibility != 0;
+        },
+        "Whether the CCL backend requires full peer-device visibility for p2p");
 }
 
 } // namespace infinilm::runtime::context

@@ -21,7 +21,7 @@ nodes = [
     node
     for node in tree.body
     if isinstance(node, (ast.FunctionDef, ast.ClassDef))
-    and node.name in {"parse_list", "BaseConfig"}
+    and node.name in {"_parse_bool", "parse_list", "BaseConfig"}
 ]
 namespace = {
     "argparse": argparse,
@@ -53,6 +53,7 @@ class BaseConfigDeviceDetectionTest(unittest.TestCase):
             "metax",
             "hygon",
             "iluvatar",
+            "kunlun",
             "nvidia",
         )
         aliases = {
@@ -110,7 +111,7 @@ class BaseConfigDeviceDetectionTest(unittest.TestCase):
             config = self.config()
             self.assertEqual(self.device_string(config), "cpu")
         self.assertEqual(modules, ["infinilm._core"])
-        self.assertEqual(len(names), 7)
+        self.assertEqual(len(names), 8)
 
     def test_native_sdk_error_propagates(self):
         def fail(_device):

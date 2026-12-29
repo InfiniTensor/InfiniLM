@@ -90,11 +90,38 @@ class ModelRunner:
         # InferEngine creates the per-node TP communicator first. For PP it then
         # uses the short-lived C++ TCP rendezvous to bootstrap one global
         # InfiniCCL communicator spanning every (PP stage, TP rank) pair.
+        # Backends whose p2p requires all peer devices to remain visible cannot
+        # isolate workers with XPU_VISIBLE_DEVICES/CUDA_VISIBLE_DEVICES, so each
+        # PP stage gets a disjoint local device block. That numbering is only
+        # valid when all stages share one node; reject the unsupported
+        # cross-node/out-of-range topology explicitly instead of silently
+        # requesting nonexistent devices.
+        ccl_full_peer_visibility = infinicore.ccl_requires_full_peer_device_visibility()
+        pp_tp_device_ids = None
+        pp_tp_size = config.tensor_parallel_size
+        if config.pipeline_parallel_size > 1 and ccl_full_peer_visibility:
+            first_device = config.pipeline_parallel_stage * config.tensor_parallel_size
+            last_device = first_device + config.tensor_parallel_size - 1
+            device_count = infinicore.get_device_count(config.device)
+            if last_device >= device_count:
+                raise ValueError(
+                    "Pipeline parallelism with a full-peer-visibility CCL "
+                    f"backend assigns PP stage {config.pipeline_parallel_stage} "
+                    f"to local devices {first_device}..{last_device}, but "
+                    f"'{config.device}' exposes only {device_count} local "
+                    "devices. Automatic PP device assignment only supports "
+                    "single-node deployments with pp_size * tp_size <= local "
+                    "devices; cross-node PP requires explicit device mapping "
+                    "from the launcher."
+                )
+            pp_tp_device_ids = list(range(first_device, last_device + 1))
+            pp_tp_size = None
         self.model_engine = InferEngine(
             model_path=config.model_path,
             device=self.device,
             distributed_config=DistConfig(
-                config.tensor_parallel_size,
+                tp_device_ids=pp_tp_device_ids,
+                tp_size=pp_tp_size,
                 moe_ep_backend=config.moe_ep_backend,
                 moe_ep_size=config.moe_ep_size,
                 pp_size=config.pipeline_parallel_size,
@@ -204,6 +231,7 @@ class ModelRunner:
             "cuda",
             "hygon",
             "iluvatar",
+            "kunlun",
             "metax",
             "mlu",
             "musa",
