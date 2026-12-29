@@ -198,10 +198,28 @@ infinilm::runtime::Tensor create_layer_kv_cache(
     size_t block_size = config.block_size();
 
     // Canonical FlashAttention cache layout: [K/V, blocks, block, heads, dim].
-    infinilm::runtime::Shape kv_shape = {
-        2, num_blocks_per_layer, block_size, num_rank_k_heads, k_dim};
+    // Devices whose vendor paged-attention kernels address the pool with
+    // hard-coded head-major offsets (declared strides never reach the
+    // kernel) must allocate the pool head-major and hand out the matching
+    // permuted view -- the ReshapeAndCacheFlash / FlashAttnVarlenFunc
+    // gates accept exactly that view's strides. Consult the operator
+    // library's layout query instead of hard-coding device names.
+    infinilm::runtime::Tensor kv_cache;
+    if (infini::ops::PagedCacheHeadMajorLayoutOf(runtime.device().type())) {
+        kv_cache = infinilm::runtime::Tensor::empty(
+            runtime,
+            infinilm::runtime::Shape{2, num_blocks_per_layer,
+                                     num_rank_k_heads, block_size, k_dim},
+            dtype);
+        kv_cache = kv_cache->permute({0, 1, 3, 2, 4});
+    } else {
+        kv_cache = infinilm::runtime::Tensor::empty(
+            runtime,
+            infinilm::runtime::Shape{2, num_blocks_per_layer, block_size,
+                                     num_rank_k_heads, k_dim},
+            dtype);
+    }
 
-    infinilm::runtime::Tensor kv_cache = infinilm::runtime::Tensor::empty(runtime, kv_shape, dtype);
     try {
         if (kv_cache->nbytes() != 0) {
             if (kv_cache->is_contiguous() && !runtime.isGraphRecording()) {

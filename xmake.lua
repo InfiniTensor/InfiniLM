@@ -22,6 +22,15 @@ if not INFINI_ROOT or INFINI_ROOT == "" then
 end
 local CUDA_ROOT = os.getenv("CUDA_HOME") or os.getenv("CUDA_PATH") or "/usr/local/cuda"
 local NEUWARE_ROOT = os.getenv("NEUWARE_HOME") or "/usr/local/neuware"
+local KUNLUN_HOME = os.getenv("KUNLUN_HOME") or ""
+local KUNLUN_XRE_ROOT = ""
+if KUNLUN_HOME ~= "" then
+    if os.isdir(KUNLUN_HOME .. "/xre/include") then
+        KUNLUN_XRE_ROOT = KUNLUN_HOME .. "/xre"
+    else
+        KUNLUN_XRE_ROOT = KUNLUN_HOME
+    end
+end
 local ASCEND_ROOT = os.getenv("ASCEND_HOME_PATH") or os.getenv("ASCEND_TOOLKIT_HOME") or os.getenv("ASCEND_HOME") or "/usr/local/Ascend/ascend-toolkit/latest"
 local MUSA_ROOT =
     os.getenv("MUSA_ROOT")
@@ -65,6 +74,21 @@ end
 -- Add spdlog from third_party directory
 add_includedirs("third_party/spdlog/include")
 add_includedirs("third_party/json/single_include/")
+-- Kunlun SDK headers must precede the default /usr/local/cuda include: on
+-- images where both exist, "cublas_api.h" otherwise resolves to the CUDA
+-- header instead of the XPU xBLAS one.
+if KUNLUN_XRE_ROOT ~= "" and os.isdir(KUNLUN_XRE_ROOT .. "/include") then
+    add_includedirs(KUNLUN_XRE_ROOT .. "/include")
+    add_linkdirs(KUNLUN_XRE_ROOT .. "/so")
+end
+if KUNLUN_HOME ~= "" then
+    for _, sub in ipairs({"xhpc/xdnn/include", "xhpc/xblas/include"}) do
+        local dir = KUNLUN_HOME .. "/" .. sub
+        if os.isdir(dir) then
+            add_includedirs(dir)
+        end
+    end
+end
 if os.isdir(CUDA_ROOT .. "/include") then
     add_includedirs(CUDA_ROOT .. "/include")
 end
@@ -85,7 +109,6 @@ target("infinilm_runtime")
     set_default(false)
     set_kind("shared")
     set_languages("cxx17")
-    add_defines("USE_INFINIRT_GRAPH")
     if not is_plat("windows") then
         add_cxflags("-fPIC")
     end
@@ -93,6 +116,29 @@ target("infinilm_runtime")
     add_includedirs("csrc", { public = true })
     add_includedirs(INFINI_ROOT .. "/include", { public = true })
     add_includedirs(INFINI_ROOT .. "/include/infiniccl", { public = true })
+
+    -- InfiniRT's generated public header only declares graph capture/replay
+    -- types and functions for runtimes that implement them (CUDA etc. do,
+    -- Kunlun XRE does not). Probe by compiling a small snippet with xmake's
+    -- built-in compiler checker instead of reading files at description time:
+    -- os.readfile is unavailable in xmake 3.1's description sandbox and
+    -- filesystem/grep probes are not portable across hosts.
+    on_config(function (target)
+        local graph_probe = [[
+#include <infini/rt.h>
+void infinilm_graph_capability_probe() {
+    infini::rt::runtime::Graph *graph = nullptr;
+    infini::rt::runtime::GraphExec *exec = nullptr;
+    auto mode = infini::rt::runtime::StreamCaptureMode::kStreamCaptureModeRelaxed;
+    (void)graph;
+    (void)exec;
+    (void)mode;
+}
+]]
+        if target:check_cxxsnippets(graph_probe, {trylink = false}) then
+            target:add("defines", "USE_INFINIRT_GRAPH")
+        end
+    end)
 
     add_linkdirs(INFINI_ROOT .. "/lib", INFINI_ROOT .. "/lib64", { public = true })
     if is_plat("linux") then
@@ -143,6 +189,13 @@ target("_infinilm")
     add_includedirs("csrc")
     add_includedirs(INFINI_ROOT .. "/include")
     add_includedirs(INFINI_ROOT .. "/include/infiniccl")
+
+    -- Ops headers instantiate CPU fallback kernels in this target; openmp
+    -- parallels the checkpoint-loading casts and avoids a serial host path.
+    if not is_plat("windows") then
+        add_cxflags("-fopenmp")
+        add_ldflags("-fopenmp")
+    end
 
     add_files("csrc/**.cpp|runtime/**.cpp")
     add_files("csrc/**.cc|runtime/**.cc|execution/graph/graph.cc|execution/trace/op_trace.cc")

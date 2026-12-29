@@ -1,5 +1,6 @@
 from . import context, utils
 from .context import (
+    ccl_requires_full_peer_device_visibility,
     get_device,
     get_device_count,
     get_stream,
@@ -59,6 +60,7 @@ __all__ = [
     "get_stream",
     "set_device",
     "sync_device",
+    "ccl_requires_full_peer_device_visibility",
     "sync_stream",
     "bfloat16",
     "half",
