@@ -118,6 +118,7 @@ class BaseConfig:
         # Server parameters
         self.host = self.args.host
         self.port = self.args.port
+        self.api_key = self.args.api_key
         self.endpoint = self.args.endpoint
         self.ignore_eos = self.args.ignore_eos
         self.tool_call_parser = self.args.tool_call_parser
@@ -388,9 +389,18 @@ class BaseConfig:
 
         # --- Server parameters ---
         self.parser.add_argument(
-            "--host", type=str, default="0.0.0.0", help="server host"
+            "--host",
+            type=str,
+            default="127.0.0.1",
+            help="server host (defaults to localhost; use 0.0.0.0 to expose it)",
         )
         self.parser.add_argument("--port", type=int, default=8000, help="server port")
+        self.parser.add_argument(
+            "--api-key",
+            type=str,
+            default=None,
+            help="optional API key required via 'Authorization: Bearer <key>'",
+        )
         self.parser.add_argument(
             "--tool-call-parser",
             choices=[
