@@ -222,12 +222,14 @@ Scheduler::Batch Scheduler::get_next_batch_to_run() {
         ++batch.input_token_count;
     }
 
-    // For fixed-length generation without radix sharing, the final KV footprint
-    // is known. Reserve growth logically, not by pinning pages ahead of time.
+    // Match the logical promises made by StatePools for hybrid requests.
+    // Even with EOS enabled, a short first chunk may grow to fill the pool.
+    // Dense requests keep their existing fixed-length reservation policy.
     // The final sample is returned without a forward. A retracted row's
     // generated tokens are already part of its original output budget.
+    const bool hybrid = !cache_.states().empty();
     auto growth = [&](const Request &r) -> std::size_t {
-        if (!r.ignore_eos || cache_.prefix_enabled()) {
+        if ((!hybrid && !r.ignore_eos) || cache_.prefix_enabled()) {
             return 0;
         }
         return 1 + (r.prompt_token_ids.size() + r.max_new_tokens - 2) / block_size_ - r.block_table.size();
@@ -254,8 +256,8 @@ Scheduler::Batch Scheduler::get_next_batch_to_run() {
         // With chunking off, admit the first prefill whole. Subsequent prompts
         // that meet or exceed the remaining budget wait intact for another step.
         const bool defer = chunk_size_ == 0 && batch.has_prefill() && count >= remaining;
-        if (!defer && fresh && !cache_.prefix_enabled() && (reserved || request->ignore_eos)) {
-            const auto need = request->ignore_eos ? growth(*request) : 1 + (start + count - 1) / block_size_;
+        if (!defer && fresh && !cache_.prefix_enabled() && (hybrid || reserved || request->ignore_eos)) {
+            const auto need = hybrid || request->ignore_eos ? growth(*request) : 1 + (start + count - 1) / block_size_;
             if (reserved + need > cache_.free_count()) {
                 ++capacity_deferrals_;
                 break;

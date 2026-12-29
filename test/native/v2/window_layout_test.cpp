@@ -34,6 +34,20 @@ int main(int argc, char **argv) {
 
     nlohmann::json cfg = {{"num_hidden_layers", 6}, {"sliding_window", 3}, {"compress_ratios", {0, 2, 2, 1, 1, 1, 0}}, {"kv_source_layer_ids", {1, 3}}, {"index_source_layer_ids", {1, 3, 4}}, {"candidate_source_layer_id", 3}};
     StatePlan plan(cfg);
+    check(StatePlan::pair_pages(2304, 32, 64, 147456) == 1168);
+    check(StatePlan::pair_pages(16384, 1, 64, 1048576) == 8192);
+    check(StatePlan::pair_pages(5, 12, 4, 20) == 5);
+    check(StatePlan::pair_pages(100, 3, 4, 9) == 3);
+    for (std::size_t page : {1, 3, 4, 8}) {
+        const StateGroup pair{StateGroup::Kind::CompletedGroups, 100, page, 2};
+        for (std::size_t a = 1; a <= 32; ++a) {
+            for (std::size_t b = 1; b <= 32; ++b) {
+                const auto pages = 2 + (a - 1) / page + (b - 1) / page;
+                const auto bound = StatePlan::pair_pages(pages, 2, page, std::max({a, b, std::size_t(2)}));
+                check(pair.pages(a) + pair.pages(b) <= bound && bound <= pages);
+            }
+        }
+    }
     check(plan.layers.size() == 6 && plan.layers[0].index_source == -1);
     check(plan.layers[2].kv_source == 1 && plan.layers[5].kv_source == 3 && plan.layers[5].index_source == 4);
     cfg["kv_source_layer_ids"] = {1};

@@ -272,9 +272,9 @@ class NativeServer:
             self.engine = NativeModelEngine(args)
         config = self.engine.hf_config
         self.vocab_size = config.get("text_config", config)["vocab_size"]
-        self.context_limit = config.get("text_config", config).get(
-            "max_position_embeddings"
-        )
+        self.context_limit = getattr(args, "context_length", None) or config.get(
+            "text_config", config
+        ).get("max_position_embeddings")
         self.kv_capacity = args.num_blocks * args.block_size
         running = self.engine.max_running_requests
         self.max_outstanding = running + (
@@ -307,6 +307,14 @@ class NativeServer:
             logger.info("Loaded model weights in %.2f s", time.perf_counter() - started)
             if getattr(args, "mem_fraction_static", None) is not None:
                 self.kv_capacity = self.engine.kv_pages() * args.block_size
+                if (
+                    getattr(args, "context_length", None) is not None
+                    and args.context_length > self.kv_capacity
+                ):
+                    raise ValueError(
+                        f"--context-length exceeds the effective KV capacity "
+                        f"({self.kv_capacity} tokens after loading weights)"
+                    )
                 logger.info(
                     "V2 effective KV capacity: %d tokens (requested ceiling %d)",
                     self.kv_capacity,
@@ -799,6 +807,11 @@ def parse_args(argv=None):
     )
     parser.add_argument("--model-path", "--model", dest="model", required=True)
     parser.add_argument(
+        "--context-length",
+        type=int,
+        help="Maximum tokens per request including the prompt and reserved output",
+    )
+    parser.add_argument(
         "--deepseek-num-layers",
         type=int,
         help="Development only: serve the first N DeepSeek V4.1 text layers and original output head",
@@ -858,9 +871,7 @@ def parse_args(argv=None):
     capacity.add_argument(
         "--max-total-tokens", type=int, help="KV capacity, rounded down to full pages"
     )
-    capacity.add_argument(
-        "--num-blocks", type=int, default=128, help="V2 KV capacity in pages"
-    )
+    capacity.add_argument("--num-blocks", type=int, help="V2 KV capacity in pages")
     parser.add_argument(
         "--mem-fraction-static",
         type=float,
@@ -1149,6 +1160,19 @@ def parse_args(argv=None):
         args.num_blocks = args.max_total_tokens // args.block_size
     if args.num_blocks < 1:
         parser.error("KV capacity must contain at least one full page")
+    text_config = args.model_config.get("text_config", args.model_config)
+    model_limit = text_config.get("max_position_embeddings")
+    if args.context_length is not None:
+        if args.context_length < 2 or (
+            model_limit and args.context_length > model_limit
+        ):
+            parser.error(
+                "--context-length must be at least 2 and within the model limit"
+            )
+        if args.context_length > args.num_blocks * args.block_size:
+            parser.error("--context-length exceeds the usable KV token capacity")
+    elif args.model_config.get("model_type") == "deepseek_v41" and model_limit:
+        args.context_length = min(model_limit, args.num_blocks * args.block_size)
     if args.max_batch_size is not None and args.max_batch_size < 1:
         parser.error("--max-running-requests must be positive")
     if args.chunked_prefill_size < -1:

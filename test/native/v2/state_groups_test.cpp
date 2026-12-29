@@ -26,6 +26,38 @@ static void submit(Scheduler &s, const char *id, size_t length, size_t output) {
 
 int main() {
     using K = StateGroup::Kind;
+    {
+        // Two slots, but only four primary pages. The paired pool by itself
+        // would admit both a full-length request and another prompt.
+        Scheduler s(4, 4, 2, 8, false, "fcfs", 4, {{K::RequestSlot, 2}, {K::CompletedGroups, 4, 4, 2}});
+        SchedulerTestPeer::start(s);
+        auto submit_eos = [&](const char *id, size_t input, size_t output) {
+            s.submit(id, std::vector<int64_t>(input, 1), output, {7}, false, 0, 1, 1);
+        };
+        submit_eos("long", 10, 6);
+        submit_eos("small-a", 2, 2);
+        submit_eos("small-b", 3, 2);
+        for (const size_t end : {4, 8, 10}) {
+            auto b = SchedulerTestPeer::next(s);
+            check(b.requests.size() == 1 && b.ends.front() == end, "reserve the full horizon before admitting another row");
+            check(SchedulerTestPeer::cache(s).free_count() == 4 - (end + 3) / 4, "do not physically preallocate");
+            SchedulerTestPeer::complete(s, b);
+        }
+        auto both = SchedulerTestPeer::next(s);
+        check(both.requests.size() == 2, "early EOS releases the unused reservation for concurrent short rows");
+        SchedulerTestPeer::complete(s, both);
+        check(s.stats().at("preemptions") == 0 && s.stats().at("free_blocks") == 4, "no retraction or leak");
+
+        s.submit("decode", {1, 2}, 13, {}, false, 0, 1, 1);
+        SchedulerTestPeer::complete(s, SchedulerTestPeer::next(s));
+        submit_eos("wait", 5, 2);
+        auto decode = SchedulerTestPeer::next(s);
+        check(decode.num_decode_requests == 1 && decode.requests.size() == 1, "protect an EOS-enabled decode row from a new prefill");
+        SchedulerTestPeer::complete(s, decode);
+        check(s.abort("decode"), "cancel active row");
+        auto after = SchedulerTestPeer::next(s);
+        check(after.requests.size() == 1 && after.requests.front()->request_id == "wait", "cancel releases the reservation");
+    }
     const std::vector<StateGroup> plan{{K::RequestSlot, 2}, {K::CompletedGroups, 3, 2, 2}};
     CacheManager pool(5, 2, false, plan);
     check(!pool.supports_lookahead(), "no writes past commit on mutable state");

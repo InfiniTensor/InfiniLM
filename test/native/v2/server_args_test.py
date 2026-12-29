@@ -12,6 +12,49 @@ from infinilm.v2.server.inference_server import NativeServer, parse_args
 
 
 class ServerArgsTest(unittest.TestCase):
+    def test_deepseek_capacity(self):
+        with TemporaryDirectory() as model:
+            cfg = {
+                "model_type": "deepseek_v41",
+                "text_config": {"max_position_embeddings": 1048576},
+            }
+            (Path(model) / "config.json").write_text(json.dumps(cfg))
+            flags = ["--model", model, "--device", "hygon", "--tp", "8"]
+            args = parse_args(flags)
+            self.assertEqual(args.context_length, 147456)
+            self.assertEqual(args.max_batch_size, 32)
+            self.assertEqual(args.engram_config, {"placement": "cpu"})
+            self.assertEqual(
+                (args.chunked_prefill_size, args.max_num_batched_tokens), (512, 512)
+            )
+            args = parse_args(
+                flags + "--max-total-tokens 1048576 --max-running-requests 12".split()
+            )
+            self.assertEqual(
+                (args.context_length, args.num_blocks, args.max_batch_size),
+                (1048576, 16384, 12),
+            )
+            args = parse_args(
+                flags
+                + "--context-length 4096 --num-blocks 128 --chunked-prefill-size 128".split()
+            )
+            self.assertEqual(
+                (args.context_length, args.num_blocks, args.chunked_prefill_size),
+                (4096, 128, 128),
+            )
+            self.assertEqual(args.model_config["text_config"], cfg["text_config"])
+            for extra in [
+                "--context-length 0",
+                "--context-length 1025 --max-total-tokens 1025",
+                "--context-length 1048577 --max-total-tokens 2097152",
+            ]:
+                with (
+                    self.subTest(extra=extra),
+                    redirect_stderr(StringIO()),
+                    self.assertRaises(SystemExit),
+                ):
+                    parse_args(flags + extra.split())
+
     def test_deepseek_reduced(self):
         with TemporaryDirectory() as model:
             flags = [

@@ -18,9 +18,7 @@ struct ServingConfig {
     nlohmann::json text;
     int slots, pages, page, context;
     size_t pairs() const {
-        // Each request uses at most as many pair pages as primary pages.
-        // Rounding separately matters for short, concurrent requests.
-        return std::min(size_t(pages), size_t(slots) * ((context / 2 + page - 1) / page));
+        return StatePlan::pair_pages(pages, slots, page, context);
     }
     WindowLayout layout() const {
         int window = text.at("sliding_window");

@@ -14,13 +14,25 @@ _GENERIC = {
     "max_num_batched_tokens": 16384,
     "chunked_prefill_size": 8192,
     "moe_align_block_size": None,  # defer to the checkpoint / native model
+    "max_batch_size": None,
+    "engram_config": None,
+    "num_blocks": 128,
 }
 
 
 def _hygon_defaults(args, model):
     yield "hygon", {"block_size": 64}
     if model.get("model_type") == "deepseek_v41":
-        yield "hygon/deepseek-v41", {"attn": "default"}
+        defaults = {
+            "attn": "default",
+            "max_batch_size": 32,
+            "chunked_prefill_size": 512,
+            "max_num_batched_tokens": 512,
+            "engram_config": {"placement": "cpu"},
+        }
+        if args.max_total_tokens is None:
+            defaults["num_blocks"] = 2304
+        yield "hygon/deepseek-v41", defaults
     # Full BF16 checkpoint, two attention replicas, dense expert exchange.
     # See docs/v2-multinode-dp-ep.md for the benchmark and scope.
     if (
@@ -62,6 +74,9 @@ def resolve_defaults(args, model):
 
     decisions = []
     for key, (preferred, source) in choices.items():
+        if key == "num_blocks" and args.max_total_tokens is not None:
+            decisions.append(f"max_total_tokens={args.max_total_tokens} (CLI)")
+            continue
         value = getattr(args, key)
         if value is None:
             setattr(args, key, preferred)

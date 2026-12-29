@@ -66,7 +66,7 @@ def load_engine(args):
         raise ValueError(
             "Specify --max-running-requests and expose all requested TP devices"
         )
-    context = min(config["max_position_embeddings"], args.num_blocks * args.block_size)
+    context = args.context_length
     logger.warning(
         "DeepSeek V4.1: %d/%d layers, TP%d, %d slots, context %d, prefix reuse disabled, Engram %s",
         depth,

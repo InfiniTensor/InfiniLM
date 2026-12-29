@@ -21,6 +21,14 @@ struct StatePlan {
     int candidate_source;
     std::vector<LayerState> layers;
 
+    static std::size_t pair_pages(std::size_t pages, std::size_t slots, std::size_t page, std::size_t context) {
+        // A request with p primary pages needs at most ceil(p/2) pair pages.
+        // Sum before rounding: each active slot can add at most half a page.
+        const auto shared = (pages + std::min(pages, slots)) / 2;
+        const auto per_slot = (context / 2 + page - 1) / page;
+        return std::min(shared, slots * per_slot);
+    }
+
     explicit StatePlan(const nlohmann::json &text) {
         int count = text.at("num_hidden_layers").get<int>();
         window = text.at("sliding_window").get<int>();
