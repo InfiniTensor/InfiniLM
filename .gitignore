@@ -24,6 +24,8 @@ __pycache__/
 
 # JSON
 *.json
+!configs/infiniops/operators.json
+!configs/infiniops/profiles.json
 
 #GGUF
 *.gguf

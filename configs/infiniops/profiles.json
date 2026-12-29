@@ -1,0 +1,89 @@
+{
+  "guarded": ["fused_qk_norm", "fused_qk_rms_norm"],
+  "groups": {
+    "dense": {
+      "add": [0],
+      "copy": [0],
+      "embedding": [0],
+      "gemm": [0],
+      "rms_norm": [0],
+      "rotary_embedding": [0],
+      "silu_and_mul": [0]
+    },
+    "norm": {"fused_add_rms_norm": [0]},
+    "mask": {"fill": [0], "softmax": [0]},
+    "greedy": {"argmax": [0], "tril": [0], "triu": [0]},
+    "aten_greedy": {"argmax": [8], "tril": [8], "triu": [8]},
+    "aten_mask": {"fill": [8], "softmax": [8]},
+    "flash": {
+      "flash_attn_varlen_func": [0],
+      "flash_attn_with_kvcache": [0],
+      "reshape_and_cache_flash": [0]
+    },
+    "layout": {"cast": [0], "cat": [0], "mul": [0]},
+    "nvidia_sampling": {"mul": [0], "top_k_top_p_sampling_from_logits": [16]},
+    "ascend_nz": {
+      "matmul_weight_nz": [0],
+      "trans_matmul_weight_nz": [0],
+      "top_k_top_p_sampling_from_logits": [0]
+    },
+    "argmax": {"argmax": [0]},
+    "aten_argmax": {"argmax": [8]},
+    "linked_flash": {
+      "flash_attn_varlen_func": [16],
+      "flash_attn_with_kvcache": [16],
+      "reshape_and_cache_flash": [0]
+    },
+    "iluvatar_flash": {
+      "flash_attn_varlen_func": "all",
+      "flash_attn_with_kvcache": "all",
+      "reshape_and_cache_flash": "all"
+    },
+    "cambricon_dense": {
+      "add": "all",
+      "argmax": "all",
+      "copy": "all",
+      "embedding": "all",
+      "fill": "all",
+      "flash_attn_varlen_func": "all",
+      "fused_add_rms_norm": "all",
+      "gemm": "all",
+      "mul": "all",
+      "reshape_and_cache_flash": "all",
+      "rms_norm": "all",
+      "rotary_embedding": "all",
+      "silu_and_mul": "all",
+      "softmax": "all",
+      "top_k_top_p_sampling_from_logits": "all",
+      "tril": "all",
+      "triu": "all"
+    }
+  },
+  "platforms": {
+    "nvidia": {
+      "llama": ["dense", "norm", "mask", "greedy"],
+      "qwen3": ["dense", "norm", "mask", "argmax", "flash", "nvidia_sampling"]
+    },
+    "ascend": {
+      "llama": ["dense", "norm", "mask", "greedy"],
+      "qwen3": ["dense", "norm", "mask", "greedy", "layout", "flash", "ascend_nz"]
+    },
+    "metax": {
+      "llama": ["dense", "norm", "mask", "greedy"],
+      "9g-llama": ["dense", "norm", "mask", "aten_greedy", "linked_flash"]
+    },
+    "moore": {
+      "llama": ["dense", "norm", "mask", "aten_greedy"],
+      "qwen3": ["dense", "aten_mask", "aten_greedy"]
+    },
+    "mars": {
+      "llama": ["dense", "norm", "mask", "aten_argmax", "linked_flash"]
+    },
+    "iluvatar": {
+      "qwen3": ["dense", "norm", "mask", "aten_argmax", "iluvatar_flash"]
+    },
+    "cambricon": {
+      "qwen3": ["cambricon_dense"]
+    }
+  }
+}
