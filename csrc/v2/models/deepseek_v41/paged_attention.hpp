@@ -80,17 +80,21 @@ public:
         const auto &keys = cache.packed_keys(layer);
         const auto limit = (context_ + spec.ratio - 1) / spec.ratio;
         const auto candidate_width = selection_.candidates() ? selection_.candidates()->size(1) * block_ : 0;
-        bool compact = plan_.candidate_source >= 0 && layer > plan_.candidate_source && limit > candidate_width;
+        // Eager prefill knows a safe upper bound for every row. Graphs must
+        // retain their bucket bound, independent of the capture input.
+        const size_t live = (live_context_ + spec.ratio - 1) / spec.ratio;
+        const size_t span = provider_ && live ? live : limit;
+        const bool consumer = plan_.candidate_source >= 0 && layer > plan_.candidate_source;
+        const bool compact = consumer && span > candidate_width;
         if (compact && !published_) {
             throw std::logic_error("missing candidate blocks");
         }
-        size_t width = compact ? candidate_width : limit;
-        // LightOp works on request-major K, not a compact candidate list.
-        // Bound the dense scratch separately from the model's context cap.
-        size_t live = (live_context_ + spec.ratio - 1) / spec.ratio;
+        size_t width = consumer ? std::min(limit, candidate_width) : limit;
+        // Even compact LightOp scores use request-major scratch. Account for
+        // the full live key span, not just the compact output stride.
         size_t aligned = ((live + 3) / 4) * 4;
-        bool vendor_scores = provider_ && !compact && aligned && aligned <= width && view.pages->size(0) <= 65535 && aligned * view.pages->size(0) <= (1u << 22);
-        if (vendor_scores) {
+        const bool vendor_scores = provider_ && aligned && aligned <= limit && view.pages->size(0) <= 65535 && aligned * view.pages->size(0) <= (1u << 22) && (compact ? provider_->supports_candidates() : aligned <= width);
+        if (vendor_scores && !compact) {
             width = aligned;
         } else if (!compact && live) {
             // Native decode also uses a bounded dense range. Keep a small
@@ -108,7 +112,8 @@ public:
             if (score) {
                 auto slab = scores_->narrow({{0, 0, n * width}})->view({n, width});
                 if (vendor_scores) {
-                    provider_->score(rt, slice(index_query), slice(weights), keys, view.pages, requests, lengths, view.page_size, slab);
+                    provider_->score(rt, slice(index_query), slice(weights), keys, view.pages, requests, lengths, view.page_size,
+                                     slab, aligned, compact ? slice(selection_.candidates()) : Tensor{});
                 } else {
                     auto blocks = compact ? std::make_optional(slice(selection_.candidates())) : std::nullopt;
                     using Score = infini::ops::PagedIndexScores;

@@ -14,6 +14,9 @@ class SparsePrefill {
     using T = runtime::Tensor;
 #if defined(__linux__) && __has_include(<infini/ops/hygon_sparse.h>)
     decltype(&infiniops_hcu_index_logits) score_;
+#if defined(INFINIOPS_HCU_CANDIDATE_LOGITS)
+    decltype(&infiniops_hcu_candidate_logits) candidate_score_;
+#endif
     decltype(&infiniops_hcu_sparse_prefill) attend_;
 #endif
     explicit SparsePrefill(const char *path) {
@@ -23,6 +26,9 @@ class SparsePrefill {
             throw std::runtime_error(dlerror());
         }
         score_ = reinterpret_cast<decltype(score_)>(dlsym(handle, "infiniops_hcu_index_logits"));
+#if defined(INFINIOPS_HCU_CANDIDATE_LOGITS)
+        candidate_score_ = reinterpret_cast<decltype(candidate_score_)>(dlsym(handle, "infiniops_hcu_candidate_logits"));
+#endif
         attend_ = reinterpret_cast<decltype(attend_)>(dlsym(handle, "infiniops_hcu_sparse_prefill"));
         if (!score_ || !attend_) {
             throw std::runtime_error("incompatible HCU sparse provider");
@@ -42,19 +48,38 @@ public:
         return &provider;
     }
 
+    bool supports_candidates() const {
+#if defined(INFINIOPS_HCU_CANDIDATE_LOGITS)
+        return candidate_score_ != nullptr;
+#else
+        return false;
+#endif
+    }
+
     void score(runtime::Runtime &rt, const T &q, const T &weights, const T &keys, const T &pages,
-               const T &requests, const T &lengths, int page, T &out) const {
+               const T &requests, const T &lengths, int page, T &out, size_t width, const T &blocks) const {
 #if defined(__linux__) && __has_include(<infini/ops/hygon_sparse.h>)
         if (q->size(2) != 128 || keys->size(1) != 68) {
             throw std::invalid_argument("LightOp FP4 index requires 128-channel keys");
         }
-        if (auto error = score_(rt.device().index(), rt.stream(), q->size(0), q->size(1), out->size(1),
+        auto invoke = [&](auto fn, auto... extra) {
+            if (auto error = fn(rt.device().index(), rt.stream(), q->size(0), q->size(1), width,
                                 pages->size(0), pages->size(1), page, keys->size(0), q->data(), weights->data(),
                                 reinterpret_cast<const uint8_t *>(keys->data()), reinterpret_cast<const int *>(pages->data()),
                                 reinterpret_cast<const int *>(requests->data()), reinterpret_cast<const int *>(lengths->data()),
-                                reinterpret_cast<float *>(out->data()))) {
-            throw std::runtime_error(error);
+                                extra..., reinterpret_cast<float *>(out->data()))) {
+                throw std::runtime_error(error);
+            }
+        };
+#if defined(INFINIOPS_HCU_CANDIDATE_LOGITS)
+        if (blocks && candidate_score_) {
+            return invoke(candidate_score_, reinterpret_cast<const int *>(blocks->data()), blocks->size(1), out->size(1) / blocks->size(1));
         }
+#endif
+        if (blocks || width != out->size(1)) {
+            throw std::invalid_argument("invalid dense LightOp output");
+        }
+        invoke(score_);
 #endif
     }
 
