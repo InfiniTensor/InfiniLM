@@ -161,6 +161,8 @@ LM 不隐式构建依赖栈，也不安装 Core 的独立 Python runtime。
       - 面向 OpenAI-compatible `/v1/completions` 服务。
       - InfiniLM 服务端已支持 `/v1/completions` 的 `echo` 与 `logprobs`，可直接用于本脚本。
       - `--tokenizer-path` 可指定与服务端一致的本地 tokenizer。
+      - 使用本版本的 InfiniLM 服务时，建议加 `--token-ids`，将分词后的窗口直接发送到服务，避免窗口边界解码再分词导致输入改变。此时客户端与服务端须使用相同的词表和分词规则。
+      - 每个窗口独立评分，跳过没有上文的第一个 token。最终 PPL 为全部有效 token 的平均负对数似然取指数。Graph 服务使用全位置预填充评分，对话的单步解码图不参与 PPL 计算。
 
   - 运行推理基准测试（C-Eval/MMLU）
 

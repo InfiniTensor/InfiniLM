@@ -1,6 +1,7 @@
 """Evaluate language-model perplexity against an OpenAI-compatible service."""
 
 import argparse
+import json
 import math
 from pathlib import Path
 
@@ -66,15 +67,36 @@ def _request_nll(
             "service logprobs are shorter than the prompt; cannot compute perplexity"
         )
 
-    valid = [lp for lp in logprobs[1:prompt_tokens] if lp is not None]
-    if not valid:
-        raise RuntimeError("no valid prompt logprobs were returned")
+    if isinstance(prompt, list) and prompt_tokens != len(prompt):
+        raise RuntimeError("service did not score the exact input token count")
+    valid = logprobs[1:prompt_tokens]
+    if any(lp is None or not math.isfinite(lp) for lp in valid):
+        raise RuntimeError("missing or non-finite prompt log probability")
 
     return -sum(valid), len(valid)
 
 
+def _load_tokenizer(path):
+    # Match BasicLLMProcessor for FM9G conversions. AutoTokenizer otherwise
+    # replaces the serialized SentencePiece tokenizer with Qwen2 BPE.
+    root = Path(path)
+    meta, config = root / "tokenizer_config.json", root / "config.json"
+    if (
+        meta.is_file()
+        and config.is_file()
+        and (root / "tokenizer.json").is_file()
+        and json.loads(meta.read_text(encoding="utf-8")).get("tokenizer_class")
+        == "LlamaTokenizerFast"
+        and json.loads(config.read_text(encoding="utf-8")).get("model_type") == "qwen2"
+    ):
+        from transformers import PreTrainedTokenizerFast
+
+        return PreTrainedTokenizerFast.from_pretrained(path, local_files_only=True)
+    return AutoTokenizer.from_pretrained(path)
+
+
 def evaluate(args: argparse.Namespace):
-    tokenizer = AutoTokenizer.from_pretrained(args.tokenizer_path or args.model_path)
+    tokenizer = _load_tokenizer(args.tokenizer_path or args.model_path)
     text = _load_text(args)
     windows = _token_windows(tokenizer, text, args.chunk)
     if args.limit:
@@ -91,7 +113,11 @@ def evaluate(args: argparse.Namespace):
     total_tokens = 0
     with requests.Session() as session:
         for window in tqdm(windows, desc="Evaluating service PPL"):
-            prompt = tokenizer.decode(window, skip_special_tokens=False)
+            prompt = (
+                window
+                if args.token_ids
+                else tokenizer.decode(window, skip_special_tokens=False)
+            )
             nll, count = _request_nll(
                 session,
                 url,
@@ -129,6 +155,11 @@ def parse_args():
     parser.add_argument("--split", default="test")
     parser.add_argument("--limit", type=int, default=0, help="0 evaluates all windows")
     parser.add_argument("--text-file", default=None)
+    parser.add_argument(
+        "--token-ids",
+        action="store_true",
+        help="send exact token windows to InfiniLM to avoid retokenization",
+    )
     parser.add_argument("--max-tokens", type=int, default=1)
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--timeout", type=float, default=120.0)

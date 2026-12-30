@@ -1428,3 +1428,35 @@ def test_text_stream_abort(reason):
 
     asyncio.run(consume())
     assert aborted == [reason or FinishReason.CANCELED]
+
+
+def test_prompt_scoring_preserves_token_ids():
+    client, server = make_client()
+
+    class Tokenizer:
+        def __len__(self):
+            return 4
+
+        def decode(self, ids):
+            return "".join(map(str, ids))
+
+    async def score(ids):
+        assert ids == [1, 3, 2]
+        return {
+            "token_ids": ids,
+            "token_logprobs": [None, -1.5, -0.75],
+            "prompt_tokens": 3,
+        }
+
+    server.engine.tokenizer = Tokenizer()
+    server.engine.prompt_logprobs = score
+    body = {"prompt": [1, 3, 2], "echo": True, "logprobs": 0, "max_tokens": 1}
+    response = client.post("/v1/completions", json=body)
+    assert response.status_code == 200
+    result = response.json()
+    assert result["choices"][0]["text"] == "132"
+    assert result["choices"][0]["logprobs"]["token_logprobs"] == [None, -1.5, -0.75]
+    assert result["usage"]["completion_tokens"] == 0
+    for bad in ([1, 4], [True, 1], [-1, 1]):
+        body["prompt"] = bad
+        assert client.post("/v1/completions", json=body).status_code == 400

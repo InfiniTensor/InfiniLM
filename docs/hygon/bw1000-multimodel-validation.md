@@ -246,3 +246,30 @@ with httpx.Client(base_url="http://127.0.0.1:8000", trust_env=False, timeout=210
 | 法国首都英文问答 | The capital of France is Paris. | The capital of France is Paris. |
 
 与合并前的 FM9G 构建和 Qwen3 修复副本逐条比较，8 条请求的返回正文均一致。本次结论限于以上两套权重和指定 TP 配置的对话功能。未测吞吐、时延或完整精度。
+
+## W8A8 服务困惑度
+
+2026-12-30 在 bw1000-29 上测试 InfiniLM `119bb705` 加本次 Python 评分修复。按[服务启动脚本](#服务启动脚本)依次运行 `fm8`、`q2358` 和 `ds`，均开启 Graph 和 Paged Cache，关闭前缀缓存。评分调用 `/v1/completions`，设置 `echo=true` 和 `logprobs=0`。服务通过全位置预填充获得 logits，单步解码图由后续对话请求单独验证。
+
+| 模型 | TP | 注意力后端 | 窗口 | 有效 token | 总 NLL | PPL |
+|---|---:|---|---:|---:|---:|---:|
+| FM9G-80B W8A8 | 4 | FlashAttention | 326 | 333,010 | 905,679.0299 | **15.1754** |
+| Qwen3-235B-A22B W8A8 | 8 | FlashAttention | 292 | 298,647 | 529,813.7373 | **5.8947** |
+| DeepSeek-V4-Flash-Channel-INT8-w8a8 | 8 | 原生分页 MLA，启用 FlashMLA 预设，关闭 MTP | 281 | 287,456 | 457,499.3415 | **4.9113** |
+
+三次使用相同的 `Salesforce/wikitext` 数据集，配置为 `wikitext-2-raw-v1`。将 test 集的 4,358 条 `text` 用单个换行符连接，UTF-8 文件的 SHA-256 为 `aca2f46735043bcfd0a44eca981d04627b9cdf74c4c9a04bf0856d04066f58fc`。不加 BOS 或聊天模板，按 1,024 个 token 切分非重叠窗口，保留尾窗。每窗跳过首 token，按 `exp(总 NLL / 有效 token 数)` 计算。不同分词器下的每 token PPL 不宜直接用于跨模型排名。
+
+以下命令适用于本次服务。将 `MODEL_DIR` 设为正在提供服务的模型目录，`BASE` 设为服务地址，`CORPUS` 设为上述 UTF-8 文件路径。使用缓存或联网加载数据集时可以省略 `--text-file` 参数及其路径。
+
+```bash
+MODEL_ID=$(curl -fsS "$BASE/v1/models" | python -c 'import json,sys; print(json.load(sys.stdin)["data"][0]["id"])')
+python scripts/test_ppl_service.py --base-url "$BASE" --model "$MODEL_ID" \
+    --model-path "$MODEL_DIR" --token-ids --chunk 1024 --timeout 300 \
+    --text-file "$CORPUS"
+```
+
+原版 FM9G 评分请求因缺少页表和槽位映射返回 HTTP 500。修复后通过调度器的页管理器申请独立页面，在成功或异常退出时释放。客户端使用与服务相同的 FM9G 序列化分词器，并直接发送 token ID，避免跨窗口解码再分词。三个模型均复算首窗，并对照同一句英文的文本和 token ID 评分。每个服务随后回答“中国的首都是哪里？请用一句话回答。”并返回北京，健康检查通过。
+
+三次首窗复算的总 NLL 差值均为 0。文本和 token ID 两种输入对 “The capital of France is Paris.” 的 6 个有效位置评分逐项一致。DeepSeek 另做一次因果性检查，在长度为 1,024 的窗口中替换后 512 个 token，前 511 个有效位置的评分最大绝对差为 0。
+
+问答阶段，FM9G 和 Qwen3 分别记录到 20 和 40 条各 rank 的 `V4_GRAPH_WORKER graph=1 output=1` 日志。DeepSeek 使用专用解码图，`DSV4_DECODE_PLAN` 记录 1 次捕获和 18 次复用。三个服务均正常停止。

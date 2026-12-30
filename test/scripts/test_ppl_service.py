@@ -2,6 +2,7 @@
 
 import importlib.util
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -27,6 +28,29 @@ class FakeResponse:
 
 
 class TestPPLService(unittest.TestCase):
+    def test_fm9g_preserves_serialized_tokenizer(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "tokenizer.json").write_text("{}", encoding="utf-8")
+            (root / "tokenizer_config.json").write_text(
+                '{"tokenizer_class": "LlamaTokenizerFast"}', encoding="utf-8"
+            )
+            (root / "config.json").write_text(
+                '{"model_type": "qwen2"}', encoding="utf-8"
+            )
+            with (
+                patch("transformers.PreTrainedTokenizerFast.from_pretrained") as fast,
+                patch.object(module.AutoTokenizer, "from_pretrained") as auto,
+            ):
+                self.assertIs(module._load_tokenizer(folder), fast.return_value)
+                fast.assert_called_once_with(folder, local_files_only=True)
+                auto.assert_not_called()
+                (root / "config.json").write_text(
+                    '{"model_type": "llama"}', encoding="utf-8"
+                )
+                self.assertIs(module._load_tokenizer(folder), auto.return_value)
+                auto.assert_called_once_with(folder)
+
     def test_load_text_uses_namespaced_wikitext(self):
         fake_datasets = types.ModuleType("datasets")
         fake_datasets.load_dataset = Mock(return_value=[{"text": "hello"}])
@@ -94,6 +118,18 @@ class TestPPLService(unittest.TestCase):
                 temperature=1.0,
                 timeout=1,
             )
+
+    def test_rejects_missing_nonfinite_or_retokenized_scores(self):
+        session = Mock()
+        for scores in ([None, None, -0.2], [None, float("nan"), -0.3], [None, -0.2]):
+            session.post.return_value = FakeResponse(
+                {
+                    "choices": [{"logprobs": {"token_logprobs": scores}}],
+                    "usage": {"prompt_tokens": len(scores)},
+                }
+            )
+            with self.assertRaises(RuntimeError):
+                module._request_nll(session, "url", {}, "model", [1, 2, 3], 1, 1.0, 1)
 
 
 if __name__ == "__main__":

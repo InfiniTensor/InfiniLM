@@ -13,6 +13,7 @@ import os
 import queue
 import threading
 import time
+from contextlib import contextmanager
 
 from infinilm._v4_profile import PROFILE as _v4_profile
 
@@ -746,18 +747,42 @@ class LLMEngine:
     def close(self):
         self.model_runner.close()
 
-    def prompt_logprobs(self, prompt: str) -> dict:
+    @contextmanager
+    def _prompt_cache(self, length: int):
+        """Borrow unpublished KV pages for one scoring prefill under _model_lock."""
+        if self.cache_type != "paged":
+            yield {}
+            return
+        manager = self.scheduler.cache_manager
+        allocation = manager.allocate_slots(length)
+        if allocation is None:
+            raise RequestBudgetError("Insufficient paged KV cache for prompt scoring")
+        table, slots = allocation
+        try:
+            yield {
+                "block_tables": infinicore.from_list([table], dtype=infinicore.int32),
+                "slot_mapping": infinicore.from_list(slots, dtype=infinicore.int64),
+            }
+        finally:
+            manager.free_blocks(table)
+
+    def prompt_logprobs(self, prompt: Union[str, List[int]]) -> dict:
         """Return teacher-forced log probabilities for a prompt.
 
         The first token has no conditioning context and is reported as None,
         matching the OpenAI completions ``token_logprobs`` convention.
         """
-        token_ids = self.tokenizer.encode(prompt, add_special_tokens=False)
+        token_ids = (
+            self.tokenizer.encode(prompt, add_special_tokens=False)
+            if isinstance(prompt, str)
+            else prompt
+        )
         if len(token_ids) < 2:
-            raise ValueError("prompt must tokenize to at least two tokens")
+            raise RequestBudgetError("prompt must tokenize to at least two tokens")
         if len(token_ids) > self.config.max_cache_len:
-            raise ValueError("prompt exceeds the engine maximum cache length")
+            raise RequestBudgetError("prompt exceeds the engine maximum cache length")
 
+        self.check_request_budget(len(token_ids), 0)
         input_ids = infinicore.from_list([token_ids], dtype=infinicore.int64)
         position_ids = infinicore.from_list(
             [list(range(len(token_ids)))], dtype=infinicore.int64
@@ -769,7 +794,7 @@ class LLMEngine:
             [0, len(token_ids)], dtype=infinicore.int32
         )
 
-        with self._model_lock:
+        with self._model_lock, self._prompt_cache(len(token_ids)) as cache:
             output = self.model_runner.model_engine.forward_raw(
                 input_ids,
                 position_ids=position_ids,
@@ -778,9 +803,9 @@ class LLMEngine:
                 input_offsets=input_offsets,
                 cu_seqlens=cu_seqlens,
                 sample_all_positions=True,
+                **cache,
             )
-
-        logits = self._logits_to_numpy(output["logits"])
+            logits = self._logits_to_numpy(output["logits"])
         token_logprobs = self._prompt_logprobs(logits, token_ids)
         return {
             "token_ids": token_ids,
@@ -835,6 +860,12 @@ class LLMEngine:
             Whether work was scheduled or a KV transfer completed. Token
             outputs are published to request queues before step() returns.
         """
+        # Scoring can run on an HTTP worker. Serialize its page leases with
+        # scheduling and retirement, including the parts outside model forward.
+        with self._model_lock:
+            return self._step_locked()
+
+    def _step_locked(self) -> bool:
         if _v4_profile in ("channel_int8", "packed_int4"):
             mtp_runner = getattr(self.model_runner, "deepseek_v4_mtp_runner", None)
             if mtp_runner is None:
@@ -2627,7 +2658,7 @@ class AsyncLLMEngine:
         async wrapper (e.g. template introspection in the API server)."""
         return self.engine.tokenizer
 
-    async def prompt_logprobs(self, prompt: str) -> dict:
+    async def prompt_logprobs(self, prompt: Union[str, List[int]]) -> dict:
         """Return prompt log probabilities without blocking the event loop."""
         return await asyncio.to_thread(self.engine.prompt_logprobs, prompt)
 

@@ -1724,12 +1724,8 @@ class InferenceServer:
 
         try:
             prompt_ids = None
-            if (
-                isinstance(prompt, list)
-                and prompt
-                and not echo
-                and not logprobs_requested
-            ):
+            # ID prompts support plain generation or teacher-forced scoring.
+            if isinstance(prompt, list) and prompt and echo == logprobs_requested:
                 tokenizer = self.engine.tokenizer
                 # The serving tokenizer has a fixed vocabulary for the lifetime
                 # of the loaded model. Some tokenizers enumerate all tokens in
@@ -1752,7 +1748,7 @@ class InferenceServer:
             elif not isinstance(prompt, str) or not prompt:
                 return JSONResponse(
                     content={
-                        "error": "Provide text or token IDs (text required for echo and logprobs)"
+                        "error": "Provide text or token IDs (echo requires logprobs for IDs)"
                     },
                     status_code=400,
                 )
@@ -1765,7 +1761,11 @@ class InferenceServer:
                 )
 
             if logprobs_requested:
-                result = await self.engine.prompt_logprobs(prompt)
+                result = await self.engine.prompt_logprobs(
+                    prompt_ids if prompt_ids is not None else prompt
+                )
+                if prompt_ids is not None:
+                    prompt = self.engine.tokenizer.decode(prompt_ids)
                 token_ids = result["token_ids"]
                 token_logprobs = result["token_logprobs"]
                 tokens = [
