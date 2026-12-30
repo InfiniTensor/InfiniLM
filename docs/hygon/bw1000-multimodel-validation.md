@@ -1,10 +1,12 @@
-# BW1000 上的六模型服务验证
+# BW1000 上的多模型服务验证
 
 2026-12-30，`feat-hygon/deepseek`。本轮验证模型加载、HTTP 问答、图解码和服务退出。所有服务逐一运行，关闭上一个服务并确认设备空闲后才加载下一个。未运行吞吐或时延测试，也未测试视频。
 
-**六个服务均可用，共完成 44 次推理请求。** 五个模型通过中英文问答、多轮追问和算术检查。Mamba-1.4B 通过逐 token 续写比对及 EOS 测试，直接问答仍会重复或答错。
+**W8A8 合并后复测** · InfiniLM `c6f4fb9cb25d`。FM9G-80B TP4 和 Qwen3-235B-A22B TP8 使用同一份新构建，8 次请求均通过。详见 [W8A8 合并后复测](#w8a8-合并后复测)。
 
-## 构建与版本
+**此前六模型验证** · InfiniLM `10c0b580f9a1`。六个服务均可用，共完成 44 次推理请求。五个模型通过中英文问答、多轮追问和算术检查。Mamba-1.4B 通过逐 token 续写比对及 EOS 测试，直接问答仍会重复或答错。
+
+## 此前六模型验证的构建与版本
 
 | 仓库 | 上游基线 | 实测代码 |
 |---|---|---|
@@ -68,6 +70,13 @@ case "$1" in
   q235)
     model=Qwen3-235B-A22B-Instruct-2507
     tp=8 devices=0,1,2,3,4,5,6,7 blocks=16 ;;
+  fm8)
+    model=FM9G_80B_SFT_MHA_qwen2_w8a8
+    tp=4 devices=0,1,2,3 blocks=12 block=512
+    export ROCBLAS_DEVICE_MEMORY_SIZE=67108864 ;;
+  q2358)
+    model=Qwen3-235B-A22B-Channel-INT8-w8a8
+    tp=8 devices=0,1,2,3,4,5,6,7 blocks=16 ;;
   ds)
     model=hygon_DeepSeek-V4-Flash-Channel-INT8-w8a8
     tp=8 devices=0,1,2,3,4,5,6,7 blocks=512 batch=16
@@ -98,6 +107,8 @@ exec python -u python/infinilm/server/inference_server.py \
 | Qwen3-30B-A3B-Instruct-2507 | 4 | `bash run-model.sh q30 8000 >q30.log 2>&1` | 分段图，动态 MoE 路由包含主机段 |
 | FM9G_80B_SFT_MHA_qwen2 | 4 | `bash run-model.sh fm 8000 >fm.log 2>&1` | 分页 FlashAttention |
 | Qwen3-235B-A22B-Instruct-2507 | 8 | `bash run-model.sh q235 8000 >q235.log 2>&1` | 分段图，动态 MoE 路由包含主机段 |
+| FM9G_80B_SFT_MHA_qwen2_w8a8 | 4 | `bash run-model.sh fm8 8000 >fm8.log 2>&1` | 分页 FlashAttention、动态 W8A8 |
+| Qwen3-235B-A22B-Channel-INT8-w8a8 | 8 | `bash run-model.sh q2358 8000 >q2358.log 2>&1` | 分页 FlashAttention、W8A8 专家、分段图 |
 | DeepSeek-V4-Flash-Channel-INT8-w8a8 | 8 | `bash run-model.sh ds 8000 >ds.log 2>&1` | V4 原生分页 MLA，启用 FlashMLA 预设，非 MTP |
 
 [DeepSeek V4 构造函数](../../csrc/models/deepseek_v4/causal_lm.cpp) 检查后端为 `PAGED_ATTN` 且 EP 关闭，所以此模型保留原生分页后端，不传通用的 `--attn flash-attn`。DeepSeek 使用仓库提供的 `graph_16x128.bash`，其中包含 `INFINICCL_TP8=ordered`。本轮按请求串行验证，不据此判断其他通信模式或高并发的正确性。Mamba 服务接受 `--attn flash-attn`，该参数不改变模型的 SSM 架构。
@@ -116,6 +127,8 @@ with httpx.Client(base_url="http://127.0.0.1:8000", trust_env=False, timeout=210
     def ask(prompt, limit, history=()):
         messages = [*history, {"role": "user", "content": prompt}]
         payload = dict(model=model, temperature=0, stream=False, max_tokens=limit, messages=messages)
+        if model == "Qwen3-235B-A22B-Channel-INT8-w8a8":
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
         choice = c.post("/v1/chat/completions", json=payload).raise_for_status().json()["choices"][0]
         text = choice["message"]["content"].split("</think>")[-1].strip()
         print(choice["finish_reason"], text)
@@ -127,7 +140,7 @@ with httpx.Client(base_url="http://127.0.0.1:8000", trust_env=False, timeout=210
     ask("What is the capital of France? Answer with one complete English sentence.", 128)
 ```
 
-以下五个模型的 20 条文本请求均返回 HTTP 200 和 `finish_reason=stop`。各模型首轮回答北京，次轮沿用该城市列出景点，算术题得出 36，英文回答 Paris。计算题摘录算式和结论，FM9G 的景点介绍仅保留三个地名。Mamba 的输入和评估标准单列在后面。
+此前六模型验证中，以下五个模型的 20 条文本请求均返回 HTTP 200 和 `finish_reason=stop`。各模型首轮回答北京，次轮沿用该城市列出景点，算术题得出 36，英文回答 Paris。计算题摘录算式和结论，FM9G 的景点介绍仅保留三个地名。Mamba 的输入和评估标准单列在后面。
 
 | 模型 | 首都 | 追问 | 算术 | 英文 |
 | --- | --- | --- | --- | --- |
@@ -185,7 +198,7 @@ with httpx.Client(base_url="http://127.0.0.1:8000", trust_env=False, timeout=210
 | 两种接口 | 12 | `"This article was originally published on September 12, 2019. All rights"` | reserved. | stop |
 | 两种接口 | 12 | `"感谢您的阅读！\n\n（完"` | ） | stop |
 
-## 服务日志与图执行证据
+## 此前六模型验证的服务日志与图执行证据
 
 启动和请求结束时的 `/health` 均为 `healthy`。日志中均有 `Using Paged KV Cache`、`Application startup complete` 和 `Application shutdown complete`，未见 Static KV Cache、服务堆栈异常或 HTTP 500。
 
@@ -203,3 +216,33 @@ with httpx.Client(base_url="http://127.0.0.1:8000", trust_env=False, timeout=210
 - Mamba 和 VideoNSA 统计单卡 `OWNED_DECODE`。Mamba 的图包含主机段，VideoNSA 的图像预处理未计入解码步数。
 - Qwen3 和 FM9G 同时核对 `V4_GRAPH_LOOKUP reason=success` 与 `V4_GRAPH_WORKER graph=1 output=1`。每步每个 TP rank 各有一条记录，预期等于解码步数乘 TP。
 - DeepSeek 按每步的 `DSV4_DECODE_PLAN capture` 或 `hit` 计数，核对 `device=1 host=0` 和 `draft=0`。本轮有 1 次 capture、290 次 hit。通用路径打印的 `Graph preparation skipped` 对应通用图初始化，解码实际走 V4 专用路径。
+
+## W8A8 合并后复测
+
+2026-12-30 在 BW1000 上使用 [InfiniLM `c6f4fb9cb25d`](https://github.com/InfiniTensor/InfiniLM/commit/c6f4fb9cb25dea4fb922fde71a3d5ff06fb93317) 重新编译安装。InfiniCore 和三个子模块沿用上表版本。两次服务加载的 `_infinilm` 扩展 SHA-256 前 16 位均为 `2f6f85daac507cb4`。原生 `test_paged_input_copy` 通过，`test/runtime` 通过 166 项、跳过 24 项。
+
+合并前，`52256e141f` 可运行 FM9G W8A8。Qwen3 MoE 在模型初始化时抛出 `Qwen3MoE requires NONE quantization`。此次修复支持海光平台的 compressed-tensors W8A8、BF16 激活和 TP 专家切分，关闭 EP。gate 和 up 的缩放系数随输出通道分片，down 的缩放系数在各 rank 保留完整副本。专家计算调用 `W8a8ExpertsInfinilm`，随后使用原有 TP 归约。
+
+### 运行结果
+
+从[服务启动脚本](#服务启动脚本)选择 `fm8` 和 `q2358` 依次运行，权重目录名见下表。两次均使用 `--enable-graph --enable-paged-attn --attn flash-attn`。服务日志显示 `Using Paged KV Cache`，未启用 Static Cache。进程实际加载了 FlashAttention 扩展。
+
+| 权重目录 | TP | 问答通过 | 解码步数 | 图执行记录实测 / 预期 | 设备段 / 主机段 |
+|---|---:|---:|---:|---:|---:|
+| FM9G_80B_SFT_MHA_qwen2_w8a8 | 4 | 4/4 | 200 | 800/800 | 1 / 0 |
+| Qwen3-235B-A22B-Channel-INT8-w8a8 | 8 | 4/4 | 178 | 1424/1424 | 95 / 94 |
+
+两次服务在请求前后均返回 `healthy`，8 条请求均返回 HTTP 200 和 `finish_reason=stop`，无服务异常或乱码，随后正常退出。逐条核对 `V4_GRAPH_LOOKUP reason=success` 和 `V4_GRAPH_WORKER graph=1 output=1`，两项计数分别等于解码步数乘以 TP。Qwen3 的动态 MoE 路由在主机段调度，设备图与主机段交替执行。
+
+### 对话结果
+
+使用[请求示例](#请求与回答)中的四条原始问题、对话历史和生成上限。`temperature=0`，`stream=false`。仅 Qwen3-235B W8A8 额外传入 `"chat_template_kwargs": {"enable_thinking": false}`。下表摘录回答，景点仅保留地名。
+
+| 测试项 | FM9G W8A8 | Qwen3-235B W8A8 |
+|---|---|---|
+| 中文首都问答 | 北京是中国的首都。 | 中国的首都是北京。 |
+| 带历史的景点追问 | 故宫、长城、天安门广场 | 故宫、长城、天安门广场 |
+| 苹果数量计算 | 17 + 25 − 6 = 36 | 17 + 25 − 6 = 36 |
+| 法国首都英文问答 | The capital of France is Paris. | The capital of France is Paris. |
+
+与合并前的 FM9G 构建和 Qwen3 修复副本逐条比较，8 条请求的返回正文均一致。本次结论限于以上两套权重和指定 TP 配置的对话功能。未测吞吐、时延或完整精度。
