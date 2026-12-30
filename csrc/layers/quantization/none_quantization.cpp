@@ -146,7 +146,10 @@ std::shared_ptr<BaseQuantization> NoneQuantization::process_weights_after_loadin
         }
         try {
             permuted = source->permute({1, 0});
-            pending = infinilm::runtime::Tensor::empty(runtime, permuted->shape(), permuted->dtype());
+            // Persistent Mars weights should not retain rounded activation pool blocks.
+            pending = runtime.device().type() == infinilm::runtime::Device::Type::kMars
+                        ? infinilm::runtime::Tensor::empty_parameter(runtime, permuted->shape(), permuted->dtype())
+                        : infinilm::runtime::Tensor::empty(runtime, permuted->shape(), permuted->dtype());
             pending->copy_from(runtime, permuted);
             weight_it->second = pending;
             set_weight_layout(pending, WeightLayout::PackedNd);

@@ -66,7 +66,8 @@ public:
             if (is_first_pp_stage()) {
                 const auto *opt = std::getenv("INFINILM_MARS_TP_EMBEDDING");
                 const auto &cfg = model_config->get_config_json();
-                shard_embedding_ = opt && std::string_view(opt) == "1" && runtime.device().type() == infinilm::runtime::Device::Type::kMars && cfg.value("model_type", std::string{}) == "qwen3_moe" && !cfg.value("tie_word_embeddings", false) && tp_comm_ && tp_size_ > 1 && hidden_size_ % tp_size_ == 0 && pp_size_ == 1 && dtype == infinilm::runtime::DataType::kBFloat16;
+                const auto model_type = cfg.value("model_type", std::string{});
+                shard_embedding_ = opt && std::string_view(opt) == "1" && runtime.device().type() == infinilm::runtime::Device::Type::kMars && (model_type == "qwen3_moe" || model_type == "fm9g7b") && !cfg.value("tie_word_embeddings", false) && tp_comm_ && tp_size_ > 1 && hidden_size_ % tp_size_ == 0 && pp_size_ == 1 && dtype == infinilm::runtime::DataType::kBFloat16;
                 embed_tokens_ = this->bind_child("embed_tokens", std::make_shared<infinilm::layers::Embedding>(
                                                                      runtime, vocab_size, hidden_size_, std::nullopt, dtype, shard_embedding_ ? tp_rank_ : 0, shard_embedding_ ? tp_size_ : 1));
             }

@@ -76,7 +76,9 @@ def _load_pytorch_bin(file_path: str) -> Dict[str, torch.Tensor]:
         "weights_only": True,
         "map_location": "cpu",
     }
-    if zipfile.is_zipfile(file_path):
+    # Let Torch read into CPU storage on filesystems with slow random faults.
+    buffered = os.getenv("INFINILM_WEIGHT_READ_MODE") == "buffered"
+    if not buffered and zipfile.is_zipfile(file_path):
         load_kwargs["mmap"] = True
     return torch.load(file_path, **load_kwargs)
 

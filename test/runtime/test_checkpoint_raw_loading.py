@@ -782,6 +782,30 @@ class RawCheckpointLoadingTest(unittest.TestCase):
             )
             bridge.assert_called_once()
 
+    def test_bin_read_modes_preserve_tensors(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("PyTorch is optional")
+
+        weights = torch.arange(64, dtype=torch.bfloat16).reshape(8, 8)
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "pytorch_model.bin")
+            torch.save({"weight": weights, "view": weights[:, 1:]}, path)
+            for mode in ("mmap", "buffered"):
+                with (
+                    self.subTest(mode=mode),
+                    patch.dict("os.environ", INFINILM_WEIGHT_READ_MODE=mode),
+                    patch.object(torch, "load", wraps=torch.load) as load,
+                ):
+                    result = loading._load_pytorch_bin(path)
+                    self.assertEqual(
+                        load.call_args.kwargs.get("mmap", False), mode == "mmap"
+                    )
+                    self.assertTrue(torch.equal(result["weight"], weights))
+                    result["weight"][0, 1] = 7
+                    self.assertEqual(result["view"][0, 0].item(), 7)
+
     def test_optional_torch_missing_fails_before_fallback_or_bin_io(self):
         error = ModuleNotFoundError("No module named torch", name="torch")
         with (
