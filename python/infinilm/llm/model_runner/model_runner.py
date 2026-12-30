@@ -218,6 +218,7 @@ class ModelRunner:
                 use_mla=config.use_mla,
                 weight_load_mode=config.weight_load_mode,
                 pre_transpose=config.pre_transpose,
+                tp_parallel_lm_head=config.tp_parallel_lm_head,
                 hf_config=hf_config,
             )
         elif _v4_profile in ("channel_int8", "packed_int4"):
@@ -242,6 +243,7 @@ class ModelRunner:
                 use_mla=config.use_mla,
                 weight_load_mode=config.weight_load_mode,
                 pre_transpose=config.pre_transpose,
+                tp_parallel_lm_head=config.tp_parallel_lm_head,
                 classic_mtp_target=config.enable_deepseek_v4_mtp,
             )
         else:
@@ -266,6 +268,7 @@ class ModelRunner:
                 use_mla=config.use_mla,
                 weight_load_mode=config.weight_load_mode,
                 pre_transpose=config.pre_transpose,
+                tp_parallel_lm_head=config.tp_parallel_lm_head,
             )
 
         if self.model_engine.model_type == "minicpm_eagle":

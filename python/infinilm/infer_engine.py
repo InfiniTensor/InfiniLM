@@ -139,7 +139,15 @@ def model_uses_mamba_cache(config: dict) -> bool:
     )
 
 
-def read_hf_config(model_path):
+def _with_lm_head_override(config_dict, tp_parallel_lm_head):
+    if tp_parallel_lm_head is not None:
+        if not isinstance(tp_parallel_lm_head, bool):
+            raise TypeError("tp_parallel_lm_head must be a bool or None")
+        config_dict["tp_parallel_lm_head"] = tp_parallel_lm_head
+    return config_dict
+
+
+def read_hf_config(model_path, *, tp_parallel_lm_head: bool | None = None):
     config_path = os.path.join(model_path, "config.json")
     with open(config_path, "r") as f:
         config_dict = json.load(f)
@@ -178,8 +186,7 @@ def read_hf_config(model_path):
     elif config_dict.get("model_type") == "mamba":
         config_dict.setdefault("tie_word_embeddings", True)
     config_dict = _normalize_videonsa_config(config_dict)
-
-    return config_dict
+    return _with_lm_head_override(config_dict, tp_parallel_lm_head)
 
 
 # config.json (required) defines model architecture, while generation_config.json
@@ -249,9 +256,12 @@ class InferEngine(_infinilm.InferEngine):
             moe_ep_size=1,
             pre_transpose=False,
             hf_config=None,
+            tp_parallel_lm_head: bool | None = None,
         ):
             self.hf_config = (
-                read_hf_config(model_path) if hf_config is None else hf_config.copy()
+                read_hf_config(model_path, tp_parallel_lm_head=tp_parallel_lm_head)
+                if hf_config is None
+                else _with_lm_head_override(hf_config.copy(), tp_parallel_lm_head)
             )
             self.hf_generation_config = read_hf_generation_config(model_path)
             self.position_id_axes = _infer_position_id_axes(self.hf_config)
@@ -313,8 +323,11 @@ class InferEngine(_infinilm.InferEngine):
             moe_ep_backend="disabled",
             moe_ep_size=1,
             pre_transpose=False,
+            tp_parallel_lm_head: bool | None = None,
         ):
-            self.hf_config = read_hf_config(model_path)
+            self.hf_config = read_hf_config(
+                model_path, tp_parallel_lm_head=tp_parallel_lm_head
+            )
             self.hf_generation_config = read_hf_generation_config(model_path)
             self.position_id_axes = _infer_position_id_axes(self.hf_config)
             self.hf_config["position_id_axes"] = self.position_id_axes
@@ -389,8 +402,11 @@ class InferEngine(_infinilm.InferEngine):
             pre_transpose=False,
             classic_mtp_draft=False,
             classic_mtp_target=False,
+            tp_parallel_lm_head: bool | None = None,
         ):
-            self.hf_config = read_hf_config(model_path)
+            self.hf_config = read_hf_config(
+                model_path, tp_parallel_lm_head=tp_parallel_lm_head
+            )
             if classic_mtp_draft:
                 if (
                     self.hf_config.get("model_type") != "deepseek_v4"
@@ -471,8 +487,11 @@ class InferEngine(_infinilm.InferEngine):
             moe_ep_backend="disabled",
             moe_ep_size=1,
             pre_transpose=False,
+            tp_parallel_lm_head: bool | None = None,
         ):
-            self.hf_config = read_hf_config(model_path)
+            self.hf_config = read_hf_config(
+                model_path, tp_parallel_lm_head=tp_parallel_lm_head
+            )
             self.hf_generation_config = read_hf_generation_config(model_path)
             self.position_id_axes = _infer_position_id_axes(self.hf_config)
             self.hf_config["position_id_axes"] = self.position_id_axes
@@ -547,15 +566,13 @@ class InferEngine(_infinilm.InferEngine):
         # InternLM3's config.json has eos_token_id=2, while
         # generation_config.json has eos_token_id=[2, 128131].
         # Following this priority ensures we always get the authoritative value.
-        # Token ID 0 is valid (e.g. Mamba). Only a missing value should fall back.
-        eos_token_id = self.hf_generation_config.get("eos_token_id")
-        if eos_token_id is None:
-            eos_token_id = self.hf_config.get("eos_token_id")
-        if eos_token_id is None:
-            return []
-        if isinstance(eos_token_id, int):
-            eos_token_id = [eos_token_id]
-        return eos_token_id
+        for config in (self.hf_generation_config, self.hf_config):
+            eos_token_id = config.get("eos_token_id")
+            if isinstance(eos_token_id, int):
+                return [eos_token_id]
+            if eos_token_id:
+                return eos_token_id
+        return []
 
     def __call__(self, *args, **kwargs):
         return self.forward(*args, **kwargs)

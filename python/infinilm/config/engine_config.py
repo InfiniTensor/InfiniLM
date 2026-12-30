@@ -154,6 +154,8 @@ class EngineConfig:
         nextn_branch_draft_lengths: Optional[tuple[int, ...]] = None
         nextn_branch_execution: str = "serial"
 
+    tp_parallel_lm_head: Optional[bool] = None
+
     def __post_init__(self) -> None:
         if _v4_profile in ("channel_int8", "packed_int4"):
             if self.enable_deepseek_v4_mtp and (

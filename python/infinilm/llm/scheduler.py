@@ -528,6 +528,7 @@ class Scheduler:
         enable_deepseek_v4_mtp: bool = False,
         serial_requests: bool = False,
         uniform_prefill_lengths: bool = False,
+        require_uniform_prefill: bool = False,
         on_aborted_request=None,
         enable_deepseek_v4_cache: bool = False,
         decode_query_budget: int = 1,
@@ -605,7 +606,8 @@ class Scheduler:
                 nsa_owner_pool_epoch,
             )
         self.has_mamba_cache = has_mamba_cache
-        self.uniform_prefill_lengths = uniform_prefill_lengths
+        self.require_uniform_prefill = require_uniform_prefill
+        self.uniform_prefill_lengths = uniform_prefill_lengths or require_uniform_prefill
         # Linear-attention state snapshots keyed by prefix block hash: a
         # Sizing, reservation, capability gating, slot -> tail-row
         # conversion, warn-once and stats all live in the mamba module's
@@ -935,6 +937,9 @@ class Scheduler:
             """Limit prefill by the token budget."""
             if num_scheduled_requests == 0:
                 return False
+            # Chunk boundaries may shorten one row independently.
+            if self.require_uniform_prefill and self.chunked_prefill_size is not None:
+                return True
             # The standalone Mamba scan is rectangular. Only co-batch
             # requests with the same scheduled (possibly chunked) length.
             if self.uniform_prefill_lengths and (
@@ -960,6 +965,9 @@ class Scheduler:
             """
             if num_scheduled_requests == 0:
                 return False
+            # Chunk boundaries may shorten one row independently.
+            if self.require_uniform_prefill and self.chunked_prefill_size is not None:
+                return True
             # The standalone Mamba scan is rectangular. Only co-batch
             # requests with the same scheduled (possibly chunked) length.
             if self.uniform_prefill_lengths and (

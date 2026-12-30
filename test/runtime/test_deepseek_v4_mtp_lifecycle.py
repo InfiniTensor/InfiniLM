@@ -48,7 +48,6 @@ class ClassicMTPLifecycleTest(unittest.TestCase):
             name: module(name, __path__=[str(SOURCE.joinpath(*name.split(".")[1:]))])
             for name in (
                 "infinilm",
-                "infinilm.config",
                 "infinilm.llm",
                 "infinilm.llm.model_runner",
             )

@@ -16,7 +16,7 @@ class EosTokenIdTest(unittest.TestCase):
             (None, None, []),
             (7, 0, [7]),
             ([0, 7], 8, [0, 7]),
-            ([], 8, []),
+            ([], 8, [8]),
             (None, [0, 8], [0, 8]),
             (2, 8, [2]),
         ]:
