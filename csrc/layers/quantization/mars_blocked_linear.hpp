@@ -4,6 +4,10 @@
 #include "../../execution/submit.hpp"
 #include "none_quantization.hpp"
 #include <base/blocked_bf16_linear.h>
+#if __has_include(<base/compact_bf16_weight.h>)
+#include <base/compact_bf16_weight.h>
+#define INFINILM_HAS_COMPACT_BF16_WEIGHT 1
+#endif
 #include <cstdlib>
 #include <string_view>
 
@@ -42,6 +46,33 @@ public:
             } catch (...) { std::terminate(); }
             throw;
         }
+#ifdef INFINILM_HAS_COMPACT_BF16_WEIGHT
+        using Compact = infini::ops::CompactBf16Weight;
+        const auto *compact = std::getenv("INFINILM_MARS_COMPACT_BF16");
+        if (compact && std::string_view(compact) == "1" && !Compact::active_implementation_indices(rt.device().type()).empty()) {
+            auto shape = packed->shape();
+            shape.back() = 7;
+            auto encoded = Tensor::empty_parameter(rt, shape, src->dtype());
+            auto status = Tensor::empty(rt, {2}, runtime::DataType::kInt32);
+            int32_t flags[2]{};
+            try {
+                execution::submit<Compact>(rt, Compact::DefaultConfig(rt.device().type()), packed, encoded, status);
+                rt.memcpyD2H(flags, status->data(), sizeof(flags));
+            } catch (...) {
+                try {
+                    rt.syncStream();
+                } catch (...) { std::terminate(); }
+                throw;
+            }
+            if (flags[1]) {
+                throw std::runtime_error("Mars BF16 projection failed lossless verification");
+            }
+            // A shard with more than 128 exceptions per group keeps all its BF16 tiles.
+            if (!flags[0]) {
+                packed = std::move(encoded);
+            }
+        }
+#endif
         params.at("weight") = packed;
         return binding;
     }

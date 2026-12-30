@@ -26,6 +26,7 @@ export INFINILM_MARS_TP_EMBEDDING=1
 export INFINILM_MARS_TP_HEAD=1 INFINILM_MARS_BIAS_ROPE_CACHE=1
 export INFINILM_MARS_HEAD_MAJOR_KV=1 INFINILM_MARS_ALIGN_MLP=1
 export INFINILM_MARS_BLOCKED_LINEAR=1
+export INFINILM_MARS_COMPACT_BF16=1
 ```
 
 Use TP8, BF16, paged FlashAttention, graph mode, pre-transposed dense
@@ -59,6 +60,23 @@ attention on the serial submission stream. Larger inputs unpack one
 projection on the stream before calling hcBLAS. For a dense comparison
 without this packing, unset `INFINILM_MARS_BLOCKED_LINEAR` and reload.
 
+### Lossless BF16 storage
+
+The optional compact switch requires blocked weights. For each vector of
+eight BF16 numbers, store a base exponent and four bits of exponent offset
+per number. All sign and mantissa bits are kept. When the exponent range
+exceeds 15 or the base would use bit 7, an exception record holds all 16
+original bytes. Each group of 2048 vectors reserves 128 exception records.
+On overflow the entire projection shard keeps the original blocked layout.
+A device-side round trip checks every encoded vector against the source
+before the model can use it. Any mismatch fails the load.
+
+This internal storage reserves 14 bits per weight including exception
+capacity. The opaque five-dimensional allocation has last extent seven.
+Read the original checkpoint for conversion or export. Both large and
+small projections restore the original BF16 operands before multiplication.
+To compare the two layouts, unset `INFINILM_MARS_COMPACT_BF16` and reload.
+
 ## W8A8
 
 ```bash
@@ -68,7 +86,8 @@ python scripts/quantize_fm9g_w8a8.py "$BF16_DIRECTORY" "$NEW_W8A8_DIRECTORY"
 The converter expects a single PyTorch checkpoint and a new destination.
 Use a CPU host with enough memory for all original weights and conversion
 buffers. Keep the BF16 KV cache, embedding and output head. For the
-initial quantized configuration, unset `INFINILM_MARS_BLOCKED_LINEAR`, `INFINILM_MARS_TP_HEAD`,
+initial quantized configuration, unset `INFINILM_MARS_COMPACT_BF16`,
+`INFINILM_MARS_BLOCKED_LINEAR`, `INFINILM_MARS_TP_HEAD`,
 `INFINILM_MARS_ALIGN_MLP`, `INFINILM_MARS_HEAD_MAJOR_KV` and
 `INFINILM_MARS_BIAS_ROPE_CACHE` and disable pre-transposition. Verify
 per-channel weight scales, dynamic per-token quantization and graph
