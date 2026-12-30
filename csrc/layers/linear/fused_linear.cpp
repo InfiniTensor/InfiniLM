@@ -1,4 +1,5 @@
 #include "fused_linear.hpp"
+#include "../../execution/submit.hpp"
 
 #include "runtime/runtime.hpp"
 #include <exception>
@@ -212,12 +213,17 @@ QKVParallelLinear::forward_split(infinilm::runtime::Runtime &runtime, infinilm::
 std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor,
            infinilm::runtime::Tensor, infinilm::runtime::Tensor>
 QKVParallelLinear::forward_split_with_qk(infinilm::runtime::Runtime &runtime,
-                                         infinilm::runtime::Tensor &input, bool defer_bias) {
+                                         infinilm::runtime::Tensor &input, bool defer_bias, infinilm::runtime::Tensor projected) {
     if (defer_bias && (!has_bias_ || quantization_->get_quant_scheme() != infinilm::quantization::QuantScheme::NONE)) {
         throw std::invalid_argument("Only biased dense QKV can defer bias to the cache update");
     }
-    auto output = defer_bias ? quantization_->forward(runtime, bound_params_, input, false, alpha_)
-                             : this->forward(runtime, input);
+    if (projected && !defer_bias && has_bias_) {
+        const auto width = projected->shape().back();
+        auto y = projected->view({projected->numel() / width, width});
+        infinilm::execution::submit<infini::ops::Add>(runtime, infini::ops::Add::DefaultConfig(runtime.device().type()), y, bias(), y);
+    }
+    auto output = projected ? projected : defer_bias ? quantization_->forward(runtime, bound_params_, input, false, alpha_)
+                                                     : this->forward(runtime, input);
 
     auto q_out = output->narrow({{2, 0, q_out_size_}});
     auto k_out = output->narrow({{2, q_out_size_, k_out_size_}});

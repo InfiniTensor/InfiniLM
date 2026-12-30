@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../../layers/common_modules.hpp"
+#include "../../layers/quantization/mars_blocked_linear.hpp"
 #include <cmath>
 #include <exception>
 #include <memory>
@@ -10,6 +11,13 @@ namespace infinilm::models::fm9g {
 // FM9GAttention: extends shared Attention, sets MuP alpha on o_proj
 class FM9GAttention : public infinilm::layers::attention::Attention {
 public:
+#ifdef INFINILM_HAS_BLOCKED_BF16_LINEAR
+    bool blocked() const { return attention_backend_ == backends::AttentionBackend::FLASH_ATTN && qkv_proj_->weight()->ndim() == 5; }
+    runtime::Tensor normalized(const runtime::Tensor &positions, const runtime::Tensor &x, const runtime::Tensor &r, const layers::RMSNorm &norm, global_state::ForwardContext &context) const {
+        auto qkv = quantization::MarsBlockedLinear::project(*context.runtime, x, qkv_proj_->weight(), r, norm.weight(), norm.eps());
+        return forward_paged_(positions, x, context, qkv);
+    }
+#endif
     FM9GAttention(infinilm::runtime::Runtime &runtime,
                   std::shared_ptr<infinilm::config::ModelConfig> model_config,
                   size_t layer_idx,
@@ -36,6 +44,14 @@ public:
 // FM9GMLP: extends shared MLP, sets MuP alpha on down_proj
 class FM9GMLP : public infinilm::layers::mlp::MLP {
 public:
+#ifdef INFINILM_HAS_BLOCKED_BF16_LINEAR
+    bool blocked() const { return gate_up_proj_->weight()->ndim() == 5 && down_proj_->weight()->ndim() == 5; }
+    runtime::Tensor normalized(runtime::Runtime &rt, const runtime::Tensor &x, const runtime::Tensor &r, const layers::RMSNorm &norm) const {
+        auto gate_up = quantization::MarsBlockedLinear::project(rt, x, gate_up_proj_->weight(), r, norm.weight(), norm.eps());
+        // The down projection consumes the packed gate and up rows directly.
+        return down_proj_->forward(rt, gate_up);
+    }
+#endif
     FM9GMLP(infinilm::runtime::Runtime &runtime,
             std::shared_ptr<infinilm::config::ModelConfig> model_config,
             size_t layer_idx,
@@ -59,7 +75,23 @@ public:
     }
 };
 
-using FM9GDecoderLayer = infinilm::layers::causal_lm_templates::TextDecoderLayer<FM9GAttention, FM9GMLP>;
+using FM9GBaseDecoder = infinilm::layers::causal_lm_templates::TextDecoderLayer<FM9GAttention, FM9GMLP>;
+#ifdef INFINILM_HAS_BLOCKED_BF16_LINEAR
+class FM9GDecoderLayer final : public FM9GBaseDecoder {
+public:
+    using FM9GBaseDecoder::FM9GBaseDecoder;
+    std::tuple<runtime::Tensor, runtime::Tensor> forward(const runtime::Tensor &positions, runtime::Tensor &x, runtime::Tensor &residual, global_state::ForwardContext &context) {
+        if (!context.runtime || !residual || !x || x->ndim() != 3 || x->size(0) != 1 || x->size(1) > 16 || !x->is_contiguous() || !residual->is_contiguous() || !self_attn_->blocked() || !mlp_->blocked()) {
+            return FM9GBaseDecoder::forward(positions, x, residual, context);
+        }
+        x = self_attn_->normalized(positions, x, residual, *input_layernorm_, context);
+        x = mlp_->normalized(*context.runtime, x, residual, *post_attention_layernorm_);
+        return {x, residual};
+    }
+};
+#else
+using FM9GDecoderLayer = FM9GBaseDecoder;
+#endif
 
 using FM9GModel = infinilm::layers::causal_lm_templates::TextModel<FM9GDecoderLayer, true>;
 

@@ -1,3 +1,6 @@
+#if defined(WITH_MARS) && !defined(INFINI_INTERNAL_V4)
+#define INFINI_INTERNAL_V4 1
+#endif
 #include "fm9g_for_causal_lm.hpp"
 #include "../models_registry.hpp"
 

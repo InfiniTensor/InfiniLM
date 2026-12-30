@@ -1,7 +1,11 @@
+#if defined(WITH_MARS) && !defined(INFINI_INTERNAL_V4)
+#define INFINI_INTERNAL_V4 1
+#endif
 #include "mlp.hpp"
 #include "../../global_state/global_state.hpp"
 #include "../../weights/weights.hpp"
 #include "../moe/ep/ep_config.hpp"
+#include "../quantization/mars_blocked_linear.hpp"
 #include "../quantization/none_quantization.hpp"
 #include "fused_activation.hpp"
 #include "runtime/runtime.hpp"
@@ -16,10 +20,12 @@ namespace {
 // Each TP shard retains all of its channels. Pad gate and up independently
 // so the packed SiLU split and the down projection share the same stride.
 class MarsAlignedMLP final : public quantization::NoneQuantization {
+    bool use_blocked_;
     static constexpr size_t width = 3696;
     static constexpr size_t aligned = 3712;
 
 public:
+    explicit MarsAlignedMLP(bool blocked) : use_blocked_(blocked) {}
     std::shared_ptr<quantization::BaseQuantization> process_weights_after_loading(
         runtime::Runtime &rt, quantization::ParamsMap &params, bool transpose, int dim) const override {
         if (!transpose) {
@@ -39,12 +45,22 @@ public:
                 // Keep [out, in] for the row projection on Mars.
                 padded->narrow({{1, 0, width}})->copy_from(rt, source);
                 params.at("weight") = padded;
+#ifdef INFINILM_HAS_BLOCKED_BF16_LINEAR
+                if (use_blocked_) {
+                    return quantization::MarsBlockedLinear::pack(rt, params);
+                }
+#endif
                 return std::const_pointer_cast<quantization::BaseQuantization>(shared_from_this());
             }
             for (size_t i = 0; i < 2; ++i) {
                 padded->narrow({{0, i * aligned, width}})->copy_from(rt, source->narrow({{0, i * width, width}}));
             }
             params.at("weight") = padded;
+#ifdef INFINILM_HAS_BLOCKED_BF16_LINEAR
+            if (use_blocked_) {
+                return quantization::MarsBlockedLinear::pack(rt, params);
+            }
+#endif
             auto result = NoneQuantization::process_weights_after_loading(rt, params, true, dim);
             rt.syncStream(); // Transpose consumed the temporary padded source.
             return result;
@@ -106,7 +122,11 @@ MLP::MLP(infinilm::runtime::Runtime &runtime, std::shared_ptr<config::ModelConfi
         && dtype == infinilm::runtime::DataType::kBFloat16 && !use_bias_
         && rank_info.tp_size == 8 && hidden_size_ == 8192 && intermediate_size_ == 3696 * 8
         && quantization_method && quantization_method->get_quant_scheme() == quantization::QuantScheme::NONE) {
-        quantization_method = std::make_shared<MarsAlignedMLP>();
+        bool blocked = false;
+#ifdef INFINILM_HAS_BLOCKED_BF16_LINEAR
+        blocked = model_config->get_or<float>("scale_depth", 1.f) == 1.f && quantization::MarsBlockedLinear::enabled();
+#endif
+        quantization_method = std::make_shared<MarsAlignedMLP>(blocked);
     }
     try {
         auto register_fn = [this](const std::string &n, infinilm::weights::Weight p) { this->bind_weight(n, std::move(p)); };

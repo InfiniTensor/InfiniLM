@@ -47,11 +47,11 @@ private:
                                               const infinilm::runtime::Tensor &hidden_states,
                                               infinilm::global_state::ForwardContext &forward_context) const;
 
+protected:
     infinilm::runtime::Tensor forward_paged_(const infinilm::runtime::Tensor &positions,
                                              const infinilm::runtime::Tensor &hidden_states,
-                                             infinilm::global_state::ForwardContext &forward_context) const;
+                                             infinilm::global_state::ForwardContext &forward_context, infinilm::runtime::Tensor projected = {}) const;
 
-protected:
     std::shared_ptr<infinilm::layers::linear::QKVParallelLinear> qkv_proj_;
     std::shared_ptr<infinilm::layers::linear::RowParallelLinear> o_proj_;
     std::shared_ptr<infinilm::layers::RoPE> rotary_emb_;

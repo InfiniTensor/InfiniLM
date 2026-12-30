@@ -25,6 +25,7 @@ export INFINILM_MARS_BATCH_UPLOAD=1
 export INFINILM_MARS_TP_EMBEDDING=1
 export INFINILM_MARS_TP_HEAD=1 INFINILM_MARS_BIAS_ROPE_CACHE=1
 export INFINILM_MARS_HEAD_MAJOR_KV=1 INFINILM_MARS_ALIGN_MLP=1
+export INFINILM_MARS_BLOCKED_LINEAR=1
 ```
 
 Use TP8, BF16, paged FlashAttention, graph mode, pre-transposed dense
@@ -42,6 +43,22 @@ down projection receives the same padding on its input axis and keeps
 its row-major weights. Disable each switch by unsetting it before model
 construction.
 
+## Blocked BF16 projections
+
+With pre-transposition and aligned MLP enabled, the blocked linear switch
+packs the dense TP8 QKV, gate/up and down projection shards during load.
+The five axes are K tiles of 32, N tiles of 16, four K groups, 16 output
+channels and eight BF16 values. The attention output projection keeps its
+original layout. No weight or activation is quantized by this switch.
+
+The small matrix kernel consumes one to 16 rows and accumulates in FP32.
+After the first layer the residual add and RMSNorm write tiled activations
+for QKV and gate/up. Down projection takes the tiled SwiGLU result.
+These operations share the same graph-owned scratch buffer as paged
+attention on the serial submission stream. Larger inputs unpack one
+projection on the stream before calling hcBLAS. For a dense comparison
+without this packing, unset `INFINILM_MARS_BLOCKED_LINEAR` and reload.
+
 ## W8A8
 
 ```bash
@@ -51,7 +68,7 @@ python scripts/quantize_fm9g_w8a8.py "$BF16_DIRECTORY" "$NEW_W8A8_DIRECTORY"
 The converter expects a single PyTorch checkpoint and a new destination.
 Use a CPU host with enough memory for all original weights and conversion
 buffers. Keep the BF16 KV cache, embedding and output head. For the
-initial quantized configuration, unset `INFINILM_MARS_TP_HEAD`,
+initial quantized configuration, unset `INFINILM_MARS_BLOCKED_LINEAR`, `INFINILM_MARS_TP_HEAD`,
 `INFINILM_MARS_ALIGN_MLP`, `INFINILM_MARS_HEAD_MAJOR_KV` and
 `INFINILM_MARS_BIAS_ROPE_CACHE` and disable pre-transposition. Verify
 per-channel weight scales, dynamic per-token quantization and graph

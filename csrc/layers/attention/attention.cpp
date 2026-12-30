@@ -8,6 +8,7 @@
 #include "../../utils.hpp"
 #include "../../weights/weights.hpp"
 #include "../moe/ep/ep_config.hpp"
+#include "../quantization/mars_blocked_linear.hpp"
 #include "../rotary_embedding/rotary_embedding.hpp"
 #include "runtime/utils.hpp"
 #include <cstdlib>
@@ -96,6 +97,12 @@ Attention::Attention(infinilm::runtime::Runtime &runtime,
         throw std::invalid_argument("unsupported kv_quant_scheme");
     }
     auto quantization_method = model_config->get_quantization_method();
+    const auto output_method = quantization_method;
+#ifdef INFINILM_HAS_BLOCKED_BF16_LINEAR
+    if (runtime.device().type() == infinilm::runtime::Device::Type::kMars && dtype == infinilm::runtime::DataType::kBFloat16 && hidden == 8192 && heads == 64 && kv == 64 && dim == 128 && tp == 8 && model_config->get_or<std::string>("model_type", "") == "fm9g7b" && model_config->get_or<float>("scale_depth", 1.f) == 1.f && quantization_method && quantization_method->get_quant_scheme() == quantization::QuantScheme::NONE && quantization::MarsBlockedLinear::enabled()) {
+        quantization_method = std::make_shared<quantization::MarsBlockedLinear>();
+    }
+#endif
     construction_owner_ = &runtime;
     layer_idx_ = layer_idx;
     hidden_size_ = hidden;
@@ -111,7 +118,7 @@ Attention::Attention(infinilm::runtime::Runtime &runtime,
             runtime, hidden, dim, heads, kv, "q_proj", "k_proj", "v_proj", register_fn,
             quantization_method, model_config->get_or<bool>("attention_bias", true), dtype, rank_info);
         o_proj_ = std::make_shared<layers::linear::RowParallelLinear>(
-            runtime, q, hidden, quantization_method, model_config->get_or<bool>("attention_output_bias", false),
+            runtime, q, hidden, output_method, model_config->get_or<bool>("attention_output_bias", false),
             dtype, rank_info.tp_rank, rank_info.tp_size, rank_info.comm);
         this->bind_child("o_proj", o_proj_); // Member retains owner if registration throws.
         rotary_emb_ = infinilm::layers::rotary_embedding::get_rope(runtime, model_config, runtime.device());
@@ -198,7 +205,7 @@ infinilm::runtime::Tensor Attention::forward_static_(const infinilm::runtime::Te
 
 infinilm::runtime::Tensor Attention::forward_paged_(const infinilm::runtime::Tensor &position_ids,
                                                     const infinilm::runtime::Tensor &hidden_states,
-                                                    infinilm::global_state::ForwardContext &forward_context) const {
+                                                    infinilm::global_state::ForwardContext &forward_context, infinilm::runtime::Tensor projected) const {
     // hidden_states shape: [batch, seq_len, hidden_size]
     auto hidden_states_mutable = hidden_states;
     auto shape = hidden_states->shape();
@@ -236,7 +243,7 @@ infinilm::runtime::Tensor Attention::forward_paged_(const infinilm::runtime::Ten
 #endif
 
     // 1. Project Q, K, V
-    auto [q, k, v, qk] = qkv_proj_->forward_split_with_qk(*forward_context.runtime, hidden_states_mutable, defer_bias);
+    auto [q, k, v, qk] = qkv_proj_->forward_split_with_qk(*forward_context.runtime, hidden_states_mutable, defer_bias, projected);
 
     // 2. Reshape for multi-head attention
     auto q_reshaped = q->view({seq_len, num_attention_heads_, head_dim_});
