@@ -30,8 +30,10 @@ def _hygon_defaults(args, model):
             "max_num_batched_tokens": 512,
             "engram_config": {"placement": "cpu"},
         }
-        if args.max_total_tokens is None:
-            defaults["num_blocks"] = 2304
+        context = model.get("text_config", {}).get("max_position_embeddings")
+        if context and args.max_total_tokens is None:
+            page = args.block_size or 64
+            defaults["num_blocks"] = (context + page - 1) // page
         yield "hygon/deepseek-v41", defaults
     # Full BF16 checkpoint, two attention replicas, dense expert exchange.
     # See docs/v2-multinode-dp-ep.md for the benchmark and scope.

@@ -40,7 +40,7 @@ public:
                 T local_rope, T compressed_rope)
         : cache_(cache), layout_(layout), limit_(max_context), local_rope_(local_rope), compressed_rope_(compressed_rope),
           full_cols_((limit_ + cache.page - 1) / cache.page), pair_cols_((limit_ / 2 + cache.pair_page - 1) / cache.pair_page),
-          bucket(rt, c, rank, layout, tile, limit_) {
+          bucket(rt, c, rank, layout, tile, limit_, cache.score_workspace) {
         if (layout.capacity != int(cache.capacity) || layout.slots != int(cache.slots())) {
             throw std::invalid_argument("DeepSeek bucket and cache dimensions differ");
         }

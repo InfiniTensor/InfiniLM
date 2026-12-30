@@ -206,21 +206,46 @@ text path loads all decoder blocks by default. For differential testing,
 `--deepseek-num-layers N` selects the first N blocks with the original
 embedding, norm and output head. Reduced output is not meaningful text.
 
-For the 40-layer checkpoint on eight 64 GiB Hygon devices:
+For the full 1214 W4A8 checkpoint on eight 64 GiB Hygon devices, build
+the Hygon channel quantization and sparse providers and set
+`INFINI_HCU_QUANT_LIBRARY` and `INFINI_HCU_SPARSE_LIBRARY` to the resulting
+libraries. Use the sparse provider with the reusable index workspace.
 
 ```bash
 HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python3 -m infinilm.v2.server.inference_server \
-  --model-path /models/DeepSeek-V4.1-Flash-1214 --device hygon --tp-size 8 \
-  --engram-config '{"placement":"cpu"}' --max-running-requests 2 --num-blocks 16 \
-  --chunked-prefill-size 64 --max-prefill-tokens 128 --disable-radix-cache \
+  --model-path /models/DeepSeek-V4.1-Flash-1214-Channel-INT4-w4a8 --device hygon --tp-size 8 \
+  --max-running-requests 32 --disable-radix-cache \
   --temperature 0 --port 32141
 ```
 
-Engram defaults to GPU placement. CPU placement registers about 189 GiB
+The Hygon policy defaults to CPU Engram and 512-token prefill chunks and
+step budget. CPU placement registers about 189 GiB
 of host RAM for the two tables and their scales combined. Reserve additional
 RAM for loading and the OS. Each rank maps only its own shard. Hashing,
 lookup, reduction and gating still run on the device. Only unreplicated
 shards with all-reduce lookup are supported.
+
+**Automatic sizing for DeepSeek.** With no explicit page budget, start
+with enough shared pages for one model context (not one per slot). After
+loading the checkpoint, use the limiting TP rank to fit physical KV,
+paired pages, per-slot windows, a shared FP32 score slab, retained vendor
+memory, and estimated scratch. Reserve extra space for runtime and
+communication. An optional `--mem-fraction-static` bounds static occupancy
+as a fraction of total device memory, in addition to this workspace check.
+The log reports the effective context (prompt plus output) and warns when
+it is lower than the model limit. Explicit `--context-length`, `--num-blocks`
+or `--max-total-tokens` must fit or startup fails.
+
+During admission the scheduler checks both packed KV growth and, for
+LightOp, the rectangular gather: number of requests times the longest
+remaining sequence horizon, rounded up to a multiple of four per row.
+A request that fits alone can wait behind other requests. Inspect
+`capacity_deferrals`, `workspace_deferrals`, `workspace_peak_cells` and
+`workspace_max_cells` under `/health` stats. These are reservations, not
+live device byte counts. External workspaces are estimated for the tested
+provider, not enforced by a device allocator. Changing the vendor build,
+running another workload on the cards or exhausting host RAM can still
+cause allocation failures.
 
 For **optional eager HCU prefill** build the matching InfiniOps
 `providers/hygon_sparse` library and compile V2 against its headers. Set
@@ -240,15 +265,15 @@ Reduced GPU-resident example:
 ```bash
 HIP_VISIBLE_DEVICES=4,5,6,7 python3 -m infinilm.v2.server.inference_server \
   --model-path /models/DeepSeek-V4.1-Flash-1214 --device hygon --tp-size 4 \
-  --deepseek-num-layers 5 --max-running-requests 3 --num-blocks 4 \
+  --deepseek-num-layers 5 --engram-config '{"placement":"gpu"}' --max-running-requests 3 --num-blocks 4 \
   --chunked-prefill-size 3 --max-prefill-tokens 8 --disable-radix-cache \
   --temperature 0 --port 32141
 curl http://127.0.0.1:32141/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"prompt":"The capital of France is","max_tokens":9,"ignore_eos":true}'
 ```
 
-Use a plain text prompt. The tested path requires explicit
-request slots, eager threaded TP on one Hygon node and fixed page capacity.
+Use a plain text prompt. The tested path uses eager threaded TP on one
+Hygon node with a fixed page pool after startup.
 For non-greedy requests or logprobs, install the optional Hygon sampler below. It uses native sparse attention, not FlashAttention. V2
 leases a window slot for each active request (also its hash history and pair
 carry), plus separate primary and completed-pair pages. All ranks complete

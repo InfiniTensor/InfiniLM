@@ -33,7 +33,16 @@ public:
         std::optional<TokenScore> score{};
     };
 
-    Scheduler(std::size_t blocks, std::size_t page_size, std::size_t max_batch, std::size_t budget, bool prefix_cache, const std::string &policy, std::size_t chunk_size, const std::vector<StateGroup> &groups = {});
+    // Some executors gather a rectangular [requests, longest sequence]
+    // workspace even though their persistent KV pages are packed.
+    struct WorkspaceLimit {
+        std::size_t cells;
+        std::size_t alignment;
+        std::size_t width(std::size_t tokens) const {
+            return (1 + (tokens - 1) / alignment) * alignment;
+        }
+    };
+    Scheduler(std::size_t blocks, std::size_t page_size, std::size_t max_batch, std::size_t budget, bool prefix_cache, const std::string &policy, std::size_t chunk_size, const std::vector<StateGroup> &groups = {}, WorkspaceLimit workspace = {0, 1});
 
     void submit(
         std::string request_id,
@@ -83,6 +92,9 @@ private:
     CacheManager cache_;
     const SchedulePolicy policy_;
     const std::size_t chunk_size_;
+    const WorkspaceLimit workspace_;
+    std::size_t workspace_peak_cells_{0};
+    std::uint64_t workspace_deferrals_{0};
     std::deque<Event> events_;
     std::exception_ptr scheduler_failure_;
     bool scheduler_started_{false};

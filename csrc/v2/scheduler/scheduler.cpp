@@ -21,8 +21,11 @@ double milliseconds(Clock::duration duration) {
 
 } // namespace
 
-Scheduler::Scheduler(std::size_t blocks, std::size_t page_size, std::size_t max_batch, std::size_t budget, bool prefix_cache, const std::string &policy, std::size_t chunk_size, const std::vector<StateGroup> &groups)
-    : num_blocks_(blocks), block_size_(page_size), max_batch_size_(max_batch), max_prefill_tokens_(budget), cache_(blocks, page_size, prefix_cache, groups), policy_(policy), chunk_size_(chunk_size) {
+Scheduler::Scheduler(std::size_t blocks, std::size_t page_size, std::size_t max_batch, std::size_t budget, bool prefix_cache, const std::string &policy, std::size_t chunk_size, const std::vector<StateGroup> &groups, WorkspaceLimit workspace)
+    : num_blocks_(blocks), block_size_(page_size), max_batch_size_(max_batch), max_prefill_tokens_(budget), cache_(blocks, page_size, prefix_cache, groups), policy_(policy), chunk_size_(chunk_size), workspace_(workspace) {
+    if (!workspace.alignment || workspace.alignment > INT32_MAX) {
+        throw std::invalid_argument("invalid V2 workspace alignment");
+    }
     if (!blocks || !page_size || !max_batch || !budget) {
         throw std::invalid_argument("V2 scheduler requires positive cache and batch limits");
     }
@@ -50,6 +53,9 @@ void Scheduler::submit(
         throw std::invalid_argument("invalid sampling parameters");
     }
     const std::size_t maximum_blocks = 1 + (prompt_token_ids.size() + max_new_tokens - 2) / block_size_;
+    if (workspace_.cells && workspace_.width(prompt_token_ids.size() + max_new_tokens - 1) > workspace_.cells) {
+        throw std::invalid_argument("request exceeds single-sequence workspace");
+    }
 
     auto request = std::make_shared<Request>();
     request->request_id = std::move(request_id);
@@ -140,6 +146,9 @@ std::unordered_map<std::string, double> Scheduler::stats() const {
         {"waiting_requests", static_cast<double>(waiting_queue_.size())},
         {"preemptions", static_cast<double>(preemptions_)},
         {"capacity_deferrals", static_cast<double>(capacity_deferrals_)},
+        {"workspace_deferrals", static_cast<double>(workspace_deferrals_)},
+        {"workspace_peak_cells", static_cast<double>(workspace_peak_cells_)},
+        {"workspace_max_cells", static_cast<double>(workspace_.cells)},
         {"running_requests", static_cast<double>(running_batch_.size())},
         {"free_blocks", static_cast<double>(cache_.free_count())},
         {"forward_steps", static_cast<double>(forward_steps_)},
@@ -235,15 +244,31 @@ Scheduler::Batch Scheduler::get_next_batch_to_run() {
         return 1 + (r.prompt_token_ids.size() + r.max_new_tokens - 2) / block_size_ - r.block_table.size();
     };
     std::size_t reserved = 0;
+    std::size_t width = 0;
+    auto horizon = [&](const Request &r) {
+        return workspace_.width(r.prompt_token_ids.size() + r.max_new_tokens - 1);
+    };
     if (!waiting_queue_.empty()) {
         for (const auto &row : running_batch_) {
             reserved += growth(*row);
+            if (workspace_.cells) {
+                width = std::max(width, horizon(*row));
+            }
         }
     }
     while (!waiting_queue_.empty() && batch.requests.size() < max_batch_size_ && batch.input_token_count < max_prefill_tokens_) {
         auto it = policy_.next(waiting_queue_, cache_);
         auto request = *it;
         const bool fresh = request->block_table.empty();
+        // Reserve through the last decode, before attaching any cache leases.
+        // A partial prefill keeps its position ahead of fresh admissions.
+        if (workspace_.cells) {
+            width = std::max(width, horizon(*request));
+            if (width > workspace_.cells / (batch.requests.size() + 1)) {
+                ++workspace_deferrals_;
+                break;
+            }
+        }
         if (fresh) {
             cache_.attach_prefix(*request);
         }
@@ -274,6 +299,9 @@ Scheduler::Batch Scheduler::get_next_batch_to_run() {
             batch.cached_tokens += start;
         }
         batch.ends.push_back(start + count);
+        if (workspace_.cells) {
+            workspace_peak_cells_ = std::max(workspace_peak_cells_, width * batch.ends.size());
+        }
         reserved += growth(*request);
         batch.input_token_count += count;
         batch.requests.push_back(request);

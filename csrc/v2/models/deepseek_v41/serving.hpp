@@ -17,6 +17,7 @@ struct RankWeights {
 struct ServingConfig {
     nlohmann::json text;
     int slots, pages, page, context;
+    size_t workspace_cells = 0;
     size_t pairs() const {
         return StatePlan::pair_pages(pages, slots, page, context);
     }
@@ -71,6 +72,8 @@ public:
         rt_->enableOwnerDrainFailStop();
         rank_.tp_rank = index;
         rank_.tp_size = world;
+        size_t tile = SparsePrefill::enabled() ? 256 : 32;
+        cache_.score_workspace = T::empty(*rt_, {tile * cfg_.context}, D::kFloat32);
     }
 
     void connect(infinicclUniqueId id) {
@@ -103,9 +106,7 @@ public:
         }
         model_->step.stage(rt, packed.batch);
         model_->step.bucket.mhc = rows > outputs ? HcuMhc::enabled() : nullptr;
-        if (provider) {
-            model_->step.bucket.attention.sparse.bind_prefill(provider, *std::max_element(packed.batch.ends.begin(), packed.batch.ends.end()));
-        }
+        model_->step.bucket.attention.sparse.bind_prefill(provider, *std::max_element(packed.batch.ends.begin(), packed.batch.ends.end()));
         rt.memcpyH2D(tokens_->data(), packed.tokens.data(), tokens_->nbytes(), false);
         rt.memcpyH2D(tails_->data(), packed.tails.data(), tails_->nbytes(), false);
         model_->forward(rt, tokens_, tails_);
@@ -187,7 +188,7 @@ public:
         if (std::any_of(tokens.begin(), tokens.end(), [vocab](auto id) { return id < 0 || id >= vocab; })) {
             throw std::invalid_argument("invalid DeepSeek input token");
         }
-        if (tokens.size() > size_t(cfg_.context) || limit > size_t(cfg_.context) - tokens.size() + 1) {
+        if (tokens.size() > size_t(cfg_.context) || limit > size_t(cfg_.context) - tokens.size()) {
             throw std::invalid_argument("request exceeds DeepSeek cache capacity");
         }
         if (top_logprobs > vocab || (sampling_mask && top_k > vocab) || ((top_logprobs >= 0 || (temperature > 0 && top_p > 0 && top_k != 1)) && !sampling::available(runtime::Device::Type::kHygon))) {
@@ -197,7 +198,7 @@ public:
 
     ServingEngine(ServingConfig cfg, std::vector<RankWeights> weights, int budget, int chunk, const std::string &policy)
         : cfg_(std::move(cfg)), scheduler(cfg_.pages, cfg_.page, cfg_.slots, budget, false, policy, chunk,
-                                          StatePlan(cfg_.text).groups(cfg_.slots, cfg_.pairs(), cfg_.page)),
+                                          StatePlan(cfg_.text).groups(cfg_.slots, cfg_.pairs(), cfg_.page), {cfg_.workspace_cells, 4}),
           loop(scheduler, [this](const ScheduleBatch &b) { return forward(b); }) {
         infinicclUniqueId id{};
         if (weights.empty() || infinicclGetUniqueId(&id) != infinicclSuccess) {

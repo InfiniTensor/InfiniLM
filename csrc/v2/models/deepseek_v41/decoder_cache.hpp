@@ -50,6 +50,9 @@ public:
     const size_t page, pair_page, capacity;
     const GlobalCache::Shape shape;
     GlobalCache global;
+    // Eager buckets on one rank run serially. Keep the large score buffer
+    // outside shape-specific scratch so variations cannot strand old slabs.
+    T score_workspace;
     std::vector<DecoderLayer> layers;
     std::optional<EngramState> engram;
 

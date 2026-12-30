@@ -33,13 +33,16 @@ class PagedAttention {
 
 public:
     PagedAttention(runtime::Runtime &rt, const StatePlan &plan, const nlohmann::json &text,
-                   size_t rows, size_t tile, size_t max_context)
+                   size_t rows, size_t tile, size_t max_context, const Tensor &scores = {})
         : plan_(plan), selection_(rt, plan, text, rows), rows_(rows), tile_(std::min(tile, rows)),
           context_(max_context), k_(selection_.positions()->size(1)), block_(text.at("candidate_block_size").get<int>()) {
         if (!tile_ || !context_ || context_ > INT32_MAX || tile_ > INT32_MAX / k_ || k_ > INT32_MAX - plan.window) {
             throw std::invalid_argument("invalid paged attention bucket");
         }
-        scores_ = Tensor::empty(rt, {tile_ * context_}, runtime::DataType::kFloat32);
+        if (scores && (scores->numel() < tile_ * context_ || scores->dtype() != runtime::DataType::kFloat32 || scores->ndim() != 1)) {
+            throw std::invalid_argument("invalid shared DeepSeek score workspace");
+        }
+        scores_ = scores ? scores : Tensor::empty(rt, {tile_ * context_}, runtime::DataType::kFloat32);
         physical_ = Tensor::empty(rt, {tile_ * k_}, runtime::DataType::kInt32);
         joint_ = Tensor::empty(rt, {tile_, 1, k_ + plan.window}, runtime::DataType::kInt32);
     }
@@ -89,6 +92,14 @@ public:
         bool vendor_scores = provider_ && !compact && aligned && aligned <= width && view.pages->size(0) <= 65535 && aligned * view.pages->size(0) <= (1u << 22);
         if (vendor_scores) {
             width = aligned;
+        } else if (!compact && live) {
+            // Native decode also uses a bounded dense range. Keep a small
+            // number of shapes, not a descriptor per generated position.
+            size_t bucket = 1;
+            while (bucket < live) {
+                bucket *= 2;
+            }
+            width = std::min(width, bucket);
         }
         for (size_t offset = 0; offset < rows_; offset += tile_) {
             size_t n = std::min(tile_, rows_ - offset);

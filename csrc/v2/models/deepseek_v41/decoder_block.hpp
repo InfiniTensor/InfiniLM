@@ -62,9 +62,9 @@ public:
     const HcuMhc *mhc = nullptr;
 
     DecoderBucket(runtime::Runtime &rt, const nlohmann::json &c, const Rank &rank, WindowLayout layout,
-                  size_t tile, size_t max_context)
+                  size_t tile, size_t max_context, const T &scores = {})
         : rank_(rank), router_(c), limit_(c.at("swiglu_limit")),
-          attention(rt, c, layout, rank.tp_size, tile, max_context), engram(rt, c, layout) {
+          attention(rt, c, layout, rank.tp_size, tile, max_context, scores), engram(rt, c, layout) {
         const size_t rows = layout.rows, h = c.at("hidden_size"), i = c.at("moe_intermediate_size"),
                      k = c.at("num_experts_per_tok"), e = c.at("n_routed_experts"), s = c.at("hc_mult");
         if (rank.tp_size <= 0 || rank.tp_rank < 0 || rank.tp_rank >= rank.tp_size || (rank.tp_size > 1 && !rank.comm)

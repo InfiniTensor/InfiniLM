@@ -21,7 +21,8 @@ class ServerArgsTest(unittest.TestCase):
             (Path(model) / "config.json").write_text(json.dumps(cfg))
             flags = ["--model", model, "--device", "hygon", "--tp", "8"]
             args = parse_args(flags)
-            self.assertEqual(args.context_length, 147456)
+            self.assertEqual(args.context_length, 1048576)
+            self.assertFalse(args.explicit_context or args.explicit_kv)
             self.assertEqual(args.max_batch_size, 32)
             self.assertEqual(args.engram_config, {"placement": "cpu"})
             self.assertEqual(
@@ -34,6 +35,7 @@ class ServerArgsTest(unittest.TestCase):
                 (args.context_length, args.num_blocks, args.max_batch_size),
                 (1048576, 16384, 12),
             )
+            self.assertTrue(args.explicit_kv)
             args = parse_args(
                 flags
                 + "--context-length 4096 --num-blocks 128 --chunked-prefill-size 128".split()

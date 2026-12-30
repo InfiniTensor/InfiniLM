@@ -3,6 +3,7 @@
 import json
 import logging
 import math
+import os
 from concurrent.futures import ThreadPoolExecutor
 
 import torch
@@ -10,6 +11,7 @@ import torch
 from infinilm import _core as infinicore
 from infinilm.v2 import _native_v2
 from infinilm.v2.models.deepseek_v41 import AttentionCheckpoint
+from infinilm.v2.server.deepseek_memory import plan_memory
 
 logger = logging.getLogger(__name__)
 
@@ -54,12 +56,11 @@ def load_engine(args):
         or args.rank_executor != "thread"
         or args.enable_graph
         or args.skip_load
-        or args.mem_fraction_static is not None
         or args.attn != "default"
         or args.moe_align_block_size is not None
     ):
         raise ValueError(
-            "DeepSeek V4.1 requires Hygon eager threaded TP, native sparse attention, real weights and fixed KV capacity"
+            "DeepSeek V4.1 requires Hygon eager threaded TP, native sparse attention and real weights"
         )
     slots = args.max_batch_size
     if not slots or args.tp > torch.cuda.device_count():
@@ -106,6 +107,37 @@ def load_engine(args):
     with ThreadPoolExecutor(max_workers=args.tp) as pool:
         weights = list(pool.map(load, range(args.tp)))
 
+    # Loader temporaries are not part of the serving budget. Reclaim them
+    # once, after all loads retire and before creating native TP workers.
+    torch.cuda.empty_cache()
+    devices = [torch.cuda.mem_get_info(i) for i in range(args.tp)]
+    rank, budget, plan = plan_memory(
+        config, args, devices, bool(os.getenv("INFINI_HCU_SPARSE_LIBRARY"))
+    )
+    if plan.context < config["max_position_embeddings"] and not args.explicit_context:
+        logger.warning(
+            "DeepSeek single-request limit capped at %d tokens (prompt + output; model limit %d)",
+            plan.context,
+            config["max_position_embeddings"],
+        )
+    args.num_blocks, args.context_length = plan.pages, plan.context
+    logger.info(
+        "DeepSeek memory: limiting_rank=%d free_bytes=%d budget_bytes=%d "
+        "kv_bytes=%d score_bytes=%d provider_reserve=%d scratch_reserve=%d "
+        "pages=%d slots=%d context=%d workspace_cells=%d",
+        rank,
+        devices[rank][0],
+        budget,
+        plan.kv,
+        plan.scores,
+        plan.vendor,
+        plan.scratch,
+        plan.pages,
+        slots,
+        plan.context,
+        plan.cells,
+    )
+
     class Engine(_native_v2.DeepSeekServingEngine):
         hf_config = args.model_config
         hf_generation_config = {}
@@ -122,8 +154,9 @@ def load_engine(args):
         slots,
         args.num_blocks,
         args.block_size,
-        context,
+        plan.context,
         args.max_num_batched_tokens,
         args.chunked_prefill_size,
         args.schedule_policy,
+        plan.cells,
     )

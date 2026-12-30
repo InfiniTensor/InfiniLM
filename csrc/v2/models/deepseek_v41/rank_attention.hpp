@@ -35,11 +35,11 @@ public:
     WindowWorkspace window;
 
     RankAttention(runtime::Runtime &rt, const nlohmann::json &text, WindowLayout layout,
-                  size_t tp, size_t tile, size_t max_context)
+                  size_t tp, size_t tile, size_t max_context, const T &scores = {})
         : plan_(text), projections(rt, text, layout.rows, tp),
           compression(rt, layout.rows, text.at("head_dim").get<size_t>(),
                       text.at("index_head_dim").get<size_t>(), text.at("rms_norm_eps").get<float>()),
-          sparse(rt, plan_, text, layout.rows, tile, max_context),
+          sparse(rt, plan_, text, layout.rows, tile, max_context, scores),
           window(rt, layout, text.at("head_dim").get<size_t>(), sparse.extra_rows()) {
         if (layout.window != plan_.window) {
             throw std::invalid_argument("DeepSeek window bucket does not match model");

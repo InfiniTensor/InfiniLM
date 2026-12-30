@@ -305,7 +305,7 @@ class NativeServer:
                     self.engine, args.model, dtype=self.engine.dtype
                 )
             logger.info("Loaded model weights in %.2f s", time.perf_counter() - started)
-            if getattr(args, "mem_fraction_static", None) is not None:
+            if not deepseek and getattr(args, "mem_fraction_static", None) is not None:
                 self.kv_capacity = self.engine.kv_pages() * args.block_size
                 if (
                     getattr(args, "context_length", None) is not None
@@ -1070,6 +1070,8 @@ def parse_args(argv=None):
             parser.error(
                 "--engram-config requires cpu/gpu placement, no replication and all_reduce lookup"
             )
+    args.explicit_kv = args.num_blocks is not None or args.max_total_tokens is not None
+    args.explicit_context = args.context_length is not None
     resolve_defaults(args, args.model_config)
     try:
         validate_backends(args)

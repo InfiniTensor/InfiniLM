@@ -93,7 +93,44 @@ static void test_replica_batches() {
     require(parts[0].batch.num_decode_requests == 1 && parts[1].batch.num_decode_requests == 1, "decode-first order");
 }
 
+static void test_rectangular_workspace() {
+    Scheduler s(128, 4, 8, 16, false, "fcfs", 4, {}, {16, 4});
+    SchedulerTestPeer::start(s, 0);
+    // One prompt plus eight feedback tokens, aligned up from 9 to 12.
+    // Both rows have plenty of KV but their rectangular workspace needs 24.
+    s.submit("long", {1}, 9, {1}, false, 0, 1, 1);
+    submit(s, "deferred", 1);
+    auto first = SchedulerTestPeer::next(s);
+    require(first.requests.size() == 1 && s.stats().at("workspace_deferrals") == 1 && s.stats().at("free_blocks") == 127,
+            "reserve output growth before attaching a waiting row");
+    SchedulerTestPeer::complete(s, first);
+    auto second = SchedulerTestPeer::next(s);
+    require(second.requests.front()->request_id == "deferred", "early EOS releases workspace");
+    SchedulerTestPeer::complete(s, second);
+    submit(s, "a", 8);
+    submit(s, "b", 8);
+    auto partial = SchedulerTestPeer::next(s);
+    SchedulerTestPeer::complete(s, partial);
+    auto exact = SchedulerTestPeer::next(s);
+    require(exact.requests.size() == 2 && s.stats().at("workspace_peak_cells") == 16,
+            "allow exact fit with a partially prefetched row");
+    SchedulerTestPeer::complete(s, exact);
+    s.abort("b");
+    submit(s, "after-abort", 16);
+    auto resumed = SchedulerTestPeer::next(s);
+    require(resumed.requests.size() == 1 && resumed.requests.front()->request_id == "after-abort",
+            "aborted partial prefill must not retain workspace");
+    bool rejected = false;
+    try {
+        submit(s, "overflow", 17);
+    } catch (const std::invalid_argument &) {
+        rejected = true;
+    }
+    require(rejected, "do not queue a row that can never run alone");
+}
+
 int main() {
+    test_rectangular_workspace();
     test_replica_batches();
     for (const size_t output : {32, 2048}) {
         Scheduler s(828, 64, 32, 65536, false, "fcfs", 0);

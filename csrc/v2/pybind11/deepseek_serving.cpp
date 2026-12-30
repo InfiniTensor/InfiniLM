@@ -79,11 +79,11 @@ RankWeights borrow_rank(const nlohmann::json &c, int rank, py::dict tensors) {
 void bind_deepseek_serving_engine(py::module_ &module) {
     using Engine = deepseek_v41::ServingEngine;
     py::class_<Engine>(module, "DeepSeekServingEngine", py::release_gil_before_calling_cpp_dtor())
-        .def(py::init([](std::string config, py::list ranks, int slots, int pages, int page, int context, int budget, int chunk, std::string policy) {
+        .def(py::init([](std::string config, py::list ranks, int slots, int pages, int page, int context, int budget, int chunk, std::string policy, size_t workspace_cells) {
                  if (slots < 1 || pages < 1 || page < 1 || context < 2 || budget < 1 || chunk < 0 || int64_t(pages) * page > INT32_MAX || int64_t(slots) * (context / 2 + int64_t(page)) > INT32_MAX) {
                      throw std::invalid_argument("invalid DeepSeek serving capacity");
                  }
-                 ServingConfig cfg{nlohmann::json::parse(config), slots, pages, page, context};
+                 ServingConfig cfg{nlohmann::json::parse(config), slots, pages, page, context, workspace_cells};
                  std::vector<RankWeights> weights;
                  for (auto rank : ranks) {
                      weights.push_back(borrow_rank(cfg.text, int(weights.size()), py::cast<py::dict>(rank)));
@@ -94,7 +94,8 @@ void bind_deepseek_serving_engine(py::module_ &module) {
                  py::gil_scoped_release release;
                  return std::make_unique<Engine>(std::move(cfg), std::move(weights), budget, chunk, policy);
              }),
-             py::keep_alive<1, 3>())
+             py::keep_alive<1, 3>(), py::arg("config"), py::arg("ranks"), py::arg("slots"), py::arg("pages"), py::arg("page"), py::arg("context"),
+             py::arg("budget"), py::arg("chunk"), py::arg("policy"), py::arg("workspace_cells") = 0)
         .def("start", [](Engine &e) { e.loop.start(); })
         .def("close", [](Engine &e) { e.loop.close(); }, py::call_guard<py::gil_scoped_release>())
         .def("stats", [](Engine &e) { return e.scheduler.stats(); })
