@@ -1,0 +1,205 @@
+# BW1000 上的六模型服务验证
+
+2026-12-30，`feat-hygon/deepseek`。本轮验证模型加载、HTTP 问答、图解码和服务退出。所有服务逐一运行，关闭上一个服务并确认设备空闲后才加载下一个。未运行吞吐或时延测试，也未测试视频。
+
+**六个服务均可用，共完成 44 次推理请求。** 五个模型通过中英文问答、多轮追问和算术检查。Mamba-1.4B 通过逐 token 续写比对及 EOS 测试，直接问答仍会重复或答错。
+
+## 构建与版本
+
+| 仓库 | 上游基线 | 实测代码 |
+|---|---|---|
+| InfiniRT | `master@375712e46817` | `15d12e8e32ed` |
+| InfiniCCL | `master@7fccd4585735` | `01af5b484ffd` |
+| InfiniOps | `master@b4ad71b955ee` | `945d2f9b119d` |
+| InfiniCore | `main@73955cce5615` | `785e2a6568cf` |
+| InfiniLM | `main@0efaa32f0b3c` | `10c0b580f9a1` |
+
+InfiniCore 在这一版本中负责固定三个子模块的版本。InfiniLM 的哈希指生成测试用二进制的代码提交，不含后续报告。系统为 Hygon gfx936，DTK 26.10，Python 3.12，Torch 2.11.0+dtk2610，Transformers 5.23.0，C++11 ABI 为 1。
+
+按 [Hygon 构建说明](../../examples/hygon_v4/README.md) 安装到同一独立前缀。先安装 InfiniRT、InfiniCCL，再安装 InfiniOps，最后构建 InfiniLM 的原生运行库与 Python 扩展。InfiniOps 选用 `scripts/configs/ops_hygon_infinilm_multimodel.json`，同时启用 Hygon、CPU、Torch、linked。新上游需要的四个 MoE 和门控归一化接口已加入构建清单。接口可用不代表新增了四个 Hygon 原生内核。
+
+- 从 InfiniLM 根目录完成常规子模块初始化后，再执行以下命令取得 Hygon 可选依赖。
+
+```bash
+OP="$PWD/third_party/InfiniCore/submodules/InfiniOps"
+git -C "$OP" submodule update --init --checkout third_party/flashmla_hygon
+git -C "$OP/third_party/flashmla_hygon" submodule update --init --checkout csrc/hytlass
+```
+
+- 原生 `test_paged_input_copy` 通过。`test/runtime` 有 166 项通过、24 项跳过。`channel_int8` 和 `dynamic_offset` 两组定向回归分别通过 39 和 49 项，与前面的用例有重叠。
+- 服务启动后核对进程实际映射的 `libinfinirt.so`、`libinfiniccl.so`、`libinfiniops.so`、`libinfinilm_runtime.so` 和 `_infinilm`。六个服务使用同一份扩展，SHA-256 前 16 位为 `7467c4971c992058`。
+
+## 服务启动脚本
+
+将下面的脚本保存为 `run-model.sh`。在已配置 DTK、Torch 和本次构建动态库路径的 Bash 环境中，设置 `LM_ROOT` 为含 Python 扩展的 InfiniLM 运行目录，`INFINI_ROOT` 为独立安装前缀，`MODEL_ROOT` 为权重目录。DeepSeek 的目录需包含 `encoding/encoding_dsv4.py`。实测用带此文件的目录链接原始权重，未改写权重。每次使用新进程，服务仅监听本机端口。
+
+```bash
+#!/usr/bin/env bash
+set -eo pipefail
+cd "${LM_ROOT:?set LM_ROOT}"
+m=${MODEL_ROOT:?set MODEL_ROOT}
+export INFINI_RT_ROOT="${INFINI_ROOT:?set INFINI_ROOT}" INFINILM_CXX11_ABI=1
+export PYTHONPATH="$PWD/python" LD_LIBRARY_PATH="$INFINI_ROOT/lib:${LD_LIBRARY_PATH:-}"
+unset ROCR_VISIBLE_DEVICES INFINICCL_TP8 INFINILM_STEP_TIMERS INFINILM_CHECKPOINT_PATH
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OMP_NUM_THREADS=4
+export INFINICORE_GRAPH_DEBUG=1 INFINILM_LOG_GRAPH_LOOKUP=1
+export INFINILM_MAX_NUM_BATCHED_TOKENS=1024 INFINILM_GRAPH_BATCH_SIZES=1
+port=${2:-8000}
+batch=1
+block=256
+attn=(--attn flash-attn)
+extra=()
+case "$1" in
+  mamba)
+    model=state-spaces_mamba-1.4B
+    tp=1 devices=4 blocks=64 ;;
+  video)
+    model=Enxin_VideoNSA
+    tp=1 devices=5 blocks=64
+    export INFINILM_VIDEONSA_IMAGE_FLASH=1
+    extra+=(--image-max-pixels 602112) ;;
+  q30)
+    model=Qwen3-30B-A3B-Instruct-2507
+    tp=4 devices=0,1,2,3 blocks=64 ;;
+  fm)
+    model=FM9G_80B_SFT_MHA_qwen2
+    tp=4 devices=0,1,2,3 blocks=12 block=512
+    export ROCBLAS_DEVICE_MEMORY_SIZE=67108864 ;;
+  q235)
+    model=Qwen3-235B-A22B-Instruct-2507
+    tp=8 devices=0,1,2,3,4,5,6,7 blocks=16 ;;
+  ds)
+    model=hygon_DeepSeek-V4-Flash-Channel-INT8-w8a8
+    tp=8 devices=0,1,2,3,4,5,6,7 blocks=512 batch=16
+    source examples/hygon_v4/graph_16x128.bash
+    unset INFINILM_GRAPH_BATCH_SIZES
+    export INFINILM_DSV4_GRAPH_PLAN_LOG=1
+    attn=()
+    extra+=(--max-new-tokens 4096) ;;
+  *) exit 2 ;;
+esac
+if [[ "$1" != ds ]]; then
+  extra=(--max-new-tokens 256 --max-cache-len 2048 --block-size "$block" "${extra[@]}")
+fi
+export HIP_VISIBLE_DEVICES="$devices"
+exec python -u python/infinilm/server/inference_server.py \
+  --device hygon --model="$m/$model" --tp "$tp" --moe-ep-backend disabled \
+  --host 127.0.0.1 --port "$port" --max-batch-size "$batch" \
+  --enable-paged-attn "${attn[@]}" --enable-graph --disable-prefix-caching \
+  --num-blocks "$blocks" "${extra[@]}"
+```
+
+脚本保留实测的模型参数。下表用 8000 代替测试时逐个分配的空闲端口。每次执行一行，待 `/health` 返回 `healthy` 后再发请求，结束时向本次服务进程发送 SIGTERM。
+
+| 模型 | TP | 启动命令 | 实际解码路径 |
+|---|---:|---|---|
+| Mamba-1.4B | 1 | `bash run-model.sh mamba 8000 >mamba.log 2>&1` | 单卡图，SSM 递归状态，不执行多头注意力 |
+| Enxin_VideoNSA | 1 | `bash run-model.sh video 8000 >video.log 2>&1` | 文本和图像使用稠密分页 FlashAttention，图像使用空间 RoPE |
+| Qwen3-30B-A3B-Instruct-2507 | 4 | `bash run-model.sh q30 8000 >q30.log 2>&1` | 分段图，动态 MoE 路由包含主机段 |
+| FM9G_80B_SFT_MHA_qwen2 | 4 | `bash run-model.sh fm 8000 >fm.log 2>&1` | 分页 FlashAttention |
+| Qwen3-235B-A22B-Instruct-2507 | 8 | `bash run-model.sh q235 8000 >q235.log 2>&1` | 分段图，动态 MoE 路由包含主机段 |
+| DeepSeek-V4-Flash-Channel-INT8-w8a8 | 8 | `bash run-model.sh ds 8000 >ds.log 2>&1` | V4 原生分页 MLA，启用 FlashMLA 预设，非 MTP |
+
+[DeepSeek V4 构造函数](../../csrc/models/deepseek_v4/causal_lm.cpp) 检查后端为 `PAGED_ATTN` 且 EP 关闭，所以此模型保留原生分页后端，不传通用的 `--attn flash-attn`。DeepSeek 使用仓库提供的 `graph_16x128.bash`，其中包含 `INFINICCL_TP8=ordered`。本轮按请求串行验证，不据此判断其他通信模式或高并发的正确性。Mamba 服务接受 `--attn flash-attn`，该参数不改变模型的 SSM 架构。
+
+## 请求与回答
+
+`GET /v1/models` 返回的 `data[0].id` 用作 `model`。通用问答均发送到 `POST /v1/chat/completions`。`temperature=0`，`stream=false`。下面的代码按原顺序重放四条请求。仅第二条携带历史对话，保留首轮答案的正文。
+
+```python
+import httpx
+
+with httpx.Client(base_url="http://127.0.0.1:8000", trust_env=False, timeout=210) as c:
+    assert c.get("/health").json()["status"] == "healthy"
+    model = c.get("/v1/models").raise_for_status().json()["data"][0]["id"]
+
+    def ask(prompt, limit, history=()):
+        messages = [*history, {"role": "user", "content": prompt}]
+        payload = dict(model=model, temperature=0, stream=False, max_tokens=limit, messages=messages)
+        choice = c.post("/v1/chat/completions", json=payload).raise_for_status().json()["choices"][0]
+        text = choice["message"]["content"].split("</think>")[-1].strip()
+        print(choice["finish_reason"], text)
+        return [*messages, {"role": "assistant", "content": text}]
+
+    first = ask("中国的首都是哪里？请用一句话回答。", 128)
+    ask("这座城市有哪些著名景点？请只列出三个。", 160, first)
+    ask("小明原来有 17 个苹果，又买了 25 个，送给朋友 6 个。现在还有几个？请写出算式和结果。", 192)
+    ask("What is the capital of France? Answer with one complete English sentence.", 128)
+```
+
+以下五个模型的 20 条文本请求均返回 HTTP 200 和 `finish_reason=stop`。各模型首轮回答北京，次轮沿用该城市列出景点，算术题得出 36，英文回答 Paris。计算题摘录算式和结论，FM9G 的景点介绍仅保留三个地名。Mamba 的输入和评估标准单列在后面。
+
+| 模型 | 首都 | 追问 | 算术 | 英文 |
+| --- | --- | --- | --- | --- |
+| VideoNSA | 中国的首都是北京。 | 天安门广场、故宫、颐和园。 | 17 + 25 - 6 = 36 所以，小明现在还有 36 个苹果。 | The capital of France is Paris. |
+| Qwen3-30B | 中国的首都是北京。 | 故宫、天安门广场、颐和园。 | 17 + 25 - 6 = 36 答： 现在还有 36 个苹果。 | The capital of France is Paris. |
+| FM9G-80B | 北京是中国的首都。 | 故宫、天安门广场、长城。 | 算式：17 + 25 - 6 = 36 结果：小明现在还有 36 个苹果。 | The capital of France is Paris. |
+| Qwen3-235B | 中国的首都是北京。 | 故宫、天安门广场、颐和园。 | 42 - 6 = 36 答：小明现在还有 36 个苹果。 | The capital of France is Paris. |
+| DeepSeek-V4 | 中国的首都是北京。 | 故宫、天安门广场、长城。 | 算式：17 + 25 - 6 = 36 结果：现在还有36个苹果。 | The capital of France is Paris. |
+
+### Enxin_VideoNSA 图像与上下文隔离
+
+在同一服务中继续发出下列 7 条独立请求。`max_tokens=96`，`temperature=0`，默认非流式。图片取自 NetworkX 3.7 的 `networkx/drawing/tests/baseline/`。A 是 `test_display_house_with_colors.png`，B 是 `test_display_labels_and_colors.png`。有图时 `messages[0].content` 为以下结构，纯文本时直接用字符串。
+
+```json
+[{"type":"image_url","image_url":{"url":"data:image/png;base64,<PNG_BASE64>"}},{"type":"text","text":"<问题>"}]
+```
+
+| 图 | 问题 | 实测回答 | 结束原因 |
+| --- | --- | --- | --- |
+| 无 | 17加25等于多少？只回答数字。 | 42 | stop |
+| A | 图片中有几个彩色圆形节点？请分别说明每种颜色有几个。 | 图片中有五个彩色圆形节点。其中，一个橙色节点，四个蓝色节点。 | stop |
+| B | 图片中有几个彩色圆形节点？请分别说明每种颜色有几个。 | 图片中有八个彩色圆形节点，其中四个红色节点（标记为a, b, c, d），四个蓝色节点（标记为α, β, γ, δ）。 | stop |
+| A | 图片中有几个彩色圆形节点？请分别说明每种颜色有几个。 | 图片中有五个彩色圆形节点。其中，一个橙色节点，四个蓝色节点。 | stop |
+| A | 最上方的圆点是什么颜色？只回答颜色。 | 橙色 | stop |
+| B | 最左侧红色圆点里的英文字母是什么？ | 最左侧红色圆点里的英文字母是"d"。 | stop |
+| 无 | 中国的首都是哪里？简短回答。 | 北京 | stop |
+
+按 A、B、A 的顺序切换图片，两次 A 的回答一致。图片请求前后的纯文本均正确。
+
+### Mamba-1.4B 对照
+
+这个检查点是基础续写模型。无示例时，中文首都题出现循环，苹果题漏掉减法并回答 42。给出问答示例并在首个换行停止时，英文和中文分别返回 `"Paris."` 和 `"北京。"`。续写与停止逻辑通过，开放域问答仍有限制。
+
+使用同一目录的权重和 tokenizer，以 Transformers `AutoModelForCausalLM` 在 CPU 上用 FP32 参考实现重跑。使用 `add_special_tokens=False`、`do_sample=False`、`num_beams=1`、`use_cache=True`、`repetition_penalty=1.0`、`pad_token_id=0`，生成上限与各条服务请求一致。核对时在 InfiniLM 服务追加 token 后记录 ID，不改变采样、返回值或 EOS 配置。
+
+- 前七条无额外停止串的请求，输入 ID 逐条一致，输出 **296/296 个 token ID 一致**，也与前次 Transformers GPU 参考结果一致。中文第一条在上限处截断了多字节字符，完整 token 对比消除了文本解码差异。
+- 两条示例问答增加 `"stop":["\n"]`。截至停止处的 9 个 token 均与参考输出前缀一致。
+- 最后四条用例分别发往聊天、补全接口，各测一次。两个接口共生成 18 个 token，均在模型的 `eos_token_id=0` 处停止，与参考输出一致，分别生成 3、1、3、2 个 token（含 EOS）。第二条首个 token 就是 EOS，预期正文为空。
+
+聊天为 `/v1/chat/completions` 单条用户消息，补全为 `/v1/completions` 的 `prompt` 字段。表内输入用 JSON 字符串表示，`\n` 表示换行。两种接口均使用 `temperature=0`、`stream=false`。
+
+| 接口 | max_tokens | 输入 | 回答或节选 | 结束原因 |
+| --- | --- | --- | --- | --- |
+| 聊天 | 64 | `"中国的首都是哪里？请用一句话回答。"` | **答：** 首都是指中国的首都。 **答：** 首都是指中国的首都。 **答：** 首都是指中国的首都。 ** | length |
+| 聊天 | 64 | `"小明原来有 17 个苹果，又买了 25 个，送给朋友 6 个。现在还有几个？请写出算式和结果。"` | **答：** **算式：** 17 + 25 = 42 **结果：** … 解题思路：** 1. 苹果的数量是 17 + 25 = 42 2. 苹 | length |
+| 聊天 | 64 | `"What is the capital of France? Answer with one complete English sentence."` | A: The capital of France is Paris.  … . A: The capital of France is Paris | length |
+| 聊天 | 32 | `"Question: What is the capital of Germany?\nAnswer: Berlin.\n\nQuestion: What is the capital of France?\nAnswer:"` | Paris. Question: What is the capita …  D.C. Question: What is the capital | length |
+| 聊天 | 24 | `"The largest planet in the solar system is"` | Jupiter, which is about four times  … planet in the solar system, and the | length |
+| 补全 | 24 | `"The capital of France is"` | Paris. The capital of the United St … ton, D.C. The capital of the United | length |
+| 补全 | 24 | `"Water boils at"` | 212°F (100°C). **2.** Add the water to the pot and bring to a boil | length |
+| 聊天，换行停止 | 32 | `"Question: What is the capital of Germany?\nAnswer: Berlin.\n\nQuestion: What is the capital of France?\nAnswer:"` | Paris. | stop |
+| 聊天，换行停止 | 32 | `"问：法国的首都是哪里？\n答：巴黎。\n\n问：日本的首都是哪里？\n答：东京。\n\n问：中国的首都是哪里？\n答："` | 北京。 | stop |
+| 两种接口 | 12 | `"Company Information\n\nHome \| About \| Contact \| Privacy Policy \| Terms of Use\n\nCopyright 2015. All Rights"` | Reserved. | stop |
+| 两种接口 | 12 | `"The meeting will take place on Monday at 10 a.m. Please confirm your attendance.\n\nThanks,\nJohn"` | 空正文，首个 token 即 EOS | stop |
+| 两种接口 | 12 | `"This article was originally published on September 12, 2019. All rights"` | reserved. | stop |
+| 两种接口 | 12 | `"感谢您的阅读！\n\n（完"` | ） | stop |
+
+## 服务日志与图执行证据
+
+启动和请求结束时的 `/health` 均为 `healthy`。日志中均有 `Using Paged KV Cache`、`Application startup complete` 和 `Application shutdown complete`，未见 Static KV Cache、服务堆栈异常或 HTTP 500。
+
+| 模型 | 请求数 | 服务状态 | 解码步数 | 图记录实测 / 预期 | 日志判读 |
+| --- | --- | --- | --- | --- | --- |
+| Mamba-1.4B | 17 | healthy，正常退出 | 306 | 306 / 306 | GPTNeoXTokenizer 提示忽略 BPE 空格清理选项。7 条续写达上限，另外 10 条正常停止。 |
+| VideoNSA | 11 | healthy，正常退出 | 205 | 205 / 205 | 出现 `rope_scaling`、`mrope_section` 配置提示及图像尺寸参数弃用警告。图文切换正常。 |
+| Qwen3-30B | 4 | healthy，正常退出 | 155 | 620 / 620 | 动态路由包含主机段。4 条均正常停止。 |
+| FM9G-80B | 4 | healthy，正常退出 | 210 | 840 / 840 | 权重加载和 TP4 图准备完成。4 条均正常停止。 |
+| Qwen3-235B | 4 | healthy，正常退出 | 86 | 688 / 688 | 动态路由包含主机段。4 条均正常停止。 |
+| DeepSeek-V4 | 4 | healthy，正常退出 | 291 | 291 / 291 | 通用图预备跳过，专用解码计划完成捕获和复用。4 条均正常停止。 |
+
+计数从每个请求生成的第二个 token 开始。首个 token 由 prefill 产生。Mamba 包括全部 17 条请求，首个 token 即 EOS 的请求不产生后续解码步。VideoNSA 包括 7 条图文补充请求。
+
+- Mamba 和 VideoNSA 统计单卡 `OWNED_DECODE`。Mamba 的图包含主机段，VideoNSA 的图像预处理未计入解码步数。
+- Qwen3 和 FM9G 同时核对 `V4_GRAPH_LOOKUP reason=success` 与 `V4_GRAPH_WORKER graph=1 output=1`。每步每个 TP rank 各有一条记录，预期等于解码步数乘 TP。
+- DeepSeek 按每步的 `DSV4_DECODE_PLAN capture` 或 `hit` 计数，核对 `device=1 host=0` 和 `draft=0`。本轮有 1 次 capture、290 次 hit。通用路径打印的 `Graph preparation skipped` 对应通用图初始化，解码实际走 V4 专用路径。
