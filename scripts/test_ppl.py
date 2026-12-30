@@ -11,7 +11,8 @@ from pathlib import Path
 
 import numpy as np
 from infinilm import _core as infinicore
-from infinilm.cache import StaticKVCacheConfig
+from infinilm.cache import PagedKVCacheConfig, StaticKVCacheConfig
+from infinilm.distributed import DistConfig
 from infinilm.infer_engine import InferEngine
 from infinilm.modeling_utils import load_model_state_dict_by_file
 from infinilm.processors import AutoInfinilmProcessor
@@ -97,11 +98,28 @@ def evaluate(args: argparse.Namespace):
         raise ValueError("no evaluation windows; decrease --chunk or --limit")
 
     device = _resolve_device(args.device)
-    cache = StaticKVCacheConfig(
-        max_batch_size=1,
-        max_cache_len=max(2, max(len(window) for window in windows)),
+    max_seq_len = max(2, max(len(window) for window in windows))
+    if args.enable_paged_attn:
+        block_size = args.block_size
+        num_blocks = (max_seq_len + block_size - 1) // block_size
+        cache = PagedKVCacheConfig(
+            num_blocks=num_blocks,
+            block_size=block_size,
+            max_batch_size=1,
+        )
+        attention_backend = "paged-attn"
+    else:
+        cache = StaticKVCacheConfig(max_batch_size=1, max_cache_len=max_seq_len)
+        attention_backend = "default"
+    model = InferEngine(
+        args.model_path,
+        device=device,
+        distributed_config=DistConfig(args.tp),
+        cache_config=cache,
+        attention_backend=attention_backend,
+        moe_ep_backend=args.moe_ep_backend,
+        moe_ep_size=args.ep,
     )
-    model = InferEngine(args.model_path, device=device, cache_config=cache)
     load_model_state_dict_by_file(model, args.model_path, dtype=model.dtype)
 
     total_nll = 0.0
@@ -117,6 +135,22 @@ def evaluate(args: argparse.Namespace):
         cu_seqlens = infinicore.from_list([0, seq_len], dtype=infinicore.int32)
         input_offsets = infinicore.from_list([0, seq_len], dtype=infinicore.int32)
 
+        block_tables = None
+        slot_mapping = None
+        if args.enable_paged_attn:
+            block_size = args.block_size
+            num_blocks = (seq_len + block_size - 1) // block_size
+            block_tables = infinicore.from_list(
+                [list(range(num_blocks))], dtype=infinicore.int32
+            )
+            slot_mapping = infinicore.from_list(
+                [block * block_size + offset
+                 for block in range(num_blocks)
+                 for offset in range(block_size)
+                 if block * block_size + offset < seq_len],
+                dtype=infinicore.int64,
+            )
+
         output = model.forward_raw(
             input_ids,
             position_ids=position_ids,
@@ -124,6 +158,8 @@ def evaluate(args: argparse.Namespace):
             total_kv_lengths=total_lengths,
             input_offsets=input_offsets,
             cu_seqlens=cu_seqlens,
+            block_tables=block_tables,
+            slot_mapping=slot_mapping,
             sample_all_positions=True,
         )
 
@@ -149,6 +185,23 @@ def parse_args():
     parser.add_argument("--split", default="test")
     parser.add_argument("--limit", type=int, default=0, help="0 evaluates all windows")
     parser.add_argument("--text-file", default=None, help="optional local corpus file")
+    parser.add_argument("--tp", type=int, default=1, help="tensor parallel size")
+    parser.add_argument("--ep", type=int, default=1, help="expert parallel size")
+    parser.add_argument(
+        "--moe-ep-backend",
+        default="disabled",
+        choices=[
+            "disabled",
+            "default",
+            "alltoall",
+            "deepep_low_latency",
+            "deepep_high_throughput",
+        ],
+    )
+    parser.add_argument(
+        "--enable-paged-attn", action="store_true", help="use paged KV cache"
+    )
+    parser.add_argument("--block-size", type=int, default=256)
     return parser.parse_args()
 
 
