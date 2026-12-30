@@ -79,6 +79,8 @@ public:
                 float scale_lm_head = dim_model_base / static_cast<float>(hidden_size);
                 if (this->lm_head_) {
                     this->lm_head_->set_alpha(scale_lm_head);
+                } else if (this->lm_head_parallel_) {
+                    this->lm_head_parallel_->set_alpha(scale_lm_head);
                 }
             }
         } catch (...) {

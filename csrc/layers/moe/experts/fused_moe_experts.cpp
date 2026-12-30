@@ -16,7 +16,7 @@ namespace infinilm::layers::moe {
 FusedMoeExperts::FusedMoeExperts(infinilm::runtime::Runtime &runtime,
                                  std::shared_ptr<infinilm::config::ModelConfig> model_config,
                                  const engine::distributed::RankInfo &rank_info,
-                                 const EPConfig &ep_config) {
+                                 const EPConfig &ep_config, size_t reserved_experts) {
     runtime.assertOwnerThread();
     if (runtime.isGraphRecording()) {
         throw std::logic_error("FusedMoeExperts construction requires eager Runtime");
@@ -58,20 +58,26 @@ FusedMoeExperts::FusedMoeExperts(infinilm::runtime::Runtime &runtime,
     intermediate_size_per_partition_ = ep_enabled ? intermediate_size : intermediate_size / tp_size;
     const size_t expert_tp_rank = ep_enabled ? 0 : tp_rank;
     const size_t expert_tp_size = ep_enabled ? 1 : tp_size;
+    num_local_experts_ = num_local_experts;
+    reserved_experts_ = reserved_experts;
+    expert_tp_rank_ = expert_tp_rank;
+    expert_tp_size_ = expert_tp_size;
     const size_t limit = std::numeric_limits<size_t>::max(), bytes = infinilm::runtime::dsize(dtype);
-    if (!bytes || intermediate_size_per_partition_ > limit / 2
+    const size_t stored_experts = num_local_experts + reserved_experts;
+    if (stored_experts < num_local_experts || !bytes
+        || intermediate_size_per_partition_ > limit / 2
         || hidden_size_ > limit / (2 * intermediate_size_per_partition_)
-        || num_local_experts > limit / (2 * intermediate_size_per_partition_ * hidden_size_)
-        || num_local_experts * (2 * intermediate_size_per_partition_ * hidden_size_) > limit / bytes) {
+        || stored_experts > limit / (2 * intermediate_size_per_partition_ * hidden_size_)
+        || stored_experts * (2 * intermediate_size_per_partition_ * hidden_size_) > limit / bytes) {
         throw std::length_error("FusedMoeExperts packed parameter size overflow");
     }
     device_ = runtime.device();
     try {
         // Members retain both packed owners before alias registration can throw.
-        w13_weight_ = infinilm::weights::Weight(runtime,
-                                                {num_local_experts, intermediate_size_per_partition_ * 2, hidden_size_}, dtype);
-        w2_weight_ = infinilm::weights::Weight(runtime,
-                                               {num_local_experts, hidden_size_, intermediate_size_per_partition_}, dtype);
+        w13_weight_ = infinilm::weights::Weight(
+            runtime, {stored_experts, intermediate_size_per_partition_ * 2, hidden_size_}, dtype);
+        w2_weight_ = infinilm::weights::Weight(
+            runtime, {stored_experts, hidden_size_, intermediate_size_per_partition_}, dtype);
         this->bind_derived_weight("w13_weight", w13_weight_);
         this->bind_derived_weight("w2_weight", w2_weight_);
         for (size_t local_expert = 0; local_expert < num_local_experts; ++local_expert) {
@@ -105,6 +111,20 @@ FusedMoeExperts::FusedMoeExperts(infinilm::runtime::Runtime &runtime,
 
 const MoeWeights &FusedMoeExperts::moe_weights() const {
     return moe_weights_;
+}
+
+infinilm::runtime::Tensor FusedMoeExperts::reserved_gate_up(size_t index) const {
+    if (index >= reserved_experts_) {
+        throw std::out_of_range("FusedMoeExperts reserved expert index is out of range.");
+    }
+    return w13_weight_->narrow({{0, num_local_experts_ + index, 1}})->squeeze(0);
+}
+
+infinilm::runtime::Tensor FusedMoeExperts::reserved_down(size_t index) const {
+    if (index >= reserved_experts_) {
+        throw std::out_of_range("FusedMoeExperts reserved expert index is out of range.");
+    }
+    return w2_weight_->narrow({{0, num_local_experts_ + index, 1}})->squeeze(0);
 }
 
 } // namespace infinilm::layers::moe

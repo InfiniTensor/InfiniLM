@@ -1,6 +1,6 @@
 """Paged KV cache allocation and source-agnostic prefix lookup."""
 
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Sequence
 from typing import Dict, List, Set
 
@@ -46,6 +46,8 @@ class BlockManager:
         self.hash_to_block_ids: Dict[BlockHash, Set[int]] = {}
         self.free_block_ids: deque[int] = deque(range(num_blocks))
         self.used_block_ids: Set[int] = set()
+        # Track zero-reference blocks in the order of their last release.
+        self._evictable: OrderedDict[int, None] = OrderedDict()
         # Set by the scheduler when mamba snapshots are active: called with
         # a block hash whose last KV block was just evicted.
         self.snapshot_evict_hook = None
@@ -92,6 +94,7 @@ class BlockManager:
         self._remove_block_hash(block)
         block.free()
         self.used_block_ids.remove(block_id)
+        self._evictable.pop(block_id, None)
         self.free_block_ids.append(block_id)
 
     def can_allocate(self, num_required_blocks: int) -> bool:
@@ -101,12 +104,7 @@ class BlockManager:
         return len(self.free_block_ids)
 
     def get_total_usable_blocks(self) -> int:
-        freeable_used_blocks = sum(
-            1
-            for block_id in self.used_block_ids
-            if self.blocks[block_id].ref_count == 0
-        )
-        return len(self.free_block_ids) + freeable_used_blocks
+        return len(self.free_block_ids) + len(self._evictable)
 
     def get_computed_blocks(
         self,
@@ -127,6 +125,7 @@ class BlockManager:
             block = self.blocks[block_id]
             assert block.hash == block_hash and block_id in self.used_block_ids
             block.ref_count += 1
+            self._evictable.pop(block_id, None)
             cached_block_table.append(block_id)
         return cached_block_table, len(cached_block_table) * self.block_size
 
@@ -405,18 +404,13 @@ class BlockManager:
             block = self.blocks[block_id]
             assert block.ref_count > 0, "block ref_count must be greater than 0"
             block.ref_count -= 1
+            if block.ref_count == 0:
+                self._evictable[block_id] = None
 
     def try_free_blocks(self, num_required: int) -> bool:
-        """Evict unreferenced blocks until the requested capacity is available."""
-        to_free = [
-            block_id
-            for block_id in self.used_block_ids
-            if self.blocks[block_id].ref_count == 0
-        ]
-        for block_id in to_free:
-            self._deallocate_block(block_id)
-            if self.can_allocate(num_required):
-                return True
+        """Evict unreferenced blocks, least recently released first."""
+        while self._evictable and not self.can_allocate(num_required):
+            self._deallocate_block(next(iter(self._evictable)))
         return self.can_allocate(num_required)
 
     def update_blocks_slot(

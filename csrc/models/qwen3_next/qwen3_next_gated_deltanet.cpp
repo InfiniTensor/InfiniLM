@@ -1,7 +1,9 @@
 #include "qwen3_next_gated_deltanet.hpp"
+#include "../../layers/linear/dense.hpp"
 #include "../../layers/normalization/rmsnorm.hpp"
 #include "../../weights/weights.hpp"
 #include "execution/submit.hpp"
+#include <base/rms_norm_gate_mul.h>
 
 #include "../../global_state/forward_context.hpp"
 #include "runtime/runtime.hpp"
@@ -9,6 +11,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <optional>
@@ -180,16 +183,13 @@ infinilm::runtime::Tensor Qwen3NextCausalConv1D::forward(const infinilm::runtime
     auto conv_out = infinilm::runtime::Tensor::empty(runtime, qkv->shape(), qkv->dtype());
     const std::optional<infinilm::runtime::Tensor> no_conv_tensor;
     infinilm::execution::submit<infini::ops::CausalConv1d>(
-        runtime, infinilm::execution::RecordingPolicy::HostOnly,
+        runtime,
         infini::ops::CausalConv1d::DefaultConfig(runtime.device().type()),
         qkv, conv_weight, conv_state, no_conv_tensor,
         std::optional<infinilm::runtime::Tensor>{conv_offsets}, std::optional<infinilm::runtime::Tensor>{conv_initial},
-        std::optional<infinilm::runtime::Tensor>{conv_final}, conv_out, no_conv_tensor);
+        std::optional<infinilm::runtime::Tensor>{conv_final}, /*apply_silu=*/true, conv_out, no_conv_tensor);
     INFINILM_TRACE_OP(CausalConv1d, conv_out);
-    auto conv_qkv = infinilm::runtime::Tensor::empty(runtime, conv_out->shape(), conv_out->dtype());
-    infinilm::execution::submit<infini::ops::Silu>(
-        runtime, infini::ops::Silu::DefaultConfig(runtime.device().type()), conv_out, conv_qkv);
-    return conv_qkv;
+    return conv_out;
 }
 
 Qwen3NextGatedDeltaNet::Qwen3NextGatedDeltaNet(
@@ -197,7 +197,7 @@ Qwen3NextGatedDeltaNet::Qwen3NextGatedDeltaNet(
     std::shared_ptr<infinilm::config::ModelConfig> model_config,
     size_t layer_idx, const engine::distributed::RankInfo &rank_info,
     backends::AttentionBackend attention_backend,
-    const layers::moe::EPConfig &ep_config) {
+    const layers::moe::EPConfig &ep_config, bool pack_projections) {
     runtime.assertOwnerThread();
     if (runtime.isGraphRecording() || !model_config || rank_info.device != runtime.device()
         || rank_info.tp_size <= 0 || rank_info.tp_rank < 0 || rank_info.tp_rank >= rank_info.tp_size
@@ -227,25 +227,51 @@ Qwen3NextGatedDeltaNet::Qwen3NextGatedDeltaNet(
     local_key_dim_ = key_head_dim_ * local_num_key_heads_;
     local_value_dim_ = value_head_dim_ * local_num_value_heads_;
     const double rms_norm_eps = model_config->get<double>("rms_norm_eps");
+    const auto output_gate_type = model_config->get_or<std::string>("output_gate_type", "silu");
+    if (output_gate_type != "silu" && output_gate_type != "swish"
+        && output_gate_type != "sigmoid") {
+        throw std::invalid_argument(
+            "Qwen3NextGatedDeltaNet: unsupported `output_gate_type` '" + output_gate_type + "'.");
+    }
+    output_gate_sigmoid_ = output_gate_type == "sigmoid";
     auto quantization_method = model_config->get_quantization_method();
     try {
         conv1d_ = std::make_shared<Qwen3NextCausalConv1D>(
             runtime, model_config, layer_idx, rank_info, attention_backend, ep_config);
         this->bind_child("conv1d", conv1d_);
-        auto register_fn = [this](const std::string &n, infinilm::weights::Weight p) { this->bind_weight(n, std::move(p)); };
-        in_proj_qkv_ = std::make_shared<layers::linear::QKVParallelLinear>(
-            runtime, hidden_size, linear_key_head_dim, linear_key_head_dim, linear_value_head_dim,
-            linear_num_key_heads, linear_num_key_heads, linear_num_value_heads, false, false, false,
-            "in_proj_q", "in_proj_k", "in_proj_v", register_fn, quantization_method, dtype, rank_info);
-        in_proj_z_ = std::make_shared<layers::linear::ColumnParallelLinear>(
-            runtime, hidden_size, value_dim, false, dtype, tp_rank, tp_size);
-        this->bind_child("in_proj_z", in_proj_z_);
-        in_proj_a_ = std::make_shared<layers::linear::ColumnParallelLinear>(
-            runtime, hidden_size, linear_num_value_heads, false, dtype, tp_rank, tp_size);
-        this->bind_child("in_proj_a", in_proj_a_);
-        in_proj_b_ = std::make_shared<layers::linear::ColumnParallelLinear>(
-            runtime, hidden_size, linear_num_value_heads, false, dtype, tp_rank, tp_size);
-        this->bind_child("in_proj_b", in_proj_b_);
+        if (pack_projections
+            && quantization_method->get_quant_scheme() == infinilm::quantization::QuantScheme::NONE) {
+            // Load each TP shard directly into the rows consumed by the single GEMM.
+            const size_t rows = 2 * (local_key_dim_ + local_value_dim_ + local_num_value_heads_);
+            in_proj_qkvzab_ = infinilm::runtime::Tensor::empty_parameter(runtime, {rows, hidden_size}, dtype);
+            size_t offset = 0;
+            auto bind_rows = [&](const std::string &name, size_t count, size_t num_shards = 0) {
+                auto view = in_proj_qkvzab_->narrow({{0, offset, count}});
+                this->bind_weight(name, infinilm::weights::Weight(view, 0, tp_rank, tp_size, num_shards));
+                offset += count;
+            };
+            bind_rows("in_proj_q.weight", local_key_dim_);
+            bind_rows("in_proj_k.weight", local_key_dim_, linear_num_key_heads);
+            bind_rows("in_proj_v.weight", local_value_dim_, linear_num_value_heads);
+            bind_rows("in_proj_z.weight", local_value_dim_);
+            bind_rows("in_proj_a.weight", local_num_value_heads_);
+            bind_rows("in_proj_b.weight", local_num_value_heads_);
+        } else {
+            auto register_fn = [this](const std::string &n, infinilm::weights::Weight p) { this->bind_weight(n, std::move(p)); };
+            in_proj_qkv_ = std::make_shared<layers::linear::QKVParallelLinear>(
+                runtime, hidden_size, linear_key_head_dim, linear_key_head_dim, linear_value_head_dim,
+                linear_num_key_heads, linear_num_key_heads, linear_num_value_heads, false, false, false,
+                "in_proj_q", "in_proj_k", "in_proj_v", register_fn, quantization_method, dtype, rank_info);
+            in_proj_z_ = std::make_shared<layers::linear::ColumnParallelLinear>(
+                runtime, hidden_size, value_dim, false, dtype, tp_rank, tp_size);
+            this->bind_child("in_proj_z", in_proj_z_);
+            in_proj_a_ = std::make_shared<layers::linear::ColumnParallelLinear>(
+                runtime, hidden_size, linear_num_value_heads, false, dtype, tp_rank, tp_size);
+            this->bind_child("in_proj_a", in_proj_a_);
+            in_proj_b_ = std::make_shared<layers::linear::ColumnParallelLinear>(
+                runtime, hidden_size, linear_num_value_heads, false, dtype, tp_rank, tp_size);
+            this->bind_child("in_proj_b", in_proj_b_);
+        }
         dt_bias_ = infinilm::weights::Weight(runtime, {linear_num_value_heads}, dtype, 0, tp_rank, tp_size);
         this->bind_weight("dt_bias", dt_bias_);
         A_log_ = infinilm::weights::Weight(runtime, {linear_num_value_heads}, dtype, 0, tp_rank, tp_size);
@@ -265,6 +291,22 @@ Qwen3NextGatedDeltaNet::Qwen3NextGatedDeltaNet(
     }
 }
 
+bool Qwen3NextGatedDeltaNet::can_use_rms_norm_gate_mul(
+    infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &z,
+    const infinilm::runtime::Tensor &delta_out_2d, size_t batch_size, size_t seq_len) const {
+    // `z` is usually a slice of the merged qkv/z projection, so it is not
+    // contiguous. Its (batch, seq) rows are evenly spaced and each row holds
+    // `heads` contiguous head vectors, which is all the kernel needs.
+    const bool strided_gate = z->ndim() == 3 && z->stride(2) == 1
+                           && z->shape().back() == local_num_value_heads_ * value_head_dim_
+                           && (batch_size == 1
+                               || z->stride(0) == static_cast<infinilm::runtime::Stride>(seq_len) * z->stride(1));
+    return !infini::ops::RmsNormGateMul::active_implementation_indices(runtime.device().type()).empty()
+        && strided_gate && delta_out_2d->size(1) == value_head_dim_
+        && delta_out_2d->stride(1) == 1
+        && delta_out_2d->numel() == z->numel();
+}
+
 infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
     const infinilm::runtime::Tensor &hidden_states,
     const infinilm::global_state::ForwardContext &forward_context) const {
@@ -282,10 +324,26 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
     size_t batch_size = shape[0];
     size_t seq_len = shape[1];
 
-    auto qkv = in_proj_qkv_->forward(runtime, hidden_states_mutable);
-    auto z = in_proj_z_->forward(runtime, hidden_states_mutable);
-    auto a = in_proj_a_->forward(runtime, hidden_states_mutable);
-    auto b = in_proj_b_->forward(runtime, hidden_states_mutable);
+    infinilm::runtime::Tensor qkv, z, a, b;
+    if (in_proj_qkvzab_) {
+        const auto merged = infinilm::layers::linear::dense_projection(
+            runtime, hidden_states, in_proj_qkvzab_, std::nullopt, 1.0F, std::nullopt, false);
+        if (!merged) {
+            throw std::logic_error("Qwen3NextGatedDeltaNet: merged in-projection returned no output.");
+        }
+        const size_t last = merged->ndim() - 1;
+        const size_t qkv_dim = 2 * local_key_dim_ + local_value_dim_;
+        const size_t ab_offset = qkv_dim + local_value_dim_;
+        qkv = merged->narrow({{last, 0, qkv_dim}});
+        z = merged->narrow({{last, qkv_dim, local_value_dim_}});
+        a = merged->narrow({{last, ab_offset, local_num_value_heads_}});
+        b = merged->narrow({{last, ab_offset + local_num_value_heads_, local_num_value_heads_}});
+    } else {
+        qkv = in_proj_qkv_->forward(runtime, hidden_states_mutable);
+        z = in_proj_z_->forward(runtime, hidden_states_mutable);
+        a = in_proj_a_->forward(runtime, hidden_states_mutable);
+        b = in_proj_b_->forward(runtime, hidden_states_mutable);
+    }
 
     const auto &mamba_metadata = forward_context.mamba_metadata;
 
@@ -329,7 +387,7 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
             }
         }
         infinilm::execution::submit<infini::ops::FusedGatedDeltaNetGating>(
-            runtime, infinilm::execution::RecordingPolicy::HostOnly,
+            runtime,
             infini::ops::FusedGatedDeltaNetGating::DefaultConfig(runtime.device().type()),
             gating_A_log, a_heads, b_heads, gating_dt_bias, 1.0f, 20.0f, g, beta);
         INFINILM_TRACE_OP(FusedGatedDeltaNetGating, g);
@@ -346,12 +404,12 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
             }
         }
         infinilm::execution::submit<infini::ops::RecurrentGatedDeltaRule>(
-            runtime, infinilm::execution::RecordingPolicy::HostOnly,
+            runtime,
             infini::ops::RecurrentGatedDeltaRule::DefaultConfig(runtime.device().type()),
             q_delta, k_delta, v_delta, g, beta, ssm_state,
             std::optional<infinilm::runtime::Tensor>{delta_initial_indices},
-            std::optional<infinilm::runtime::Tensor>{delta_final_indices}, delta_out,
-            std::optional<infinilm::runtime::Tensor>{}, true);
+            std::optional<infinilm::runtime::Tensor>{delta_final_indices}, /*use_qk_l2norm=*/true, delta_out,
+            std::optional<infinilm::runtime::Tensor>{});
         INFINILM_TRACE_OP(RecurrentGatedDeltaRule, delta_out);
         delta_out = delta_out->as_strided(
             {seq_len, local_num_value_heads_, value_head_dim_},
@@ -428,20 +486,40 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
 
     auto delta_out_2d = delta_out->as_strided(
         {batch_size * seq_len * local_num_value_heads_, value_head_dim_},
-        {static_cast<infinilm::runtime::Stride>(value_head_dim_), 1});
-    auto v_norm_2d = norm_->forward(runtime, delta_out_2d);
-    auto v_norm = v_norm_2d->as_strided(
-        {batch_size, seq_len, local_value_dim_},
-        {static_cast<infinilm::runtime::Stride>(seq_len * local_value_dim_), static_cast<infinilm::runtime::Stride>(local_value_dim_), 1});
-    const auto ops_other = [&]() {
-        auto gated = infinilm::runtime::Tensor::empty(runtime, z->shape(), z->dtype());
-        infinilm::execution::submit<infini::ops::Silu>(
-            runtime, infini::ops::Silu::DefaultConfig(runtime.device().type()), z, gated);
-        return gated;
-    }();
-    auto gated = infinilm::runtime::Tensor::empty(runtime, v_norm->shape(), v_norm->dtype());
-    infinilm::execution::submit<infini::ops::Mul>(
-        runtime, infini::ops::Mul::DefaultConfig(runtime.device().type()), v_norm, ops_other, gated);
+        {delta_out->stride(1), delta_out->stride(2)});
+    infinilm::runtime::Tensor gated;
+    if (can_use_rms_norm_gate_mul(runtime, z, delta_out_2d, batch_size, seq_len)) {
+        // Norm, output gate and product in one kernel with the same rounding
+        // as the three-kernel path.
+        const auto z_rows = delta_out_2d->shape();
+        auto gated_rows = infinilm::runtime::Tensor::empty(runtime, z_rows, z->dtype());
+        auto gate_rows = z->as_strided(
+            {batch_size * seq_len, local_num_value_heads_, value_head_dim_},
+            {z->stride(1), static_cast<infinilm::runtime::Stride>(value_head_dim_), 1});
+        infinilm::execution::submit<infini::ops::RmsNormGateMul>(
+            runtime, infini::ops::RmsNormGateMul::DefaultConfig(runtime.device().type()),
+            delta_out_2d, norm_->weight(), gate_rows, static_cast<float>(norm_->eps()),
+            output_gate_sigmoid_, gated_rows);
+        gated = gated_rows->view(z->shape());
+    } else {
+        auto v_norm_2d = norm_->forward(runtime, delta_out_2d);
+        auto v_norm = v_norm_2d->as_strided(
+            {batch_size, seq_len, local_value_dim_},
+            {static_cast<infinilm::runtime::Stride>(seq_len * local_value_dim_), static_cast<infinilm::runtime::Stride>(local_value_dim_), 1});
+        auto activated = infinilm::runtime::Tensor::empty(runtime, z->shape(), z->dtype());
+        if (output_gate_sigmoid_) {
+            infinilm::execution::submit<infini::ops::Sigmoid>(
+                runtime, infini::ops::Sigmoid::DefaultConfig(runtime.device().type()),
+                z, activated);
+        } else {
+            infinilm::execution::submit<infini::ops::Silu>(
+                runtime, infini::ops::Silu::DefaultConfig(runtime.device().type()),
+                z, activated);
+        }
+        gated = infinilm::runtime::Tensor::empty(runtime, v_norm->shape(), v_norm->dtype());
+        infinilm::execution::submit<infini::ops::Mul>(
+            runtime, infini::ops::Mul::DefaultConfig(runtime.device().type()), v_norm, activated, gated);
+    }
     INFINILM_TRACE_OP(Mul, gated);
     return out_proj_->forward(runtime, gated);
 }

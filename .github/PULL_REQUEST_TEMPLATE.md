@@ -77,12 +77,12 @@ Anything reviewers should focus on: subtle invariants, known trade-offs,
 follow-up work intentionally left out of scope, etc.
 -->
 
-## CI / ChatOps
+## CI
 
 <!--
-CI does not run automatically on pull requests. Trigger it manually from the
-Actions tab (workflow: **CI**, branch: this PR's head branch), or ask a
-maintainer to comment `/retest` or `/test` on this PR.
+CI runs the format check (`scripts/format.py --check`) and Ruff automatically
+on every pull request and push. There is no manual dispatch or ChatOps
+trigger.
 -->
 
 ---
@@ -148,7 +148,7 @@ maintainer to comment `/retest` or `/test` on this PR.
 ### Build, CI, and Tooling
 
 - [ ] The project builds cleanly from a fresh directory on at least one affected platform.
-- [ ] CI has been triggered manually (Actions → **CI** on this branch), or `/retest` was requested.
+- [ ] The `Check Format` and `Ruff` checks pass on the head commit of this PR.
 
 ### Documentation
 

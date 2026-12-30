@@ -20,7 +20,7 @@ import janus
 import numpy as np
 
 from infinilm import _core as infinicore
-from infinilm.config.engine_config import EngineConfig
+from infinilm.config import EngineConfig
 from infinilm.config.kv_transfer import KVTransferConfig
 from infinilm.infer_engine import model_uses_mamba_cache, read_hf_config
 from infinilm.kv_connector import KVConnectorFactory, KVConnectorRole
@@ -124,7 +124,8 @@ class LLMEngine:
         hf_config = read_hf_config(config.model_path)
         has_mamba_cache = model_uses_mamba_cache(hf_config)
         if (
-            has_mamba_cache
+            config.cache_type == "paged"
+            and has_mamba_cache
             and config.enable_prefix_caching
             and not model_supports_state_snapshots(hf_config)
         ):
@@ -169,9 +170,16 @@ class LLMEngine:
                     "chunked_prefill_size requires paged attention; "
                     "ignoring it with cache_type='static'"
                 )
+            if config.enable_prefix_caching and has_mamba_cache:
+                logger.warning(
+                    "Prefix caching is disabled for recurrent models with a static cache; "
+                    "use `cache_type='paged'` to reuse prefixes."
+                )
             self.scheduler = StaticScheduler(
                 max_cache_len=config.max_cache_len,
-                enable_prefix_caching=config.enable_prefix_caching,
+                # A static row holds the final recurrent state and cannot rewind.
+                enable_prefix_caching=config.enable_prefix_caching
+                and not has_mamba_cache,
                 cache_capacity=config.static_cache_capacity,
                 on_aborted_request=self._on_static_scheduler_abort,
             )
@@ -243,6 +251,7 @@ class LLMEngine:
                 ),
                 chunked_prefill_size=config.chunked_prefill_size,
                 enable_mixed_batching=config.enable_mixed_batching,
+                require_uniform_prefill=hf_config.get("model_type") == "mamba",
             )
             if model_engine.model_type == "videonsa":
                 self.model_runner.bind_nsa_scheduler(self.scheduler)
@@ -258,10 +267,13 @@ class LLMEngine:
 
         self.cache_type = config.cache_type
 
-        # Get EOS token IDs from model config
-        self.eos_token_ids = self.model_runner.eos_token_id or []
-        if isinstance(self.eos_token_ids, int):
-            self.eos_token_ids = [self.eos_token_ids]
+        eos_token_ids = self.model_runner.eos_token_id
+        if isinstance(eos_token_ids, int):
+            eos_token_ids = [eos_token_ids]
+        if not eos_token_ids:
+            tokenizer_eos = getattr(self.tokenizer, "eos_token_id", None)
+            eos_token_ids = [] if tokenizer_eos is None else [tokenizer_eos]
+        self.eos_token_ids = eos_token_ids
 
         logger.info(
             f"LLMEngine initialized with model at {config.model_path} "
@@ -709,6 +721,7 @@ class LLM:
         static_cache_capacity: int = 1,
         chunked_prefill_size: int = 0,
         enable_mixed_batching: bool = False,
+        tp_parallel_lm_head: bool | None = None,
     ):
         """Initialize LLM.
 
@@ -728,6 +741,7 @@ class LLM:
             top_p: Default top-p sampling parameter.
             top_k: Default top-k sampling parameter.
             enable_graph: Whether to enable graph compiling.
+            tp_parallel_lm_head: Override the model default for TP sharding of the LM head.
             attn_backend: Attention backend to use ('default', 'flash-attn').
             use_mla: Whether to use DeepSeek V2 MLA attention when supported.
             weight_load_mode: Weight loading mode across tensor-parallel workers.
@@ -761,6 +775,7 @@ class LLM:
             attn_backend=attn_backend,
             use_mla=use_mla,
             pre_transpose=pre_transpose,
+            tp_parallel_lm_head=tp_parallel_lm_head,
             weight_load_mode=weight_load_mode,
             skip_load=skip_load,
             enable_prefix_caching=enable_prefix_caching,
@@ -956,6 +971,7 @@ class AsyncLLMEngine:
         static_cache_capacity: int = 1,
         chunked_prefill_size: int = 0,
         enable_mixed_batching: bool = False,
+        tp_parallel_lm_head: bool | None = None,
     ):
         """Initialize AsyncLLMEngine.
 
@@ -975,6 +991,7 @@ class AsyncLLMEngine:
             top_p: Default top-p sampling parameter.
             top_k: Default top-k sampling parameter.
             enable_graph: Whether to enable graph compiling.
+            tp_parallel_lm_head: Override the model default for TP sharding of the LM head.
             attn_backend: Attention backend to use ('default', 'flash-attn').
             kv_connector: KV connector type ('MooncakeConnector').
             kv_role: Role in KV connector ('kv_producer' or 'kv_consumer').
@@ -1013,6 +1030,7 @@ class AsyncLLMEngine:
             kv_transfer_config=kv_transfer_config,
             use_mla=use_mla,
             pre_transpose=pre_transpose,
+            tp_parallel_lm_head=tp_parallel_lm_head,
             skip_load=skip_load,
             weight_load_mode=weight_load_mode,
             enable_prefix_caching=enable_prefix_caching,

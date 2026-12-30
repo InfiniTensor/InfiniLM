@@ -59,12 +59,21 @@ public:
                            size_t layer_idx,
                            const engine::distributed::RankInfo &rank_info,
                            backends::AttentionBackend attention_backend,
-                           const layers::moe::EPConfig &ep_config);
+                           const layers::moe::EPConfig &ep_config, bool pack_projections = true);
+
+    // `RmsNormGateMul` eligibility: provider availability plus the z/delta
+    // layout facts the kernel requires.
+    bool can_use_rms_norm_gate_mul(infinilm::runtime::Runtime &runtime,
+                                   const infinilm::runtime::Tensor &z,
+                                   const infinilm::runtime::Tensor &delta_out_2d,
+                                   size_t batch_size, size_t seq_len) const;
 
     infinilm::runtime::Tensor forward(const infinilm::runtime::Tensor &hidden_states,
                                       const infinilm::global_state::ForwardContext &forward_context) const;
 
-private:
+protected:
+    // The six checkpoint parameters are views into this rank-local allocation.
+    infinilm::runtime::Tensor in_proj_qkvzab_;
     std::shared_ptr<layers::linear::QKVParallelLinear> in_proj_qkv_;
     std::shared_ptr<layers::linear::ColumnParallelLinear> in_proj_z_;
     std::shared_ptr<layers::linear::ColumnParallelLinear> in_proj_a_;
@@ -83,6 +92,8 @@ private:
     size_t value_head_dim_;
     size_t local_key_dim_;
     size_t local_value_dim_;
+    // Qwen4 uses sigmoid output gating; Qwen3-Next/Qwen3.5 default to SiLU.
+    bool output_gate_sigmoid_ = false;
 };
 
 } // namespace infinilm::models::qwen3_next

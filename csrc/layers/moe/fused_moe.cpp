@@ -12,7 +12,8 @@
 namespace infinilm::layers::moe {
 
 FusedMoE::FusedMoE(infinilm::runtime::Runtime &runtime, std::shared_ptr<config::ModelConfig> model_config,
-                   const engine::distributed::RankInfo &rank_info, const layers::moe::EPConfig &ep_config, size_t layer_id) {
+                   const engine::distributed::RankInfo &rank_info, const layers::moe::EPConfig &ep_config, size_t layer_id,
+                   size_t extra_local_experts, bool fused_decode) {
     runtime.assertOwnerThread();
     if (runtime.isGraphRecording()) {
         throw std::logic_error("FusedMoE construction requires eager Runtime");
@@ -58,12 +59,17 @@ FusedMoE::FusedMoE(infinilm::runtime::Runtime &runtime, std::shared_ptr<config::
             intermediate_size_per_partition = intermediate_size / tp_size;
         }
 
+        // Always-local experts live outside the EP placement, so they are
+        // only meaningful when every expert already runs locally.
+        if (extra_local_experts != 0 && ep_config.backend != EPBackend::Disabled) {
+            throw std::invalid_argument("Extra local MoE experts require a disabled EP backend.");
+        }
         dispatcher_ = make_dispatcher(ep_config, num_experts, rank_info);
         runner_ = std::make_shared<CudaFusedMoeRunner>(
-            expert_placement.local_num_experts,
+            expert_placement.local_num_experts + extra_local_experts,
             hidden_size,
             intermediate_size_per_partition,
-            model_config->get_or<size_t>("moe_align_block_size", 16));
+            model_config->get_or<size_t>("moe_align_block_size", 16), fused_decode);
         runtime_borrowed_ = &runtime;
         dispatcher_->initialize(runtime, workspace_);
         if (runtime.device().type() != infinilm::runtime::Device::Type::kCpu) {

@@ -41,6 +41,7 @@ def test(
     pre_transpose=False,
     chunked_prefill_size=0,
     enable_mixed_batching=False,
+    tp_parallel_lm_head=None,
 ):
     if video_path is not None:
         from infinilm.processors.videonsa_processor import decode_video_frames
@@ -81,6 +82,7 @@ def test(
         weight_load_mode=weight_load_mode,
         enable_prefix_caching=enable_prefix_caching,
         pre_transpose=pre_transpose,
+        tp_parallel_lm_head=tp_parallel_lm_head,
     )
 
     conversations = [
@@ -187,4 +189,5 @@ if __name__ == "__main__":
         weight_load_mode=cfg.weight_load_mode,
         enable_prefix_caching=cfg.enable_prefix_caching,
         pre_transpose=cfg.pre_transpose,
+        tp_parallel_lm_head=cfg.tp_parallel_lm_head,
     )
