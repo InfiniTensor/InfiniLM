@@ -47,6 +47,12 @@ public:
 #ifdef INFINILM_HAS_BLOCKED_BF16_LINEAR
     bool blocked() const { return gate_up_proj_->weight()->ndim() == 5 && down_proj_->weight()->ndim() == 5; }
     runtime::Tensor normalized(runtime::Runtime &rt, const runtime::Tensor &x, const runtime::Tensor &r, const layers::RMSNorm &norm) const {
+#ifdef INFINIOPS_MARS_TILED_SWIGLU
+        if ((x->size(1) == 4 || x->size(1) == 16) && gate_up_proj_->weight()->size(4) == 7) {
+            auto tiles = quantization::MarsBlockedLinear::gate_swiglu(rt, x, gate_up_proj_->weight(), r, norm.weight(), norm.eps());
+            return down_proj_->forward(rt, tiles);
+        }
+#endif
         auto gate_up = quantization::MarsBlockedLinear::project(rt, x, gate_up_proj_->weight(), r, norm.weight(), norm.eps());
         // The down projection consumes the packed gate and up rows directly.
         return down_proj_->forward(rt, gate_up);

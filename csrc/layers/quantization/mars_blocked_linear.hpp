@@ -121,6 +121,18 @@ public:
         return output;
     }
 
+#ifdef INFINIOPS_MARS_TILED_SWIGLU
+    // Keep the physical [channel group, row, lane] shape across the two
+    // submissions so a normal row-major down input remains unambiguous.
+    static Tensor gate_swiglu(runtime::Runtime &rt, const Tensor &x, const Tensor &weight, const Tensor &residual, const Tensor &norm, float eps) {
+        const auto rows = x->size(1);
+        auto tiles = Tensor::empty(rt, {464, rows, 8}, x->dtype());
+        execution::submit<Op>(rt, execution::RecordingPolicy::DeviceOnly, Op::DefaultConfig(rt.device().type()),
+                              x->view({rows, 8192}), weight, std::optional<Tensor>{residual->view({rows, 8192})}, std::optional<Tensor>{norm}, eps, tiles);
+        return tiles;
+    }
+#endif
+
     Tensor forward(runtime::Runtime &rt, const ParamsMap &params, const Tensor &input, bool bias, float alpha) const override {
         const auto &weight = params.at("weight");
         if (weight->ndim() == 2) {
@@ -129,6 +141,18 @@ public:
         if (alpha != 1.f) {
             throw std::invalid_argument("Mars blocked projection requires unit scale");
         }
+#ifdef INFINIOPS_MARS_TILED_SWIGLU
+        if (weight->size(0) == 3712 / 32 && input->ndim() == 3 && input->size(0) == 464 && input->size(2) == 8) {
+            if (bias) {
+                throw std::invalid_argument("Unexpected tiled down projection bias");
+            }
+            const auto rows = input->size(1);
+            auto result = Tensor::empty(rt, {1, rows, 8192}, input->dtype());
+            execution::submit<Op>(rt, execution::RecordingPolicy::DeviceOnly, Op::DefaultConfig(rt.device().type()),
+                                  input, weight, std::optional<Tensor>{}, std::optional<Tensor>{}, 0.f, result->view({rows, 8192}));
+            return result;
+        }
+#endif
         auto output = project(rt, input->contiguous(rt), weight);
         if (bias) {
             const auto width = output->shape().back();

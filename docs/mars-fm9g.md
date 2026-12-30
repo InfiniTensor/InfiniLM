@@ -77,12 +77,19 @@ Read the original checkpoint for conversion or export. Both large and
 small projections restore the original BF16 operands before multiplication.
 To compare the two layouts, unset `INFINILM_MARS_COMPACT_BF16` and reload.
 
-For four or 16 input rows, compact QKV uses 12 waves per 16 output
-channels. The compact gate/up projection partitions the input channels
-into four parts for four rows and two parts for 16 rows. Each part
-writes FP32 partial sums into stream scratch. A separate reduction
-rounds the combined sum to BF16 once. The order of FP32 additions can
-change compared with the single-part kernel.
+The compact format groups four vectors from corresponding positions
+in each quarter of the reduction dimension. A wave reads three payload
+stripes and one word of four base exponents per lane. The four vectors
+are restored in registers for matrix multiplication. The exception
+table and the bitwise check apply to the grouped format as well.
+
+For four or 16 input rows, compact QKV uses 12 waves per 32 output
+channels. The gate/up projection partitions the input channels into
+two parts and accumulates each part in FP32. In the normalized path
+the reduction also runs SwiGLU and emits 3712 channels in tiles of
+eight. Down projection consumes those tiles without an extra transpose.
+The gate, up and activated values still round to BF16. The order of
+FP32 additions can change compared with the single-part kernel.
 
 ## W8A8
 
