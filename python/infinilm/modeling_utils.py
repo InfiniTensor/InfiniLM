@@ -326,6 +326,7 @@ def load_model_state_dict_by_file(
                 _remap_videonsa,
                 _remap_gpt2,
                 _remap_qwen3_next,
+                _remap_qwen3_moe,
                 _remap_qwen3_5,
                 _remap_qwen3_5_moe,
                 _remap_clover_moe,
@@ -474,6 +475,7 @@ def load_model_state_dict_by_file(
                     if remapper in (
                         _remap_mamba,
                         _remap_gpt2,
+                        _remap_qwen3_moe,
                         _remap_qwen3_5,
                         _remap_qwen3_5_moe,
                     ):
@@ -1335,6 +1337,26 @@ def _remap_clover_moe(state_dict, config, *, defer_tie=False):
     return _remap_qwen3_5_moe(state_dict, wrapped, defer_tie=defer_tie)
 
 
+def _remap_qwen3_moe(state_dict, config=None, *, defer_tie=False):
+    """Normalize the Iluvatar W8A8 expert checkpoint layout.
+
+    The ``w8a8-nn`` checkpoint stores expert matrices as ``[K, N]`` while
+    the native Qwen3 MoE bindings consume ``[N, K]``.  Per-channel scales
+    already use the output-channel order and therefore stay unchanged.
+    """
+    quant = (config or {}).get("quantization_config", {})
+    if quant.get("format") != "iluvatar-mixed":
+        return state_dict
+    out = {}
+    for key, tensor in state_dict.items():
+        if ".mlp.experts." in key and key.endswith(".weight"):
+            if len(tensor.shape) != 2:
+                raise ValueError(f"Qwen3 MoE expert weight must be 2D: {key}")
+            tensor = tensor.permute([1, 0]).contiguous()
+        out[key] = tensor
+    return out
+
+
 _WEIGHT_REMAPPER = {
     "glm4": _remap_glm4,
     "chatglm": _remap_chatglm,
@@ -1344,6 +1366,7 @@ _WEIGHT_REMAPPER = {
     "videonsa": _remap_videonsa,
     "qwen3_5": _remap_qwen3_5,
     "qwen3_5_moe": _remap_qwen3_5_moe,
+    "qwen3_moe": _remap_qwen3_moe,
     "clover_moe": _remap_clover_moe,
     "qwen3_next": _remap_qwen3_next,
     "kimi_k3": _remap_kimi_k3,
