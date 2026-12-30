@@ -44,6 +44,26 @@ down projection receives the same padding on its input axis and keeps
 its row-major weights. Disable each switch by unsetting it before model
 construction.
 
+## Lossless decode cache
+
+Set `INFINILM_MARS_COMPACT_KV=1` together with the head-major switch to use
+the compact cache. Use exclusive pages, a graph table width of 32, no KV
+transfer, single-token decode and up to 8192 prompt plus completion tokens.
+Unset the compact cache switch to return to the standard paged kernels.
+This setting is independent of the compact BF16 weight switch.
+
+Each completed 64-token tile stores packets of 32 BF16 values using a
+shared exponent base when the exponent range is at most 15. Wider packets
+keep all 16 bits in four stripes. The fourth stripe stays allocated in
+both cases. The extra tag storage for 512 pages is 640 MiB per rank across
+80 layers. The layout saves read bandwidth for compressible packets.
+The final incomplete tile stays row-major. Decode merges its scores with
+the completed tiles using FP32 softmax statistics. The cache restores
+bitwise, while attention reduction order and BF16 softmax rounding can
+change logits. Before varlen prefill, restore any completed tiles in the
+previous prefix. Repack the completed tiles after attention. Capture
+backs up the first tile and its tags for each affected page.
+
 ## Blocked BF16 projections
 
 With pre-transposition and aligned MLP enabled, the blocked linear switch

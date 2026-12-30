@@ -17,6 +17,10 @@
 #include <base/fused_bias_rope_cache.h>
 #define INFINILM_HAS_MARS_BIAS_ROPE_CACHE 1
 #endif
+#if defined(WITH_MARS) && __has_include(<base/compact_bf16_cache.h>)
+#include <base/compact_bf16_cache.h>
+#define INFINILM_HAS_MARS_COMPACT_KV 1
+#endif
 #include <exception>
 #include <limits>
 
@@ -265,6 +269,42 @@ infinilm::runtime::Tensor Attention::forward_paged_(const infinilm::runtime::Ten
         throw std::runtime_error("Unexpected position_ids shape");
     }
 
+#ifdef INFINILM_HAS_MARS_COMPACT_KV
+    if (!forward_context.mars_kv_tags.empty()) {
+        using Packed = infini::ops::CompactBf16Cache;
+        auto &rt = *forward_context.runtime;
+        const auto &md = forward_context.attn_metadata;
+        if (!attn_->uses_flash() || !rotary_emb_->packed_cos_sin_cache()
+            || rotary_emb_->algo() != infinilm::layers::RoPE::Algo::GPT_NEOX || rotary_emb_->rotary_dim() != 128
+            || rotary_emb_->mrope_section().has_value() || !md.total_sequence_lengths || !md.slot_mapping || !md.block_tables) {
+            throw std::invalid_argument("Compact Mars KV requires FM9G paged attention and NeoX rotary embedding");
+        }
+        const auto &cache = forward_context.kv_cache_vec.at(layer_idx_);
+        const auto &tags = forward_context.mars_kv_tags.at(layer_idx_);
+        std::optional<infinilm::runtime::Tensor> bias;
+        if (defer_bias) {
+            bias = qkv_proj_->bias();
+        }
+        auto invoke = [&](int64_t mode, const infinilm::runtime::Tensor &out) {
+            infinilm::execution::submit<Packed>(rt, infinilm::execution::RecordingPolicy::DeviceOnly,
+                                                Packed::DefaultConfig(rt.device().type()), q_reshaped, mode, k_reshaped, v_reshaped, bias,
+                                                pos_ids_for_rope, rotary_emb_->packed_cos_sin_cache(), md.slot_mapping.value(),
+                                                md.total_sequence_lengths.value(), md.block_tables.value(), md.input_offsets, cache, tags, out);
+        };
+        if (seq_len == md.total_sequence_lengths.value()->numel()) {
+            auto out = infinilm::runtime::Tensor::empty(rt, q_reshaped->shape(), q_reshaped->dtype());
+            invoke(0, out);
+            auto merged = out->view({1, seq_len, num_attention_heads_ * head_dim_});
+            return o_proj_->forward(rt, merged);
+        }
+        // During a chunked prefill even older pages can be read by varlen attention.
+        invoke(-1, q_reshaped);
+        rotary_emb_->forward(rt, qk_reshaped, pos_ids_for_rope, true);
+        auto out = attn_->forward(q_reshaped, k_reshaped, v_reshaped, forward_context);
+        invoke(1, q_reshaped);
+        return o_proj_->forward(rt, out);
+    }
+#endif
 #ifdef INFINILM_HAS_MARS_BIAS_ROPE_CACHE
     if (defer_bias) {
         auto update = [&](const auto &kc, const auto &vc, const auto &slots) {

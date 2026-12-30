@@ -106,7 +106,17 @@ inline std::vector<infinilm::runtime::Tensor> paged_prepare_views(
         throw std::invalid_argument("paged prepare requires at least one KV cache");
     }
     std::vector<infinilm::runtime::Tensor> views;
-    views.reserve(active_layers);
+    views.reserve(active_layers + context.mars_kv_tags.size());
+    if (!context.mars_kv_tags.empty()) {
+        if (block_size != 256 || token_count != 1 || context.mars_kv_tags.size() != active_layers) {
+            throw std::invalid_argument("Compact Mars KV capture requires single-token decode with 256-token pages");
+        }
+        // Back up the first physical tile and its tags as one unit.
+        token_count = 64;
+        for (const auto &tags : context.mars_kv_tags) {
+            views.push_back(tags->narrow({{1, 0, prepare_blocks}}));
+        }
+    }
     for (const auto &cache : context.kv_cache_vec) {
         if (cache) {
 #if defined(INFINILM_V4_DYNAMIC_OFFSET)

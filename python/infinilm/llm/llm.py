@@ -150,6 +150,21 @@ class LLMEngine:
         self.config = config
         self._async_abort_owner = False
         self._model_lock = threading.RLock()
+        self._compact_mars_kv = (
+            config.device == "mars" and os.getenv("INFINILM_MARS_COMPACT_KV") == "1"
+        )
+        if self._compact_mars_kv and (
+            config.enable_prefix_caching
+            or config.kv_transfer_config is not None
+            or config.max_batch_size > 16
+            or config.cache_type != "paged"
+            or config.block_size != 256
+            or config.draft_model_path
+            or os.getenv("INFINILM_MARS_NGRAM") == "1"
+        ):
+            raise ValueError(
+                "Compact Mars KV requires exclusive 256-token pages, batch <= 16 and single-token decode"
+            )
         hf_config = read_hf_config(config.model_path)
         has_mamba_cache = model_uses_mamba_cache(hf_config)
         if (
@@ -609,6 +624,9 @@ class LLMEngine:
 
         self.cache_type = config.cache_type
 
+        if self._compact_mars_kv:
+            self._max_request_tokens = min(8192, self._max_request_tokens)
+
         # Get EOS token IDs from model config
         self.eos_token_ids = self.model_runner.eos_token_id or []
         if isinstance(self.eos_token_ids, int):
@@ -634,6 +652,10 @@ class LLMEngine:
 
     def add_request(self, request: InferenceRequest):
         """Add a request to the scheduler."""
+        if getattr(self, "_compact_mars_kv", False):
+            self.check_request_budget(
+                len(request.prompt_token_ids), request.sampling_params.max_tokens
+            )
         if _v4_profile in ("channel_int8", "packed_int4"):
             mtp_runner = getattr(self.model_runner, "deepseek_v4_mtp_runner", None)
             if mtp_runner is not None:

@@ -232,6 +232,8 @@ struct ForwardContext {
     infinilm::runtime::Tensor diffusion_valid;
     infinilm::runtime::Tensor diffusion_live;
     std::vector<infinilm::runtime::Tensor> kv_cache_vec;
+    // Optional exponent bytes per cache layer for exclusive Mars decode pages.
+    std::vector<infinilm::runtime::Tensor> mars_kv_tags;
     std::vector<infinilm::runtime::Tensor> conv_state_vec;
     std::vector<infinilm::runtime::Tensor> ssm_state_vec;
 #if defined(INFINILM_V4_DYNAMIC_OFFSET)

@@ -18,6 +18,7 @@
 namespace infini::ops {
 class FlashAttnWithKvcache;
 class BlockedBf16Linear;
+class CompactBf16Cache;
 class MoeFusedDense;
 class W8a8ExpertsInfinilm;
 } // namespace infini::ops
@@ -203,6 +204,7 @@ void submit(infinilm::runtime::Runtime &runtime, RecordingPolicy policy,
     // These Mars kernels use scratch only on the submission stream. A graph
     // owns the largest reservation, independent of other captured batches.
     constexpr bool sequential = std::is_same_v<OpsKey, infini::ops::FlashAttnWithKvcache>
+                             || std::is_same_v<OpsKey, infini::ops::CompactBf16Cache>
                              || std::is_same_v<OpsKey, infini::ops::BlockedBf16Linear>
                              || std::is_same_v<OpsKey, infini::ops::MoeFusedDense>
                              || std::is_same_v<OpsKey, infini::ops::W8a8ExpertsInfinilm>;

@@ -1,5 +1,6 @@
 #include "infinilm_model.hpp"
 #include "../cache/kv_cache.hpp"
+#include "../execution/paged_cache_checks.hpp"
 #if defined(INFINILM_V4_FULL_INT8)
 #include "../engine/compiler/prepare_state_guard.hpp"
 #endif
@@ -53,6 +54,7 @@ void InfinilmModel::reset_default_cache(
     backends::AttentionBackend attention_backend,
     const engine::distributed::RankInfo &rank) {
     cache::validate_backend_cache_config(cache_config, attention_backend);
+    forward_context.mars_kv_tags.clear();
     if (cache_config == nullptr) {
         cache_config_.reset();
         forward_context.kv_cache_vec.clear();
@@ -64,6 +66,19 @@ void InfinilmModel::reset_default_cache(
     auto &kv_cache_vec = forward_context.kv_cache_vec;
     kv_cache_vec.clear();
     kv_cache_vec = std::move(default_allocate_kv_cache_tensors(runtime, rank, cache_config, model_config_, attention_backend));
+#if defined(WITH_MARS) && __has_include(<base/compact_bf16_cache.h>)
+    const auto *compact = std::getenv("INFINILM_MARS_COMPACT_KV");
+    if (compact && std::string_view(compact) == "1" && runtime.device().type() == infinilm::runtime::Device::Type::kMars) {
+        auto &tags = forward_context.mars_kv_tags;
+        tags.reserve(kv_cache_vec.size());
+        for (const auto &kv : kv_cache_vec) {
+            if (!execution::paged_cache_checks::mars_head_major(kv) || kv->size(3) != 8 || kv->size(1) > 4096) {
+                throw std::invalid_argument("Compact Mars KV requires FM9G TP8 head-major cache pages");
+            }
+            tags.emplace_back(infinilm::runtime::Tensor::empty_parameter(runtime, {2, kv->size(1), 2048}, infinilm::runtime::DataType::kInt32));
+        }
+    }
+#endif
 }
 
 std::vector<infinilm::runtime::Tensor> InfinilmModel::default_allocate_kv_cache_tensors(
