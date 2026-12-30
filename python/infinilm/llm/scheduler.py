@@ -607,7 +607,9 @@ class Scheduler:
             )
         self.has_mamba_cache = has_mamba_cache
         self.require_uniform_prefill = require_uniform_prefill
-        self.uniform_prefill_lengths = uniform_prefill_lengths or require_uniform_prefill
+        self.uniform_prefill_lengths = (
+            uniform_prefill_lengths or require_uniform_prefill
+        )
         # Linear-attention state snapshots keyed by prefix block hash: a
         # Sizing, reservation, capability gating, slot -> tail-row
         # conversion, warn-once and stats all live in the mamba module's
@@ -943,7 +945,8 @@ class Scheduler:
             # The standalone Mamba scan is rectangular. Only co-batch
             # requests with the same scheduled (possibly chunked) length.
             if self.uniform_prefill_lengths and (
-                current_num_batched_tokens != num_tokens_this_step * num_scheduled_requests
+                current_num_batched_tokens
+                != num_tokens_this_step * num_scheduled_requests
             ):
                 return True
             return (
@@ -971,7 +974,8 @@ class Scheduler:
             # The standalone Mamba scan is rectangular. Only co-batch
             # requests with the same scheduled (possibly chunked) length.
             if self.uniform_prefill_lengths and (
-                current_num_batched_tokens != num_tokens_this_step * num_scheduled_requests
+                current_num_batched_tokens
+                != num_tokens_this_step * num_scheduled_requests
             ):
                 return True
             return (

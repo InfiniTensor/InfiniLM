@@ -721,13 +721,17 @@ void PagedCompiler::compile() {
                 (void)model_->forward(input, forward_context_);
                 runtime_.syncStream();
                 const bool sync_dense = runtime_.device().type() == infinilm::runtime::Device::Type::kHygon
-                    && model_config && model_config->get<std::string>("model_type") == "qwen2";
+                                     && model_config && model_config->get<std::string>("model_type") == "qwen2";
                 // All TP peers must have completed their BLAS warm-up before recording.
-                if (sync_dense) barrier_->wait();
+                if (sync_dense) {
+                    barrier_->wait();
+                }
                 GraphRecordingGuard recording{runtime_};
                 auto output = model_->forward(input, forward_context_);
                 // Complete setup on all ranks before the first HIP stream starts capture.
-                if (sync_dense) barrier_->wait();
+                if (sync_dense) {
+                    barrier_->wait();
+                }
                 const auto device_lengths = input.total_sequence_lengths.value()->view();
                 std::shared_ptr<std::vector<int32_t>> bound_lengths;
                 auto graph = recording.finish([&](const infini::ops::Tensor &tensor) -> std::shared_ptr<const void> {
@@ -738,8 +742,8 @@ void PagedCompiler::compile() {
                     }
                     bound_lengths = lengths;
                     return {lengths, lengths->data()};
-                }, runtime_.device().type() == infinilm::runtime::Device::Type::kHygon
-                   && model_config && model_config->get<std::string>("model_type") == "qwen3_moe");
+                },
+                                              runtime_.device().type() == infinilm::runtime::Device::Type::kHygon && model_config && model_config->get<std::string>("model_type") == "qwen3_moe");
                 barrier_->wait();
 
                 auto packed_qli = query_length == 2 && !draft

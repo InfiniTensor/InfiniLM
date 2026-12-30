@@ -36,8 +36,7 @@ infinilm::runtime::Tensor Qwen3MoeSparseMoeBlock::forward(
     infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &hidden_states) const {
     // Dynamic expert routing requires CPU decisions and stream synchronization.
     // Keep the MoE call in an explicit host segment between device graphs.
-    if (runtime.isGraphRecording() &&
-        runtime.device().type() == infinilm::runtime::Device::Type::kHygon) {
+    if (runtime.isGraphRecording() && runtime.device().type() == infinilm::runtime::Device::Type::kHygon) {
         using namespace infinilm::execution::graph;
         auto out = infinilm::runtime::Tensor::empty(runtime, hidden_states->shape(), hidden_states->dtype());
         GraphTensor input(runtime, hidden_states), output(runtime, out);
@@ -45,7 +44,8 @@ infinilm::runtime::Tensor Qwen3MoeSparseMoeBlock::forward(
             [this, &runtime, input, output]() mutable {
                 auto routed = forward(runtime, input);
                 output->copy_from(runtime, routed);
-            }, false, true));
+            },
+            false, true));
         return out;
     }
     gate_->validate_runtime(runtime, hidden_states); // Before any view/allocation/submit.

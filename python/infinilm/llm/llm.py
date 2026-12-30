@@ -191,7 +191,11 @@ class LLMEngine:
         # Initialize processor
         self.processor = self.model_runner.processor
         self.tokenizer = self.processor.get_tokenizer()
-        if config.cache_type == "static" and config.enable_prefix_caching and has_mamba_cache:
+        if (
+            config.cache_type == "static"
+            and config.enable_prefix_caching
+            and has_mamba_cache
+        ):
             logger.warning(
                 "Prefix caching is disabled for recurrent models with a static cache; "
                 "use `cache_type='paged'` to reuse prefixes."
@@ -1600,8 +1604,11 @@ class LLMEngine:
                             break
                         if not hasattr(req, "_fm9g_stream"):
                             from tokenizers.decoders import DecodeStream
+
                             req._fm9g_stream = DecodeStream(skip_special_tokens=False)
-                        piece = req._fm9g_stream.step(self.tokenizer.backend_tokenizer, int(token_id))
+                        piece = req._fm9g_stream.step(
+                            self.tokenizer.backend_tokenizer, int(token_id)
+                        )
                         delta = piece or ""
                         holds_back = piece is None
                     else:

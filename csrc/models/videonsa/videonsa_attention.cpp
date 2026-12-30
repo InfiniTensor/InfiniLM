@@ -1,5 +1,4 @@
 #include "videonsa_attention.hpp"
-#include "videonsa_vision.hpp"
 #include "../../execution/paged_cache_checks.hpp"
 #include "../../execution/submit.hpp"
 #include "../../execution/tensor_expressions.hpp"
@@ -8,17 +7,18 @@
 #include "runtime/context.hpp"
 #include "runtime/runtime.hpp"
 #include "runtime/utils.hpp"
+#include "videonsa_vision.hpp"
 #include <algorithm>
 #include <array>
 #include <base/gemm.h>
 #include <base/reshape_and_cache_flash.h>
 #include <cmath>
-#include <cstdlib>
-#include <string_view>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -76,8 +76,7 @@ std::pair<infinilm::runtime::Tensor, infinilm::runtime::Tensor> build_mrope_cach
     const size_t width = cache_dim / axes;
     for (size_t pos = 0; pos < max_seq_len; ++pos) {
         for (size_t dim_idx = 0; dim_idx < cache_dim; ++dim_idx) {
-            const float inv_freq = 1.0f / std::pow(static_cast<float>(theta),
-                                                   static_cast<float>(dim_idx % width) / width);
+            const float inv_freq = 1.0f / std::pow(static_cast<float>(theta), static_cast<float>(dim_idx % width) / width);
             const float angle = static_cast<float>(pos) * inv_freq;
             const size_t offset = pos * cache_dim + dim_idx;
             sin_data[offset] = std::sin(angle);
@@ -292,8 +291,7 @@ SpatialRoPE make_spatial_rope(infinilm::runtime::Runtime &runtime,
         throw std::invalid_argument("Invalid vision grid or spatial rotary dimension");
     }
     const auto n = rows.size();
-    const auto extent = 1 + std::max(*std::max_element(rows.begin(), rows.end()),
-                                    *std::max_element(cols.begin(), cols.end()));
+    const auto extent = 1 + std::max(*std::max_element(rows.begin(), rows.end()), *std::max_element(cols.begin(), cols.end()));
     // Zero temporal channels, followed by row and column channels.
     std::vector<int64_t> axes(3 * n, 0);
     std::copy(rows.begin(), rows.end(), axes.begin() + n);
@@ -378,9 +376,9 @@ infinilm::runtime::Tensor VideoNSAAttention::forward(const infinilm::runtime::Te
             auto hidden = hidden_states;
             auto [q, k, v] = qkv_proj_->forward_split(runtime, hidden);
             auto rotated = apply_mrope(runtime, q->view({n, num_attention_heads_, head_dim_}),
-                                      k->view({n, num_key_value_heads_, head_dim_}), positions,
-                                      mrope_cos_cache_.value(), mrope_sin_cache_.value(),
-                                      head_dim_, mrope_rotary_dim_, mrope_section_, mrope_interleaved_);
+                                       k->view({n, num_key_value_heads_, head_dim_}), positions,
+                                       mrope_cos_cache_.value(), mrope_sin_cache_.value(),
+                                       head_dim_, mrope_rotary_dim_, mrope_section_, mrope_interleaved_);
             auto values = v->view({n, num_key_value_heads_, head_dim_});
             auto result = attn_->forward(rotated.first, rotated.second, values, forward_context);
             return o_proj_->forward(runtime, result);

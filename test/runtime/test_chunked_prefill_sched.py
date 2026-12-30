@@ -119,7 +119,11 @@ class ChunkedPrefillSchedTest(unittest.TestCase):
         for uniform, expected in ((True, ["a", "b"]), (False, ["a", "b", "c"])):
             with self.subTest(uniform=uniform):
                 scheduler = make_scheduler(uniform_prefill_lengths=uniform)
-                requests = [make_request("a", 8), make_request("b", 8), make_request("c", 5)]
+                requests = [
+                    make_request("a", 8),
+                    make_request("b", 8),
+                    make_request("c", 5),
+                ]
                 for request in requests:
                     scheduler.add_request(request)
                 batch = scheduler.schedule()

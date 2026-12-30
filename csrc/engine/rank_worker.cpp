@@ -4,8 +4,8 @@
 #include "../layers/moe/ep/ep_config.hpp"
 #include "../models/model_factory.hpp"
 #include "../weights/weights.hpp"
-#include "compiler/paged_compiler.hpp"
 #include "compiler/owned_decode.hpp"
+#include "compiler/paged_compiler.hpp"
 #include "compiler/paged_decode_bucket.hpp"
 #include "compiler/static_batching_compiler.hpp"
 #include "deepseek_v4_metadata.hpp"
@@ -711,10 +711,9 @@ void RankWorker::thread_loop() {
         const bool recurrent_decode = model_kind == "mamba";
         const auto *image_mode = std::getenv("INFINILM_VIDEONSA_IMAGE_FLASH");
         const bool use_owned_decode = enable_graph_compiling_ && rank_info_.pp_size == 1
-            && rank_info_.tp_size == 1 && rank_info_.device.type() == runtime::Device::Type::kHygon
-            && attention_backend_ == backends::AttentionBackend::FLASH_ATTN
-            && (recurrent_decode || (model_kind == "videonsa" && nsa_pool_epoch_
-                && image_mode && std::string_view(image_mode) == "1"));
+                                   && rank_info_.tp_size == 1 && rank_info_.device.type() == runtime::Device::Type::kHygon
+                                   && attention_backend_ == backends::AttentionBackend::FLASH_ATTN
+                                   && (recurrent_decode || (model_kind == "videonsa" && nsa_pool_epoch_ && image_mode && std::string_view(image_mode) == "1"));
 
         // Main loop: wait for jobs or exit
         while (true) {
@@ -1283,8 +1282,8 @@ void RankWorker::thread_loop() {
                                 forward_context_.mtp_snapshot_barrier = effective_args.rollback_v4_cache ? barrier_ : nullptr;
                                 forward_context_.mtp_graph_barrier = mtp_graph_candidate ? barrier_ : nullptr;
                                 auto model_output = use_owned_decode
-                                    ? owned_decode.run(*model_, forward_context_, model_args, effective_args, recurrent_decode)
-                                    : model_->forward(model_args, forward_context_);
+                                                      ? owned_decode.run(*model_, forward_context_, model_args, effective_args, recurrent_decode)
+                                                      : model_->forward(model_args, forward_context_);
                                 graph_execution = std::move(model_output.graph_execution);
                                 if (model_output.output_ids) {
                                     output_ = Output{};
