@@ -109,7 +109,7 @@ private:
     // graphs that own the destination tensors and communication resources.
     std::shared_ptr<VerifyStaging> verify_input_staging_;
 #else
-        compiled_map_decode_;
+        compiled_map_decode_, compiled_map_verify_;
 #endif
 };
 } // namespace infinilm::engine

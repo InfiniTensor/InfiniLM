@@ -263,7 +263,8 @@ class SpeculativeRunner:
 
         return draft_tokens_by_job
 
-    def _build_paged_verify_batch_input(self, candidates: list[dict]) -> dict:
+    @staticmethod
+    def _build_paged_verify_batch_input(candidates: list[dict]) -> dict:
         tokens = []
         position_ids = []
         past_lens = []

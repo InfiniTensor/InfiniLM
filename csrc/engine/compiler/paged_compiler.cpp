@@ -16,6 +16,7 @@
 
 #endif
 #include <algorithm>
+#include <string_view>
 #if defined(INFINILM_V4_DYNAMIC_OFFSET) || defined(WITH_MARS)
 #include <array>
 #include <cstddef>
@@ -621,15 +622,21 @@ void PagedCompiler::compile() {
             max_batch_size, capture_verify ? 2 : 1,
             uses_v4_decode_metadata ? models::deepseek_v4::state_pool_blocks(nblocks) : 0);
 #else
+        const auto *lookup = std::getenv("INFINILM_MARS_NGRAM");
+        const bool capture_history = runtime_.device().type() == infinilm::runtime::Device::Type::kMars
+                                  && lookup && std::string_view(lookup) == "1" && paged_config->block_size() == 256
+                                  && graph_config_.attention_backend == backends::AttentionBackend::FLASH_ATTN
+                                  && graph_config_.pp_size == 1 && position_id_axes == 1
+                                  && model_config && model_config->get<std::string>("model_type") == "fm9g7b";
         auto write_views = paged_prepare_views(
-            runtime_, forward_context, nblocks, paged_config->block_size(), max_batch_size, 1);
+            runtime_, forward_context, nblocks, paged_config->block_size(), max_batch_size, capture_history ? 4 : 1);
 #endif
         PrepareStateGuard prepare_state{runtime_, forward_context, std::move(write_views)};
         decltype(compiled_map_decode_) candidate_decode;
+        decltype(compiled_map_verify_) candidate_verify;
 #if defined(INFINILM_V4_DYNAMIC_OFFSET)
         decltype(compiled_map_draft_) candidate_draft;
         decltype(compiled_map_selected_draft_) candidate_selected_draft;
-        decltype(compiled_map_verify_) candidate_verify;
         decltype(compiled_map_packed_draft_) candidate_packed_draft;
 #endif
         decltype(compiled_short_decode_b1_) candidate_short_decode;
@@ -688,32 +695,18 @@ void PagedCompiler::compile() {
         auto make_decode_input = [&](const std::vector<int32_t> &total_sequence_lengths_vec,
                                      size_t block_per_req,
                                      const infinilm::runtime::Tensor &block_tables_holder,
-#if defined(INFINILM_V4_DYNAMIC_OFFSET)
                                      size_t logical_bound, size_t query_length) {
-#else
-                                     size_t logical_bound) {
-#endif
             const size_t b = total_sequence_lengths_vec.size();
-#if defined(INFINILM_V4_DYNAMIC_OFFSET)
             const size_t tokens = b * query_length;
-#endif
             InfinilmModel::Input input;
             input.logical_kv_upper_bound = logical_bound;
-#if defined(INFINILM_V4_DYNAMIC_OFFSET)
-            input.sample_all_positions = query_length == 2;
+            input.sample_all_positions = query_length > 1;
             input.input_ids = infinilm::runtime::Tensor::empty(runtime_, {1, tokens}, infinilm::runtime::DataType::kInt64);
-#else
-            input.input_ids = infinilm::runtime::Tensor::empty(runtime_, {1, b}, infinilm::runtime::DataType::kInt64);
-#endif
             input.position_ids = infinilm::runtime::Tensor::empty(
                 runtime_,
                 position_id_axes > 1
                     ? std::vector<size_t>{position_id_axes, b}
-#if defined(INFINILM_V4_DYNAMIC_OFFSET)
                     : std::vector<size_t>{tokens},
-#else
-                    : std::vector<size_t>{b},
-#endif
                 infinilm::runtime::DataType::kInt64);
 #if defined(INFINILM_V4_DYNAMIC_OFFSET)
             input.past_sequence_lengths = infinilm::runtime::Tensor::empty(
@@ -730,11 +723,7 @@ void PagedCompiler::compile() {
             input.input_offsets = infinilm::runtime::Tensor::empty(runtime_, {b + 1}, infinilm::runtime::DataType::kInt32);
             std::vector<int32_t> input_offsets_vec(b + 1, 0);
             for (size_t i = 0; i <= b; i++) {
-#if defined(INFINILM_V4_DYNAMIC_OFFSET)
                 input_offsets_vec[i] = static_cast<int32_t>(i * query_length);
-#else
-                input_offsets_vec[i] = i;
-#endif
             }
             runtime_.memcpyH2D(input.input_offsets.value()->data(), input_offsets_vec.data(), (b + 1) * sizeof(int32_t), false);
             input.cu_seqlens = infinilm::runtime::Tensor::empty(runtime_, {b + 1}, infinilm::runtime::DataType::kInt32);
@@ -757,17 +746,11 @@ void PagedCompiler::compile() {
                 input.state128_block_tables = candidate_state128_holder->as_strided(
                     {b, state128_width}, {static_cast<ptrdiff_t>(state128_width), 1});
             }
-            input.slot_mapping = infinilm::runtime::Tensor::empty(runtime_, {tokens}, infinilm::runtime::DataType::kInt64);
-#else
-            input.slot_mapping = infinilm::runtime::Tensor::empty(runtime_, {b}, infinilm::runtime::DataType::kInt64);
 #endif
+            input.slot_mapping = infinilm::runtime::Tensor::empty(runtime_, {tokens}, infinilm::runtime::DataType::kInt64);
             initialize_paged_prepare_metadata(
                 runtime_, input.block_tables.value(), input.slot_mapping.value(),
-#if defined(INFINILM_V4_DYNAMIC_OFFSET)
                 nblocks, paged_config->block_size(), query_length);
-#else
-                nblocks, paged_config->block_size());
-#endif
 
             // Only ordinary KV state is qualified by this prepare contract.
             forward_context.attn_metadata = {
@@ -814,8 +797,8 @@ void PagedCompiler::compile() {
             auto lengths = std::make_shared<std::vector<int32_t>>(
                 b, static_cast<int32_t>(query_length));
 #else
-                                  size_t logical_bound) {
-            auto lengths = std::make_shared<std::vector<int32_t>>(b, 1);
+                                  size_t logical_bound, size_t query_length = 1) {
+            auto lengths = std::make_shared<std::vector<int32_t>>(b, static_cast<int32_t>(query_length));
 #endif
             auto input = make_decode_input(*lengths, block_per_req,
 #if defined(INFINILM_V4_DYNAMIC_OFFSET)
@@ -853,7 +836,11 @@ void PagedCompiler::compile() {
                 }
             }
 #else
-                                           block_tables_holder, logical_bound);
+                                           block_tables_holder, logical_bound, query_length);
+            if (query_length > 1) {
+                forward_context.attn_metadata.max_query_length = query_length;
+                forward_context.attn_metadata.max_sequence_length = block_per_req * paged_config->block_size();
+            }
 #endif
 
             try {
@@ -898,6 +885,12 @@ void PagedCompiler::compile() {
             candidate_decode.emplace(
                 std::make_pair(b, size_t{0}),
                 capture_decode(b, graph_blocks_per_request, candidate_holder, 0));
+#if !defined(INFINILM_V4_FULL_INT8) && !defined(INFINILM_V4_DYNAMIC_OFFSET)
+            if (capture_history && b <= 16) {
+                candidate_verify.emplace(std::make_pair(b, size_t{0}),
+                                         capture_decode(b, graph_blocks_per_request, candidate_holder, 0, 4));
+            }
+#endif
 #if defined(INFINILM_V4_FULL_INT8)
         }
 
@@ -1035,11 +1028,11 @@ void PagedCompiler::compile() {
         // partially published collection of plans.
         prepare_state.restore();
         compiled_map_decode_.swap(candidate_decode);
+        compiled_map_verify_.swap(candidate_verify);
 #if defined(INFINILM_V4_DYNAMIC_OFFSET)
         compiled_map_draft_.swap(candidate_draft);
         compiled_map_selected_draft_.swap(candidate_selected_draft);
         compiled_map_packed_draft_.swap(candidate_packed_draft);
-        compiled_map_verify_.swap(candidate_verify);
 #endif
         compiled_short_decode_b1_.swap(candidate_short_decode);
         block_tables_holder_ = std::move(candidate_holder);
@@ -1134,15 +1127,27 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
         if (!valid_layout) {
             log_lookup("not_packed_decode");
 #else
-        // Compiled paged plans are decode-only.
-        if (!is_cpu_contiguous_tensor(input.input_offsets,
-                                      infinilm::runtime::DataType::kInt32,
-                                      {batch_size + 1})
-            || !is_packed_paged_decode(
-                input.input_ids.value()->size(0),
-                input.input_ids.value()->size(1),
-                reinterpret_cast<const int32_t *>(input.input_offsets.value()->data()),
-                batch_size + 1, batch_size)) {
+        if (!is_cpu_contiguous_tensor(input.input_offsets, infinilm::runtime::DataType::kInt32, {batch_size + 1})) {
+            return {nullptr, nullptr};
+        }
+        const auto *offsets = reinterpret_cast<const int32_t *>(input.input_offsets.value()->data());
+        if (input.sample_all_positions) {
+            if (compiled_map_verify_.empty() || batch_size > 16 || input.logical_kv_upper_bound != 0
+                || input.input_ids.value()->size(0) != 1 || input.input_ids.value()->size(1) != 4 * batch_size
+                || !is_cpu_contiguous_tensor(input.total_sequence_lengths, infinilm::runtime::DataType::kInt32, {batch_size})) {
+                return {nullptr, nullptr};
+            }
+            const auto *lengths = reinterpret_cast<const int32_t *>(input.total_sequence_lengths.value()->data());
+            for (size_t row = 0; row < batch_size; ++row) {
+                if (offsets[row] != static_cast<int32_t>(4 * row) || lengths[row] < 4
+                    || static_cast<size_t>(lengths[row]) > block_per_req * paged_config->block_size()) {
+                    return {nullptr, nullptr};
+                }
+            }
+            if (offsets[batch_size] != static_cast<int32_t>(4 * batch_size)) {
+                return {nullptr, nullptr};
+            }
+        } else if (!is_packed_paged_decode(input.input_ids.value()->size(0), input.input_ids.value()->size(1), offsets, batch_size + 1, batch_size)) {
 #endif
             return {nullptr, nullptr};
         }
@@ -1182,16 +1187,13 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
                     : input.draft_logits_indices ? compiled_map_selected_draft_
                     : input.target_hidden_states ? compiled_map_draft_
                                                  : compiled_map_decode_;
-        auto general_result = plans.find(
 #else
-        auto general_result = compiled_map_decode_.find(
+        auto &plans = input.sample_all_positions ? compiled_map_verify_ : compiled_map_decode_;
 #endif
-            std::make_pair(batch_size, logical_bound));
-#if defined(INFINILM_V4_DYNAMIC_OFFSET)
+        auto general_result = plans.find(std::make_pair(batch_size, logical_bound));
         if (general_result == plans.end()) {
+#if defined(INFINILM_V4_DYNAMIC_OFFSET)
             log_lookup("map_miss");
-#else
-        if (general_result == compiled_map_decode_.end()) {
 #endif
             return {nullptr, nullptr};
         }
@@ -1253,7 +1255,7 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
 #elif defined(INFINILM_V4_DYNAMIC_OFFSET)
         if (!verify && !input.target_hidden_states && logical_bound == 0 && batch_size == 1
 #else
-            if (logical_bound == 0 && batch_size == 1
+            if (!input.sample_all_positions && logical_bound == 0 && batch_size == 1
 #endif
             && compiled_short_decode_b1_.has_value()) {
             const auto &total_sequence_lengths = input.total_sequence_lengths;

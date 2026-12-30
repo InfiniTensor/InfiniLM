@@ -10,7 +10,9 @@
 #include <algorithm>
 #include <base/flash_attn_varlen_func.h>
 #include <base/reshape_and_cache_flash.h>
+#include <cstdlib>
 #include <limits>
+#include <string_view>
 
 namespace infinilm::layers::attention::backends {
 
@@ -70,7 +72,14 @@ infinilm::runtime::Tensor FlashAttentionImpl::forward(const AttentionLayer &laye
     // 2. Compute attention
     auto attn_output = infinilm::runtime::Tensor::empty(
         runtime, {seq_len, num_heads_, head_dim_}, query->dtype());
-    if (is_prefill) {
+    // A uniform causal query tile can reuse the KV reads across all four positions.
+    const auto rows = total_sequence_lengths.value()->size(0);
+    const auto *lookup = is_prefill && attn_metadata.max_query_length == 4
+                              && seq_len == 4 * rows && runtime.device().type() == infinilm::runtime::Device::Type::kMars
+                           ? std::getenv("INFINILM_MARS_NGRAM")
+                           : nullptr;
+    const bool verify = lookup && std::string_view(lookup) == "1";
+    if (is_prefill && !verify) {
         const auto prefill_query = pre_transpose && !query->is_contiguous()
                                        ? query->contiguous(runtime)
                                        : query;
@@ -91,11 +100,10 @@ infinilm::runtime::Tensor FlashAttentionImpl::forward(const AttentionLayer &laye
         INFINILM_TRACE_OP(MultiheadAttentionVarlen, attn_output);
     } else {
         // FA2 decode path: flash::mha_fwd_kvcache
-        // In paged-attn mode, seq_len = actual batch_size (one query token per sequence).
-        // q_reshaped: [seq_len, num_heads, head_dim] → [seq_len, 1, num_heads, head_dim]
         // k/v cache:  [num_blocks, block_size, num_kv_heads, head_dim]
-        auto q_for_fa = query->view({seq_len, 1, num_heads_, head_dim_});
-        auto attn_out_4d = attn_output->view({seq_len, 1, num_heads_, head_dim_});
+        const size_t width = verify ? 4 : 1;
+        auto q_for_fa = query->view({rows, width, num_heads_, head_dim_});
+        auto attn_out_4d = attn_output->view({rows, width, num_heads_, head_dim_});
         const auto kv_window = layer.window_size();
         const auto kv_bound = infinilm::layers::attention::detail::check_kvcache(
             runtime, attn_out_4d, q_for_fa, k_total, v_total, total_sequence_lengths.value(), block_tables.value(),

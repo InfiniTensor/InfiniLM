@@ -1,12 +1,10 @@
 import logging
-
-from infinilm._v4_profile import PROFILE as _v4_profile
-
-if _v4_profile == "dynamic_offset":
-    import os
+import os
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Generator
+
+from infinilm._v4_profile import PROFILE as _v4_profile
 
 if _v4_profile == "dynamic_offset":
     from torch_npu.profiler import ProfilerActivity, profile
@@ -65,6 +63,19 @@ class ModelRunnerOutput:
 class ModelRunner:
     def __init__(self, config: EngineConfig, initialize_processor: bool = True):
         self.config = config
+        self._history_lookup = (
+            not _v4_profile
+            and os.getenv("INFINILM_MARS_NGRAM") == "1"
+            and config.device.lower() == "mars"
+            and config.cache_type == "paged"
+            and config.block_size == 256
+            and config.enable_graph
+            and config.attn_backend == "flash-attn"
+            and config.pipeline_parallel_size == 1
+            and config.draft_model_path is None
+            and not config.enable_prefix_caching
+            and read_hf_config(config.model_path).get("model_type") == "fm9g7b"
+        )
         self._closed = False
         self._nsa_scheduler = None
         if _v4_profile in ("channel_int8", "packed_int4"):
@@ -418,7 +429,12 @@ class ModelRunner:
         kv_connector_output = None
 
         if self.kv_connector is None:
-            sampled_tokens_list = self._model_forward(scheduler_output)
+            if getattr(self, "_history_lookup", False):
+                from .history_lookup import verify_lookup
+
+                sampled_tokens_list = verify_lookup(self, scheduler_output)
+            if not sampled_tokens_list:
+                sampled_tokens_list = self._model_forward(scheduler_output)
         else:
             with self.maybe_get_kv_connector_output(
                 scheduler_output,

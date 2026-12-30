@@ -23,8 +23,8 @@
 #if defined(INFINILM_V4_DYNAMIC_OFFSET)
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #endif
+#include <cstdlib>
 #include <cstring>
 #if defined(INFINILM_V4_DYNAMIC_OFFSET)
 #include <infini/ops.h>
@@ -1174,7 +1174,11 @@ void RankWorker::thread_loop() {
                                 && (!local_args.target_hidden_states || lookup_draft_graph)
                                 && enable_graph_compiling_ && rank_info_.pp_size == 1) {
 #else
-                            if (!local_args.sample_all_positions && enable_graph_compiling_ && rank_info_.pp_size == 1) {
+                            const bool history_graph = local_args.sample_all_positions
+                                                    && rank_info_.device.type() == infinilm::runtime::Device::Type::kMars
+                                                    && dynamic_cast<PagedCompiler *>(compiler_.get()) != nullptr
+                                                    && std::getenv("INFINILM_MARS_NGRAM") != nullptr;
+                            if ((!local_args.sample_all_positions || history_graph) && enable_graph_compiling_ && rank_info_.pp_size == 1) {
 #endif
                                 GraphCompiler::Compiled compiled{nullptr, nullptr};
                                 {

@@ -22,8 +22,8 @@ inline int64_t check_kvcache(Runtime &runtime, const Tensor &out,
         infinilm::execution::detail::check_owner(runtime, t);
     }
     infinilm::execution::detail::check_owner(runtime, alibi);
-    if (q->ndim() != 4 || q->size(1) != 1) {
-        throw std::invalid_argument("MhaKVCache requires single-token decode");
+    if (q->ndim() != 4 || (q->size(1) != 1 && !(q->size(1) == 4 && runtime.device().type() == infinilm::runtime::Device::Type::kMars))) {
+        throw std::invalid_argument("Unsupported MhaKVCache query width");
     }
     if (logical_bound > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
         throw std::invalid_argument("logical KV upper bound exceeds int64 range");
