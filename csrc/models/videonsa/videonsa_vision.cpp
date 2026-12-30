@@ -397,20 +397,22 @@ infinilm::runtime::Tensor VideoNSAVisionModel::gather_rows_(infinilm::runtime::R
                                                             const std::vector<int64_t> &row_order) const {
     const size_t rows = row_order.size();
     const size_t width = hidden_states->size(1);
-    std::vector<int64_t> flat_indices(rows * width);
-    for (size_t r = 0; r < rows; ++r) {
-        const int64_t src_row = row_order[r];
-        for (size_t c = 0; c < width; ++c) {
-            flat_indices[r * width + c] = src_row * static_cast<int64_t>(width) + static_cast<int64_t>(c);
-        }
-    }
-    auto indices = infinilm::runtime::Tensor::empty(runtime, {rows, width}, infinilm::runtime::DataType::kInt64);
-    runtime.memcpyH2D(indices->data(), flat_indices.data(), flat_indices.size() * sizeof(int64_t), false);
     auto contiguous_hidden_states = hidden_states->contiguous(runtime);
-    auto gathered_hidden_states = infinilm::runtime::Tensor::empty(runtime, indices->shape(), contiguous_hidden_states->dtype());
-    infinilm::execution::tensor_checks::take::validate(runtime, gathered_hidden_states, contiguous_hidden_states, indices);
-    infinilm::execution::submit<infini::ops::Take>(runtime, infinilm::execution::RecordingPolicy::DeviceOnly, infini::ops::Take::DefaultConfig(runtime.device().type()), contiguous_hidden_states, indices, gathered_hidden_states);
-    return gathered_hidden_states;
+    if (rows == 0) {
+        return infinilm::runtime::Tensor::empty(runtime, {0, width}, contiguous_hidden_states->dtype());
+    }
+    // Iluvatar currently has no active Take implementation. Each requested row
+    // is contiguous, so concatenating one-row views provides the same gather
+    // semantics while using the active Cat implementation.
+    std::vector<infinilm::runtime::Tensor> row_views;
+    row_views.reserve(rows);
+    for (const int64_t src_row : row_order) {
+        if (src_row < 0 || static_cast<size_t>(src_row) >= contiguous_hidden_states->size(0)) {
+            throw std::out_of_range("VideoNSAVisionModel::gather_rows_ row index out of range");
+        }
+        row_views.push_back(contiguous_hidden_states->narrow({{0, src_row, 1}}));
+    }
+    return infinilm::execution::cat_alloc(runtime, row_views, 0);
 }
 
 infinilm::runtime::Tensor VideoNSAVisionModel::forward(infinilm::runtime::Runtime &runtime,

@@ -28,9 +28,12 @@ protected:
 
     size_t num_experts_per_tok_{0};
     size_t num_experts_{0};
+    size_t num_local_experts_{0};
+    size_t local_expert_start_{0};
     size_t hidden_size_{0};
     size_t intermediate_size_per_partition_{0};
-    int tp_size_{1};
+    size_t expert_tp_rank_{0};
+    size_t expert_tp_size_{1};
 
 private:
     void init_w8a8(infinilm::runtime::Runtime &runtime, int tp_rank);

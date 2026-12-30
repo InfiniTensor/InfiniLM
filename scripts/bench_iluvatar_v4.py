@@ -48,11 +48,14 @@ async def main():
             raise SystemExit("startup timed out")
 
         async def one(p, n, t):
+            # Both vLLM and InfiniLM accept the decoded prompt string.  The
+            # original script sent token-id arrays, which InfiniLM rejects.
+            prompt_text = tok.decode(p, skip_special_tokens=False)
             async with sess.post(
                 url + "/v1/completions",
                 json=dict(
                     model=model,
-                    prompt=p,
+                    prompt=prompt_text,
                     max_tokens=5 if warm else n,
                     temperature=0,
                     top_k=1,

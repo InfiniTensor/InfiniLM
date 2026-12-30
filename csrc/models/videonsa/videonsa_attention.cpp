@@ -139,11 +139,38 @@ infinilm::runtime::Tensor mean_pool_blocks(infinilm::runtime::Runtime &runtime, 
     for (size_t start = 0; start < seq_len; start += block_size) {
         const size_t len = std::min(block_size, seq_len - start);
         auto block = x->narrow({{0, start, len}});
-        const auto pooling_axes = infinilm::execution::tensor_checks::sum::normalized_dim(block, {0});
-        auto pooled = infinilm::runtime::Tensor::empty(runtime, infinilm::execution::tensor_checks::sum::reduced_shape(block, pooling_axes, false), block->dtype());
-        infinilm::execution::tensor_checks::sum::validate(runtime, pooled, block, pooling_axes, false);
-        infinilm::execution::submit<infini::ops::Sum>(runtime, infinilm::execution::RecordingPolicy::DeviceOnly, infini::ops::Sum::DefaultConfig(runtime.device().type()), block, std::optional<std::vector<int64_t>>{std::vector<int64_t>(pooling_axes.begin(), pooling_axes.end())}, false, std::optional<infini::ops::DataType>{}, pooled);
-        blocks.push_back(pooled->unsqueeze(0));
+        auto pooled = block->narrow({{0, 0, 1}})->squeeze(0)->contiguous(runtime);
+        for (size_t row = 1; row < len; ++row) {
+            auto next = block->narrow({{0, row, 1}})->squeeze(0);
+            auto sum = infinilm::runtime::Tensor::empty(runtime, pooled->shape(), pooled->dtype());
+            infinilm::execution::submit<infini::ops::Add>(
+                runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                infini::ops::Add::DefaultConfig(runtime.device().type()), pooled,
+                next, sum);
+            pooled = std::move(sum);
+        }
+        const float scale = 1.0F / static_cast<float>(len);
+        uint16_t scalar_half = 0;
+        uint16_t scalar_bfloat = 0;
+        const void *scalar_ptr = &scale;
+        if (pooled->dtype() == infinilm::runtime::DataType::kFloat16) {
+            scalar_half = f32_to_f16(scale);
+            scalar_ptr = &scalar_half;
+        } else if (pooled->dtype() == infinilm::runtime::DataType::kBFloat16) {
+            scalar_bfloat = f32_to_bf16(scale);
+            scalar_ptr = &scalar_bfloat;
+        }
+        auto host_scalar = infinilm::runtime::Tensor::from_blob(
+            const_cast<void *>(scalar_ptr), {1}, pooled->dtype(),
+            infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
+        auto scalar = infinilm::runtime::Tensor::empty(runtime, {1}, pooled->dtype());
+        scalar->copy_from(runtime, host_scalar);
+        auto mean = infinilm::runtime::Tensor::empty(runtime, pooled->shape(), pooled->dtype());
+        infinilm::execution::submit<infini::ops::Mul>(
+            runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+            infini::ops::Mul::DefaultConfig(runtime.device().type()), pooled,
+            scalar, mean);
+        blocks.push_back(mean->unsqueeze(0));
     }
     if (blocks.size() == 1) {
         return blocks.front();
@@ -219,21 +246,9 @@ infinilm::runtime::Tensor grouped_dense_attention(infinilm::runtime::Runtime &ru
 infinilm::runtime::Tensor expand_head_gate(infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &gate, size_t head_dim) {
     const size_t seq_len = gate->size(1);
     const size_t num_heads = gate->size(2);
-    auto flat_gate = gate->contiguous(runtime)->view({seq_len * num_heads});
-    std::vector<int64_t> expand_indices(seq_len * num_heads * head_dim);
-    for (size_t row = 0; row < seq_len * num_heads; ++row) {
-        for (size_t d = 0; d < head_dim; ++d) {
-            expand_indices[row * head_dim + d] = static_cast<int64_t>(row);
-        }
-    }
-    auto indices = infinilm::runtime::Tensor::empty(runtime, {seq_len, num_heads, head_dim}, infinilm::runtime::DataType::kInt64);
-    auto host = infinilm::runtime::Tensor::from_blob(expand_indices.data(), indices->shape(), indices->dtype(),
-                                                     infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
-    indices->copy_from(runtime, host); // host vector is consumed before returning
-    auto expanded_gate = infinilm::runtime::Tensor::empty(runtime, indices->shape(), flat_gate->dtype());
-    infinilm::execution::tensor_checks::take::validate(runtime, expanded_gate, flat_gate, indices);
-    infinilm::execution::submit<infini::ops::Take>(runtime, infinilm::execution::RecordingPolicy::DeviceOnly, infini::ops::Take::DefaultConfig(runtime.device().type()), flat_gate, indices, expanded_gate);
-    return expanded_gate;
+    auto gate_rows = gate->contiguous(runtime)->view({seq_len, num_heads, 1});
+    std::vector<infinilm::runtime::Tensor> copies(head_dim, gate_rows);
+    return infinilm::execution::cat_alloc(runtime, copies, 2);
 }
 
 std::array<int, 3> read_mrope_section(const std::shared_ptr<infinilm::config::ModelConfig> &model_config) {
@@ -525,10 +540,20 @@ infinilm::runtime::Tensor VideoNSAAttention::forward(const infinilm::runtime::Te
         INFINILM_TRACE_OP(Sigmoid, ops_output);
         gates = std::move(ops_output);
     }
-    const auto gate_sum_axes = infinilm::execution::tensor_checks::sum::normalized_dim(gates, {2});
-    auto gate_sum = infinilm::runtime::Tensor::empty(runtime, infinilm::execution::tensor_checks::sum::reduced_shape(gates, gate_sum_axes, false), gates->dtype());
-    infinilm::execution::tensor_checks::sum::validate(runtime, gate_sum, gates, gate_sum_axes, false);
-    infinilm::execution::submit<infini::ops::Sum>(runtime, infinilm::execution::RecordingPolicy::DeviceOnly, infini::ops::Sum::DefaultConfig(runtime.device().type()), gates, std::optional<std::vector<int64_t>>{std::vector<int64_t>(gate_sum_axes.begin(), gate_sum_axes.end())}, false, std::optional<infini::ops::DataType>{}, gate_sum); // [1, seq, heads]
+    auto gate0 = gates->narrow({{2, 0, 1}})->squeeze(2);
+    auto gate1 = gates->narrow({{2, 1, 1}})->squeeze(2);
+    auto gate2 = gates->narrow({{2, 2, 1}})->squeeze(2);
+    auto gate_sum = infinilm::runtime::Tensor::empty(runtime, gate0->shape(), gate0->dtype());
+    infinilm::execution::submit<infini::ops::Add>(
+        runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+        infini::ops::Add::DefaultConfig(runtime.device().type()), gate0, gate1,
+        gate_sum);
+    auto gate_total = infinilm::runtime::Tensor::empty(runtime, gate_sum->shape(), gate_sum->dtype());
+    infinilm::execution::submit<infini::ops::Add>(
+        runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+        infini::ops::Add::DefaultConfig(runtime.device().type()), gate_sum, gate2,
+        gate_total);
+    gate_sum = std::move(gate_total); // [1, seq, heads]
     auto gate_expanded = expand_head_gate(runtime, gate_sum, head_dim_);
     {
         auto ops_output = infinilm::runtime::Tensor::empty(runtime, nsa_heads->shape(), nsa_heads->dtype());
