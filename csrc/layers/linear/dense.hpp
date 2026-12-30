@@ -102,10 +102,17 @@ inline infinilm::runtime::Tensor dense_projection_nz(
     const auto input_view = input->view({rows, weight->size(0)});
     const auto output_view = output->view({rows, weight->size(1)});
     const auto device = runtime.device().type();
+#if defined(INFINI_OPS_HAS_MATMUL_WEIGHT_NZ)
     infinilm::execution::submit<infini::ops::MatmulWeightNz>(
         runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
         infini::ops::MatmulWeightNz::DefaultConfig(device), input_view, weight, output_view);
     INFINILM_TRACE_OP(MatmulWeightNz, output_view);
+#else
+    (void)input_view;
+    (void)weight;
+    (void)output_view;
+    throw std::runtime_error("MatmulWeightNz is not available in this InfiniOps build");
+#endif
     if (alpha != 1.0F) {
         auto scale = infinilm::runtime::Tensor::empty(runtime, shape, dtype);
         infinilm::execution::submit<infini::ops::Fill>(

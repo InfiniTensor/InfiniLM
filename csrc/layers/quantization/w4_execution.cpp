@@ -45,12 +45,16 @@ Tensor W4Execution::forward(Runtime &runtime, const Tensor &input, bool has_bias
         const size_t m = a->numel() / k_;
         const auto out_view = output->view({m, n_});
         const auto a_view = a->view({m, k_});
+#if defined(INFINI_OPS_HAS_W4_MARLIN_GEMM)
         infinilm::execution::submit<infini::ops::W4MarlinGemm>(
             runtime, infinilm::execution::RecordingPolicy::HostOnly,
             infini::ops::Config::Automatic(), a_view, weight_, scales_, zeros_,
             gidx_, perm_, has_bias ? bias_ : empty_bias_,
             static_cast<int64_t>(scheme_), static_cast<int64_t>(group_), full_, alpha, out_view);
         return output;
+#else
+        throw std::runtime_error("W4MarlinGemm is not available in this InfiniOps build");
+#endif
     } catch (...) {
         w4_detail::drain_or_terminate(runtime);
         throw;

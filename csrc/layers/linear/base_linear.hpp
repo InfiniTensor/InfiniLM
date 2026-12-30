@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdio>
+
 #include "../../weights/weights.hpp"
 #include "../quantization/quantization.hpp"
 #include "../quantization/w4_execution.hpp"
@@ -12,6 +14,7 @@ using infinilm::weights::Weight;
 
 class BaseLinear : public infinilm::weights::ModelWeights {
 protected:
+    bool skip_weight_ = false;
     infinilm::runtime::Device device_;
 
 public:
@@ -21,7 +24,7 @@ public:
                bool bias = true,
                const infinilm::runtime::DataType &dtype = infinilm::runtime::DataType::kFloat32,
                int split_dim = -1, int tp_rank = 0, int tp_size = 1,
-               int tp_num_heads = -1);
+               int tp_num_heads = -1, bool skip_weight = false);
 
     // Forward pass: output = input @ weight.T + bias
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor &input) const;
@@ -41,6 +44,32 @@ public:
 
     // Accessors for parameters (backward compatible)
     infinilm::runtime::Tensor weight() const;
+
+    // Tied heads: one-shot flag storage.  Declared before its users.
+    static bool &skip_next_weight() {
+        static bool flag = false;
+        return flag;
+    }
+
+    // Tied heads: arm a one-shot flag so the NEXT BaseLinear construction
+    // skips its "weight" allocation.  Used by Gemma4's tied lm_head, whose
+    // private 1.88 GiB matrix does not fit beside the real weights.
+    static void arm_skip_next_weight() { skip_next_weight() = true; }
+
+    // Tied heads: skip allocating "weight" at construction time.
+    void set_skip_weight(bool v) { skip_weight_ = v; }
+
+    // Tied heads: replace this layer's "weight" with an existing tensor so the
+    // layer shares another module's storage instead of holding a private copy.
+    // Used by Gemma4, whose lm_head is tied to embed_tokens; a private
+    // vocab-sized matrix does not fit next to the 22.28 GiB of real weights on
+    // a 32 GiB device.
+    void tie_weight(const infinilm::runtime::Tensor &shared) {
+        this->bind_derived_weight("weight", shared);
+        // compute_linear() reads bound_params_, not local_weights_, so the tie
+        // must update both or the head forwards with no weight.
+        bound_params_["weight"] = shared;
+    }
     infinilm::runtime::Tensor bias() const;
 
     std::shared_ptr<infinilm::quantization::BaseQuantization> get_quantization() const { return quantization_; }

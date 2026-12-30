@@ -34,6 +34,7 @@ void KVQuantUtils::quantize(
         throw std::invalid_argument("unsupported KV quantization algorithm");
     }
     validate_kv(runtime, k, v, k_scale, v_scale);
+#if defined(INFINI_OPS_HAS_PER_TENSOR_QUANT_I8)
     auto k_quant = infinilm::runtime::Tensor::strided_empty(
         runtime, k->shape(), k->strides(), infinilm::runtime::DataType::kInt8);
     execution::submit<infini::ops::PerTensorQuantI8>(
@@ -50,6 +51,9 @@ void KVQuantUtils::quantize(
     INFINILM_TRACE_OP(PerTensorQuantI8, v);
     k = std::move(k_quant);
     v = std::move(v_quant);
+#else
+    throw std::runtime_error("PerTensorQuantI8 is not available in this InfiniOps build");
+#endif
 }
 
 void KVQuantUtils::dequantize(
@@ -72,6 +76,7 @@ void KVQuantUtils::dequantize(
     if (!reference || reference->device() != runtime.device()) {
         throw std::invalid_argument("KV dequantization reference must belong to Runtime device");
     }
+#if defined(INFINI_OPS_HAS_PER_TENSOR_DEQUANT_I8)
     auto k_dequant = infinilm::runtime::Tensor::strided_empty(
         runtime, k->shape(), k->strides(), reference->dtype());
     auto v_dequant = infinilm::runtime::Tensor::strided_empty(
@@ -90,6 +95,9 @@ void KVQuantUtils::dequantize(
 
     k = std::move(k_dequant);
     v = std::move(v_dequant);
+#else
+    throw std::runtime_error("PerTensorDequantI8 is not available in this InfiniOps build");
+#endif
 }
 
 } // namespace infinilm

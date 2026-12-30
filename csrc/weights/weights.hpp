@@ -97,6 +97,16 @@ public:
     // Model traversal visits bound children first; hooks do not revisit them.
     virtual void process_weights_after_loading(Runtime &, bool) {}
 
+    // Mark an already-bound local weight as not required from the checkpoint.
+    // Used for tied heads whose weight is filled from another weight after load
+    // (e.g. Gemma4 lm_head tied to embed_tokens).
+    void mark_weight_optional(const std::string &name) {
+        auto it = local_weights_.find(name);
+        if (it != local_weights_.end()) {
+            it->second.checkpoint_required_ = false;
+        }
+    }
+
 protected:
     Tensor bind_weight(const std::string &name, Weight weight);
     Tensor bind_derived_weight(const std::string &name, Weight weight) {

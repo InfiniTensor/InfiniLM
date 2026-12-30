@@ -886,6 +886,63 @@ def _remap_mamba(state_dict, config=None, *, defer_tie=False):
     return remapped
 
 
+def _remap_gemma4_unified(state_dict, config=None, *, defer_tie=False):
+    """Adapt HF Gemma4Unified weights to the InfiniLM C++ module layout.
+
+    Mirrors the rules verified token-for-token against HF on both C550 (Mars) and
+    RTX 5090 (CUDA):
+
+    * RMSNorm weights are used RAW.  Gemma4UnifiedRMSNorm multiplies directly by
+      ``weight`` (HF initialises it to ones), so there is no Gemma-3-style +1.
+    * ``embed_tokens`` is pre-scaled by sqrt(hidden_size) at load time (the C++
+      embedding layer uses the table directly), while the tied ``lm_head`` must
+      read the RAW, unscaled embedding matrix -- pre-scaling the shared matrix
+      would saturate the logits through final_logit_softcapping.
+    * ``v_norm`` and ``embedding_pre_projection_norm`` are scale-free norms: keep
+      their (all-ones) weights untouched.
+    * ``lm_head.weight`` is tied to the unscaled ``embed_tokens.weight``.
+    """
+    hidden = None
+    if isinstance(config, dict):
+        text_config = config.get("text_config", config)
+        if isinstance(text_config, dict):
+            hidden = text_config.get("hidden_size")
+    factor = math.sqrt(hidden) if isinstance(hidden, (int, float)) and hidden else None
+
+    embed_keys = (
+        "model.language_model.embed_tokens.weight",
+        "model.embed_tokens.weight",
+    )
+    remapped = {}
+    unscaled_embed = None
+    for key, tensor in state_dict.items():
+        new_key = key
+
+        # HF stores the text backbone under model.language_model.*; the C++
+        # layout keeps the same prefix, so only the head needs re-homing.
+        if new_key == "lm_head.weight":
+            # Tied: resolved below so the tie always wins over a stray copy.
+            continue
+
+        if defer_tie and new_key in remapped:
+            raise ValueError(f"Gemma4Unified weight remap collision: {new_key}")
+        if new_key in embed_keys and factor is not None:
+            unscaled_embed = tensor
+            remapped[new_key] = tensor * factor
+        else:
+            remapped[new_key] = tensor
+
+    if not defer_tie and _declares_tied_embeddings(config):
+        emb_key = "model.language_model.embed_tokens.weight"
+        if "lm_head.weight" not in remapped:
+            if unscaled_embed is not None:
+                remapped["lm_head.weight"] = unscaled_embed
+            elif emb_key in remapped:
+                remapped["lm_head.weight"] = remapped[emb_key]
+
+    return remapped
+
+
 def _remap_videonsa(state_dict, config=None):
     """Adapt VideoNSA/Qwen2.5-VL weights to the InfiniLM C++ module layout."""
     key = "visual.patch_embed.proj.weight"
@@ -1347,4 +1404,5 @@ _WEIGHT_REMAPPER = {
     "clover_moe": _remap_clover_moe,
     "qwen3_next": _remap_qwen3_next,
     "kimi_k3": _remap_kimi_k3,
+    "gemma4_unified": _remap_gemma4_unified,
 }
