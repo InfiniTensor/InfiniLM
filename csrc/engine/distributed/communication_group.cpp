@@ -326,10 +326,7 @@ void allgather_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor o
     requireCommunicator(communicator);
     const auto dtype = cclDataType(input->dtype());
     const auto count = input->numel();
-    using Type = infinilm::runtime::Device::Type;
-    const auto type = runtime.device().type();
-    const bool capture_safe = type == Type::kCambricon || type == Type::kIluvatar || type == Type::kHygon;
-    submitCollective(runtime, output, input, capture_safe,
+    submitCollective(runtime, output, input, true,
                      [count, dtype, communicator](const void *src, void *dst, void *stream) {
                          return infinicclAllGather(src, dst, count, dtype, communicator, stream);
                      });

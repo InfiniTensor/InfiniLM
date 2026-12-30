@@ -28,8 +28,7 @@ void copy_paged_graph_inputs(Runtime &runtime, Submit submit) {
     runtime.syncStream();
 }
 
-// One decode token per request, each in a different physical block. Never let
-// concurrent warmup requests write the same slot. Unused table entries are -1.
+// Give each warmup request its own physical block. Unused entries are -1.
 inline void initialize_paged_prepare_metadata(
     infinilm::runtime::Runtime &runtime,
     infinilm::runtime::Tensor blocks,
