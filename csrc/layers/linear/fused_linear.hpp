@@ -57,7 +57,7 @@ public:
     std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor,
                infinilm::runtime::Tensor, infinilm::runtime::Tensor>
     forward_split_with_qk(infinilm::runtime::Runtime &runtime,
-                          infinilm::runtime::Tensor &input);
+                          infinilm::runtime::Tensor &input, bool defer_bias = false);
 
     bool has_q_bias() const;
     bool has_k_bias() const;

@@ -1,3 +1,6 @@
+#if defined(WITH_MARS) && !defined(INFINI_INTERNAL_V4)
+#define INFINI_INTERNAL_V4 1
+#endif
 #include "attention.hpp"
 #include "../../execution/submit.hpp"
 #include "../../global_state/forward_context.hpp"
@@ -6,6 +9,12 @@
 #include "../moe/ep/ep_config.hpp"
 #include "../rotary_embedding/rotary_embedding.hpp"
 #include "runtime/utils.hpp"
+#include <cstdlib>
+#include <string_view>
+#if defined(WITH_MARS) && __has_include(<base/fused_bias_rope_cache.h>)
+#include <base/fused_bias_rope_cache.h>
+#define INFINILM_HAS_MARS_BIAS_ROPE_CACHE 1
+#endif
 #include <exception>
 #include <limits>
 
@@ -198,8 +207,33 @@ infinilm::runtime::Tensor Attention::forward_paged_(const infinilm::runtime::Ten
     // Only support batchsize==1, all requests should be flattened along seqlen dimension
     ASSERT_EQ(batch_size, 1);
 
+    bool defer_bias = false;
+#ifdef INFINILM_HAS_MARS_BIAS_ROPE_CACHE
+    using Store = infini::ops::FusedBiasRopeCache;
+    auto &runtime = *forward_context.runtime;
+    const auto &meta = forward_context.attn_metadata;
+    const auto *opt = std::getenv("INFINILM_MARS_BIAS_ROPE_CACHE");
+    defer_bias = opt && std::string_view(opt) == "1"
+              && runtime.device().type() == infinilm::runtime::Device::Type::kMars
+              && hidden_states->dtype() == infinilm::runtime::DataType::kBFloat16
+              && qkv_proj_->has_bias() && qkv_proj_->get_quantization()->get_quant_scheme() == infinilm::quantization::QuantScheme::NONE
+              && attn_->uses_flash() && head_dim_ == 128 && num_attention_heads_ == num_key_value_heads_
+              && rotary_emb_->rotary_dim() == 128 && rotary_emb_->dtype() == hidden_states->dtype()
+              && rotary_emb_->algo() == infinilm::layers::RoPE::Algo::GPT_NEOX
+              && !rotary_emb_->mrope_section().has_value() && rotary_emb_->packed_cos_sin_cache()
+              && position_ids->dtype() == infinilm::runtime::DataType::kInt64 && position_ids->is_contiguous()
+              && position_ids->numel() == seq_len && seq_len > 0
+              && meta.total_sequence_lengths && *meta.total_sequence_lengths && seq_len == meta.total_sequence_lengths.value()->numel()
+              && meta.slot_mapping && *meta.slot_mapping && meta.slot_mapping.value()->is_contiguous()
+              && meta.slot_mapping.value()->dtype() == infinilm::runtime::DataType::kInt64 && meta.slot_mapping.value()->ndim() == 1
+              && meta.slot_mapping.value()->numel() == seq_len && layer_idx_ < forward_context.kv_cache_vec.size()
+              && forward_context.kv_cache_vec[layer_idx_] && forward_context.kv_cache_vec[layer_idx_]->is_contiguous()
+              && forward_context.kv_cache_vec[layer_idx_]->dtype() == hidden_states->dtype()
+              && !Store::active_implementation_indices(runtime.device().type()).empty();
+#endif
+
     // 1. Project Q, K, V
-    auto [q, k, v, qk] = qkv_proj_->forward_split_with_qk(*forward_context.runtime, hidden_states_mutable);
+    auto [q, k, v, qk] = qkv_proj_->forward_split_with_qk(*forward_context.runtime, hidden_states_mutable, defer_bias);
 
     // 2. Reshape for multi-head attention
     auto q_reshaped = q->view({seq_len, num_attention_heads_, head_dim_});
@@ -221,6 +255,17 @@ infinilm::runtime::Tensor Attention::forward_paged_(const infinilm::runtime::Ten
         throw std::runtime_error("Unexpected position_ids shape");
     }
 
+#ifdef INFINILM_HAS_MARS_BIAS_ROPE_CACHE
+    if (defer_bias) {
+        auto update = [&](const auto &kc, const auto &vc, const auto &slots) {
+            infinilm::execution::submit<Store>(runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                                               Store::DefaultConfig(runtime.device().type()), q_reshaped, k_reshaped, v_reshaped,
+                                               qkv_proj_->bias(), pos_ids_for_rope, rotary_emb_->packed_cos_sin_cache(), slots, kc, vc);
+        };
+        auto out = attn_->forward(q_reshaped, k_reshaped, v_reshaped, forward_context, update);
+        return o_proj_->forward(runtime, out);
+    }
+#endif
     rotary_emb_->forward(*forward_context.runtime, qk_reshaped, pos_ids_for_rope, true);
 
     // 5. Attn Backend calculate

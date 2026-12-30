@@ -7,6 +7,7 @@
 
 #include "../../engine/distributed/communication_group.hpp"
 #include "../../models/infinilm_model.hpp"
+#include "../linear/dense.hpp"
 #include "../linear/linear.hpp"
 #include "runtime/device.hpp"
 #include <cstdint>
@@ -33,6 +34,16 @@ inline std::optional<infinilm::runtime::DataType> prepare_lm_head_output_dtype(
     }
     return linear::prepare_lm_head_output_dtype(device, weight_dtype, requested_output_dtype);
 }
+
+// Keep vocabulary rows contiguous so a local slice can be projected
+// without copying, while a single request can use the complete head.
+class RowMajorHead final : public linear::ReplicatedLinear {
+public:
+    using infinilm::nn::Linear::Linear;
+    void process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool) override {
+        infinilm::nn::Linear::process_weights_after_loading(runtime, false);
+    }
+};
 
 template <typename Model, typename = void>
 struct KvOnlyPrepareCapability : std::false_type {};
@@ -81,14 +92,21 @@ public:
                 const auto *tp_head = std::getenv("INFINILM_MARS_TP_HEAD");
                 if (runtime.device().type() == infinilm::runtime::Device::Type::kMars
                     && tp_head && std::string(tp_head) == "1"
-                    && model_config->get_config_json().value("model_type", std::string{}) == "qwen3_moe"
+                    && (model_config->get_config_json().value("model_type", std::string{}) == "qwen3_moe"
+                        || model_config->get_config_json().value("model_type", std::string{}) == "fm9g7b")
                     && dtype == infinilm::runtime::DataType::kBFloat16 && !head_output_dtype
                     && rank_info.tp_size == 8 && rank_info.comm && vocab_size % 8 == 0
                     && !model_config->get_config_json().value("tie_word_embeddings", false)) {
                     vocab_comm_ = rank_info.comm;
                     vocab_parts_ = rank_info.tp_size;
-                    lm_head_ = this->bind_child("lm_head", std::make_shared<linear::ColumnParallelLinear>(
-                                                               runtime, hidden_size, vocab_size, false, dtype, rank_info.tp_rank, rank_info.tp_size));
+                    if (model_config->get_config_json().value("model_type", std::string{}) == "fm9g7b") {
+                        local_vocab_offset_ = rank_info.tp_rank * (vocab_size / vocab_parts_);
+                        lm_head_ = this->bind_child("lm_head", std::make_shared<detail::RowMajorHead>(
+                                                                   runtime, hidden_size, vocab_size, false, dtype, head_output_dtype));
+                    } else {
+                        lm_head_ = this->bind_child("lm_head", std::make_shared<linear::ColumnParallelLinear>(
+                                                                   runtime, hidden_size, vocab_size, false, dtype, rank_info.tp_rank, rank_info.tp_size));
+                    }
                 } else {
                     lm_head_ = this->bind_child("lm_head", std::make_shared<infinilm::layers::linear::ReplicatedLinear>(runtime, hidden_size, vocab_size, false, dtype, head_output_dtype));
                 }
@@ -175,13 +193,18 @@ protected:
 private:
     infinicclComm_t vocab_comm_{nullptr};
     size_t vocab_parts_{1};
+    std::optional<size_t> local_vocab_offset_;
 
     infinilm::runtime::Tensor project_logits(infinilm::runtime::Runtime &runtime,
                                              infinilm::runtime::Tensor &input) const {
-        auto local = lm_head_->forward(runtime, input);
-        if (vocab_parts_ == 1) {
-            return local;
+        if (vocab_parts_ == 1 || (local_vocab_offset_ && input->numel() == lm_head_->in_features())) {
+            return lm_head_->forward(runtime, input);
         }
+        auto local = local_vocab_offset_
+                       ? linear::dense_projection(runtime, input->contiguous(runtime),
+                                                  lm_head_->weight()->narrow({{0, *local_vocab_offset_, lm_head_->out_features() / vocab_parts_}}),
+                                                  std::nullopt, lm_head_->alpha())
+                       : lm_head_->forward(runtime, input);
         // AllGather produces rank-major shards. Restore row-major full vocabulary
         // logits before any sampler or logits consumer sees the result.
         auto shape = local->shape();
