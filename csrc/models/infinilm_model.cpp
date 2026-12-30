@@ -9,9 +9,11 @@
 #include "../utils.hpp"
 #include "../weights/weights.hpp"
 #include "runtime/runtime.hpp"
+#include <cstdlib>
 #include <exception>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_set>
 
 #include "../parallel/topology.hpp"
@@ -133,6 +135,17 @@ std::vector<infinilm::runtime::Tensor> InfinilmModel::default_allocate_kv_cache_
                     dtype,
                     *paged_kv_cache_config);
                 kv_cache_vec[layer_idx] = kv_cache;
+                // Change only physical strides. Cache users retain the logical
+                // [K/V, blocks, tokens, heads, dim] shape, including prefill.
+                const auto *head_major = std::getenv("INFINILM_MARS_HEAD_MAJOR_KV");
+                if (head_major && std::string_view(head_major) == "1"
+                    && runtime.device().type() == infinilm::runtime::Device::Type::kMars
+                    && attention_backend == backends::AttentionBackend::FLASH_ATTN
+                    && text_config->get_config_json().value("model_type", std::string{}) == "fm9g7b"
+                    && dtype == infinilm::runtime::DataType::kBFloat16 && head_dim == 128 && kv_cache->size(2) == 256) {
+                    kv_cache_vec[layer_idx] = kv_cache->view({2, kv_cache->size(1), kv_cache->size(3), kv_cache->size(2), head_dim})
+                                                  ->permute({0, 1, 3, 2, 4});
+                }
             }
             runtime.syncStream();
             break;

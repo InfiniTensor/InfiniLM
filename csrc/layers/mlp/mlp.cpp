@@ -2,12 +2,73 @@
 #include "../../global_state/global_state.hpp"
 #include "../../weights/weights.hpp"
 #include "../moe/ep/ep_config.hpp"
+#include "../quantization/none_quantization.hpp"
 #include "fused_activation.hpp"
 #include "runtime/runtime.hpp"
+#include <cstdlib>
 #include <exception>
 #include <limits>
+#include <string_view>
 
 namespace infinilm::layers::mlp {
+
+namespace {
+// Each TP shard retains all of its channels. Pad gate and up independently
+// so the packed SiLU split and the down projection share the same stride.
+class MarsAlignedMLP final : public quantization::NoneQuantization {
+    static constexpr size_t width = 3696;
+    static constexpr size_t aligned = 3712;
+
+public:
+    std::shared_ptr<quantization::BaseQuantization> process_weights_after_loading(
+        runtime::Runtime &rt, quantization::ParamsMap &params, bool transpose, int dim) const override {
+        if (!transpose) {
+            return nullptr;
+        }
+        const auto source = params.at("weight");
+        const bool gate = dim == 0;
+        const auto expected = gate ? runtime::Shape{2 * width, 8192} : runtime::Shape{8192, width};
+        if ((dim != 0 && dim != 1) || source->shape() != expected || source->device() != rt.device()) {
+            throw std::invalid_argument("Unexpected Mars MLP shard");
+        }
+        const auto shape = gate ? runtime::Shape{2 * aligned, 8192} : runtime::Shape{8192, aligned};
+        auto padded = runtime::Tensor::empty_parameter(rt, shape, source->dtype());
+        try {
+            rt.setDeviceMemoryAsync(padded->data(), 0, padded->nbytes(), rt.stream());
+            if (!gate) {
+                // Keep [out, in] for the row projection on Mars.
+                padded->narrow({{1, 0, width}})->copy_from(rt, source);
+                params.at("weight") = padded;
+                return std::const_pointer_cast<quantization::BaseQuantization>(shared_from_this());
+            }
+            for (size_t i = 0; i < 2; ++i) {
+                padded->narrow({{0, i * aligned, width}})->copy_from(rt, source->narrow({{0, i * width, width}}));
+            }
+            params.at("weight") = padded;
+            auto result = NoneQuantization::process_weights_after_loading(rt, params, true, dim);
+            rt.syncStream(); // Transpose consumed the temporary padded source.
+            return result;
+        } catch (...) {
+            try {
+                rt.syncStream();
+            } catch (...) { std::terminate(); }
+            throw;
+        }
+    }
+
+    std::vector<quantization::SplitParam> split_params(
+        const std::unordered_map<std::string, weights::Weight> &params,
+        const std::vector<quantization::SplitInfo> &splits,
+        int dim, int rank, int size, int heads) const override {
+        auto logical = splits;
+        // Before load the source is unpadded. Published views exclude both tails.
+        if (dim == 0 && params.at("weight")->size(1) == 2 * aligned) {
+            logical.at(1).start = aligned;
+        }
+        return NoneQuantization::split_params(params, logical, dim, rank, size, heads);
+    }
+};
+} // namespace
 
 MLP::MLP(infinilm::runtime::Runtime &runtime, std::shared_ptr<config::ModelConfig> model_config,
          size_t layer_idx, const engine::distributed::RankInfo &rank_info,
@@ -38,6 +99,15 @@ MLP::MLP(infinilm::runtime::Runtime &runtime, std::shared_ptr<config::ModelConfi
     }
     use_bias_ = model_config->get_or<bool>("mlp_bias", false);
     auto quantization_method = model_config->get_quantization_method();
+    const auto *align = std::getenv("INFINILM_MARS_ALIGN_MLP");
+    if (align && std::string_view(align) == "1"
+        && runtime.device().type() == infinilm::runtime::Device::Type::kMars
+        && model_config->get_or<std::string>("model_type", "") == "fm9g7b"
+        && dtype == infinilm::runtime::DataType::kBFloat16 && !use_bias_
+        && rank_info.tp_size == 8 && hidden_size_ == 8192 && intermediate_size_ == 3696 * 8
+        && quantization_method && quantization_method->get_quant_scheme() == quantization::QuantScheme::NONE) {
+        quantization_method = std::make_shared<MarsAlignedMLP>();
+    }
     try {
         auto register_fn = [this](const std::string &n, infinilm::weights::Weight p) { this->bind_weight(n, std::move(p)); };
         // Failed GateUp construction drains its own still-live BaseLinear parameters before returning an error.

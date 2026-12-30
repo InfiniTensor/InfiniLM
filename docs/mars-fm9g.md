@@ -1,0 +1,69 @@
+# FM9G 70B on Mars X203
+
+Use the original BF16 checkpoint for InfiniLM. The qwen2 conversion is for
+vLLM. Compare the tensor names, shapes, dtypes and values before timing a
+new conversion. Run one engine at a time with eight free devices on one
+host. Keep the BF16 and W8A8 results separate.
+
+## Build and runtime
+
+Follow the [Mars build](mars-qwen235.md#runtime) with the pinned submodules.
+Use `scripts/configs/infiniops_ops_mars_fm9g.json` in InfiniOps for
+`INFINI_OPS_OPS`. Rebuild InfiniLM against the installed headers.
+With a Mars HPCC toolchain and the InfiniLM Python package on the path,
+use the following settings before engine construction.
+
+```bash
+unset INFINILM_MARS_NGRAM INFINILM_MARS_QK_CACHE INFINIOPS_MARS_GROUPED_DECODE
+unset HCCL_FC_MAX_BLOCKS
+export INFINIOPS_MARS_SPLIT_KV=1
+export INFINILM_GRAPH_BATCH_SIZES=1,4,8,16
+export INFINILM_GRAPH_MAX_BLOCKS_PER_REQUEST=32
+export INFINILM_MAX_NUM_BATCHED_TOKENS=3840
+export INFINILM_WEIGHT_READ_MODE=buffered INFINILM_PREFILL_BURST_LIMIT=64
+export INFINILM_MARS_BATCH_UPLOAD=1
+export INFINILM_MARS_TP_EMBEDDING=1
+export INFINILM_MARS_TP_HEAD=1 INFINILM_MARS_BIAS_ROPE_CACHE=1
+export INFINILM_MARS_HEAD_MAJOR_KV=1 INFINILM_MARS_ALIGN_MLP=1
+```
+
+Use TP8, BF16, paged FlashAttention, graph mode, pre-transposed dense
+weights, 512 pages of 256 positions, max batch 16, max cache length 8192,
+max output 4096, chunked prefill 3840 and disabled prefix caching.
+The prefill budget packs three 1024-token slices or a full 3840-token
+chunk. Keep each request within its own context limit.
+
+The head-major switch stores each 256-token page in head order while
+keeping the logical shape and slot IDs unchanged. Prepare backs up and
+restores the same logical slots. Fused decode rounds the bias addition
+before rotation. For TP8 BF16 without MLP bias, the alignment switch
+pads each 3696-channel gate and up shard with 16 zero channels. The
+down projection receives the same padding on its input axis and keeps
+its row-major weights. Disable each switch by unsetting it before model
+construction.
+
+## W8A8
+
+```bash
+python scripts/quantize_fm9g_w8a8.py "$BF16_DIRECTORY" "$NEW_W8A8_DIRECTORY"
+```
+
+The converter expects a single PyTorch checkpoint and a new destination.
+Use a CPU host with enough memory for all original weights and conversion
+buffers. Keep the BF16 KV cache, embedding and output head. For the
+initial quantized configuration, unset `INFINILM_MARS_TP_HEAD`,
+`INFINILM_MARS_ALIGN_MLP`, `INFINILM_MARS_HEAD_MAJOR_KV` and
+`INFINILM_MARS_BIAS_ROPE_CACHE` and disable pre-transposition. Verify
+per-channel weight scales, dynamic per-token quantization and graph
+replay using the [dense operator checks](../third_party/InfiniCore/submodules/InfiniOps/tests/native/mars_dense/README.md).
+
+## Offline checks
+
+Use the same seed and token IDs for both engines. Warm up with 3840
+positions and a 4 × 128 batch before recording 16 × 128, 4 × 1024,
+4 × 4096, 16 × 1024 and 16 × 4096. Each length applies independently
+to prompt and completion. Use greedy decoding with EOS ignored and
+no speculative decoding. Count only delivered output tokens. Validate
+each request and include prefill, scheduling, decode and final output
+collection. Check normal chat separately with EOS enabled. Keep graph
+traces outside the timed region.

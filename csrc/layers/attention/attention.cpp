@@ -2,6 +2,7 @@
 #define INFINI_INTERNAL_V4 1
 #endif
 #include "attention.hpp"
+#include "../../execution/paged_cache_checks.hpp"
 #include "../../execution/submit.hpp"
 #include "../../global_state/forward_context.hpp"
 #include "../../utils.hpp"
@@ -227,7 +228,9 @@ infinilm::runtime::Tensor Attention::forward_paged_(const infinilm::runtime::Ten
               && meta.slot_mapping && *meta.slot_mapping && meta.slot_mapping.value()->is_contiguous()
               && meta.slot_mapping.value()->dtype() == infinilm::runtime::DataType::kInt64 && meta.slot_mapping.value()->ndim() == 1
               && meta.slot_mapping.value()->numel() == seq_len && layer_idx_ < forward_context.kv_cache_vec.size()
-              && forward_context.kv_cache_vec[layer_idx_] && forward_context.kv_cache_vec[layer_idx_]->is_contiguous()
+              && forward_context.kv_cache_vec[layer_idx_]
+              && (forward_context.kv_cache_vec[layer_idx_]->is_contiguous()
+                  || infinilm::execution::paged_cache_checks::mars_head_major(forward_context.kv_cache_vec[layer_idx_]))
               && forward_context.kv_cache_vec[layer_idx_]->dtype() == hidden_states->dtype()
               && !Store::active_implementation_indices(runtime.device().type()).empty();
 #endif

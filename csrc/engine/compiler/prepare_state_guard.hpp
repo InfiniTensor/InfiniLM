@@ -1,4 +1,5 @@
 #pragma once
+#include "../../execution/paged_cache_checks.hpp"
 #include "../../execution/submit.hpp"
 
 #include "../../global_state/forward_context.hpp"
@@ -88,7 +89,8 @@ inline std::vector<infinilm::runtime::Tensor> paged_prepare_views(
                               && cache->size(1) >= token_count
                               && cache->size(0) * cache->size(1) == physical_blocks * block_size;
 #endif
-        if (cache->device() != runtime.device() || !cache->is_contiguous()
+        if (cache->device() != runtime.device()
+            || (!cache->is_contiguous() && !infinilm::execution::paged_cache_checks::mars_head_major(cache))
 #if defined(INFINILM_V4_DYNAMIC_OFFSET)
             || (!ordinary_kv && !paged_state)) {
 #else
@@ -96,7 +98,7 @@ inline std::vector<infinilm::runtime::Tensor> paged_prepare_views(
             || cache->size(1) != num_blocks || cache->size(2) != block_size
             || cache->size(3) == 0 || cache->size(4) == 0) {
 #endif
-            throw std::invalid_argument("paged prepare requires ordinary contiguous KV caches");
+            throw std::invalid_argument("paged prepare requires contiguous KV caches or a supported Mars head-major layout");
         }
         ++active_layers;
     }
