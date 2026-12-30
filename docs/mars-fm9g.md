@@ -77,6 +77,13 @@ Read the original checkpoint for conversion or export. Both large and
 small projections restore the original BF16 operands before multiplication.
 To compare the two layouts, unset `INFINILM_MARS_COMPACT_BF16` and reload.
 
+For four or 16 input rows, compact QKV uses 12 waves per 16 output
+channels. The compact gate/up projection partitions the input channels
+into four parts for four rows and two parts for 16 rows. Each part
+writes FP32 partial sums into stream scratch. A separate reduction
+rounds the combined sum to BF16 once. The order of FP32 additions can
+change compared with the single-part kernel.
+
 ## W8A8
 
 ```bash
