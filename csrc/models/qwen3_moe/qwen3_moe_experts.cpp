@@ -19,7 +19,12 @@ Qwen3MoeExperts::Qwen3MoeExperts(infinilm::runtime::Runtime &runtime, std::share
     models::validate_runtime_construction(model_config, runtime, rank_info);
     try {
 
-        const auto &dtype = model_config->get_dtype();
+        using infinilm::runtime::DataType;
+        const bool w8a8 = model_config->get_quant_scheme() == quantization::QuantScheme::COMPRESSED_TENSOR_W8A8I8;
+        if (w8a8 && (runtime.device().type() != infinilm::runtime::Device::Type::kHygon || ep_config.backend != layers::moe::EPBackend::Disabled || model_config->get_dtype() != DataType::kBFloat16)) {
+            throw std::invalid_argument("Qwen3MoE W8A8 requires Hygon, BF16 activations and TP expert placement");
+        }
+        const auto dtype = w8a8 ? DataType::kInt8 : model_config->get_dtype();
         const int tp_rank = rank_info.tp_rank;
         tp_size_ = rank_info.tp_size;
 
@@ -36,6 +41,13 @@ Qwen3MoeExperts::Qwen3MoeExperts(infinilm::runtime::Runtime &runtime, std::share
         this->bind_derived_weight("w1", w1_);
         w2_ = infinilm::weights::Weight(runtime, {num_experts_, hidden_size_, intermediate_size_per_partition_}, dtype);
         this->bind_derived_weight("w2", w2_);
+
+        if (w8a8) {
+            gate_up_scale_ = infinilm::weights::Weight(runtime, {num_experts_, 2 * intermediate_size_per_partition_, 1}, DataType::kFloat32);
+            down_scale_ = infinilm::weights::Weight(runtime, {num_experts_, hidden_size_, 1}, DataType::kFloat32);
+            this->bind_derived_weight("gate_up_scale", gate_up_scale_);
+            this->bind_derived_weight("down_scale", down_scale_);
+        }
 
         for (size_t expert = 0; expert < num_experts_; ++expert) {
             auto gate_weight = w1_
@@ -58,6 +70,17 @@ Qwen3MoeExperts::Qwen3MoeExperts(infinilm::runtime::Runtime &runtime, std::share
             this->bind_weight(
                 prefix + "down_proj.weight",
                 infinilm::weights::Weight(down_weight, 1, tp_rank, tp_size_));
+            if (w8a8) {
+                // Gate and up are column-parallel. Down splits its inputs, so
+                // every rank needs the full vector of per-output scales.
+                const auto width = intermediate_size_per_partition_;
+                auto gate = gate_up_scale_->narrow({{0, expert, 1}, {1, 0, width}})->squeeze(0);
+                auto up = gate_up_scale_->narrow({{0, expert, 1}, {1, width, width}})->squeeze(0);
+                auto down = down_scale_->narrow({{0, expert, 1}})->squeeze(0);
+                this->bind_weight(prefix + "gate_proj.weight_scale", infinilm::weights::Weight(gate, 0, tp_rank, tp_size_));
+                this->bind_weight(prefix + "up_proj.weight_scale", infinilm::weights::Weight(up, 0, tp_rank, tp_size_));
+                this->bind_weight(prefix + "down_proj.weight_scale", infinilm::weights::Weight(down));
+            }
         }
         if (runtime.device().type() != infinilm::runtime::Device::Type::kCpu) {
             runtime.syncStream();
@@ -77,7 +100,7 @@ infinilm::layers::moe::MoeWeights Qwen3MoeExperts::moe_weights(infinilm::runtime
     if (w1_->device() != runtime.device() || w2_->device() != runtime.device()) {
         throw std::invalid_argument("Legacy MoE packed weights device mismatch");
     }
-    return {static_cast<infinilm::runtime::Tensor>(w1_), static_cast<infinilm::runtime::Tensor>(w2_)};
+    return {w1_.tensor(), w2_.tensor(), {}, {}, gate_up_scale_.tensor(), down_scale_.tensor()};
 }
 
 } // namespace infinilm::models::qwen3_moe

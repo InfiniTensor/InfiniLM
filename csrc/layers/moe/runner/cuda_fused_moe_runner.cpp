@@ -3,7 +3,10 @@
 #include "../../../execution/submit.hpp"
 #include "runtime/dtype.hpp"
 #include "runtime/runtime.hpp"
+#include <base/cast.h>
 #include <base/moe_decode_dense.h>
+#include <base/w8a8_experts_infinilm.h>
+#include <limits>
 
 #include "cuda_fused_moe_runner_fail_stop.hpp"
 #include <cstdint>
@@ -147,8 +150,33 @@ CombineInput CudaFusedMoeRunner::run(infinilm::runtime::Runtime &runtime,
     // Keep the routing/input owners alive throughout exception cleanup.
     // Owner/device prechecks above deliberately remain outside this catch.
     CudaFusedMoeRunnerInput runner_input;
+    infinilm::runtime::Tensor route_ids;
     const bool recording = runtime.isGraphRecording();
     try {
+        if (weights.packed_w13_scale || weights.packed_w2_scale) {
+            using namespace infinilm::execution;
+            using Op = infini::ops::W8a8ExpertsInfinilm;
+            const auto &x = dispatch_output.hidden_states;
+            const auto &topk = dispatch_output.topk_output;
+            const auto type = runtime.device().type();
+            if (type != infinilm::runtime::Device::Type::kHygon || dispatch_output.expert_map
+                || weights.packed_b13 || weights.packed_b2 || !weights.has_packed_dense_weights()
+                || !weights.packed_w13_scale || !weights.packed_w2_scale
+                || !topk.topk_weights || topk.topk_ids->dtype() != infinilm::runtime::DataType::kInt32) {
+                throw std::invalid_argument("Unsupported W8A8 MoE routing or packed weights");
+            }
+            ensure_tensor(runtime, workspace.fused_moe_output, x->shape(), x->dtype(), runtime.device());
+            workspace.fused_moe_output_tokens_capacity = x->size(0);
+            route_ids = infinilm::runtime::Tensor::empty(runtime, topk.topk_ids->shape(), infinilm::runtime::DataType::kInt64);
+            submit<infini::ops::Cast>(runtime, infini::ops::Cast::DefaultConfig(type), topk.topk_ids, route_ids);
+            // Qwen3 uses unclipped SwiGLU. The kernel requires a finite limit.
+            constexpr double limit = std::numeric_limits<float>::max();
+            submit<Op>(runtime, RecordingPolicy::DeviceOnly, Op::DefaultConfig(type),
+                       x, topk.topk_weights, route_ids, weights.packed_w13, weights.packed_w13_scale,
+                       weights.packed_w2, weights.packed_w2_scale, limit, std::optional<double>{1.0},
+                       workspace.fused_moe_output);
+            return CombineInput{CombineInputFormat::Standard, workspace.fused_moe_output, topk, MoeRoutingMetadata{}};
+        }
         if (can_fuse_decode(dispatch_output, weights)) {
             const auto &topk_output = dispatch_output.topk_output;
             ensure_tensor(runtime, workspace.fused_moe_output, dispatch_output.hidden_states->shape(),
