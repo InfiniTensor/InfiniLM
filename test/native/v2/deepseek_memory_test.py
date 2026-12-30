@@ -59,6 +59,17 @@ class DeepSeekMemoryTest(unittest.TestCase):
         native = self.plan(20 * GIB, False)[2]
         self.assertEqual((native.cells, native.vendor, native.scores), (0, 0, GIB // 8))
 
+    def test_fused_mhc_weights_are_not_free_workspace(self):
+        devices = [(24 * GIB, 64 * GIB)]
+        for sparse in (False, True):
+            base = plan_memory(self.config, self.args, devices, sparse)[2]
+            fused = plan_memory(
+                self.config, self.args, devices, sparse, fused_mhc=True
+            )[2]
+            self.assertEqual(base.cells, fused.cells)
+            self.assertEqual(base.scores, fused.scores)
+            self.assertEqual(fused.required - base.required, 40 * 4 * (2 << 20))
+
     def test_tight_budget_preserves_context_before_width(self):
         wide = self.plan(20 * GIB)[2]
         free = wide.required + 64 * GIB // 20 - 1

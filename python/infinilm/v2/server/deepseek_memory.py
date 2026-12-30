@@ -35,7 +35,7 @@ class Plan:
         return self.kv + self.scores + self.vendor + self.scratch
 
 
-def _estimate(config, args, pages, context, cells):
+def _estimate(config, args, pages, context, cells, fused_mhc):
     slots, page = args.max_batch_size, args.block_size
     dim, index = config["head_dim"], config["index_head_dim"]
     window = config["sliding_window"]
@@ -63,6 +63,14 @@ def _estimate(config, args, pages, context, cells):
         # bucket pair and all retained seeds sum to < 2x that largest seed.
         seed = 4 * _bucket(tile * context) + (index // 2 + index // 32) * _bucket(cells)
         vendor = 4 * seed + 128 * _MIB
+    if fused_mhc:
+        # Lazily created once per decoder layer, after the post-load free
+        # memory snapshot. Two compensated attention matrices and room for
+        # a pair of packed FFN matrices. The input projections are aliases.
+        streams = config["hc_mult"]
+        mix = streams * (streams + 2)
+        matrix = _allocation(4 * mix * streams * config["hidden_size"])
+        vendor += 4 * depth * matrix
 
     # Max step, not total paged tokens. Unchunked admission can exceed the
     # prefill budget by one complete prompt, after any decode rows.
@@ -91,7 +99,7 @@ def _estimate(config, args, pages, context, cells):
     return Plan(pages, context, cells, kv, scores, vendor, scratch)
 
 
-def plan_memory(config, args, devices, vendor):
+def plan_memory(config, args, devices, vendor, *, fused_mhc=False):
     """Find the longest guaranteed single request, then widen mixed batches.
 
     devices: (post-load free, total) in bytes. Existing RoPE, Engram state
@@ -119,7 +127,7 @@ def plan_memory(config, args, devices, vendor):
             if width > _MAX_GATHER:
                 return None
             cells = min(_MAX_GATHER, width * (args.max_batch_size if wide else 1))
-        plan = _estimate(config, args, pages, context, cells)
+        plan = _estimate(config, args, pages, context, cells, fused_mhc)
         if plan.required <= budget and plan.kv <= static:
             return plan
         return None
@@ -150,7 +158,7 @@ def plan_memory(config, args, devices, vendor):
         while cells <= min(
             _MAX_GATHER, args.max_batch_size * ((plan.context + 3) // 4 * 4)
         ):
-            bigger = _estimate(config, args, low, plan.context, cells)
+            bigger = _estimate(config, args, low, plan.context, cells, fused_mhc)
             if bigger.required > budget:
                 break
             plan = bigger

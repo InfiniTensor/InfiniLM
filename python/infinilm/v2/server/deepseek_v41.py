@@ -112,7 +112,11 @@ def load_engine(args):
     torch.cuda.empty_cache()
     devices = [torch.cuda.mem_get_info(i) for i in range(args.tp)]
     rank, budget, plan = plan_memory(
-        config, args, devices, bool(os.getenv("INFINI_HCU_SPARSE_LIBRARY"))
+        config,
+        args,
+        devices,
+        bool(os.getenv("INFINI_HCU_SPARSE_LIBRARY")),
+        fused_mhc=bool(os.getenv("INFINI_HCU_MHC_LIBRARY")),
     )
     if plan.context < config["max_position_embeddings"] and not args.explicit_context:
         logger.warning(
