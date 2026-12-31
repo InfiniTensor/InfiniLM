@@ -1367,7 +1367,7 @@ def _remap_qwen3_moe(state_dict, config=None, *, defer_tie=False):
     the native Qwen3 MoE bindings consume ``[N, K]``.  Per-channel scales
     already use the output-channel order and therefore stay unchanged.
     """
-    quant = (config or {}).get("quantization_config", {})
+    quant = (config or {}).get("quantization_config") or {}
     if quant.get("format") != "iluvatar-mixed":
         return state_dict
     out = {}
