@@ -172,7 +172,16 @@ infinilm::runtime::Tensor VideoNSAVisionAttention::forward(infinilm::runtime::Ru
             if (chunks.size() == 1) {
                 out = chunks.front();
             } else {
-                out = infinilm::execution::cat_alloc(runtime, chunks, 0);
+                size_t total_rows = 0;
+                for (const auto &chunk : chunks) total_rows += chunk->size(0);
+                out = infinilm::runtime::Tensor::empty(
+                    runtime, {total_rows, hidden_size_}, hidden_states->dtype());
+                size_t row_offset = 0;
+                for (const auto &chunk : chunks) {
+                    auto dst = out->narrow({{0, row_offset, chunk->size(0)}});
+                    dst->copy_from(runtime, chunk);
+                    row_offset += chunk->size(0);
+                }
             }
         }
     }
