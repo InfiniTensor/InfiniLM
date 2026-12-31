@@ -504,10 +504,33 @@ def load_model_state_dict_by_file(
         else:
             raise KeyError("Weight file not found.")
 
+    def _adapt_qwen3_w8a8_nn_params(params):
+        """Normalize Iluvatar NN expert weights to InfiniLM's [out, in] layout.
+
+        The mixed W8A8 checkpoint stores Qwen3 MoE expert matrices as
+        [in_features, out_features], while InfiniLM's Qwen3 loader consumes
+        [out_features, in_features]. Keep this transform restricted to the
+        explicit sidecar format so ordinary checkpoints are unchanged.
+        """
+        layout = model.hf_config.get("infinilm_weight_layout", {})
+        if layout.get("source_format") != "iluvatar-mixed-w8a8-nn":
+            return params
+        for key, tensor in list(params.items()):
+            if ".mlp.experts." not in key or not key.endswith(".weight"):
+                continue
+            if getattr(tensor, "ndim", None) != 2:
+                continue
+            try:
+                params[key] = tensor.permute((1, 0))
+            except TypeError:
+                params[key] = tensor.permute(1, 0)
+        return params
+
     for label, model_param, strict in tqdm(
         checkpoint_batches(), desc="Processing files"
     ):
         tqdm.write(f"Processing: {label}")
+        model_param = _adapt_qwen3_w8a8_nn_params(model_param)
         embedding_key = (
             "model.embed_tokens.weight"
             if is_bin and not is_qwen35
