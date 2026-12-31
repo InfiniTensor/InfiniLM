@@ -401,18 +401,21 @@ infinilm::runtime::Tensor VideoNSAVisionModel::gather_rows_(infinilm::runtime::R
     if (rows == 0) {
         return infinilm::runtime::Tensor::empty(runtime, {0, width}, contiguous_hidden_states->dtype());
     }
-    // Iluvatar currently has no active Take implementation. Each requested row
-    // is contiguous, so concatenating one-row views provides the same gather
-    // semantics while using the active Cat implementation.
-    std::vector<infinilm::runtime::Tensor> row_views;
-    row_views.reserve(rows);
-    for (const int64_t src_row : row_order) {
+    // Iluvatar has no active Take or Cat implementation. Materialize each
+    // requested contiguous row directly into the output so the vision path
+    // does not depend on either unsupported dispatch.
+    auto output = infinilm::runtime::Tensor::empty(
+        runtime, {rows, width}, contiguous_hidden_states->dtype());
+    for (size_t dst_index = 0; dst_index < row_order.size(); ++dst_index) {
+        const int64_t src_row = row_order[dst_index];
         if (src_row < 0 || static_cast<size_t>(src_row) >= contiguous_hidden_states->size(0)) {
             throw std::out_of_range("VideoNSAVisionModel::gather_rows_ row index out of range");
         }
-        row_views.push_back(contiguous_hidden_states->narrow({{0, src_row, 1}}));
+        auto dst_row = output->narrow({{0, dst_index, 1}});
+        auto src_view = contiguous_hidden_states->narrow({{0, src_row, 1}});
+        dst_row->copy_from(runtime, src_view);
     }
-    return infinilm::execution::cat_alloc(runtime, row_views, 0);
+    return output;
 }
 
 infinilm::runtime::Tensor VideoNSAVisionModel::forward(infinilm::runtime::Runtime &runtime,
