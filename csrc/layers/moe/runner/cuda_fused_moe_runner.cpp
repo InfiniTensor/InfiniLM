@@ -177,9 +177,16 @@ CudaFusedMoeRunnerInput CudaFusedMoeRunner::prepare_runner_input(infinilm::runti
     const size_t num_pairs = topk_shape[0] * topk_shape[1];
     const size_t block_size = align_block_size_;
     const size_t align_num_experts = num_local_experts_ + 1;
-    const size_t max_num_tokens_padded = num_pairs < align_num_experts
+    // Keep the route buffer capacity itself block-aligned.  The previous
+    // formula was only aligned when num_pairs was a multiple of block_size.
+    // Odd graph-capture token counts could therefore produce a sorted-token
+    // buffer whose capacity was not divisible by the alignment block, which
+    // violates MoeFusedDense's dispatch contract before capture starts.
+    const size_t raw_num_tokens_padded = num_pairs < align_num_experts
                                            ? num_pairs * block_size
                                            : num_pairs + align_num_experts * (block_size - 1);
+    const size_t max_num_tokens_padded =
+        ((raw_num_tokens_padded + block_size - 1) / block_size) * block_size;
     const size_t sorted_token_ids_capacity = ((max_num_tokens_padded + 3) / 4) * 4;
     const size_t max_num_blocks = (max_num_tokens_padded + block_size - 1) / block_size;
     if (!workspace.sorted_token_ids || workspace.sorted_token_ids_capacity < sorted_token_ids_capacity) {
