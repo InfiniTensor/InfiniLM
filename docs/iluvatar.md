@@ -40,14 +40,16 @@ build_sdk InfiniCCL "${cuda[@]}" -DCMAKE_CXX_COMPILER="$CUDA_HOME/bin/clang++" \
 extra=(
     causal_conv1d chunk_gated_delta_rule clover_block_conv1d clover_coreset
     clover_live_mask clover_local_memory clover_mask_routes clover_merge_moe
-    deepseek_moe fused_gated_delta_net_gating fused_qk_rms_norm layer_norm
-    mamba_selective_scan matmul_weight_nz moe_fused_gate pad per_tensor_dequant_i8
+    deepseek_moe fused_gated_delta_net_gating fused_qk_norm fused_qk_rms_norm layer_norm
+    mamba_selective_scan matmul_weight_nz moe_append_shared_route moe_fused_gate pad
+    per_tensor_dequant_i8
     per_tensor_quant_i8 quick_gelu recurrent_gated_delta_rule sum take topk_sigmoid
+    rms_norm_gate_mul top_k_top_p_sampling_from_logits topk_softmax_shared_route
     trans_matmul_weight_nz tril triu upsample_bicubic2d upsample_bilinear2d
     w4_marlin_gemm w4_marlin_repack w4_marlin_parameters
 )
-# The pinned InfiniOps source declares the Mamba instantiation but older
-# snapshots omit its Iluvatar provider specialization.
+# The pinned InfiniOps source declares the Mamba and causal-conv interfaces,
+# but older snapshots omit their Iluvatar provider specializations.
 bash scripts/prepare_iluvatar_infiniops.sh
 build_sdk InfiniOps -DWITH_CPU=ON -DCMAKE_CXX_COMPILER=g++ \
     -DINFINI_RT_ROOT="$INFINI_ROOT" -DINFINI_OPS_EXTRA_INTERFACES="$(IFS=';'; echo "${extra[*]}")"

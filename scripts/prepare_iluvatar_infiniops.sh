@@ -12,3 +12,8 @@ target="$repo_root/third_party/InfiniCore/submodules/InfiniOps/src/native/cuda/i
 mkdir -p "$target"
 cp "$repo_root/scripts/infiniops/iluvatar_mamba_selective_scan_kernel.h" "$target/kernel.h"
 echo "Installed Iluvatar MambaSelectiveScan provider at $target/kernel.h"
+
+conv_target="$repo_root/third_party/InfiniCore/submodules/InfiniOps/src/native/cuda/iluvatar/ops/causal_conv1d"
+mkdir -p "$conv_target"
+cp "$repo_root/scripts/infiniops/iluvatar_causal_conv1d_kernel.h" "$conv_target/kernel.h"
+echo "Installed Iluvatar CausalConv1d provider at $conv_target/kernel.h"
