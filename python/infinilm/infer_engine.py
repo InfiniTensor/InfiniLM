@@ -132,7 +132,12 @@ def model_uses_mamba_cache(config: dict) -> bool:
 
 
 def read_hf_config(model_path, *, tp_parallel_lm_head: bool | None = None):
-    config_path = os.path.join(model_path, "config.json")
+    # Allow an explicit sidecar config for platform-specific quantization
+    # metadata while keeping the model directory's config.json as the default.
+    # The sidecar is a complete HF config and is selected by the launch script.
+    config_path = os.environ.get("INFINILM_CONFIG_PATH") or os.path.join(
+        model_path, "config.json"
+    )
     with open(config_path, "r") as f:
         config_dict = json.load(f)
 
