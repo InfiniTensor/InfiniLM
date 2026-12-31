@@ -2,7 +2,54 @@
 #include "../layers/rotary_embedding/rope.hpp"
 
 namespace infinilm::config {
-ModelConfig::ModelConfig(const nlohmann::json &json) : config_json(json) {}
+namespace {
+
+// The W8A8-NN checkpoint is accompanied by a complete sidecar config whose
+// quantization_config is intentionally null.  Keep the sidecar's tensor-layout
+// metadata, but materialize the regular compressed-tensors description used by
+// the native loader.  This is deliberately gated by the explicit override so
+// ordinary BF16 and quantized checkpoints retain their original semantics.
+void materialize_qwen3_w8a8_nn_quantization(nlohmann::json &config) {
+    if (config.value("model_type", "") != "qwen3_moe"
+        || config.value("infinilm_quantization_override", "") != "w8a8_nn") {
+        return;
+    }
+    const auto it = config.find("quantization_config");
+    if (it != config.end() && !it->is_null()) {
+        return;
+    }
+
+    const auto channel_weights = nlohmann::json{
+        {"num_bits", 8}, {"type", "int"}, {"symmetric", true}, {"strategy", "channel"}, {"group_size", nullptr}, {"dynamic", false}};
+    const auto token_activations = nlohmann::json{
+        {"num_bits", 8}, {"type", "int"}, {"symmetric", true}, {"strategy", "token"}, {"group_size", nullptr}, {"dynamic", true}};
+    config["quantization_config"] = {
+        {"quant_method", "compressed-tensors"},
+        {"format", "iluvatar-mixed"},
+        {"config_groups",
+         {{"routed_experts",
+           {{"targets", nlohmann::json::array({R"(re:.*\.experts)"})},
+            {"weights", channel_weights},
+            {"input_activations", token_activations},
+            {"output_activations", nullptr},
+            {"iluvatar", {{"gemm_format", "NN"}}}}},
+          {"dense_linears",
+           {{"format", "int-quantized"},
+            {"targets", nlohmann::json::array({R"(re:.*\.self_attn\.(q_proj|k_proj|v_proj|o_proj)$)"})},
+            {"weights", channel_weights},
+            {"input_activations", token_activations},
+            {"output_activations", nullptr},
+            {"iluvatar",
+             {{"gemm_format", "TN"}, {"mixed_strategy", "CHANNEL"}, {"gemm_mode", "PERF"}}}}}}},
+        {"ignore", nlohmann::json::array({"lm_head", R"(re:.*\.embed_tokens$)",
+                                          R"(re:.*norm.*)", R"(re:.*\.mlp\.gate$)"})}};
+}
+
+} // namespace
+
+ModelConfig::ModelConfig(const nlohmann::json &json) : config_json(json) {
+    materialize_qwen3_w8a8_nn_quantization(config_json);
+}
 
 ModelConfig::ModelConfig(const std::string &path) {
     std::ifstream file(path);
@@ -12,6 +59,7 @@ ModelConfig::ModelConfig(const std::string &path) {
     } else {
         throw std::runtime_error("Could not open config file: " + path);
     }
+    materialize_qwen3_w8a8_nn_quantization(config_json);
 }
 
 std::shared_ptr<infinilm::layers::RoPE> ModelConfig::get_or_create_rope(
