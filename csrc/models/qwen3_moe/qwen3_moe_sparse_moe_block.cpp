@@ -51,9 +51,9 @@ infinilm::runtime::Tensor Qwen3MoeSparseMoeBlock::forward(
             output = independent;
         }
         result = output->view({shape[0], shape[1], shape[2]});
-        if (!runtime.isGraphRecording()) {
-            runtime.syncStream();
-        }
+        // The caller owns the forward stream and synchronizes after the full
+        // model pass. Avoid a device-wide wait after each MoE block because
+        // all operations above are ordered on this stream.
         return result;
     } catch (...) {
         if (runtime.isGraphRecording()) {

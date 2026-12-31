@@ -4,6 +4,7 @@ import torch
 from transformers import AutoConfig, AutoProcessor
 from typing_extensions import override
 
+from ..llm.static_scheduler import StaticSchedulerOutput
 from .processor import InfinilmProcessor
 
 
@@ -355,6 +356,19 @@ class VideoNSAProcessor(InfinilmProcessor):
                 "build_model_inputs called with empty scheduled_requests"
             )
 
+        # Static KV rows are owned by StaticScheduler and are unrelated to the
+        # paged block IDs kept on InferenceRequest.  The original VideoNSA
+        # processor always serialized ``req.block_table`` here.  Static
+        # requests have no paged table, so that produced ``[[-1]]`` and made
+        # native static decode reject the row before attention ran.  Carry the
+        # scheduler's physical row explicitly for both prefill and decode.
+        is_static = isinstance(scheduler_output, StaticSchedulerOutput)
+        static_rows = (
+            list(scheduler_output.physical_rows) if is_static else None
+        )
+        if is_static and len(static_rows) != len(scheduler_output.scheduled_requests):
+            raise ValueError("static VideoNSA output has inconsistent physical rows")
+
         tokens = []
         seq_lens = []
         seq_offsets = [0]
@@ -370,7 +384,17 @@ class VideoNSAProcessor(InfinilmProcessor):
         current_offset = 0
 
         for req_id, req in enumerate(scheduler_output.scheduled_requests):
-            num_cached = req.num_local_cached_tokens
+            if is_static:
+                # StaticScheduler exposes the prefix hit only on prefill.  On
+                # decode the one input token follows the entire sequence.
+                num_cached = (
+                    scheduler_output.prefix_hit_len
+                    if scheduler_output.is_prefill
+                    else req.get_total_length() - 1
+                )
+            else:
+                num_cached = req.num_local_cached_tokens
+            static_row = static_rows[req_id] if is_static else None
             if scheduler_output.is_prefill:
                 req_tokens = req.get_input_tokens()
                 tokens_to_compute = req_tokens[num_cached:]
@@ -474,7 +498,15 @@ class VideoNSAProcessor(InfinilmProcessor):
                 for axis in range(3):
                     position_axes[axis].append(decode_pos)
 
-            if req.slot_mapping:
+            if is_static:
+                row_base = static_row * scheduler_output.cache_row_length
+                if scheduler_output.is_prefill:
+                    padded_slot_mapping = list(
+                        range(row_base + num_cached, row_base + num_cached + compute_len)
+                    )
+                else:
+                    padded_slot_mapping = [row_base + seq_lens[-1] - 1]
+            elif req.slot_mapping:
                 padded_slot_mapping = req.slot_mapping
             else:
                 padded_slot_mapping = (
@@ -484,9 +516,12 @@ class VideoNSAProcessor(InfinilmProcessor):
                 )
             slot_mapping.extend(padded_slot_mapping)
 
-            padded_block_table = req.block_table + [-1] * (
-                max_block_table_len - len(req.block_table)
-            )
+            if is_static:
+                padded_block_table = [static_row]
+            else:
+                padded_block_table = req.block_table + [-1] * (
+                    max_block_table_len - len(req.block_table)
+                )
             block_tables.append(padded_block_table)
             cu_seqlens.append(cu_seqlens[-1] + seq_lens[-1])
 

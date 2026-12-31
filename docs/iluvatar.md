@@ -46,6 +46,9 @@ extra=(
     trans_matmul_weight_nz tril triu upsample_bicubic2d upsample_bilinear2d
     w4_marlin_gemm w4_marlin_repack w4_marlin_parameters
 )
+# The pinned InfiniOps source declares the Mamba instantiation but older
+# snapshots omit its Iluvatar provider specialization.
+bash scripts/prepare_iluvatar_infiniops.sh
 build_sdk InfiniOps -DWITH_CPU=ON -DCMAKE_CXX_COMPILER=g++ \
     -DINFINI_RT_ROOT="$INFINI_ROOT" -DINFINI_OPS_EXTRA_INTERFACES="$(IFS=';'; echo "${extra[*]}")"
 ```

@@ -76,10 +76,10 @@ std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> Qwen3MoeTopKRou
             logits, std::optional<infinilm::runtime::Tensor>{},
             std::optional<infinilm::runtime::Tensor>{}, norm_topk_prob_, scores, indices, scratch);
         INFINILM_TRACE_OP(MoeTopkSoftmax, scores);
-        // A recorded submission retains its tensors and workspace for replay.
-        if (!runtime.isGraphRecording()) {
-            runtime.syncStream();
-        }
+        // Keep the router asynchronous. The fused MoE consumes these tensors
+        // on the same stream and the rank worker synchronizes after the whole
+        // model forward. Synchronizing here would serialize every decoder
+        // layer and prevents overlap between router and expert kernels.
         return std::make_tuple(scores, indices);
     } catch (...) {
         if (runtime.isGraphRecording()) {
