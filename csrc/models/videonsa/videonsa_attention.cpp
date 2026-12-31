@@ -23,6 +23,41 @@ namespace infinilm::models::videonsa {
 
 namespace {
 
+// The pinned Iluvatar InfiniOps build has no Cat provider. These tensors are
+// contiguous slices, so materializing concatenation with Copy preserves the
+// semantics without requiring an unsupported dispatch.
+infinilm::runtime::Tensor concat_copy(
+    infinilm::runtime::Runtime &runtime,
+    const std::vector<infinilm::runtime::Tensor> &parts, size_t axis) {
+    if (parts.empty()) {
+        throw std::invalid_argument("VideoNSA concat requires at least one tensor");
+    }
+    auto shape = parts.front()->shape();
+    if (axis >= shape.size()) {
+        throw std::invalid_argument("VideoNSA concat axis is out of range");
+    }
+    size_t extent = 0;
+    for (const auto &part : parts) {
+        if (!part || part->ndim() != shape.size()) {
+            throw std::invalid_argument("VideoNSA concat tensor rank mismatch");
+        }
+        for (size_t dim = 0; dim < shape.size(); ++dim) {
+            if (dim != axis && part->size(dim) != shape[dim]) {
+                throw std::invalid_argument("VideoNSA concat tensor shape mismatch");
+            }
+        }
+        extent += part->size(axis);
+    }
+    shape[axis] = extent;
+    auto output = infinilm::runtime::Tensor::empty(runtime, shape, parts.front()->dtype());
+    size_t offset = 0;
+    for (const auto &part : parts) {
+        output->narrow({{axis, offset, part->size(axis)}})->copy_from(runtime, part);
+        offset += part->size(axis);
+    }
+    return output;
+}
+
 constexpr size_t kNsaBlockSize = 64;
 constexpr int kNsaSelectBlocks = 4;
 
@@ -175,7 +210,7 @@ infinilm::runtime::Tensor mean_pool_blocks(infinilm::runtime::Runtime &runtime, 
     if (blocks.size() == 1) {
         return blocks.front();
     }
-    return infinilm::execution::cat_alloc(runtime, blocks, 0);
+    return concat_copy(runtime, blocks, 0);
 }
 
 infinilm::runtime::Tensor repeat_group_tensor(infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &x, size_t repeats) {
@@ -187,7 +222,7 @@ infinilm::runtime::Tensor repeat_group_tensor(infinilm::runtime::Runtime &runtim
     if (copies.size() == 1) {
         return copies.front();
     }
-    return infinilm::execution::cat_alloc(runtime, copies, 0);
+    return concat_copy(runtime, copies, 0);
 }
 
 infinilm::runtime::Tensor grouped_dense_attention(infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &q,
@@ -240,7 +275,7 @@ infinilm::runtime::Tensor grouped_dense_attention(infinilm::runtime::Runtime &ru
     if (group_outputs.size() == 1) {
         return group_outputs.front();
     }
-    return infinilm::execution::cat_alloc(runtime, group_outputs, 1);
+    return concat_copy(runtime, group_outputs, 1);
 }
 
 infinilm::runtime::Tensor expand_head_gate(infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &gate, size_t head_dim) {
@@ -248,7 +283,7 @@ infinilm::runtime::Tensor expand_head_gate(infinilm::runtime::Runtime &runtime, 
     const size_t num_heads = gate->size(2);
     auto gate_rows = gate->contiguous(runtime)->view({seq_len, num_heads, 1});
     std::vector<infinilm::runtime::Tensor> copies(head_dim, gate_rows);
-    return infinilm::execution::cat_alloc(runtime, copies, 2);
+    return concat_copy(runtime, copies, 2);
 }
 
 std::array<int, 3> read_mrope_section(const std::shared_ptr<infinilm::config::ModelConfig> &model_config) {
@@ -472,7 +507,7 @@ infinilm::runtime::Tensor VideoNSAAttention::forward(const infinilm::runtime::Te
         if (batch_outputs.size() == 1) {
             attn_output = batch_outputs.front();
         } else {
-            attn_output = infinilm::execution::cat_alloc(runtime, batch_outputs, 0);
+            attn_output = concat_copy(runtime, batch_outputs, 0);
         }
         return o_proj_->forward(runtime, attn_output);
     }
