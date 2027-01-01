@@ -1,3 +1,4 @@
+#include "layers/bw_qwen.hpp"
 #include "videonsa_for_conditional_generation.hpp"
 #include "../../execution/tensor_expressions.hpp"
 #include "../../global_state/global_state.hpp"
@@ -165,6 +166,27 @@ infinilm::InfinilmModel::Output VideoNSAForConditionalGeneration::forward(
     }
 
     auto hidden_states = model_->forward(input, forward_context);
+    // Only the final position of each request is sampled in ordinary generation.
+    // Gather using device offsets, including unequal prompt lengths.
+    if (std::getenv("BW_VLAST") && !input.sample_all_positions && input.input_offsets &&
+        hidden_states->ndim()==3 && hidden_states->size(0)==1 && hidden_states->is_contiguous() &&
+        hidden_states->dtype()==infinilm::runtime::DataType::kBFloat16 &&
+        runtime.device().type()==infinilm::runtime::Device::Type::kHygon && !runtime.isGraphRecording()) {
+        using namespace infinilm::runtime;
+        auto offsets=input.input_offsets.value();
+        if(offsets && offsets->numel()>1 && offsets->numel()-1<hidden_states->size(1) &&
+           offsets->device()==runtime.device() && offsets->dtype()==DataType::kInt32 && offsets->is_contiguous()) {
+            const auto b=offsets->numel()-1,d=hidden_states->size(2);
+            auto out=Tensor::empty(runtime,{1,b,d},hidden_states->dtype());
+            using Fn=int(*)(void*,int,int,void*,void*,void*);
+            static Fn gather=reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT,"bw_last"));
+            if(!gather || gather(reinterpret_cast<void*>(runtime.stream()),b,d,hidden_states->data(),offsets->data(),out->data()))
+                throw std::runtime_error("BW_VLAST launch failed");
+            hidden_states=out;
+            static thread_local bool seen=false;
+            if(!seen){fprintf(stderr,"BW_VLAST device gather b=%zu\n",size_t(b));seen=true;}
+        }
+    }
     auto logits = lm_head_->forward(runtime, hidden_states);
     return {logits};
 }

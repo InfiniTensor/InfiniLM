@@ -1,9 +1,11 @@
+#include "layers/bw_scan.hpp"
 #include "mamba_for_causal_lm.hpp"
 #include "../../execution/submit.hpp"
 #include "../../layers/linear/dense.hpp"
 #include "../../weights/weights.hpp"
 #include "../models_registry.hpp"
 #include "base/mamba_selective_scan.h"
+#include "base/cast.h"
 #include "runtime/runtime.hpp"
 #include "runtime/utils.hpp"
 #include <algorithm>
@@ -17,6 +19,12 @@
 namespace infinilm::models::mamba {
 
 namespace {
+infinilm::runtime::Tensor mamba_cast(infinilm::runtime::Runtime &rt, const infinilm::runtime::Tensor &x, infinilm::runtime::DataType dtype) {
+    if(x->dtype()==dtype)return x;
+    auto out=infinilm::runtime::Tensor::empty(rt,x->shape(),dtype);
+    execution::submit<infini::ops::Cast>(rt,infini::ops::Cast::DefaultConfig(rt.device().type()),x,out);
+    return out;
+}
 template <class Owner>
 void safe_metadata_d2h(Owner &owner, void *dst, const void *src, size_t bytes) {
     try {
@@ -265,8 +273,10 @@ infinilm::runtime::Tensor MambaMixer::forward(const infinilm::runtime::Tensor &h
     }
     auto x_mut = const_cast<infinilm::runtime::Tensor &>(hidden_states);
     auto projected = in_proj_->forward(runtime, x_mut);
-    auto x = projected->narrow({{2, 0, intermediate_size_}})->contiguous(runtime);
-    auto gate = projected->narrow({{2, intermediate_size_, intermediate_size_}})->contiguous(runtime);
+    const bool packed=bool(layers::bwr::packed_table);
+    auto slice=[&](infinilm::runtime::Tensor x){return packed?x:x->contiguous(runtime);};
+    auto x = slice(projected->narrow({{2, 0, intermediate_size_}}));
+    auto gate = slice(projected->narrow({{2, intermediate_size_, intermediate_size_}}));
 
     const auto &cache_vec = forward_context.kv_cache_vec;
     const size_t conv_idx = layer_idx_ * 2;
@@ -306,11 +316,14 @@ infinilm::runtime::Tensor MambaMixer::forward(const infinilm::runtime::Tensor &h
     if (!conv_state || !conv_weight) {
         throw std::invalid_argument("causal conv required tensor missing");
     }
-    infinilm::execution::submit<infini::ops::CausalConv1d>(
-        runtime, infinilm::execution::RecordingPolicy::HostOnly,
-        infini::ops::CausalConv1d::DefaultConfig(runtime.device().type()),
-        x, conv_weight, conv_state, conv_bias, no_conv_tensor, no_conv_tensor,
-        no_conv_tensor, /*apply_silu=*/true, conv_out, std::optional<infinilm::runtime::Tensor>{conv_state});
+    if (!layers::bwr::kernel(runtime,0,{conv_out,x,conv_weight,conv_bias_tensor,conv_state},packed?int(layer_idx_):-1)) {
+        if(packed)throw std::runtime_error("Invalid packed convolution");
+        infinilm::execution::submit<infini::ops::CausalConv1d>(
+            runtime, infinilm::execution::RecordingPolicy::HostOnly,
+            infini::ops::CausalConv1d::DefaultConfig(runtime.device().type()),
+            x, conv_weight, conv_state, conv_bias, no_conv_tensor, no_conv_tensor,
+            no_conv_tensor, /*apply_silu=*/true, conv_out, std::optional<infinilm::runtime::Tensor>{conv_state});
+    }
     INFINILM_TRACE_OP(CausalConv1d, conv_out);
     if (route) {
         // Preserve the existing eager boundary: convolution state is committed
@@ -322,19 +335,52 @@ infinilm::runtime::Tensor MambaMixer::forward(const infinilm::runtime::Tensor &h
 
     auto ssm_params_in = conv_out;
     auto ssm_params = x_proj_->forward(runtime, ssm_params_in);
-    auto time_step = ssm_params->narrow({{2, 0, time_step_rank_}})->contiguous(runtime);
-    auto b = ssm_params->narrow({{2, time_step_rank_, state_size_}})->contiguous(runtime);
-    auto c = ssm_params->narrow({{2, time_step_rank_ + state_size_, state_size_}})->contiguous(runtime);
+    auto b = slice(ssm_params->narrow({{2, time_step_rank_, state_size_}}));
+    auto c = slice(ssm_params->narrow({{2, time_step_rank_ + state_size_, state_size_}}));
     // HF applies the learned dt bias inside scan, immediately before softplus.
-    // Keep the existing Parameter binding and its postload weight orientation.
-    auto dt = infinilm::layers::linear::dense_projection(
-        runtime, time_step, dt_proj_->weight(), std::nullopt, dt_proj_->alpha(),
-        std::nullopt, dt_projection_prepacked_);
+    infinilm::runtime::Tensor dt;
+    {
+        using namespace infinilm::runtime;
+        using namespace infinilm::execution::graph;
+        auto w=dt_proj_->weight();
+        using Run=int(*)(void*,void*,void*,void*,int);
+        using Choose=int(*)(int,int,int);
+        static auto run = reinterpret_cast<Run>(dlsym(RTLD_DEFAULT,
+            std::getenv("BW_DT4") ? "bw_dt4" : "bw_dt12"));
+        static auto choose=reinterpret_cast<Choose>(dlsym(RTLD_DEFAULT,"bw_choose"));
+        const bool direct=packed && std::getenv("BW_DT12") && run && choose &&
+            runtime.device().type()==Device::Type::kHygon && !dt_projection_prepacked_ &&
+            dt_proj_->alpha()==1.0f && time_step_rank_==128 && state_size_==16 &&
+            ssm_params->ndim()==3 && ssm_params->size(0)==4 && ssm_params->size(1)==1 &&
+            ssm_params->size(2)==160 && ssm_params->is_contiguous() && w->is_contiguous() &&
+            w->ndim()==2 && w->size(0)==4096 && w->size(1)==128 &&
+            ssm_params->dtype()==DataType::kBFloat16 && w->dtype()==DataType::kBFloat16;
+        const int solution=direct ? choose(4,4096,128) : 0;
+        if(solution>0){
+            dt=Tensor::empty(runtime,{4,1,4096},DataType::kBFloat16);
+            GraphTensor xg(runtime,ssm_params),wg(runtime,w),yg(runtime,dt);
+            auto launch=[&runtime,solution,xg,wg,yg]()mutable{
+                if(run(reinterpret_cast<void*>(runtime.stream()),xg->data(),wg->data(),yg->data(),solution))
+                    throw std::runtime_error("BW_DT12 projection failed");
+                static thread_local bool seen=false;
+                if(!seen){fprintf(stderr,"BW_DT12 stride=160 solution=%d fast=%d\n",solution, int(std::getenv("BW_DT4") != nullptr));seen=true;}
+            };
+            if(runtime.isGraphRecording())runtime.addGraphOperator(std::make_shared<RecordedCall>(std::move(launch),true,false));
+            else launch();
+        }else{
+            auto time_step=ssm_params->narrow({{2,0,time_step_rank_}})->contiguous(runtime);
+            dt=infinilm::layers::linear::dense_projection(runtime,time_step,w,std::nullopt,dt_proj_->alpha(),
+                                                        std::nullopt,dt_projection_prepacked_);
+        }
+    }
     auto scan = infinilm::runtime::Tensor::empty(runtime, conv_out->shape(), conv_out->dtype());
-    infinilm::execution::submit<infini::ops::MambaSelectiveScan>(
-        runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
-        infini::ops::MambaSelectiveScan::DefaultConfig(runtime.device().type()),
-        scan, conv_out, dt, b, c, A_log_.tensor(), D_.tensor(), gate, dt_proj_->bias(), ssm_state);
+    if (!layers::bwr::kernel(runtime,1,{scan,conv_out,dt,b,c,A_log_.tensor(),D_.tensor(),gate,dt_proj_->bias(),ssm_state},packed?int(layer_idx_):-1)) {
+        if(packed)throw std::runtime_error("Invalid packed scan");
+        infinilm::execution::submit<infini::ops::MambaSelectiveScan>(
+            runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
+            infini::ops::MambaSelectiveScan::DefaultConfig(runtime.device().type()),
+            scan, conv_out, dt, b, c, A_log_.tensor(), D_.tensor(), gate, dt_proj_->bias(), ssm_state);
+    }
     INFINILM_TRACE_OP(MambaSelectiveScan, scan);
     if (route) {
         state_routing::commit(*route, [&](size_t slot, size_t request) {
@@ -355,7 +401,9 @@ MambaBlock::MambaBlock(infinilm::runtime::Runtime &runtime,
     const size_t hidden_size = config->get<size_t>("hidden_size");
     const double eps = config->get<double>("layer_norm_epsilon");
     if (config->get_or<bool>("residual_in_fp32", true) && dtype != infinilm::runtime::DataType::kFloat32) {
-        throw std::invalid_argument("MambaBlock FP32 residual accumulation is not implemented for reduced-precision hidden states");
+        if (!layers::bwr::enabled(runtime) || dtype!=infinilm::runtime::DataType::kBFloat16)
+            throw std::invalid_argument("This backend has no reduced-precision Mamba FP32 residual path");
+        fp32_skip_ = true;
     }
     try {
         norm_ = this->bind_child("norm", std::make_shared<std::remove_reference_t<decltype(*norm_)>>(runtime, hidden_size, eps, dtype));
@@ -373,15 +421,75 @@ MambaBlock::MambaBlock(infinilm::runtime::Runtime &runtime,
 
 infinilm::runtime::Tensor MambaBlock::forward(const infinilm::runtime::Tensor &hidden_states,
                                               const global_state::ForwardContext &forward_context,
-                                              const state_routing::Plan *route) const {
+                                              const state_routing::Plan *route, infinilm::runtime::Tensor *rounded,
+                                              const layers::RMSNorm *next_norm) const {
     if (!forward_context.runtime) {
         throw std::runtime_error("Mamba: explicit forward requires a Runtime");
     }
     auto &runtime = *forward_context.runtime;
     runtime.assertOwnerThread();
-    auto residual = hidden_states;
-    auto x = norm_->forward(runtime, hidden_states);
+    // Keep a float residual across blocks. Cast only the mixer input and the
+    // mixer output, never the accumulator between successive residual adds.
+    const auto fp32=infinilm::runtime::DataType::kFloat32;
+    // Keep both views scoped to this forward. Only the next norm reads
+    // the rounded copy. The residual chain is always accumulated in FP32.
+    using namespace infinilm::runtime;
+    using namespace infinilm::execution::graph;
+    if (rounded && fp32_skip_ && hidden_states->is_contiguous() &&
+        norm_->weight()->dtype()==DataType::kBFloat16 &&
+        (hidden_states->dtype()==fp32 || hidden_states->dtype()==DataType::kBFloat16)) {
+        const bool first=hidden_states->dtype()!=fp32;
+        auto src=first ? hidden_states : *rounded;
+        if (!src || src->shape()!=hidden_states->shape() || src->dtype()!=DataType::kBFloat16)
+            src=mamba_cast(runtime,hidden_states,DataType::kBFloat16);
+        // In packed decode the preceding sum also applied this layer's norm.
+        auto nx = next_norm && !first ? src : norm_->forward(runtime, src);
+        auto mx=mixer_->forward(nx,forward_context,route);
+        auto count=mx->numel();
+        if (!mx->is_contiguous() || mx->shape()!=hidden_states->shape() || mx->dtype()!=DataType::kBFloat16 ||
+            count==0 || count%256 || count>134217728)
+            throw std::runtime_error("BW_RES9 unsupported tensor");
+        auto acc=Tensor::empty(runtime,mx->shape(),fp32);
+        auto next=Tensor::empty(runtime,mx->shape(),DataType::kBFloat16);
+        using Sum=int(*)(void*,int,int,void*,void*,void*,void*);
+        static auto sum=reinterpret_cast<Sum>(dlsym(RTLD_DEFAULT,"bw_res9"));
+        GraphTensor skip(runtime,hidden_states),val(runtime,mx),out(runtime,acc),low(runtime,next);
+        if (next_norm) {
+            using Fused = int (*)(void *, int, int, void *, void *, void *, void *, void *, float);
+            static auto fused = reinterpret_cast<Fused>(dlsym(RTLD_DEFAULT, "bw_add_norm"));
+            const float eps = static_cast<float>(next_norm->eps());
+            auto weight = next_norm->weight();
+            if (!fused || !weight->is_contiguous() || weight->numel() != 2048 ||
+                weight->dtype() != DataType::kBFloat16 || count % 2048 || count > 16 * 2048)
+                throw std::runtime_error("Unsupported packed Mamba RMSNorm");
+            GraphTensor w(runtime, weight);
+            auto apply = [&runtime, first, count, skip, val, out, low, w, eps]() mutable {
+                if (fused(reinterpret_cast<void *>(runtime.stream()), first, int(count / 2048),
+                          skip->data(), val->data(), w->data(), out->data(), low->data(), eps))
+                    throw std::runtime_error("Packed Mamba RMSNorm failed");
+            };
+            if (runtime.isGraphRecording())
+                runtime.addGraphOperator(std::make_shared<RecordedCall>(std::move(apply), true, false));
+            else apply();
+            *rounded = next;
+            return acc;
+        }
+        auto launch=[&runtime,first,count,skip,val,out,low]() mutable {
+            if(!sum || sum(reinterpret_cast<void*>(runtime.stream()),first,int(count),skip->data(),val->data(),out->data(),low->data()))
+                throw std::runtime_error("BW_RES9 kernel failed");
+            static thread_local bool seen=false;
+            if(!seen){fprintf(stderr,"BW_RES9 accumulator=FP32\n");seen=true;}
+        };
+        if(runtime.isGraphRecording())runtime.addGraphOperator(std::make_shared<RecordedCall>(std::move(launch),true,false));
+        else launch();
+        *rounded=next;
+        return acc;
+    }
+    if(rounded)*rounded=Tensor{};
+    auto residual = fp32_skip_ ? mamba_cast(runtime,hidden_states,fp32) : hidden_states;
+    auto x = norm_->forward(runtime, mamba_cast(runtime,hidden_states,norm_->weight()->dtype()));
     x = mixer_->forward(x, forward_context, route);
+    if (fp32_skip_) x=mamba_cast(runtime,x,fp32);
     auto ops_output = infinilm::runtime::Tensor::empty(runtime, x->shape(), x->dtype());
     infinilm::execution::submit<infini::ops::Add>(
         runtime, infini::ops::Add::DefaultConfig(runtime.device().type()), x, residual, ops_output);
@@ -492,10 +600,26 @@ infinilm::runtime::Tensor MambaModel::forward(const infinilm::InfinilmModel::Inp
         hidden_states = hidden_states->view({plan->requests, plan->length, hidden_states->size(2)});
     }
     const auto *route = plan && plan->indexed ? &*plan : nullptr;
-    for (const auto &layer : layers_) {
-        hidden_states = layer->forward(hidden_states, forward_context, route);
+    infinilm::runtime::Tensor rounded;
+    bool optimized=std::getenv("BW_RES9") && layers::bwr::enabled(runtime);
+    const bool fuse_norm = optimized && layers::bwr::packed_table && std::getenv("BW_ADD_NORM") &&
+                           hidden_states->dtype() == infinilm::runtime::DataType::kBFloat16 &&
+                           hidden_states->is_contiguous() && hidden_states->ndim() == 3 &&
+                           hidden_states->size(1) == 1 && hidden_states->size(2) == 2048 &&
+                           hidden_states->size(0) <= 16 && !layers_.empty() && layers_.front()->uses_fp32_skip();
+    for (size_t i = 0; i < layers_.size(); ++i) {
+        auto *next = i + 1 < layers_.size() ? layers_[i + 1]->norm() : norm_f_.get();
+        hidden_states = layers_[i]->forward(hidden_states, forward_context, route, optimized ? &rounded : nullptr,
+                                            fuse_norm ? next : nullptr);
     }
-    hidden_states = norm_f_->forward(runtime, hidden_states);
+    if (fuse_norm) {
+        if (!rounded) throw std::runtime_error("Missing packed Mamba normalized output");
+        hidden_states = rounded;
+    } else {
+        auto dtype = norm_f_->weight()->dtype();
+        hidden_states = norm_f_->forward(runtime, rounded && rounded->dtype() == dtype
+            ? rounded : mamba_cast(runtime, hidden_states, dtype));
+    }
     if (plan && plan->reshape_packed) {
         hidden_states = hidden_states->view({1, input_ids->size(1), hidden_states->size(2)});
     }
@@ -535,7 +659,20 @@ InfinilmModel::Output MambaForCausalLM::forward(const InfinilmModel::Input &inpu
     runtime.assertOwnerThread();
     const bool static_cache = dynamic_cast<const cache::StaticKVCacheConfig *>(cache_config_.get()) != nullptr;
     auto hidden_states = backbone_->forward(input, forward_context, static_cache);
-    auto logits = lm_head_->forward(runtime, hidden_states);
+    auto last=hidden_states;
+    // Mamba validates equal-length packed input offsets in make_plan.
+    if (std::getenv("BW_LAST") && !input.sample_all_positions && input.input_offsets &&
+        hidden_states->size(0)==1 && input.input_offsets.value()->numel()>=2
+        && forward_context.mamba_metadata.input_offsets) {
+        const size_t b=input.input_offsets.value()->numel()-1;
+        const size_t n=hidden_states->size(1),d=hidden_states->size(2);
+        if(n>b && n%b==0 && forward_context.mamba_metadata.input_offsets.value()->numel()==b+1) {
+            last=hidden_states->view({b,n/b,d})->narrow({{1,n/b-1,1}})->contiguous(runtime)->view({1,b,d});
+            static thread_local bool seen=false;
+            if(!seen){fprintf(stderr,"BW_LAST Mamba prefill b=%zu length=%zu\n",b,n/b);seen=true;}
+        }
+    }
+    auto logits = lm_head_->forward(runtime, last);
     return {logits, hidden_states};
 }
 

@@ -1,6 +1,8 @@
 #pragma once
 // NSA-only copied HOST values. No tensors, callbacks, registry or device evidence.
 #include <algorithm>
+#include <cstdlib>
+#include <bitset>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -38,6 +40,18 @@ struct Proof {
     std::uint64_t worker{}, invocation{};
     bool one_tail{};
 };
+// Use a fixed-size fast path for the most common page IDs. The overflow
+// set keeps the original semantics for larger pools. No state across batches.
+struct PageSet {
+    std::bitset<1024> small;
+    std::set<std::uint64_t> overflow;
+    bool insert(std::uint64_t id) {
+        if (id >= small.size()) return overflow.insert(id).second;
+        if (small[id]) return false;
+        small[id] = true;
+        return true;
+    }
+};
 inline bool validate(const Snapshot &s, const Upload &u) {
     const auto limit = static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max());
     const auto n = s.rows.size();
@@ -50,13 +64,24 @@ inline bool validate(const Snapshot &s, const Upload &u) {
         || u.offsets.front() != 0 || u.cu.front() != 0) {
         throw std::invalid_argument("NSA owner/upload geometry invalid");
     }
-    std::set<std::uint64_t> incarnations, batch_pages;
+    std::set<std::uint64_t> incarnations;
+    PageSet batch_pages;
     std::set<std::int64_t> writers;
     std::uint64_t token_count = 0, total_count = 0;
     bool one_tail = true;
+    const bool verify = std::getenv("BW_VVERIFY8") != nullptr;
+    std::size_t group = 0;
     for (std::size_t i = 0; i < n; ++i) {
         const auto &r = s.rows[i];
-        if (!r.incarnation || !r.revision || !incarnations.insert(r.incarnation).second
+        // Multiple causal views of a single private tail. Only contiguous
+        // positions on the very same allocation may share a page table.
+        const bool next = verify && i && r.incarnation == s.rows[i-1].incarnation;
+        if (!next) group = i;
+        if (next && (i-group >= 4 || r.revision != s.rows[group].revision ||
+                     r.pages != s.rows[group].pages || r.past != s.rows[i-1].total ||
+                     r.total != r.past+1 || s.rows[group].total != s.rows[group].past+1))
+            throw std::invalid_argument("NSA invalid lookahead group");
+        if (!r.incarnation || !r.revision || (!next && !incarnations.insert(r.incarnation).second)
             || r.total <= r.past || r.total > limit || r.total > s.page_size * s.page_count
             || u.past[i] < 0 || u.total[i] < 0
             || static_cast<std::uint64_t>(u.past[i]) != r.past
@@ -67,10 +92,10 @@ inline bool validate(const Snapshot &s, const Upload &u) {
         if (r.pages.size() != count || count > u.table_width || r.slots.size() != r.total - r.past) {
             throw std::invalid_argument("NSA active page/slot coverage missing");
         }
-        std::set<std::uint64_t> pages;
+        PageSet pages;
         for (std::size_t j = 0; j < r.pages.size(); ++j) {
             const auto &p = r.pages[j];
-            if (p.first >= s.page_count || !p.second || !pages.insert(p.first).second
+            if (p.first >= s.page_count || !p.second || !pages.insert(p.first)
                 || u.tables[i * u.table_width + j] < 0
                 || static_cast<std::uint64_t>(u.tables[i * u.table_width + j]) != p.first) {
                 throw std::invalid_argument("NSA active page identity mismatch");
@@ -106,9 +131,12 @@ inline bool validate(const Snapshot &s, const Upload &u) {
     // Explicit first-slice restriction: no shared physical prefix in one-tail
     // batch, even when LAST-only could share it. No COW/deduplication claim.
     if (one_tail) {
+        std::uint64_t previous = 0;
         for (const auto &r : s.rows) {
+            if (verify && r.incarnation == previous) continue;
+            previous = r.incarnation;
             for (const auto &p : r.pages) {
-                if (!batch_pages.insert(p.first).second) {
+                if (!batch_pages.insert(p.first)) {
                     throw std::invalid_argument("NSA initial decode domain excludes shared physical prefix pages");
                 }
             }

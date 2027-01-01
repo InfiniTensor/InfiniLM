@@ -5,6 +5,10 @@ connectors, speculative rewrite, multimodal, graphs and shared one-tail prefixes
 """
 
 from dataclasses import dataclass
+from functools import lru_cache
+import os
+
+_REUSE_PAGES = os.getenv("BW_OWNER") == "1"
 from threading import get_ident
 
 U64_MAX = (1 << 64) - 1
@@ -234,18 +238,112 @@ class OwnerBatch:
     rows: tuple[OwnerRow, ...]
 
 
+# The physical page id and its generation are always reread from the live pool.
+# Cache only immutable integer pairs, never request objects or ownership decisions.
+_make_page = lru_cache(maxsize=2048, typed=True)(Page) if _REUSE_PAGES else Page
+
+
+# Cache only immutable representations keyed by every physical page and
+# generation. Live membership/refcounts and private writes are always rechecked.
+_BATCH5 = os.getenv("BW_BATCH5") == "1"
+
+_BATCH6 = os.getenv("BW_BATCH6") == "1"
+
+
+class _PageTuple6(tuple):
+    # Elements are frozen Pages, so the hash may be computed once.
+    def __new__(cls, values):
+        result = super().__new__(cls, values)
+        result._page_hash = tuple.__hash__(result)
+        return result
+
+    def __hash__(self):
+        return self._page_hash
+
+
+@lru_cache(maxsize=512)
+def _packed6(factory, pages):
+    return factory([(p.physical, p.generation) for p in pages])
+
+
+def finish_decode6(engine, batch, core, past, total, offsets, cu, tables, slots):
+    if batch is None or engine.get_nsa_pool_epoch() != batch.pool_epoch:
+        raise ValueError("stale NSA pool")
+    factory = engine.NsaDecodePages
+    rows = []
+    for r in batch.rows:
+        if len(r.slots) != 1:
+            raise ValueError("NSA decode needs a single slot")
+        rows.append((r.incarnation, r.revision, r.past, r.total,
+                     _packed6(factory, r.pages), r.slots[0]))
+    snapshot, buffers = engine.make_nsa_decode(batch.pool_epoch, batch.page_size,
+        batch.page_count, rows, past, total, offsets, cu, tables, slots)
+    return dict(nsa_owner_snapshot=snapshot, past_kv_lengths=core.Tensor(buffers[0]),
+                total_kv_lengths=core.Tensor(buffers[1]), input_offsets=core.Tensor(buffers[2]),
+                cu_seqlens=core.Tensor(buffers[3]), block_tables=core.Tensor(buffers[4]),
+                slot_mapping=core.Tensor(buffers[5]))
+
+
+@lru_cache(maxsize=512)
+def _pages5(ids, generations):
+    container = _PageTuple6 if _BATCH6 else tuple
+    return container(Page(i, g) for i, g in zip(ids, generations, strict=True))
+
+
+def _capture_pages5(manager, request):
+    ids = tuple(request.block_table)
+    generations = tuple(manager.blocks[p].allocation_generation for p in ids)
+    if not all(type(i) is int for i in ids + generations):
+        raise ValueError("non-integer NSA page or generation")
+    return _pages5(ids, generations)
+
+
+@lru_cache(maxsize=512)
+def _native_pages5(pages):
+    return tuple((p.physical, p.generation) for p in pages)
+
+
+def finish_decode5(engine, batch, core, past, total, offsets, cu, tables, slots):
+    # The processor owns the lists. Freeze a native value copy directly before
+    # constructing private CPU tensors. Snapshot construction runs nsa::validate
+    # and the worker independently checks the effective CPU upload.
+    if batch is None or engine.get_nsa_pool_epoch() != batch.pool_epoch:
+        raise ValueError("stale NSA pool")
+    rows = [(r.incarnation, r.revision, r.past, r.total, _native_pages5(r.pages), r.slots)
+            for r in batch.rows]
+    snapshot = engine.NsaOwnerSnapshot(batch.pool_epoch, batch.page_size,
+        batch.page_count, rows, past, total, offsets, cu, tables, slots)
+    return dict(nsa_owner_snapshot=snapshot,
+        past_kv_lengths=core.from_list(past, dtype=core.int32),
+        total_kv_lengths=core.from_list(total, dtype=core.int32),
+        input_offsets=core.from_list(offsets, dtype=core.int32),
+        cu_seqlens=core.from_list(cu, dtype=core.int32),
+        block_tables=core.from_list(tables, dtype=core.int32),
+        slot_mapping=core.from_list(slots, dtype=core.int64))
+
+
 def capture_owner_batch(manager, requests, is_prefill):
     clock = manager._nsa_owner_clock
     if clock is None:
         return None
+    if (_BATCH6 and _BATCH5 and not is_prefill and requests and
+            all(r.get_total_length() == r.num_local_cached_tokens + 1 for r in requests)):
+        # Read generations while checking live ownership, even on cache hits.
+        pages = []
+        manager.validate_nsa_request_writes(requests, decode=True, capture=pages)
+        rows = tuple(OwnerRow(r._nsa_incarnation, r._nsa_prefix_revision,
+                       r.num_local_cached_tokens, r.get_total_length(),
+                       _pages5(ids, gens), tuple(r.slot_mapping))
+                     for r, (ids, gens) in zip(requests, pages, strict=True))
+        return OwnerBatch(clock.pool_epoch, manager.block_size, manager.num_blocks, rows)
     rows = tuple(
         OwnerRow(
             r._nsa_incarnation,
             r._nsa_prefix_revision,
             r.num_local_cached_tokens,
             r.get_prompt_length() if is_prefill else r.get_total_length(),
-            tuple(
-                Page(p, manager.blocks[p].allocation_generation) for p in r.block_table
+            _capture_pages5(manager, r) if _BATCH5 and not is_prefill else tuple(
+                _make_page(p, manager.blocks[p].allocation_generation) for p in r.block_table
             ),
             tuple(r.slot_mapping),
         )
@@ -298,9 +396,15 @@ def freeze_model_input(engine, batch, model_input, core):
         values["slot_mapping"],
         values["cu_seqlens"],
     )
-    s = freeze_snapshot(
-        batch.pool_epoch, batch.page_size, batch.page_count, batch.rows, upload
-    )
+    if _REUSE_PAGES and type(batch) is OwnerBatch and type(batch.rows) is tuple:
+        # The scheduler handoff has already frozen the pages and slots. Validate
+        # this upload and copy into the owning native snapshot below.
+        _validate(batch.pool_epoch, batch.page_size, batch.page_count, batch.rows, upload)
+        s = Snapshot(batch.pool_epoch, batch.page_size, batch.page_count, batch.rows, upload)
+    else:
+        s = freeze_snapshot(
+            batch.pool_epoch, batch.page_size, batch.page_count, batch.rows, upload
+        )
     rows = [
         (
             r.incarnation,

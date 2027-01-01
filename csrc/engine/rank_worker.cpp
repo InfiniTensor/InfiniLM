@@ -1187,6 +1187,12 @@ void RankWorker::thread_loop() {
                                 if (graph != nullptr && output != nullptr) {
                                     graph->run();
                                     graph_execution = graph->execution_report();
+                                    static thread_local unsigned long bw_count=0;
+                                    if ((++bw_count==1 || bw_count%2048==0) && runtime_->device().index()==0 && std::getenv("BW_LOAD")) {
+                                        std::fprintf(stderr,"BW_GRAPH count=%lu ops=%zu dg=%zu host=%zu fallback=%s\n",
+                                            bw_count, graph_execution->operator_count,graph_execution->device_graph_segments,
+                                            graph_execution->host_segments,graph_execution->fallback_reason.c_str());
+                                    }
                                     logits = output->logits;
                                     if (parameter_greedy() && !local_args.sample_all_positions) {
                                         model_sampled_ids = output->model_sampled_ids;

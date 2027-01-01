@@ -22,7 +22,10 @@ public:
 
     infinilm::layers::moe::MoeWeights moe_weights(infinilm::runtime::Runtime &runtime) const;
 
+    void process_weights_after_loading(infinilm::runtime::Runtime &, bool) override;
+
 protected:
+    infinilm::runtime::Tensor tiled_w13_{}, tiled_w2_{};
     infinilm::weights::Weight w1_;
     infinilm::weights::Weight w2_;
     infinilm::weights::Weight gate_up_scale_;

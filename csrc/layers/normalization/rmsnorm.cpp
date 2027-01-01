@@ -3,6 +3,7 @@
 #include "../../weights/weights.hpp"
 #include "checks.hpp"
 #include "runtime/runtime.hpp"
+#include "../bw_ops.hpp"
 #include <cmath>
 #include <exception>
 #include <stdexcept>
@@ -40,6 +41,7 @@ Tensor RMSNorm::forward(Runtime &runtime, const Tensor &x) const {
     const Tensor weight = weight_.tensor();
     const float epsilon = static_cast<float>(eps_);
     auto y = Tensor::empty(runtime, x->shape(), x->dtype());
+    if (bw::point(runtime,0,y,x,weight,epsilon)) return y;
     infinilm::execution::submit<infini::ops::RmsNorm>(runtime,
                                                       infini::ops::RmsNorm::DefaultConfig(runtime.device().type()), x, weight, epsilon, y);
     INFINILM_TRACE_OP(RMSNorm, y);
@@ -55,6 +57,7 @@ void RMSNorm::forward_inplace(Runtime &runtime, Tensor &x, Tensor &residual) con
             const Tensor weight = weight_.tensor();
             const float epsilon = static_cast<float>(eps_);
             infinilm::layers::check_add_rms_norm(runtime, x, residual, x, residual, weight);
+            if (bw::point(runtime,1,x,residual,weight,epsilon)) return;
             const std::optional<Tensor> ops_weight{weight};
             infinilm::execution::submit<infini::ops::FusedAddRmsNorm>(runtime,
                                                                       infinilm::execution::implicit_config<infini::ops::FusedAddRmsNorm>(

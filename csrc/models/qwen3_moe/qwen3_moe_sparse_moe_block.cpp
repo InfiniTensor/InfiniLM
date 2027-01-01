@@ -1,3 +1,4 @@
+#include "layers/bw_qwen.hpp"
 #include "qwen3_moe_sparse_moe_block.hpp"
 #include "../models_registry.hpp"
 
@@ -34,9 +35,10 @@ Qwen3MoeSparseMoeBlock::Qwen3MoeSparseMoeBlock(infinilm::runtime::Runtime &runti
 
 infinilm::runtime::Tensor Qwen3MoeSparseMoeBlock::forward(
     infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &hidden_states) const {
-    // Dynamic expert routing requires CPU decisions and stream synchronization.
+    const bool gpu = layers::bwq::enabled(runtime,hidden_states);
+    // Retain the legacy path when the dedicated GPU provider is disabled.
     // Keep the MoE call in an explicit host segment between device graphs.
-    if (runtime.isGraphRecording() && runtime.device().type() == infinilm::runtime::Device::Type::kHygon) {
+    if (!gpu && runtime.isGraphRecording() && runtime.device().type() == infinilm::runtime::Device::Type::kHygon) {
         using namespace infinilm::execution::graph;
         auto out = infinilm::runtime::Tensor::empty(runtime, hidden_states->shape(), hidden_states->dtype());
         GraphTensor input(runtime, hidden_states), output(runtime, out);
@@ -59,6 +61,9 @@ infinilm::runtime::Tensor Qwen3MoeSparseMoeBlock::forward(
         std::tie(routing_weights, selected_experts) = gate_->forward(runtime, flattened);
         topk = {routing_weights, selected_experts, infinilm::runtime::Tensor()};
         borrowed = fused_moe_->forward(runtime, flattened, topk, weights);
+        // Each decode owns its output. Prefill also stays on the worker stream,
+        // and each layer owns a separate scratch buffer.
+        if (gpu) return borrowed->view({shape[0],shape[1],shape[2]});
         independent = infinilm::runtime::Tensor::empty(runtime, borrowed->shape(), borrowed->dtype());
         independent->copy_from(runtime, borrowed);
         result = independent->view({shape[0], shape[1], shape[2]});

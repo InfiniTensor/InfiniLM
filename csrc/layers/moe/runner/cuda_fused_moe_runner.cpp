@@ -1,3 +1,4 @@
+#include "layers/bw_qwen.hpp"
 #include "cuda_fused_moe_runner.hpp"
 
 #include "../../../execution/submit.hpp"
@@ -176,6 +177,62 @@ CombineInput CudaFusedMoeRunner::run(infinilm::runtime::Runtime &runtime,
                        weights.packed_w2, weights.packed_w2_scale, limit, std::optional<double>{1.0},
                        workspace.fused_moe_output);
             return CombineInput{CombineInputFormat::Standard, workspace.fused_moe_output, topk, MoeRoutingMetadata{}};
+        }
+        if (bwq::enabled(runtime,dispatch_output.hidden_states)
+            && !dispatch_output.expert_map && !weights.packed_b13 && !weights.packed_b2
+            && (dispatch_output.hidden_states->size(0)<=16 ||
+                // H=4096 TP8 verification. Never use the <=16 direct HIP kernel here.
+                (recording && std::getenv("BW_GROUP32") && std::getenv("BW_GROUP") &&
+                 std::strcmp(std::getenv("BW_GROUP"),"1")==0 && dispatch_output.hidden_states->size(0)<=32 &&
+                 dispatch_output.hidden_states->size(1)==4096 && runtime.graphSubmissionStream()==runtime.stream() &&
+                 !runtime.recordingAuxiliaryBranch()) ||
+                (std::getenv("BW_QVERIFY8") && std::getenv("BW_PM") && recording &&
+                 dispatch_output.hidden_states->size(0)<=32 && dispatch_output.hidden_states->size(1)==2048 &&
+                 runtime.graphSubmissionStream()==runtime.stream() && !runtime.recordingAuxiliaryBranch()))) {
+            const auto &topk=dispatch_output.topk_output;
+            const auto &in=dispatch_output.hidden_states;
+            if(std::getenv("BW_PM") && recording && in->size(0)>=14 && in->size(1)==2048 &&
+               runtime.graphSubmissionStream()==runtime.stream() && !runtime.recordingAuxiliaryBranch()) {
+                using namespace infinilm::runtime;
+                auto ids=topk.topk_ids,scores=topk.topk_weights;
+                const size_t n=in->size(0);
+                auto up=weights.tiled_w13,dn=weights.tiled_w2;
+                if(!up || !dn || !scores || scores->dtype()!=DataType::kFloat32 ||
+                   ids->shape()!=Shape{n,8} || scores->shape()!=ids->shape() ||
+                   ids->dtype()!=DataType::kInt32 || !scores->is_contiguous() || !ids->is_contiguous())
+                    throw std::runtime_error("BW_PM invalid route or missing post-load weights");
+                using Align=void(*)(void*,int,int,void*,void*,void*,void*);
+                using Run=int(*)(void*,int,int,int,void*,void*,void*,void*,void*,void*,void*,void*,void*);
+                static Align align=reinterpret_cast<Align>(dlsym(RTLD_DEFAULT,std::getenv("BW_ALIGN4")?"bw_align4":"bw_align"));
+                static Run run=reinterpret_cast<Run>(dlsym(RTLD_DEFAULT,"bw_pmoe"));
+                if(!align || !run)throw std::runtime_error("BW_PM provider missing");
+                auto y=Tensor::empty(runtime,in->shape(),in->dtype());
+                auto device=int(runtime.device().index());
+                auto st=reinterpret_cast<void*>(runtime.stream());
+                using namespace infinilm::execution::graph;
+                GraphTensor x(runtime,in),a(runtime,up),b(runtime,dn),s(runtime,scores),i(runtime,ids),o(runtime,y);
+                const size_t offset=(n*8*17*sizeof(int)+sizeof(int)+255)&~size_t(255);
+                const size_t bytes=offset+n*8*(96*2+2048*4);
+                const int unroll=std::getenv("BW_U")?std::atoi(std::getenv("BW_U")):8;
+                const int tiles=std::getenv("BW_T")?std::atoi(std::getenv("BW_T")):2;
+                auto fn=[=](infini::ops::Handle &ws) mutable {
+                    auto sorted=static_cast<int*>(ws.workspace());
+                    auto ex=sorted+n*8*16;
+                    auto total=ex+n*8;
+                    auto scratch=static_cast<char*>(ws.workspace())+offset;
+                    align(st,device,n,i->data(),sorted,ex,total);
+                    if(run(st,n,unroll,tiles,x->data(),a->data(),b->data(),s->data(),sorted,ex,total,o->data(),scratch))
+                        throw std::runtime_error("BW_PM launch failed");
+                    static thread_local int seen[33]={};
+                    if(!seen[n]++)fprintf(stderr,"BW_PM FusedMoE n=%zu dev=%d unroll=%d tiles=%d\n",n,device,unroll,tiles);
+                };
+                runtime.addGraphOperator(std::make_shared<RecordedCall>(std::move(fn),true,false,
+                    std::function<bool(const infini::ops::HostInputLookup &)>{},bytes));
+                return CombineInput{CombineInputFormat::Standard,y,topk,MoeRoutingMetadata{}};
+            }
+            auto out=bwq::fused_decode(runtime,dispatch_output.hidden_states,weights.packed_w13,weights.packed_w2,
+                                       topk.topk_weights,topk.topk_ids);
+            return CombineInput{CombineInputFormat::Standard,out,topk,MoeRoutingMetadata{}};
         }
         if (can_fuse_decode(dispatch_output, weights)) {
             const auto &topk_output = dispatch_output.topk_output;

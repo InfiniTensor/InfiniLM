@@ -1,3 +1,7 @@
+#include "layers/bw_qwen.hpp"
+#include "layers/attention/attention_checks.hpp"
+#include "layers/attention/backends/attention_layer.hpp"
+#include <base/flash_attn_with_kvcache.h>
 #include "videonsa_attention.hpp"
 #include "../../execution/paged_cache_checks.hpp"
 #include "../../execution/submit.hpp"
@@ -382,6 +386,58 @@ infinilm::runtime::Tensor VideoNSAAttention::forward(const infinilm::runtime::Te
             auto values = v->view({n, num_key_value_heads_, head_dim_});
             auto result = attn_->forward(rotated.first, rotated.second, values, forward_context);
             return o_proj_->forward(runtime, result);
+        }
+        // Text-only one-token NeoX path. Keep the original BF16 paged FA and owner proof.
+        if (is_decode && std::getenv("BW_VROT") && forward_context.nsa_owner->one_tail &&
+            num_attention_heads_==28 && num_key_value_heads_==4 && head_dim_==128 &&
+            runtime.device().type()==infinilm::runtime::Device::Type::kHygon &&
+            hidden_states->dtype()==infinilm::runtime::DataType::kBFloat16 &&
+            rotary_emb_->algo()==infinilm::layers::RoPE::Algo::GPT_NEOX && rotary_emb_->rotary_dim()==128 &&
+            rotary_emb_->packed_cos_sin_cache() && positions && positions->is_contiguous() &&
+            (positions->ndim()==1 || positions->ndim()==2) && positions->shape().back()==hidden_states->size(1)) {
+            using namespace infinilm::runtime;
+            const auto n=hidden_states->size(1);
+            auto table=rotary_emb_->packed_cos_sin_cache();
+            auto cache=forward_context.kv_cache_vec.at(layer_idx_);
+            auto slots=attn_metadata.slot_mapping.value();
+            auto kc=cache->narrow({{0,0,1}})->squeeze(0),vc=cache->narrow({{0,1,1}})->squeeze(0);
+            auto hidden=hidden_states;
+            auto packed=qkv_proj_->forward(runtime,hidden);
+            auto k=packed->narrow({{2,3584,512}})->view({n,4,128});
+            auto v=packed->narrow({{2,4096,512}})->view({n,4,128});
+            const auto checked=infinilm::execution::paged_cache_checks::validate(runtime,kc,vc,k,v,slots);
+            using Fn=int(*)(void*,int,int,int,void*,void*,void*,void*,void*,void*,void*);
+            static Fn op=reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT,"bw_vrot"));
+            if (!op || !checked || !kc->is_contiguous() || !vc->is_contiguous() ||
+                kc->dtype()!=hidden->dtype() || packed->dtype()!=hidden->dtype() ||
+                packed->shape()!=Shape{1,n,4608} || !packed->is_contiguous() ||
+                slots->numel()!=n || slots->dtype()!=DataType::kInt64 || !slots->is_contiguous() ||
+                table->ndim()!=2 || table->size(1)!=128 || !table->is_contiguous() ||
+                (table->dtype()!=DataType::kFloat32 && table->dtype()!=DataType::kBFloat16) ||
+                (positions->dtype()!=DataType::kInt32 && positions->dtype()!=DataType::kInt64))
+                throw std::runtime_error("BW_VROT invalid packed QKV or cache");
+            auto q=Tensor::empty(runtime,{n,1,28,128},hidden->dtype());
+            auto y=Tensor::empty(runtime,q->shape(),hidden->dtype());
+            auto call=[n,&runtime](Tensor x,Tensor pos,Tensor cs,Tensor ids,Tensor qo,Tensor ko,Tensor vo){
+                if(op(reinterpret_cast<void*>(runtime.stream()),n,pos->dtype()==DataType::kInt64,
+                      cs->dtype()==DataType::kFloat32,x->data(),pos->data(),cs->data(),ids->data(),
+                      qo->data(),ko->data(),vo->data()))throw std::runtime_error("BW_VROT launch failed");
+                static thread_local bool seen=false;
+                if(!seen){fprintf(stderr,"BW_VROT fused NeoX Q+KV scatter n=%zu\n",size_t(n));seen=true;}
+            };
+            infinilm::layers::bwq::issue(runtime,call,packed,positions,table,slots,q,kc,vc);
+            const std::optional<Tensor> none;
+            const auto bound=infinilm::layers::attention::detail::check_kvcache(
+                runtime,y,q,kc,vc,attn_metadata.total_sequence_lengths.value(),attn_metadata.block_tables.value(),
+                std::nullopt,attn_metadata.logical_kv_upper_bound);
+            infini::ops::FlashAttnWithKvcacheConfig cfg(bound);
+            cfg.set_implementation_index(infini::ops::Config::kAutomaticImplementation);
+            infinilm::execution::submit<infini::ops::FlashAttnWithKvcache>(
+                runtime,infinilm::execution::RecordingPolicy::AllowHostReplay,cfg,q,kc,vc,none,none,none,none,
+                attn_metadata.total_sequence_lengths,none,none,attn_metadata.block_tables,none,
+                std::optional<double>{1.f/std::sqrt(128.f)},true,attn_->window_size(),0.,true,int64_t{0},false,y,none);
+            auto result=y->view({1,n,3584});
+            return o_proj_->forward(runtime,result);
         }
         return infinilm::layers::attention::Attention::forward(positions, hidden_states, forward_context);
     }

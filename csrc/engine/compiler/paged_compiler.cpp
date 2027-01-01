@@ -1,3 +1,4 @@
+#include <dlfcn.h>
 #include "paged_compiler.hpp"
 #include "../../models/deepseek_v4/deepseek_v4_cache.hpp"
 #include "../../utils.hpp"
@@ -718,15 +719,43 @@ void PagedCompiler::compile() {
 
             try {
                 barrier_->wait();
+                if (std::getenv("BW_LOAD") && runtime_.device().index()==0)
+                    fprintf(stderr,"BW_CAPTURE warmup b=%zu\n",b);
                 (void)model_->forward(input, forward_context_);
                 runtime_.syncStream();
                 const bool sync_dense = runtime_.device().type() == infinilm::runtime::Device::Type::kHygon
-                                     && model_config && model_config->get<std::string>("model_type") == "qwen2";
+                                     && model_config && (model_config->get<std::string>("model_type") == "qwen2"
+                                          || model_config->get<std::string>("model_type") == "qwen3_moe");
                 // All TP peers must have completed their BLAS warm-up before recording.
                 if (sync_dense) {
                     barrier_->wait();
                 }
                 GraphRecordingGuard recording{runtime_};
+                // A single entry in the decode graph remaps the logical page IDs.
+                // Keep the physical table live until all PA28 consumers have been recorded.
+                struct PageScope { void (*clear)() = nullptr; ~PageScope(){if(clear)clear();} } scope;
+                infinilm::runtime::Tensor shared_pages;
+                if(std::getenv("BW_TP_PAGES") && sync_dense && !draft && query_length==1 &&
+                    (paged_config->block_size()==256 || paged_config->block_size()==512)){
+                    using Exp=int(*)(void*,int,void*,void*,int,int,int);
+                    static Exp expand=reinterpret_cast<Exp>(dlsym(RTLD_DEFAULT,std::getenv("BW_SPLIT4")?"bw_expand4":"bw_expand"));
+                    scope.clear=reinterpret_cast<void(*)()>(dlsym(RTLD_DEFAULT,"bw_clear"));
+                    if(!expand || !scope.clear)throw std::runtime_error("Missing TP page provider");
+                    const bool use_pa64=std::getenv("BW_PA64") && (b >= (std::getenv("BW_SPLIT4") ? 14u : 8u) || paged_config->block_size()==512);
+                    const int ratio=paged_config->block_size()/(use_pa64 ? 64 : 128);
+                    auto &rt=runtime_;
+                    // Keep query offsets in the same graph-owned allocation as
+                    // the physical page table. One expansion for all layers.
+                    const size_t extra=std::getenv("BW_SPLIT4")?b+1:0;
+                    shared_pages=infinilm::runtime::Tensor::empty(rt,{b*block_per_req*size_t(ratio)+extra},infinilm::runtime::DataType::kInt32);
+                    infinilm::execution::graph::GraphTensor src(rt,input.block_tables.value()),dst(rt,shared_pages);
+                    auto run=[src,dst,b,block_per_req,ratio,&rt]() mutable {
+                        if(expand(reinterpret_cast<void*>(rt.stream()),rt.device().index(),src->data(),
+                                  dst->data(),int(b),int(block_per_req),ratio))
+                            throw std::runtime_error("TP decode page mapping failed");
+                    };
+                    rt.addGraphOperator(std::make_shared<infinilm::execution::graph::RecordedCall>(std::move(run),true,false));
+                }
                 auto output = model_->forward(input, forward_context_);
                 // Complete setup on all ranks before the first HIP stream starts capture.
                 if (sync_dense) {

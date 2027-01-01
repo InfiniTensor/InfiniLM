@@ -578,7 +578,16 @@ class LLMEngine:
                         "INFINILM_MAX_NUM_BATCHED_TOKENS", max_position_embeddings
                     )
                 )
-                assert 1024 <= max_num_batched_tokens <= max_position_embeddings
+                # Independent recurrent sequences can share a uniform-length
+                # prefill. Keep the original per-request context and state limits.
+                if os.getenv("BW_M_PREFILL")=="1" and hf_config.get("model_type")=="mamba":
+                    if (connector is not None or config.enable_mixed_batching or
+                            config.enable_prefix_caching or config.draft_model_path or
+                            not 1024 <= max_num_batched_tokens <= min(65536, self._max_request_tokens * config.max_batch_size)):
+                        raise ValueError("Unsupported recurrent prefill budget")
+                    logger.info("BW_M_PREFILL aggregate=%d per_request=%d",max_num_batched_tokens,self._max_request_tokens)
+                else:
+                    assert 1024 <= max_num_batched_tokens <= max_position_embeddings
 
                 if (
                     config.enable_mixed_batching
@@ -618,6 +627,17 @@ class LLMEngine:
                     self._max_request_tokens = min(
                         self._max_request_tokens, pool_size * config.block_size
                     )
+                # Optionally bound transient prefill storage to a single full-page
+                # chunk. Keep the request limit and KV admission budget unchanged.
+                if os.getenv("BW_CHUNK_BUDGET") == "1":
+                    chunk = config.chunked_prefill_size
+                    if (connector is not None or config.enable_mixed_batching
+                            or hf_config.get("model_type") != "qwen3_moe"
+                            or not chunk or chunk < config.block_size
+                            or chunk % config.block_size or chunk < scheduler_limit):
+                        raise ValueError("BW_CHUNK_BUDGET requires block-aligned plain Qwen3 MoE prefill")
+                    max_num_batched_tokens = min(max_num_batched_tokens, chunk)
+                    logger.info("BW_CHUNK_BUDGET tokens=%d", max_num_batched_tokens)
                 self.scheduler = Scheduler(
                     max_batch_size=scheduler_limit,
                     num_blocks=pool_size,
@@ -1653,7 +1673,7 @@ class LLMEngine:
                             ) + [token_id]
                         # Cache only decoding of already emitted single vocabulary
                         # pieces. Incomplete UTF-8 spans still need the full sequence.
-                        if _v4_profile == "block_fp8" and len(pending_tokens) == 1:
+                        if (_v4_profile == "block_fp8" or hasattr(req, "_local_notice6")) and len(pending_tokens) == 1:
                             decoder = self.tokenizer.decode
                             cache = getattr(self, "_v4_decoded_tokens", None)
                             if cache is None or cache[0] != decoder:
@@ -1701,6 +1721,14 @@ class LLMEngine:
                             if is_finished:
                                 req.mark_finished(req.finish_reason)
                         else:
+                            # A non-streaming HTTP consumer needs cumulative text,
+                            # not a queue wake-up for each token. Keep first/last events
+                            # and periodic disconnect checks. Never skip stop checks.
+                            if hasattr(req, "_local_notice6") and not is_finished:
+                                now = time.monotonic()
+                                if now < req._local_notice6:
+                                    continue
+                                req._local_notice6 = now + 0.05
                             # HTTP text completions consume a delta per native
                             # step. Other consumers retain one event per token.
                             if (
@@ -2830,6 +2858,16 @@ class AsyncLLMEngine:
     def _step_loop(self):
         """Background loop that runs inference steps."""
         idle = True
+        # Optional bounded coalescing for local paged models. Leave DeepSeek's
+        # profile-specific scheduling and remote KV polling unchanged.
+        idle_delay = 0.0
+        if not _v4_profile and isinstance(self.engine.scheduler, Scheduler) and self.engine.scheduler.connector is None:
+            try:
+                delay_ms = float(os.getenv("INFINILM_IDLE_BATCH_MS", "0"))
+                if 0 < delay_ms <= 100:
+                    idle_delay = delay_ms / 1000
+            except ValueError:
+                logger.warning("Invalid INFINILM_IDLE_BATCH_MS, disabling coalescing")
         while self._running:
             if _v4_profile in ("channel_int8", "packed_int4"):
                 try:
@@ -3005,6 +3043,12 @@ class AsyncLLMEngine:
                         self._stop_drain_complete = True
                         self._running = False
                         break
+                    if idle and idle_delay:
+                        self._admission_delay = idle_delay
+                        self._collect_idle_arrivals()
+                        self._drain_abort_queue()
+                        if self._stop_requested:
+                            continue
                     if (
                         idle
                         and _v4_profile == "block_fp8"
@@ -3257,6 +3301,10 @@ class AsyncLLMEngine:
             and not request.kv_transfer_params
         ):
             request._next_completion_notice = 0.0
+        elif (_coalesce_completion and not _v4_profile
+              and os.getenv("BW_NOTIFY6") == "1"
+              and not request.sampling_params.stop and not request.kv_transfer_params):
+            request._local_notice6 = 0.0
 
         # Initialize output queue for streaming
         _ = request.output_queue

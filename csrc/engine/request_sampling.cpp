@@ -6,6 +6,9 @@
 #include "../execution/submit.hpp"
 
 #include <cmath>
+#include <dlfcn.h>
+#include <cstdlib>
+#include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <optional>
@@ -42,6 +45,25 @@ void sample_request_token(
         INFINILM_ASSERT((logits->ndim() == 1 || batched) && logits->numel() > 0);
         INFINILM_ASSERT(indices->numel() == num_rows);
         auto flat_indices = indices->view({num_rows});
+        // Greedy, contiguous Hygon batches only. Two batched reductions instead
+        // of submitting three reduction/index kernels for each request.
+        if (batched && num_rows >= 4 && num_rows <= (std::getenv("BW_NGRAM8") ? 48 : 16) &&
+            device_type == Device::Type::kHygon &&
+            (dtype == DataType::kBFloat16 || dtype == DataType::kFloat32) &&
+            indices->dtype() == DataType::kInt64 && logits->is_contiguous() &&
+            flat_indices->is_contiguous() && logits->size(1) <= 262144 &&
+            std::getenv("BW_GREEDY4")) {
+            using Fn = int(*)(void*, int, int, bool, const void*, void*, void*);
+            static auto reduce = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "bw_greedy4"));
+            auto tmp = Tensor::empty(runtime, {num_rows, 64}, DataType::kInt64);
+            if (reduce && !reduce(reinterpret_cast<void*>(runtime.stream()), int(num_rows),
+                                  int(logits->size(1)), dtype == DataType::kFloat32,
+                                  logits->data(), flat_indices->data(), tmp->data())) {
+                static thread_local bool seen = false;
+                if (!seen) { fprintf(stderr, "BW_GREEDY4 rows=%d n=%d\n", int(num_rows), int(logits->size(1))); seen = true; }
+                return;
+            }
+        }
         const auto config = infini::ops::Argmax::DefaultConfig(device_type);
         const std::optional<int64_t> axis = device_type == Device::Type::kCambricon ? -1 : 1;
         const bool valid_batch = device_type != Device::Type::kAscend

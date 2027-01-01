@@ -319,6 +319,10 @@ class VideoNSAProcessor(InfinilmProcessor):
         return axes
 
     def _mrope_delta(self, token_ids, processed_inputs):
+        # Text positions on each axis are 0..N-1. Avoid rebuilding three
+        # prompt-sized lists for every request on every decode step.
+        if not self._valid_media_bounds(processed_inputs):
+            return 0
         positions = self._prompt_mrope_positions(token_ids, processed_inputs)
         if not positions[0]:
             return 0
@@ -489,6 +493,16 @@ class VideoNSAProcessor(InfinilmProcessor):
             )
             block_tables.append(padded_block_table)
             cu_seqlens.append(cu_seqlens[-1] + seq_lens[-1])
+
+        if "_decode_owner5" in kwargs and not scheduler_output.is_prefill and not mm_data:
+            from ..llm.nsa_paged_owner import _BATCH6, finish_decode5, finish_decode6
+            finish = finish_decode6 if _BATCH6 else finish_decode5
+            engine, owner = kwargs["_decode_owner5"]
+            metadata = finish(engine, owner, infinicore, cached_lens, seq_lens,
+                                      seq_offsets, cu_seqlens, block_tables, slot_mapping)
+            return dict(input_ids=infinicore.from_list([tokens], dtype=infinicore.int64),
+                        position_ids=infinicore.from_list(position_axes, dtype=infinicore.int64),
+                        temperature=temperature, top_k=top_k, top_p=top_p, **metadata)
 
         return {
             "input_ids": infinicore.from_list([tokens], dtype=infinicore.int64),

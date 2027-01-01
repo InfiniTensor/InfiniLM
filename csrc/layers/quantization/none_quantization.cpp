@@ -1,3 +1,5 @@
+#include <cstdio>
+#include <cstdlib>
 #include "none_quantization.hpp"
 #include "../../weights/weights.hpp"
 #include "../linear/dense.hpp"
@@ -129,6 +131,19 @@ std::vector<SplitParam> NoneQuantization::split_params(
 std::shared_ptr<BaseQuantization> NoneQuantization::process_weights_after_loading(
     infinilm::runtime::Runtime &runtime, ParamsMap &params, bool pre_transpose,
     int split_dim) const {
+    // Opt in only for the measured VideoNSA BF16 MLP shapes. Reuse
+    // PackedNd so split views and post-load ownership follow the same path.
+    if (!pre_transpose && std::getenv("BW_VMLP7") &&
+        runtime.device().type()==infinilm::runtime::Device::Type::kHygon &&
+        params.count("weight") && !params.count("bias")) {
+        auto w=params.at("weight");
+        if (w && w->ndim()==2 && w->dtype()==infinilm::runtime::DataType::kBFloat16 &&
+            ((w->size(0)==37888 && w->size(1)==3584) ||
+             (w->size(0)==3584 && w->size(1)==18944))) {
+            pre_transpose=true;
+            std::fprintf(stderr, "BW_VMLP7 transpose n=%zu k=%zu\n",size_t(w->size(0)),size_t(w->size(1)));
+        }
+    }
     if (!pre_transpose) {
         return nullptr; // No TLS, allocation, submission or success fence.
     }

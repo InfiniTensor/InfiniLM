@@ -13,6 +13,8 @@
 #include "../normalization/rmsnorm.hpp"
 #include "runtime/tensor.hpp"
 #include <memory>
+#include <cstdlib>
+#include <cstdio>
 #include <stdexcept>
 #include <utility>
 
@@ -62,7 +64,13 @@ public:
             local_layer_end_ = local_layers.second;
 
             if (is_first_pp_stage()) {
-                embed_tokens_ = this->bind_child("embed_tokens", std::make_shared<infinilm::layers::Embedding>(runtime, vocab_size, hidden_size_, std::nullopt, dtype));
+                const char *enabled = std::getenv("BW_EMBED_TP");
+                shard_embed_ = enabled && std::string(enabled) == "1" && tp_size_ == 8 && tp_comm_
+                    && runtime.device().type() == infinilm::runtime::Device::Type::kHygon
+                    && dtype == infinilm::runtime::DataType::kBFloat16 && hidden_size_ % tp_size_ == 0;
+                embed_tokens_ = this->bind_child("embed_tokens", std::make_shared<infinilm::layers::Embedding>(
+                    runtime, vocab_size, hidden_size_, std::nullopt, dtype, shard_embed_ ? tp_rank_ : 0, shard_embed_ ? tp_size_ : 1));
+                if (shard_embed_ && tp_rank_ == 0) std::fprintf(stderr,"BW_EMBED_TP columns=%zu\n", hidden_size_/tp_size_);
             }
 
             layers_.reserve(local_layer_end_ - local_layer_begin_);
@@ -121,10 +129,26 @@ public:
         if (!embed_tokens_) {
             throw std::runtime_error("TextModel::embed_tokens called on a non-first pipeline stage");
         }
-        return embed_tokens_->forward(*forward_context.runtime, input_ids);
+        return token_lookup(*forward_context.runtime, input_ids);
     }
 
 protected:
+    // Each rank stores one contiguous band of embedding channels.
+    // Reorder the gathered rows before handing them to the first decoder layer.
+    bool shard_embed_ = false;
+    infinilm::runtime::Tensor token_lookup(infinilm::runtime::Runtime &rt,
+                                          const infinilm::runtime::Tensor &ids) const {
+        auto local = embed_tokens_->forward(rt, ids);
+        if (!shard_embed_) return local;
+        auto shape = local->shape();
+        auto cols = shape.back();
+        auto rows = local->numel()/cols;
+        shape.back() = hidden_size_;
+        auto full = infinilm::runtime::Tensor::empty(rt, {tp_size_, rows, cols}, local->dtype());
+        infinilm::engine::distributed::allgather_(rt, full, local, tp_comm_);
+        if (rows == 1) return full->view(shape);
+        return full->permute({1,0,2})->contiguous(rt)->view(shape);
+    }
     std::shared_ptr<infinilm::layers::Embedding> embed_tokens_;
     std::vector<std::shared_ptr<DecoderLayer>> layers_;
     std::shared_ptr<infinilm::layers::RMSNorm> norm_;
@@ -169,7 +193,7 @@ private:
         infinilm::runtime::Runtime &runtime) const {
         auto input_ids = input.input_ids.value();
         if (is_first_pp_stage()) {
-            return embed_tokens_->forward(runtime, input_ids);
+            return token_lookup(runtime, input_ids);
         }
         auto shape = input_ids->shape();
         return recv_pipeline_hidden(shape[0], shape[1], input_ids->dtype(), input_ids->device(), runtime);

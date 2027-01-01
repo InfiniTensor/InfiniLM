@@ -57,6 +57,8 @@ struct MoeWeights {
     infinilm::runtime::Tensor packed_b2{};
     infinilm::runtime::Tensor packed_w13_scale{};
     infinilm::runtime::Tensor packed_w2_scale{};
+    // Optional read-only MMAC tiles. Their lifetime matches the expert weights.
+    infinilm::runtime::Tensor tiled_w13{}, tiled_w2{};
 
     bool empty() const {
         return !packed_w13 && !packed_w2;

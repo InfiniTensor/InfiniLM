@@ -174,6 +174,56 @@ inline void bind_infer_engine(py::module &m) {
             return self.get_cache_config(); })
         .def("__repr__", [](const InferEngine &self) { return "<InferEngine: " + std::string(self.get_dist_config()) + ">"; });
 
+    // Immutable, generation-stamped pages. Python caches this value, never
+    // admission decisions or effective CPU uploads.
+    struct DecodePages {
+        std::vector<nsa::Page> pages;
+    };
+    py::class_<DecodePages, std::shared_ptr<DecodePages>>(infer_engine, "NsaDecodePages")
+        .def(py::init([](std::vector<nsa::Page> values) {
+            return DecodePages{std::move(values)};
+        }));
+    using DecodeRow = std::tuple<std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t,
+                                 std::shared_ptr<DecodePages>, std::int64_t>;
+    infer_engine.def_static("make_nsa_decode", [](
+        std::uint64_t epoch, std::uint64_t page_size, std::uint64_t page_count,
+        const std::vector<DecodeRow> &rows,
+        std::vector<std::int32_t> past, std::vector<std::int32_t> total,
+        std::vector<std::int32_t> offsets, std::vector<std::int32_t> cu,
+        const std::vector<std::vector<std::int32_t>> &tables,
+        std::vector<std::int64_t> slots) {
+        if (tables.empty() || tables.size() != rows.size())
+            throw py::value_error("Missing NSA decode tables");
+        const size_t n = rows.size(), width = tables.front().size();
+        nsa::Snapshot s{epoch, page_size, page_count, {},
+                        {std::move(past), std::move(total), std::move(offsets),
+                         std::move(cu), {}, width, std::move(slots)}};
+        auto &u = s.upload;
+        s.rows.reserve(n);
+        u.tables.reserve(n * width);
+        for (size_t i = 0; i < n; ++i) {
+            const auto &[id, rev, p, t, pages, slot] = rows[i];
+            if (!pages || tables[i].size() != width)
+                throw py::value_error("Invalid NSA decode page row");
+            s.rows.push_back({id, rev, p, t, pages->pages, {slot}});
+            u.tables.insert(u.tables.end(), tables[i].begin(), tables[i].end());
+        }
+        if (!nsa::validate(s, u))
+            throw py::value_error("NSA fast path requires a single decode token per row");
+        // Each tensor owns a private copy independent of the frozen snapshot.
+        // The worker still compares the actual upload with the immutable proof.
+        auto host = [](const auto &v, runtime::Shape shape, runtime::DataType dtype) {
+            using V = std::decay_t<decltype(v)>;
+            auto copy = std::make_shared<V>(v);
+            return runtime::Tensor::from_blob(copy->data(), shape, dtype,
+                runtime::Device(runtime::Device::Type::kCpu), copy);
+        };
+        auto i32 = runtime::DataType::kInt32;
+        auto buffers = py::make_tuple(host(u.past, {n}, i32), host(u.total, {n}, i32),
+            host(u.offsets, {n+1}, i32), host(u.cu, {n+1}, i32),
+            host(u.tables, {n, width}, i32), host(u.slots, {n}, runtime::DataType::kInt64));
+        return py::make_tuple(std::move(s), buffers);
+    });
     using NsaRowValue = std::tuple<std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t,
                                    std::vector<nsa::Page>, std::vector<std::int64_t>>;
     py::class_<nsa::Snapshot>(infer_engine, "NsaOwnerSnapshot")

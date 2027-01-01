@@ -1,3 +1,6 @@
+#include <dlfcn.h>
+#include <cstdlib>
+#include <cstdio>
 #include "qwen3_moe_experts.hpp"
 #include "../../weights/weights.hpp"
 #include "../models_registry.hpp"
@@ -95,12 +98,33 @@ Qwen3MoeExperts::Qwen3MoeExperts(infinilm::runtime::Runtime &runtime, std::share
     }
 }
 
+void Qwen3MoeExperts::process_weights_after_loading(infinilm::runtime::Runtime &rt, bool) {
+    using namespace infinilm::runtime;
+    rt.assertOwnerThread();
+    auto a=w1_.tensor();
+    auto b=w2_.tensor();
+    if (!std::getenv("BW_PM") || rt.device().type()!=Device::Type::kHygon ||
+        !a || !b || a->shape()!=Shape{128,192,2048} || b->shape()!=Shape{128,2048,96} ||
+        a->dtype()!=DataType::kBFloat16 || b->dtype()!=DataType::kBFloat16 ||
+        !a->is_contiguous() || !b->is_contiguous()) return;
+    using Fn=int(*)(void*,void*,void*,void*,void*);
+    static Fn pack=reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT,"bw_pack"));
+    if(!pack || rt.device()!=a->device() || rt.device()!=b->device() || rt.isGraphRecording())
+        throw std::runtime_error("BW_PM requires rank-local post-load conversion");
+    if(!tiled_w13_)tiled_w13_=Tensor::empty(rt,a->shape(),a->dtype());
+    if(!tiled_w2_)tiled_w2_=Tensor::empty(rt,b->shape(),b->dtype());
+    if(pack(reinterpret_cast<void*>(rt.stream()),a->data(),b->data(),tiled_w13_->data(),tiled_w2_->data()))
+        throw std::runtime_error("BW_PM conversion failed");
+    static thread_local bool logged=false;
+    if(!logged){fprintf(stderr,"BW_PM expert tiles dev=%d\n",int(rt.device().index()));logged=true;}
+}
+
 infinilm::layers::moe::MoeWeights Qwen3MoeExperts::moe_weights(infinilm::runtime::Runtime &runtime) const {
     runtime.assertOwnerThread();
     if (w1_->device() != runtime.device() || w2_->device() != runtime.device()) {
         throw std::invalid_argument("Legacy MoE packed weights device mismatch");
     }
-    return {w1_.tensor(), w2_.tensor(), {}, {}, gate_up_scale_.tensor(), down_scale_.tensor()};
+    return {w1_.tensor(), w2_.tensor(), {}, {}, gate_up_scale_.tensor(), down_scale_.tensor(), tiled_w13_, tiled_w2_};
 }
 
 } // namespace infinilm::models::qwen3_moe

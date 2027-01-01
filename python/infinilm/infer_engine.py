@@ -185,6 +185,11 @@ def read_hf_config(model_path, *, tp_parallel_lm_head: bool | None = None):
         config_dict["tie_word_embeddings"] = _declares_tied_embeddings(config_dict)
     elif config_dict.get("model_type") == "mamba":
         config_dict.setdefault("tie_word_embeddings", True)
+        # Optional matched compute dtype. Keep the source checkpoint unchanged.
+        if os.environ.get("BW_MAMBA_BF16") == "1" and config_dict.get("torch_dtype") == "float32":
+            config_dict["torch_dtype"] = "bfloat16"
+            config_dict["dtype"] = "bfloat16"
+            print("BW_MAMBA_BF16 checkpoint=float32 compute=bfloat16", flush=True)
     config_dict = _normalize_videonsa_config(config_dict)
     return _with_lm_head_override(config_dict, tp_parallel_lm_head)
 

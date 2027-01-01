@@ -454,7 +454,7 @@ class BlockManager:
             self.hash_to_block_ids.setdefault(block_hash, set()).add(block_id)
         return end_block
 
-    def validate_nsa_request_writes(self, requests, *, decode: bool) -> None:
+    def validate_nsa_request_writes(self, requests, *, decode: bool, capture=None) -> None:
         """NSA-only initial domain: private unpublished write pages, no batch sharing.
 
         Complete immutable prefix hits remain pinned; never implement COW by
@@ -466,7 +466,10 @@ class BlockManager:
         active_pages = set()
         raw_slots = set()
         for request in requests:
-            if len(request.block_table) != len(set(request.block_table)):
+            if capture is not None:
+                generations = []
+            row_pages = set(request.block_table)
+            if len(request.block_table) != len(row_pages):
                 raise RuntimeError("NSA request contains duplicate physical pages")
             for page_id in request.block_table:
                 if not 0 <= page_id < self.num_blocks:
@@ -483,6 +486,10 @@ class BlockManager:
                         "NSA initial decode domain excludes shared physical prefix pages"
                     )
                 active_pages.add(page_id)
+                if capture is not None:
+                    if type(page_id) is not int or type(page.allocation_generation) is not int:
+                        raise ValueError("non-integer NSA page or generation")
+                    generations.append(page.allocation_generation)
             if not request.slot_mapping:
                 raise RuntimeError("NSA owner requires actual scheduler slots")
             for slot in request.slot_mapping:
@@ -492,7 +499,7 @@ class BlockManager:
                 ):
                     raise RuntimeError("NSA owner slot out of range")
                 page_id, _ = divmod(slot, self.block_size)
-                if page_id not in request.block_table or slot in raw_slots:
+                if page_id not in row_pages or slot in raw_slots:
                     raise RuntimeError(
                         "NSA owner slot/table mismatch or overlapping raw writers"
                     )
@@ -502,6 +509,8 @@ class BlockManager:
                         "NSA raw write requires a private unpublished tail; COW absent"
                     )
                 raw_slots.add(slot)
+            if capture is not None:
+                capture.append((tuple(request.block_table), tuple(generations)))
 
     def append_slot(
         self, block_table: List[int], num_tokens: int

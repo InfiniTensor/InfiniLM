@@ -15,7 +15,7 @@ using infinilm::runtime::Size;
 using infinilm::runtime::Tensor;
 
 Embedding::Embedding(Runtime &runtime, size_t num_embeddings, size_t embedding_dim,
-                     std::optional<int64_t> padding_idx, const DataType &dtype)
+                     std::optional<int64_t> padding_idx, const DataType &dtype, size_t column_rank, size_t column_parts)
     : num_embeddings_(num_embeddings), embedding_dim_(embedding_dim),
       padding_idx_(padding_idx), dtype_(dtype) {
     runtime.assertOwnerThread();
@@ -28,7 +28,10 @@ Embedding::Embedding(Runtime &runtime, size_t num_embeddings, size_t embedding_d
     }
     device_ = runtime.device();
     try {
-        weight_ = infinilm::weights::Weight(runtime, {num_embeddings, embedding_dim}, dtype_);
+        if (!column_parts || column_rank >= column_parts || embedding_dim % column_parts)
+            throw std::invalid_argument("Invalid embedding column shard");
+        weight_ = infinilm::weights::Weight(runtime, {num_embeddings, embedding_dim}, dtype_,
+                                          column_parts == 1 ? 0 : 1, column_rank, column_parts);
         this->bind_weight("weight", weight_);
         // Same legacy semantics: padding row is not additionally zero-initialized.
     } catch (...) {
@@ -47,7 +50,7 @@ Tensor Embedding::forward(Runtime &runtime, const Tensor &indices) const {
         throw std::invalid_argument("Embedding Runtime, indices and weight devices must agree");
     }
     auto output_shape = indices->shape();
-    output_shape.push_back(embedding_dim_);
+    output_shape.push_back(weights->size(1));
     auto out = Tensor::empty(runtime, output_shape, weights->dtype());
     auto input = indices->contiguous(runtime);
     const auto config = infini::ops::Embedding::DefaultConfig(

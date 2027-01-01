@@ -1,3 +1,4 @@
+import os
 import logging
 
 from infinilm._v4_profile import PROFILE as _v4_profile
@@ -21,7 +22,7 @@ from infinilm.kv_connector import (
 if _v4_profile == "dynamic_offset":
     from infinilm.llm.model_runner.deepseek_v4_mtp_runner import DeepseekV4MtpRunner
 from infinilm.llm.model_runner.speculative_runner import SpeculativeRunner
-from infinilm.llm.nsa_paged_owner import freeze_model_input
+from infinilm.llm.nsa_paged_owner import freeze_model_input, _BATCH5
 
 if _v4_profile == "dynamic_offset":
     from infinilm.llm.scheduler import SchedulerOutput
@@ -191,7 +192,7 @@ class ModelRunner:
             cache_config = PagedKVCacheConfig(
                 num_blocks=config.num_blocks,
                 block_size=config.block_size,
-                max_batch_size=config.max_batch_size,
+                max_batch_size=max(config.max_batch_size,int(os.getenv("BW_NGRAM8","0"))),
             )
             logger.info(f"Using Paged KV Cache with num_blocks={config.num_blocks}")
         else:
@@ -499,6 +500,11 @@ class ModelRunner:
                 and self.speculative_runner.can_reuse_decode_rows(scheduler_output)
             ):
                 return self._model_forward_with_speculative(scheduler_output, None)
+        if os.getenv("BW_NGRAM8") and not _v4_profile:
+            from verify8 import verify
+            accepted=verify(self,scheduler_output,nsa_owner,infinicore)
+            if accepted is not None:
+                return accepted
         # Build model inputs
         requests = scheduler_output.scheduled_requests
         first_params = requests[0].sampling_params if requests else self.config
@@ -507,14 +513,14 @@ class ModelRunner:
             first_params.top_p,
             first_params.top_k,
         )
+        batch5 = (_BATCH5 and nsa_owner is not None and not scheduler_output.is_prefill
+                  and type(self.processor).__name__ == "VideoNSAProcessor")
+        hint = {"_decode_owner5": (self.model_engine, nsa_owner)} if batch5 else {}
         model_input = self.processor.build_model_inputs(
-            scheduler_output,
-            temperature,
-            top_p,
-            top_k,
+            scheduler_output, temperature, top_p, top_k, **hint
         )
 
-        if self._nsa_paged_owner:
+        if self._nsa_paged_owner and not (batch5 and "nsa_owner_snapshot" in model_input):
             freeze_model_input(self.model_engine, nsa_owner, model_input, infinicore)
         if _v4_profile == "block_fp8":
             if (

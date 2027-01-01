@@ -1,0 +1,158 @@
+{
+  "mamba": {
+    "name": "mamba-1.4b",
+    "mode": "completions",
+    "gate": "capital-fr,capital-zh",
+    "requests": [
+      {
+        "name": "capital-fr",
+        "content": "The capital of France is",
+        "expect": "Paris",
+        "max_tokens": 32
+      },
+      {
+        "name": "math-17plus25",
+        "content": "What is 17 plus 25? Answer:",
+        "expect": "42",
+        "max_tokens": 32
+      },
+      {
+        "name": "capital-zh",
+        "content": "中国的首都是",
+        "expect": "北京",
+        "max_tokens": 32
+      },
+      {
+        "name": "story-sailor",
+        "content": "Write a short story about a sailor who finds a lost dog on an island.\nStory:",
+        "expect": null,
+        "max_tokens": 160
+      }
+    ]
+  },
+  "qwen3-235b": {
+    "name": "qwen3-235b-a22b",
+    "mode": "chat",
+    "gate": "capital-zh,math-en,capital-en",
+    "requests": [
+      {
+        "name": "capital-zh",
+        "content": "中国的首都是哪座城市？请直接回答。",
+        "expect": "北京",
+        "max_tokens": 32
+      },
+      {
+        "name": "math-en",
+        "content": "What is 17 plus 25? Answer with the number only.",
+        "expect": "42",
+        "max_tokens": 32
+      },
+      {
+        "name": "capital-en",
+        "content": "What is the capital of France? Answer with the city name only.",
+        "expect": "Paris",
+        "max_tokens": 32
+      },
+      {
+        "name": "moon-zh",
+        "content": "请用两三句话向孩子解释为什么月亮会有阴晴圆缺。",
+        "expect": null,
+        "max_tokens": 120
+      }
+    ]
+  },
+  "qwen3-30b": {
+    "name": "qwen3-30b-a3b",
+    "mode": "chat",
+    "gate": "capital-zh,math-en,capital-en",
+    "requests": [
+      {
+        "name": "capital-zh",
+        "content": "中国的首都是哪座城市？请直接回答。",
+        "expect": "北京",
+        "max_tokens": 32
+      },
+      {
+        "name": "math-en",
+        "content": "What is 17 plus 25? Answer with the number only.",
+        "expect": "42",
+        "max_tokens": 32
+      },
+      {
+        "name": "capital-en",
+        "content": "What is the capital of France? Answer with the city name only.",
+        "expect": "Paris",
+        "max_tokens": 32
+      },
+      {
+        "name": "moon-zh",
+        "content": "请用两三句话向孩子解释为什么月亮会有阴晴圆缺。",
+        "expect": null,
+        "max_tokens": 160
+      }
+    ]
+  },
+  "fm9g": {
+    "name": "fm9g-80b",
+    "mode": "chat",
+    "gate": "capital-zh,math-en,capital-en",
+    "requests": [
+      {
+        "name": "capital-zh",
+        "content": "中国的首都是哪座城市？请直接回答。",
+        "expect": "北京",
+        "max_tokens": 32
+      },
+      {
+        "name": "math-en",
+        "content": "What is 17 plus 25? Answer with the number only.",
+        "expect": "42",
+        "max_tokens": 32
+      },
+      {
+        "name": "capital-en",
+        "content": "What is the capital of France? Answer with the city name only.",
+        "expect": "Paris",
+        "max_tokens": 32
+      },
+      {
+        "name": "moon-zh",
+        "content": "请用两三句话向孩子解释为什么月亮会有阴晴圆缺。",
+        "expect": null,
+        "max_tokens": 160
+      }
+    ]
+  },
+  "videonsa": {
+    "name": "videonsa",
+    "mode": "chat",
+    "gate": "capital-zh,math-en",
+    "requests": [
+      {
+        "name": "capital-zh",
+        "content": "中国的首都是哪座城市？请直接回答。",
+        "expect": "北京",
+        "max_tokens": 32
+      },
+      {
+        "name": "math-en",
+        "content": "What is 17 plus 25? Answer with the number only.",
+        "expect": "42",
+        "max_tokens": 32
+      },
+      {
+        "name": "moon-zh",
+        "content": "请用两三句话向孩子解释为什么月亮会有阴晴圆缺。",
+        "expect": null,
+        "max_tokens": 120
+      },
+      {
+        "name": "image-bus",
+        "content": "请用两三句话描述这张图片的内容。",
+        "image": "bus.jpg",
+        "expect": null,
+        "max_tokens": 96
+      }
+    ]
+  }
+}

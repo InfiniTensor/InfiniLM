@@ -12,6 +12,8 @@ if __name__ == "__main__":
     import argparse
     from pathlib import Path
 
+    if os.environ.get("BW_LOAD") == "1":
+        import bw_load
     from infinilm import configure_checkpoint
 
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
@@ -1831,8 +1833,9 @@ class InferenceServer:
                         )
                     )
                     else {"_coalesce_completion": True}
-                    if _v4_profile in ("packed_int4", "full_int8")
-                    and os.getenv("INFINILM_DSV4_COALESCE_COMPLETION") == "1"
+                    if ((_v4_profile in ("packed_int4", "full_int8")
+                         and os.getenv("INFINILM_DSV4_COALESCE_COMPLETION") == "1")
+                        or (not _v4_profile and os.getenv("BW_NOTIFY6") == "1"))
                     and not data.get("stream")
                     and (not DEFAULT_REQUEST_TIMEOUT or DEFAULT_REQUEST_TIMEOUT >= 1.0)
                     else {}
@@ -1888,6 +1891,9 @@ class InferenceServer:
                     break
 
             finish_reason = self._convert_finish_reason(req.finish_reason)
+            if (hasattr(req, "_local_notice6") and req.is_finished()
+                    and output_text != req.generated_text):
+                raise RuntimeError("Incomplete coalesced completion")
             final_text = prompt + output_text if echo else output_text
             return {
                 "id": request_id,

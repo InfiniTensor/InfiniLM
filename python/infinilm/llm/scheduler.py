@@ -22,7 +22,7 @@ from infinilm.llm.priority_request_queue import PriorityRequestQueue
 
 if _v4_profile == "dynamic_offset":
     from infinilm.llm.deepseek_v4_cache_manager import SlidingWindowBlockManager
-from infinilm.llm.nsa_paged_owner import OwnerClock, capture_owner_batch, claim_first
+from infinilm.llm.nsa_paged_owner import OwnerClock, capture_owner_batch, claim_first, _BATCH5
 from infinilm.llm.request import InferenceRequest, RequestStatus
 from infinilm.llm.scheduler_stats import SchedulerStats
 
@@ -2084,7 +2084,11 @@ class Scheduler:
 
         if scheduled_requests:
             self._last_batch_was_prefill = is_prefill
-            if self._nsa_owner_clock is not None:
+            # capture_owner_batch also validates the writes. Keep the extra check
+            # on prefill and mixed batches where the decode predicate differs.
+            if self._nsa_owner_clock is not None and (not _BATCH5 or is_prefill or
+                    not all(r.get_total_length() == r.num_local_cached_tokens + 1
+                            for r in scheduled_requests)):
                 self.cache_manager.validate_nsa_request_writes(
                     scheduled_requests, decode=not is_prefill
                 )
@@ -2947,12 +2951,17 @@ class Scheduler:
             for _ in range(running_queue_size):
                 req = self.running_queue.sync_q.get()
                 if self.chunked_prefill_size is not None:
-                    remaining_tokens = (
-                        req.sampling_params.max_tokens - req.get_num_generated_tokens()
-                    )
-                    num_blocks_needed = (
-                        remaining_tokens + self.block_size - 1
-                    ) // self.block_size
+                    # A partially filled tail page is already charged against
+                    # free capacity. Reserve only pages not held by this request.
+                    if os.getenv("BW_KV_TAIL") == "1":
+                        num_blocks_needed = self._get_prefill_extra_blocks(req)
+                    else:
+                        remaining_tokens = (
+                            req.sampling_params.max_tokens - req.get_num_generated_tokens()
+                        )
+                        num_blocks_needed = (
+                            remaining_tokens + self.block_size - 1
+                        ) // self.block_size
                 else:
                     total_sequence_length = (
                         req.get_prompt_length() + req.sampling_params.max_tokens
@@ -3048,12 +3057,17 @@ class Scheduler:
             for _ in range(running_queue_size):
                 req = self.running_queue.sync_q.get()
                 if self.chunked_prefill_size is not None:
-                    remaining_tokens = (
-                        req.sampling_params.max_tokens - req.get_num_generated_tokens()
-                    )
-                    num_blocks_needed = (
-                        remaining_tokens + self.block_size - 1
-                    ) // self.block_size
+                    # A partially filled tail page is already charged against
+                    # free capacity. Reserve only pages not held by this request.
+                    if os.getenv("BW_KV_TAIL") == "1":
+                        num_blocks_needed = self._get_prefill_extra_blocks(req)
+                    else:
+                        remaining_tokens = (
+                            req.sampling_params.max_tokens - req.get_num_generated_tokens()
+                        )
+                        num_blocks_needed = (
+                            remaining_tokens + self.block_size - 1
+                        ) // self.block_size
                 else:
                     total_sequence_length = (
                         req.get_prompt_length() + req.sampling_params.max_tokens

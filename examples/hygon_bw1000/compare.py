@@ -1,0 +1,47 @@
+"""Require a strict throughput gain on each matched main case and short retest."""
+import argparse
+import json
+import math
+from pathlib import Path
+
+
+def load(directory, tag, batch, length):
+    file = directory / f"svc-{tag}-{batch}x{length}.json"
+    row = json.loads(file.read_text())
+    if (row["b"], row["n"]) != (batch, length) or len(row["outs"]) != batch:
+        raise ValueError(f"Invalid batch in {file}")
+    if row["seconds"] <= 0 or not math.isclose(
+        row["tps"], batch * length / row["seconds"], rel_tol=1e-10
+    ):
+        raise ValueError(f"Invalid throughput in {file}")
+    return row
+
+
+def compare(left, right):
+    for d in (left, right):
+        if json.loads((d / "talk.json").read_text())["status"] != "PASS":
+            raise ValueError(f"Speech gate failed in {d}")
+    reports = [json.loads((d / "perf5_results.json").read_text()) for d in (left, right)]
+    if reports[0]["model"] != reports[1]["model"]:
+        raise ValueError("Model mismatch")
+    failed = False
+    cases = [(16, 128), (4, 1024), (4, 4096), (16, 1024), (16, 4096)]
+    for i, (batch, length) in enumerate(cases + [cases[0]]):
+        tag = "retest" if i == len(cases) else "main"
+        x, y = [load(d, tag, batch, length) for d in (left, right)]
+        if x["sha"] != y["sha"] or len(x["sha"]) != 64:
+            raise ValueError(f"Input mismatch at {batch}x{length}")
+        gain = x["tps"] / y["tps"] - 1
+        passed = x["tps"] > 1.20 * y["tps"]
+        failed |= not passed
+        print(f"{tag:6} {batch:2}x{length:<4} {x['tps']:8.2f} {y['tps']:8.2f} "
+              f"{gain:+8.2%} {'PASS' if passed else 'FAIL'}")
+    return int(failed)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("infinilm", type=Path)
+    parser.add_argument("vllm", type=Path)
+    args = parser.parse_args()
+    raise SystemExit(compare(args.infinilm, args.vllm))

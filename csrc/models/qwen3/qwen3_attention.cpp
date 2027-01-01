@@ -1,3 +1,4 @@
+#include "layers/bw_qwen.hpp"
 #include "qwen3_attention.hpp"
 #include "../../execution/submit.hpp"
 #include "../../global_state/global_state.hpp"
@@ -164,6 +165,39 @@ infinilm::runtime::Tensor Qwen3Attention::forward_paged_(const infinilm::runtime
     // Only support batchsize==1, all requests should be flattened along seqlen dimension
     ASSERT_EQ(batch_size, 1);
 
+    // BF16 projected QKV, NeoX rotation, no change to KV storage or attention.
+    if (std::getenv("BW_QK") && device_.type()==infinilm::runtime::Device::Type::kHygon
+        && hidden_states->dtype()==infinilm::runtime::DataType::kBFloat16 && seq_len && seq_len<=65535
+        && head_dim_==128 && rotary_emb_->rotary_dim()==128 && rotary_emb_->algo()==infinilm::layers::RoPE::Algo::GPT_NEOX
+        && rotary_emb_->packed_cos_sin_cache() && position_ids->numel()==seq_len && position_ids->is_contiguous()) {
+        using namespace infinilm::runtime;
+        auto &rt=*forward_context.runtime;
+        const int nq=num_attention_heads_, nk=num_key_value_heads_;
+        const float eps=q_norm_->eps();
+        auto cs=rotary_emb_->packed_cos_sin_cache(), a=q_norm_->weight(),b=k_norm_->weight();
+        auto packed=qkv_proj_->forward(rt,hidden_states_mutable);
+        auto q=Tensor::empty(rt,{seq_len,num_attention_heads_,128},DataType::kBFloat16);
+        auto k=Tensor::empty(rt,{seq_len,num_key_value_heads_,128},DataType::kBFloat16);
+        auto v=packed->narrow({{2,(num_attention_heads_+num_key_value_heads_)*128,num_key_value_heads_*128}})
+                   ->view({seq_len,num_key_value_heads_,128});
+        using Fn=int(*)(void*,int,int,int,int,int,float,void*,void*,void*,void*,void*,void*,void*);
+        static Fn op=reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT,"bw_qk"));
+        if (!op || !packed->is_contiguous() || packed->size(2)!=size_t((nq+2*nk)*128)
+            || packed->dtype()!=q->dtype() || a->dtype()!=q->dtype() || b->dtype()!=q->dtype()
+            || !cs->is_contiguous() || cs->size(1)!=128 || (cs->dtype()!=q->dtype() && cs->dtype()!=DataType::kFloat32)
+            || (position_ids->dtype()!=DataType::kInt64 && position_ids->dtype()!=DataType::kInt32))
+            throw std::runtime_error("BW_QK invalid layout");
+        auto call=[=,&rt](Tensor x,Tensor wq,Tensor wk,Tensor pos,Tensor table,Tensor y,Tensor z){
+            if(op(reinterpret_cast<void*>(rt.stream()),seq_len,nq,nk,pos->dtype()==DataType::kInt64,
+                  table->dtype()==DataType::kFloat32,eps,x->data(),wq->data(),wk->data(),pos->data(),table->data(),y->data(),z->data()))
+                throw std::runtime_error("BW_QK launch failed");
+            static thread_local bool logged=false;
+            if(!logged){fprintf(stderr,"BW_QK fused QK RMSNorm+RoPE nq=%d nk=%d\n",nq,nk);logged=true;}
+        };
+        infinilm::layers::bwq::issue(rt,call,packed,a,b,position_ids,cs,q,k);
+        auto result=attn_->forward(q,k,v,forward_context);
+        return o_proj_->forward(rt,result);
+    }
     // 1. Project Q, K, V
     auto qkv_split =
 #if defined(INFINI_OPS_HAS_FUSED_QK_RMS_NORM)

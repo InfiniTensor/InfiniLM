@@ -81,6 +81,7 @@ public:
                                                 && vocab_size % static_cast<size_t>(rank_info.tp_size) == 0
                                                 && (!head_output_dtype.has_value() || *head_output_dtype == dtype);
                 if (want_parallel_lm_head) {
+                    if (rank_info.tp_rank == 0) std::fprintf(stderr, "BW_SHARDED_LM_HEAD\n");
                     tp_size_ = static_cast<size_t>(rank_info.tp_size);
                     tp_comm_ = rank_info.comm;
                     lm_head_parallel_ = this->bind_child(
@@ -191,6 +192,8 @@ protected:
             runtime, {tp_size_, leading, local_vocab}, local_logits->dtype());
         infinilm::engine::distributed::allgather_(
             runtime, gathered, local_logits->view({leading, local_vocab}), tp_comm_);
+        if (std::getenv("BW_HEAD_REORDER") && runtime.device().type() == infinilm::runtime::Device::Type::kHygon)
+            return gathered->permute({1,0,2})->contiguous(runtime)->view(out_shape);
         auto full_2d = infinilm::runtime::Tensor::empty(
             runtime, {leading, full_vocab}, local_logits->dtype());
         for (size_t r = 0; r < tp_size_; ++r) {

@@ -1,3 +1,4 @@
+#include "layers/bw_qwen.hpp"
 #include "qwen3_moe_topk_router.hpp"
 #include "../../execution/submit.hpp"
 #include "../../layers/linear/dense.hpp"
@@ -51,7 +52,7 @@ void Qwen3MoeTopKRouter::validate_runtime(infinilm::runtime::Runtime &runtime, c
     if (!hidden_states || hidden_states->device() != runtime.device() || weight_->device() != runtime.device()) {
         throw std::invalid_argument("Legacy MoE router input/weight device mismatch");
     }
-    if (runtime.isGraphRecording()) {
+    if (runtime.isGraphRecording() && !layers::bwq::enabled(runtime,hidden_states)) {
         throw std::logic_error("Legacy MoE requires eager execution");
     }
 }
@@ -66,6 +67,10 @@ std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> Qwen3MoeTopKRou
         scores = infinilm::runtime::Tensor::empty(runtime, {ntoken, num_experts_per_tok_}, infinilm::runtime::DataType::kFloat32);
         indices = infinilm::runtime::Tensor::empty(runtime, {ntoken, num_experts_per_tok_}, infinilm::runtime::DataType::kInt32);
         scratch = infinilm::runtime::Tensor::empty(runtime, scores->shape(), infinilm::runtime::DataType::kInt32);
+        if (layers::bwq::enabled(runtime,hidden_states)){
+            layers::bwq::topk(runtime,logits,scores,indices,scratch,norm_topk_prob_);
+            return std::make_tuple(scores,indices);
+        }
         infini::ops::TopkSoftmaxConfig topk_config{0.0f, 0.0f};
         topk_config.set_implementation_index(
             infini::ops::TopkSoftmax::DefaultConfig(runtime.device().type()).implementation_index());

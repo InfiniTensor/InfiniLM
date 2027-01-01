@@ -56,10 +56,16 @@ public:
                const layers::moe::EPConfig &ep_config);
     infinilm::runtime::Tensor forward(const infinilm::runtime::Tensor &hidden_states,
                                       const global_state::ForwardContext &forward_context,
-                                      const state_routing::Plan *route = nullptr) const;
+                                      const state_routing::Plan *route = nullptr,
+                                      infinilm::runtime::Tensor *rounded = nullptr,
+                                      const layers::RMSNorm *next_norm = nullptr) const;
+
+    bool uses_fp32_skip() const { return fp32_skip_; }
+    const layers::RMSNorm *norm() const { return norm_.get(); }
 
 private:
     std::shared_ptr<infinilm::layers::RMSNorm> norm_;
+    bool fp32_skip_ = false;
     std::shared_ptr<MambaMixer> mixer_;
 };
 
