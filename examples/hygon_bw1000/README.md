@@ -87,3 +87,17 @@ compared separately at full precision. The comparison exits nonzero if any
 case fails to exceed 1.20 times its reference. Results depend on the workload,
 including prefix reuse and the rate of accepted speculative tokens. Drafts
 come from each request's own history and are verified by the target model.
+
+## Qwen3-30B prefix reuse
+
+With the 64-token logical page, the TP8 profile uses 2,304 blocks and at most
+132 pages per request. This preserves the original 147,456-token aggregate
+cache budget and 8,448-token context limit. The Hygon operator accepts this
+additional layout only for four query heads, one KV head, width 128 and the
+BW_SPLIT4 profile. Other models retain their normal page settings. After
+bench.py, keep the service running to test repeated prefixes with different
+identifiers on 16 concurrent requests in forward and reverse order.
+
+```bash
+python tests/shared_prefix.py /tmp/inf-q30 --port 21929
+```
