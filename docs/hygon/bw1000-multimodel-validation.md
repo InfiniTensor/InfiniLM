@@ -34,7 +34,50 @@ source ../bw-inputs.sh
 python -u "$BW/smoke.py" "$(mktemp -d ../bw-w8a8.XXXXXXXX)" fm8 q2358 ds
 ```
 
-三套权重的问答检查均要求返回正文非空，首都和苹果问题分别包含北京、Paris 和 36。景点追问携带首轮回复，需人工检查上下文。新一轮回复见[本轮复现记录](README.md#6-本轮复现记录)。本轮没有重测下方历史 PPL。
+三套权重的问答检查均要求返回正文非空，首都和苹果问题分别包含北京、Paris 和 36。景点追问携带首轮回复，需人工检查上下文。新一轮回复见[本轮复现记录](README.md#6-本轮复现记录)。三套 W8A8 已使用同一安装目录完成[全量 PPL 复测](#w8a8-全量-ppl-复测)。
+
+## W8A8 全量 PPL 复测
+
+2027-01-01，bw1000-28。本次复用[干净构建](README.md#6-本轮复现记录)的安装目录，检出的文档与脚本版本为 [a6ead2fa](https://github.com/InfiniTensor/InfiniLM/commit/a6ead2fa5f23a32a8d77caf33d89c53c3f938ce5)。三次均核对了进程实际加载的库和 Python 扩展，使用默认 InfiniCCL。按 DeepSeek、FM9G、Qwen3 的顺序逐个启动、完整评分、复核、问答并退出。三套服务都回答了北京，健康检查通过。
+
+| 模型 | TP | 窗口 | 有效 token | 总 NLL | 本次 PPL | 12 月 30 日 PPL | 差值 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| FM9G-80B | 4 | 326 | 333,010 | 905,679.0299 | **15.1754** | 15.1754 | 0.0000 |
+| Qwen3-235B-A22B | 8 | 292 | 298,647 | 529,929.7525 | **5.8969** | 5.8947 | +0.0022 |
+| DeepSeek-V4-Flash | 8 | 281 | 287,456 | 457,525.3921 | **4.9118** | 4.9113 | +0.0005 |
+
+使用与[历史评分](#w8a8-服务困惑度)相同的 WikiText-2 raw test 文本。共 899 个窗口、919,113 个有效词元。每 1,024 个词元切分一个非重叠窗口，保留尾窗，跳过各窗口首词元。请求使用原始 token ID、`echo=true` 和 `logprobs=0`。PPL 为 `exp(总 NLL / 有效 token 数)`，值越低越好，表中差值按显示精度计算。不同模型的分词器不同，按同一模型比较前后变化。
+
+### 复测命令
+
+在两个终端分别从仓库根目录加载 `source ../bw-env.sh` 和 `source ../bw-inputs.sh`。服务端按[量化服务命令](#当前版本的-w8a8-服务)选择一个模型，确认就绪后，在客户端设置 `CORPUS` 为 UTF-8 语料的绝对路径，再执行以下命令。每次只运行一套权重。
+
+```bash
+set -eo pipefail
+BASE=http://127.0.0.1:21929
+echo "aca2f46735043bcfd0a44eca981d04627b9cdf74c4c9a04bf0856d04066f58fc  ${CORPUS:?}" | sha256sum -c -
+MODEL_ID=$(curl -fsS "$BASE/v1/models" | python -c 'import json,sys; print(json.load(sys.stdin)["data"][0]["id"])')
+case "$MODEL_ID" in
+  hygon_DeepSeek-V4-Flash-Channel-INT8-w8a8) MODEL_DIR="$DS_ROOT/$MODEL_ID" ;;
+  FM9G_80B_SFT_MHA_qwen2_w8a8|Qwen3-235B-A22B-Channel-INT8-w8a8) MODEL_DIR="$MODEL_ROOT/$MODEL_ID" ;;
+  *) echo "Unexpected model $MODEL_ID" >&2; exit 1 ;;
+esac
+python scripts/test_ppl_service.py --base-url "$BASE" --model "$MODEL_ID" \
+    --model-path "$MODEL_DIR" --token-ids --chunk 1024 --timeout 300 \
+    --text-file "$CORPUS"
+```
+
+### 追加一致性检查
+
+评分后保持服务运行，取首个 1,024 词元窗口连续请求两次，比较 1,023 个位置的总 NLL。再分别以文本和 token ID 提交 `The capital of France is Paris.`，比较 6 个有效位置的 logprob。下表列绝对差，0 表示该次检查一致。
+
+| 模型 | 两次首窗总 NLL 差 | 文本与 ID 最大逐位置差 |
+|---|---:|---:|
+| FM9G-80B | 0.000000 | 0.000000 |
+| Qwen3-235B-A22B | 3.818007 | 0.000000 |
+| DeepSeek-V4-Flash | 6.667706 | 0.229647 |
+
+FM9G 两项一致。Qwen3-235B 和 DeepSeek 的首窗复算存在波动，DeepSeek 的文本与 ID 评分也不一致。本轮还把 DeepSeek 首窗后 512 个词元逆序后重发，前 511 个有效位置的最大绝对差为 2.844795。由于相同输入本身也出现波动，单次差值不能证明后半段影响了前半段。历史检查使用另一段语料替换后半段，两个实验的扰动不同。这里保留完整实测值，尚不能据此判断差异来自通信、算子或其他环节。
 
 ## 历史版本与复现范围
 
