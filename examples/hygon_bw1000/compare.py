@@ -10,14 +10,18 @@ def load(directory, tag, batch, length):
     row = json.loads(file.read_text())
     if (row["b"], row["n"]) != (batch, length) or len(row["outs"]) != batch:
         raise ValueError(f"Invalid batch in {file}")
-    if row["seconds"] <= 0 or not math.isclose(
+    if not all(math.isfinite(row[k]) and row[k] > 0 for k in ("seconds", "tps")):
+        raise ValueError(f"Invalid timing in {file}")
+    if any(o.get("finish_reason") != "length" for o in row["outs"]):
+        raise ValueError(f"Truncated batch in {file}")
+    if not math.isclose(
         row["tps"], batch * length / row["seconds"], rel_tol=1e-10
     ):
         raise ValueError(f"Invalid throughput in {file}")
     return row
 
 
-def compare(left, right, short_repeats=0):
+def paired_results(left, right, short_repeats=0):
     if short_repeats < 0:
         raise ValueError("short_repeats must be nonnegative")
     for d in (left, right):
@@ -26,7 +30,6 @@ def compare(left, right, short_repeats=0):
     reports = [json.loads((d / "perf5_results.json").read_text()) for d in (left, right)]
     if reports[0]["model"] != reports[1]["model"]:
         raise ValueError("Model mismatch")
-    failed = False
     cases = [(16, 128), (4, 1024), (4, 4096), (16, 1024), (16, 4096)]
     measurements = [("main", b, n) for b, n in cases] + [("retest", 16, 128)]
     measurements.extend((f"repeat{i:02}", 16, 128) for i in range(short_repeats))
@@ -36,6 +39,12 @@ def compare(left, right, short_repeats=0):
             raise ValueError(f"Input mismatch at {batch}x{length}")
         gain = x["tps"] / y["tps"] - 1
         passed = x["tps"] > 1.20 * y["tps"]
+        yield tag, batch, length, x, y, gain, passed
+
+
+def compare(left, right, short_repeats=0):
+    failed = False
+    for tag, batch, length, x, y, gain, passed in paired_results(left, right, short_repeats):
         failed |= not passed
         print(f"{tag:6} {batch:2}x{length:<4} {x['tps']:8.2f} {y['tps']:8.2f} "
               f"{gain:+8.2%} {'PASS' if passed else 'FAIL'}")
