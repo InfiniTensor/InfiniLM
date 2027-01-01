@@ -450,6 +450,19 @@ Tensor bucket_decode_page_table(const Tensor &table, bool wide = false, bool lim
 constexpr size_t kTargetSpan = 3;
 static_assert(kTargetSpan * kMtpWideOwners < 128 && kV4PageSize >= 128);
 
+// A K=1 verification request consumes an anchor and one proposed token.
+// Use the same owner count for attention metadata and the physical ID buffer.
+// Retain the original two buckets when the intermediate plan is disabled.
+size_t pair_bucket(size_t capacity, size_t owners) {
+    if (owners <= 4) {
+        return 4;
+    }
+    if (capacity > 8 && owners <= 8 && env_enabled("INFINILM_DSV4_MID_VERIFY")) {
+        return 8;
+    }
+    return capacity;
+}
+
 size_t target_bucket_owners(size_t capacity) {
     const char *setting = std::getenv("IND03_TARGET_PAD_OWNERS");
     if (!setting || !*setting || std::string_view(setting) == "0") {
@@ -624,8 +637,8 @@ BatchMetadata make_batch(Runtime &rt, bool packed_int4_, const InfinilmModel::In
                          && env_enabled("INFINILM_DSV4_K1_TAIL")
                          && !env_enabled("INFINILM_DSV4_STAGE_MTP_C128");
     const size_t span = pair_graph ? 2 : kTargetSpan;
-    if (pair_graph && offsets->numel() <= 5) {
-        bucket = 4;
+    if (pair_graph) {
+        bucket = pair_bucket(bucket, offsets->numel() - 1);
     }
     if ((!packed_int4_ || pair_graph) && page && bucket && !sparse_scored_batch && !writes && !ordinary_graph && classic_mtp_target && !is_mtp
         && input.mtp_graph_direct_commit && input.sample_all_positions && input.return_draft_hidden_states
@@ -2615,7 +2628,8 @@ public:
         const bool padded_target = target_pad_page_ && direct_hc && batch.position->numel() > active_rows;
         if (padded_target) {
             const size_t span = packed_int4_ ? 2 : kTargetSpan;
-            const size_t owners = packed_int4_ && batch.query_offsets.size() <= 5 ? 4 : target_pad_owners_;
+            const size_t owners = packed_int4_ ? pair_bucket(target_pad_owners_, batch.query_offsets.size() - 1)
+                                               : target_pad_owners_;
             const size_t expanded = owners * span;
             if (!capture_mtp || !packed_c8 || batch.position->numel() != expanded
                 || !short_verify_layout(batch.query_offsets, active_rows, 2, span, owners)) {
@@ -3214,14 +3228,26 @@ private:
         // A single 64-entry bank would overflow common_decode_slots' mask.
         const bool scored_draft = retain_draft_shapes && packed_int4_ && !batch.c4_sequential
                                && env_enabled("INFINILM_DSV4_KEEP_C4_GRAPHS");
-        auto *plans = scored_draft ? scored_draft_plans_.data()
+        // Separate the 8-owner plan from the two usual buckets. The four
+        // combinations of C4 scoring and C128 updates have different metadata.
+        // The Draft model owns its own plan array. Do not alias compact or
+        // variable-shape Target plans that also use this storage.
+        const bool mid_plan = packed_int4_ && classic_mtp && packed_direct && !cfg_.is_mtp
+                           && target_pad_owners_ > 8 && ids->numel() == 16
+                           && !retain_target_shapes && !batch.stage_c128
+                           && env_enabled("INFINILM_DSV4_K1_TAIL")
+                           && env_enabled("INFINILM_DSV4_MID_VERIFY");
+        const size_t mid_slot = 2 * unsigned(!batch.c4_sequential) + unsigned(batch.c128_state_only);
+        auto *plans = mid_plan ? &packed_mtp_decode_plans_[mid_slot]
+                    : scored_draft ? scored_draft_plans_.data()
                     : retain_draft_shapes || retain_target_shapes || compact_plans
                         ? packed_mtp_decode_plans_.data()
                         : short_plans.data();
         const size_t draft_slots = env_enabled("INFINILM_MTP_GRAPH_C3_DRAFT_PLAN_CACHE_32")
                                      ? packed_mtp_decode_plans_.size()
                                      : 16;
-        const size_t plan_count = retain_draft_shapes  ? draft_slots
+        const size_t plan_count = mid_plan ? 1
+                                : retain_draft_shapes  ? draft_slots
                                 : retain_target_shapes ? (target_pad_owners_ ? 2 : 6)
                                 : compact_plans        ? 4
                                                        : short_plans.size();
