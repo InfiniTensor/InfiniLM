@@ -1,7 +1,61 @@
-# BW1000 上的多模型服务验证
+# BW1000 多模型服务与精度验证
 
-[2027-01-01 五模型优化、部署与 25 组性能对比](bw1000-five-models.md)
+[部署与本轮对话结果](README.md) · [五模型性能及优化参数](bw1000-five-models.md)
 
+## 当前版本的 W8A8 服务
+
+先完成[统一部署指南](README.md)第 1 至 4 节。以下使用新安装目录和默认通信库。每次只选一条启动命令，等待 `/health` 返回 `healthy`，在客户端终端按下方请求示例验证。测试结束后按 Ctrl+C，确认显存释放后再运行下一条。
+
+```bash
+source ../bw-env.sh
+source ../bw-inputs.sh
+# 三选一，示例启动 FM9G
+bash "$BW/serve_w8a8.sh" fm8 21929
+# bash "$BW/serve_w8a8.sh" q2358 21929
+# bash "$BW/serve_w8a8.sh" ds 21929
+```
+
+| 模型 | TP | 启动要点 |
+|---|---:|---|
+| FM9G-80B W8A8 | 4 | 12 个 512-token 块，设置 rocBLAS 工作区 |
+| Qwen3-235B-A22B W8A8 | 8 | 16 个 256-token 块，问答请求关闭思考模式 |
+| DeepSeek-V4-Flash W8A8 | 8 | 512 个块，加载 [V4 Graph 预设](../../examples/hygon_v4/graph_16x128.bash)，使用原生分页 MLA |
+
+客户端检查命令如下。手工发送下方[四条示例请求](#请求与回答)时，将示例端口 8000 改为 21929。也可以在**没有手动服务运行时**执行第二段命令，由脚本依次启动、提问、退出并保存回复。
+
+```bash
+curl -fsS http://127.0.0.1:21929/health
+curl -fsS http://127.0.0.1:21929/v1/models
+```
+
+```bash
+source ../bw-env.sh
+source ../bw-inputs.sh
+python -u "$BW/smoke.py" "$(mktemp -d ../bw-w8a8.XXXXXXXX)" fm8 q2358 ds
+```
+
+三套权重的问答检查均要求返回正文非空，首都和苹果问题分别包含北京、Paris 和 36。景点追问携带首轮回复，需人工检查上下文。新一轮回复见[本轮复现记录](README.md#6-本轮复现记录)。本轮没有重测下方历史 PPL。
+
+## 历史版本与复现范围
+
+以下 2026-12-30 的答复、计数和动态库摘要对应表中不同源码版本。历史服务多为单请求，五个 BF16 模型的上限为 256 个新词元和 2048 个缓存词元。FM9G 与 Qwen3-30B 用 TP4。当前[五模型启动脚本](../../examples/hygon_bw1000/serve.sh)对这两个模型使用 TP8、专用通信库和不同的分页配置，不能用历史启动脚本复现 25 组吞吐。
+
+| 复现目标 | InfiniLM 固定提交 | 对应记录 |
+|---|---|---|
+| 六模型对话、续写与图日志 | [10c0b580](https://github.com/InfiniTensor/InfiniLM/commit/10c0b580f9a1b09c52e3ea353c0d60ab37746ced) | 下方 44 条请求 |
+| FM9G 和 Qwen3-235B W8A8 | [c6f4fb9c](https://github.com/InfiniTensor/InfiniLM/commit/c6f4fb9cb25dea4fb922fde71a3d5ff06fb93317) | [合并后问答](#w8a8-合并后复测) |
+| W8A8 评分 | [f4c7a8c8](https://github.com/InfiniTensor/InfiniLM/commit/f4c7a8c89c8fa5b20680b44669ab6bc5dbb569b3) | [服务困惑度](#w8a8-服务困惑度) |
+
+历史复现请在另一个新目录克隆，下面以 PPL 为例。切换历史提交后应使用该版本的构建流程和下方内嵌脚本。新部署脚本在这些历史提交中尚不存在。
+
+```bash
+git clone --branch feat-hygon/deepseek https://github.com/InfiniTensor/InfiniLM.git history-lm
+cd history-lm
+git switch --detach f4c7a8c89c8fa5b20680b44669ab6bc5dbb569b3
+git submodule update --init --recursive
+```
+
+### 历史记录概览
 2026-12-30，`feat-hygon/deepseek`。本轮验证模型加载、HTTP 问答、图解码和服务退出。所有服务逐一运行，关闭上一个服务并确认设备空闲后才加载下一个。未运行吞吐或时延测试，也未测试视频。
 
 **W8A8 合并后复测** · InfiniLM `c6f4fb9cb25d`。FM9G-80B TP4 和 Qwen3-235B-A22B TP8 使用同一份新构建，8 次请求均通过。详见 [W8A8 合并后复测](#w8a8-合并后复测)。
@@ -35,7 +89,7 @@ git -C "$OP/third_party/flashmla_hygon" submodule update --init --checkout csrc/
 
 ## 服务启动脚本
 
-将下面的脚本保存为 `run-model.sh`。在已配置 DTK、Torch 和本次构建动态库路径的 Bash 环境中，设置 `LM_ROOT` 为含 Python 扩展的 InfiniLM 运行目录，`INFINI_ROOT` 为独立安装前缀，`MODEL_ROOT` 为权重目录。DeepSeek 的目录需包含 `encoding/encoding_dsv4.py`。实测用带此文件的目录链接原始权重，未改写权重。每次使用新进程，服务仅监听本机端口。
+**仅供历史版本复现。** 以下 `LM_ROOT` 为有 `examples/hygon_v4/` 且含已构建扩展的历史源码根目录。将下面的脚本保存为 `run-model.sh`。在已配置 DTK、Torch 和本次构建动态库路径的 Bash 环境中，设置 `LM_ROOT` 为含 Python 扩展的 InfiniLM 运行目录，`INFINI_ROOT` 为独立安装前缀，`MODEL_ROOT` 为权重目录。DeepSeek 的目录需包含 `encoding/encoding_dsv4.py`。实测用带此文件的目录链接原始权重，未改写权重。每次使用新进程，服务仅监听本机端口。
 
 ```bash
 #!/usr/bin/env bash
@@ -251,7 +305,7 @@ with httpx.Client(base_url="http://127.0.0.1:8000", trust_env=False, timeout=210
 
 ## W8A8 服务困惑度
 
-2026-12-30 在 bw1000-29 上测试 InfiniLM `119bb705` 加本次 Python 评分修复。按[服务启动脚本](#服务启动脚本)依次运行 `fm8`、`q2358` 和 `ds`，均开启 Graph 和 Paged Cache，关闭前缀缓存。评分调用 `/v1/completions`，设置 `echo=true` 和 `logprobs=0`。服务通过全位置预填充获得 logits，单步解码图由后续对话请求单独验证。
+2026-12-30 在 bw1000-29 上测试 InfiniLM `119bb705` 加当时的 Python 评分修复。完整修复已提交到 `f4c7a8c8`，请检出此提交复现。单独的 `119bb705` 不支持下方 `--token-ids` 参数。按[服务启动脚本](#服务启动脚本)依次运行 `fm8`、`q2358` 和 `ds`，均开启 Graph 和 Paged Cache，关闭前缀缓存。评分调用 `/v1/completions`，设置 `echo=true` 和 `logprobs=0`。服务通过全位置预填充获得 logits，单步解码图由后续对话请求单独验证。
 
 | 模型 | TP | 注意力后端 | 窗口 | 有效 token | 总 NLL | PPL |
 |---|---:|---|---:|---:|---:|---:|
@@ -261,7 +315,7 @@ with httpx.Client(base_url="http://127.0.0.1:8000", trust_env=False, timeout=210
 
 三次使用相同的 `Salesforce/wikitext` 数据集，配置为 `wikitext-2-raw-v1`。将 test 集的 4,358 条 `text` 用单个换行符连接，UTF-8 文件的 SHA-256 为 `aca2f46735043bcfd0a44eca981d04627b9cdf74c4c9a04bf0856d04066f58fc`。不加 BOS 或聊天模板，按 1,024 个 token 切分非重叠窗口，保留尾窗。每窗跳过首 token，按 `exp(总 NLL / 有效 token 数)` 计算。不同分词器下的每 token PPL 不宜直接用于跨模型排名。
 
-以下命令适用于本次服务。将 `MODEL_DIR` 设为正在提供服务的模型目录，`BASE` 设为服务地址，`CORPUS` 设为上述 UTF-8 文件路径。使用缓存或联网加载数据集时可以省略 `--text-file` 参数及其路径。
+以下命令适用于本次服务。将 `MODEL_DIR` 设为正在提供服务的模型目录，`BASE` 设为服务地址（如 `http://127.0.0.1:8000`，不带 `/v1`），`CORPUS` 设为上述 UTF-8 文件路径。使用缓存或联网加载数据集时可以省略 `--text-file` 参数及其路径。
 
 ```bash
 MODEL_ID=$(curl -fsS "$BASE/v1/models" | python -c 'import json,sys; print(json.load(sys.stdin)["data"][0]["id"])')

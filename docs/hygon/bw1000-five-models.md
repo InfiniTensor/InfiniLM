@@ -1,5 +1,7 @@
 # BW1000 五模型优化、部署与性能验收
 
+[统一部署指南](README.md) · [功能验证与 W8A8](bw1000-multimodel-validation.md)
+
 2027-01-01 · `feat-hygon/deepseek` · Graph 解码 · BF16
 
 **五个服务均通过对话检查。25 组主测和 5 组独立复测的输出吞吐全部超过 vLLM 的 1.20 倍。** 主测中余量最小的是 Mamba-1.4B 的 4×4096，InfiniLM 为 893.73 tok/s，vLLM 为 726.17 tok/s，领先 23.07%。
@@ -25,68 +27,22 @@ InfiniLM 负责 HTTP 服务、调度、模型执行和采样。[扩展加载器]
 - Qwen3-30B 的 16×128 起初为 1617.01 对 1360.51 tok/s，只领先 18.85%。原来的 256-token 块无法缓存完整的短输入块。改为 64-token 页后，块数由 576 增至 2304，总容量仍为 147456 个词元。仅在 Hygon 的 4 个查询头、1 个 KV 头、头维度 128 且启用 `BW_SPLIT4` 的布局上开放此路径。随后重跑全部五组，16×128 提升到 1690.51 tok/s。正式表格使用这一整轮结果。
 - Mamba 的 4 路解码直接读取步长 160 的投影输入中的前 128 个元素，减少数据复制。投影测试将填充区设为 NaN，连续回放 32 次。1、4、16 路分别重放 128 步时，扫描状态与未打包参考实现的最大绝对差为 0，BF16 输出最大绝对差为 0.00048828125。这些是算子检查，不能代替模型精度评测。
 
-## 2. 编译安装
+## 2. 编译安装与服务自检
 
-实测环境为 Linux、Hygon DTK 26.10、`gfx936`、Python 3.12、PyTorch 2.11.0 HCU、Transformers 5.23.0 和 tokenizers 0.23.3。vLLM 服务日志版本为 `0.28.1+das.29071fe.dtk2610`。先进入装有匹配 HCU 版 PyTorch 和 vLLM 的环境，准备 CMake、Ninja、xmake、G++、hipcc 和 pybind11。VideoNSA 要求 vLLM 已注册 `VideoNSAForConditionalGeneration`。
+[统一部署指南](README.md)第 1 至 4 节提供实测环境、源码检出、FlashMLA 与 hytlass 初始化、空前缀构建、算子回归和输入准备。请先完成这些步骤。所有命令在仓库根目录执行，服务和客户端终端分别加载环境。安装时会构建默认、FM9G 和 Qwen3 三种通信库，并运行 [HIP 扩展构建脚本](../../examples/hygon_bw1000/build_kernels.sh)。
 
-### 2.1 取出源码和固定依赖
-
-从新的工作目录执行。已有检出可直接从仓库根目录执行子模块更新，保持 InfiniCore、InfiniRT、InfiniCCL、InfiniOps 与主仓库记录的版本一致。
+仅检查五个 BF16 服务时，请使用下面的命令，运行前关闭手动启动的服务。该命令为每个模型发送四条请求，服务退出后再加载下一个模型。复测性能时单独执行第 3、4 节。
 
 ```bash
-git clone --branch feat-hygon/deepseek https://github.com/InfiniTensor/InfiniLM.git
-cd InfiniLM
-git submodule update --init --recursive
-git submodule status --recursive
-test -d third_party/InfiniCore/submodules/InfiniOps/third_party/flashmla_hygon/csrc
+source ../bw-env.sh
+source ../bw-inputs.sh
+python -u "$BW/smoke.py" "$(mktemp -d ../bw-bf16.XXXXXXXX)" fm9g qwen3-30b qwen3-235b mamba videonsa --image "$BUS_JPEG"
 ```
-
-### 2.2 构建独立安装目录
-
-以下命令使用 Bash。请在仓库根目录执行，安装前缀应为空。路径可按容器实际挂载点调整，服务和客户端终端需使用相同的基础环境变量。
-
-```bash
-source /opt/dtk/env.sh
-export DTK_ROOT=/opt/dtk ROCM_PATH=/opt/dtk CUDA_HOME=/opt/dtk/cuda/cuda
-export HYGON_ARCH=gfx936 INFINILM_CXX11_ABI=1
-export PATH="$HOME/.local/bin:$DTK_ROOT/bin:$CUDA_HOME/bin:$PATH"
-export CPLUS_INCLUDE_PATH="$CUDA_HOME/include:$DTK_ROOT/include"
-export LIBRARY_PATH="$CUDA_HOME/lib64:$DTK_ROOT/lib"
-SITE=$(python -c 'import sysconfig; print(sysconfig.get_path("platlib"))')
-export LD_LIBRARY_PATH="$SITE/torch/lib:$SITE:$CUDA_HOME/lib64:$DTK_ROOT/lib:$DTK_ROOT/rccl/lib:$DTK_ROOT/hip/lib:${LD_LIBRARY_PATH:-}"
-export PYBIND11_INCLUDE=$(python -c 'import pybind11; print(pybind11.get_include())')
-export PYTHON_INCLUDE_DIR=$(python -c 'import sysconfig; print(sysconfig.get_path("include"))')
-export INFINI_ROOT="$HOME/bw1000-install"
-export MODEL_ROOT=/data-aisoft/mechdancer/models
-export BW="$PWD/examples/hygon_bw1000"
-export NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
-python -c 'import torch, vllm, transformers, tokenizers, pybind11; print(torch.__version__, vllm.__version__)'
-command -v cmake ninja xmake hipcc
-bash "$BW/install.sh" "$INFINI_ROOT"
-```
-
-[安装脚本](../../examples/hygon_bw1000/install.sh)先用 CMake 编译 InfiniRT、默认及两种 TP8 通信库和 InfiniOps，再用 xmake 构建并安装 InfiniLM 的运行库与 Python 扩展，最后运行 [HIP 扩展构建脚本](../../examples/hygon_bw1000/build_kernels.sh)。xmake 也会更新源码树的 Python 扩展。以 root 在容器内执行 xmake 时，按容器配置设置 `XMAKE_ROOT=y`。
-
-### 2.3 运行回归检查
-
-在空闲设备上执行。前两项检查贪心前缀、跨页边界和回退条件，后两项检查 Mamba 的投影、残差和状态路由。
-
-```bash
-python "$BW/tests/greedy.py"
-python "$BW/tests/verification.py"
-(
-  cd "$INFINI_ROOT/lib/infinilm_bw1000" || exit 1
-  export HIP_VISIBLE_DEVICES=0 BW_SCAN4=1
-  python "$BW/tests/mamba_decode.py"
-  python "$BW/tests/trajectory.py"
-)
-```
-
 ## 3. 启动和检查服务
 
 ### 3.1 InfiniLM
 
-确认 `MODEL_ROOT` 下有下表对应的目录，包含模型配置、权重和 `tokenizer.json`。每次从新终端选择一条前台命令。完成测试后用 Ctrl+C 停止，执行 `rocm-smi --showmeminfo vram` 确认设备已释放，再启动下一个模型。
+在服务和客户端终端分别执行 `source ../bw-env.sh` 和 `source ../bw-inputs.sh`。确认 `MODEL_ROOT` 下有下表对应的目录，包含模型配置、权重和 `tokenizer.json`。每次从新终端选择一条前台命令。完成测试后用 Ctrl+C 停止，执行 `rocm-smi --showmeminfo vram` 确认设备已释放，再启动下一个模型。
 
 | 模型目录 | 启动命令 |
 |---|---|
@@ -218,6 +174,8 @@ Mamba 两端均把 17 + 25 答成了 32，部分续写存在重复。FM9G 的月
 Qwen3-30B 另做了[共享前缀测试](../../examples/hygon_bw1000/tests/shared_prefix.py)。每条请求输入 177 个词元，16 路使用不同标识，第二轮反序提交，32/32 条均返回自己的标识。
 
 ## 5. 性能对比
+
+本节保留第 5.3 节列出的分轮实测数据。本轮干净构建只复测了服务问答，结果见[部署记录](README.md#6-本轮复现记录)。
 
 [性能客户端](../../examples/hygon_bw1000/client/perf.py)使用非流式 HTTP 请求。`B×N` 表示 B 个并发请求，每个输入 N 个词元并生成 N 个词元。
 

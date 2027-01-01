@@ -10,6 +10,10 @@ InfiniLM 的 `csrc/runtime` 管理 owning Tensor/Memory 和 worker Runtime；
 `csrc/execution` 管理 graph/trace，并直接调用公共 InfiniOps API。
 旧 Core runtime/ops 框架和独立 `_infinicore` 扩展已移除。
 
+## 海光 BW1000
+
+[部署和验证指南](docs/hygon/README.md)包含固定子模块、编译安装、五个 BF16 和三个 W8A8 服务的问答检查，以及 PPL 和吞吐复现入口。
+
 ## 智能体与工具调用
 
 通过 Chat Completions 接入智能体框架，启用方式、模型格式和支持边界见
