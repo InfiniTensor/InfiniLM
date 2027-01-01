@@ -49,4 +49,6 @@ out = dict(model=NAME, served=SERVED, ready_s=int((OUTDIR / 'ready_seconds').rea
 print('\n| case | e2e (s) | throughput (tok/s) | avg ITL (ms) | per-req (tok/s) |'); print('|---|---:|---:|---:|---:|')
 for r in results: print(f"| {r['b']}x{r['n']} | {r['e2e_s']:.2f} | {r['tps']:.2f} | {r['itl_ms']:.1f} | {r['per_req_tok_s']:.2f} |")
 print(f"| 16x128 (retest) | {retest['e2e_s']:.2f} | {retest['tps']:.2f} | {retest['itl_ms']:.1f} | {retest['per_req_tok_s']:.2f} |")
+for i in range(int(os.environ.get("BW_SHORT_REPEATS", "0"))):
+    measure(16, 128, f"repeat{i:02}")
 print('BENCH_DONE', time.strftime('%H:%M:%S'), flush=True)

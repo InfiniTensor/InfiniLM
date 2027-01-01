@@ -17,7 +17,9 @@ def load(directory, tag, batch, length):
     return row
 
 
-def compare(left, right):
+def compare(left, right, short_repeats=0):
+    if short_repeats < 0:
+        raise ValueError("short_repeats must be nonnegative")
     for d in (left, right):
         if json.loads((d / "talk.json").read_text())["status"] != "PASS":
             raise ValueError(f"Speech gate failed in {d}")
@@ -26,8 +28,9 @@ def compare(left, right):
         raise ValueError("Model mismatch")
     failed = False
     cases = [(16, 128), (4, 1024), (4, 4096), (16, 1024), (16, 4096)]
-    for i, (batch, length) in enumerate(cases + [cases[0]]):
-        tag = "retest" if i == len(cases) else "main"
+    measurements = [("main", b, n) for b, n in cases] + [("retest", 16, 128)]
+    measurements.extend((f"repeat{i:02}", 16, 128) for i in range(short_repeats))
+    for tag, batch, length in measurements:
         x, y = [load(d, tag, batch, length) for d in (left, right)]
         if x["sha"] != y["sha"] or len(x["sha"]) != 64:
             raise ValueError(f"Input mismatch at {batch}x{length}")
@@ -43,5 +46,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("infinilm", type=Path)
     parser.add_argument("vllm", type=Path)
+    parser.add_argument("--short-repeats", type=int, default=0,
+                        help="Require this many additional paired 16x128 results")
     args = parser.parse_args()
-    raise SystemExit(compare(args.infinilm, args.vllm))
+    raise SystemExit(compare(args.infinilm, args.vllm, args.short_repeats))

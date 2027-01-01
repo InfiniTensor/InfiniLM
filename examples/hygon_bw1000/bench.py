@@ -18,7 +18,11 @@ def main():
     parser.add_argument("--port", type=int, default=21929)
     parser.add_argument("--image", type=Path, help="Bus JPEG for the VideoNSA smoke test")
     parser.add_argument("--expected-model", help="Require this served model ID")
+    parser.add_argument("--short-repeats", type=int, default=0,
+                        help="Run extra 16x128 measurements after the standard retest")
     args = parser.parse_args()
+    if args.short_repeats < 0:
+        parser.error("--short-repeats must be nonnegative")
     if not args.tokenizer.is_file():
         parser.error("Specify a tokenizer.json file")
     spec = specs[args.key]
@@ -37,6 +41,7 @@ def main():
                GATE=spec["gate"], TALK_MODE=spec["mode"], TALK_CASES=json.dumps(spec["requests"]),
                PERF_MODEL_PATH=str(args.tokenizer.parent), PERF_TOKENIZER=str(args.tokenizer),
                BW_API=api, NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
+    env["BW_SHORT_REPEATS"] = str(args.short_repeats)
     for script in ("talk", "perf"):
         subprocess.run([sys.executable, "-u", str(root / "client" / (script + ".py"))],
                        check=True, env=env)
