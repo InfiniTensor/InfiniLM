@@ -1,0 +1,25 @@
+# Reference distributions on BW1000. Use an authorized HCU wheelhouse.
+torch==2.11.0+dtk2610.2611121723.gc86da8
+torchvision==0.26.0+dtk2610.torch2110.2610231707.gd9d99a
+triton==3.6.0+dtk2610.torch2110.2611131915.g5b2482
+vllm==0.28.1+dtk2610.torch2110.2610191943.g29071f
+vllm-hcu==0.28.1rc1.dev491+dtk2610.torch2110.2611272111.gf78980
+transformers==5.23.0
+tokenizers==0.23.3
+safetensors==0.8.0
+huggingface-hub==2.4.0
+datasets==5.2.0
+pybind11==3.1.0
+numpy==2.1.0
+requests==2.34.2
+tqdm==4.70.1
+Pillow==13.0.0
+janus==2.0.0
+fastapi==0.136.3
+uvicorn==0.54.0
+pydantic==2.14.3
+xxhash==4.1.0
+pyzmq==27.3.0
+einops==0.8.2
+accelerate==1.15.0
+sentencepiece==0.2.3
