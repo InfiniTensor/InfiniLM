@@ -4,11 +4,25 @@
 
 ## 当前版本的 W8A8 服务
 
+先阅读[容器与资源要求](bw1000-environment.md)和[统一部署入口](README.md)。本页前半部分提供当前操作方法，历史问答和 PPL 属于此前的 bw1000-28 测量。新编排脚本尚未执行。八套模型及 TP 对照表见[输入清单](README.md#1-环境与输入)。
+
+从仓库根目录加载环境后，可以按阶段自动执行。以下命令和下方手工命令任选一种，不能同时占用同一组设备。
+
+```bash
+source examples/hygon_bw1000/env.sh
+out=$(mktemp -d "$BW_WORK/quality.XXXXXXXX")
+python -u "$BW/run_validation.py" --smoke --ppl --output "$out/run"
+```
+
+服务检查涵盖 FM9G、两个 Qwen3、Mamba、VideoNSA 的 BF16，以及下方三套 W8A8。Mamba 使用续写接口，其余按[请求定义](../../examples/hygon_bw1000/requests.json)和 [W8A8 问答逻辑](../../examples/hygon_bw1000/smoke.py)执行。通过要求为响应数量正确、无接口错误、正文非空且指定关键词命中。开放题、图片细节、上下文和算术观察项仍需阅读实际回答。八套服务上次共 32 条回复，详见[记录](README.md#6-本轮复现记录)。
+
+### 手工启动
+
 先完成[统一部署指南](README.md)第 1 至 4 节。以下使用新安装目录和默认通信库。每次只选一条启动命令，等待 `/health` 返回 `healthy`，在客户端终端按下方请求示例验证。测试结束后按 Ctrl+C，确认显存释放后再运行下一条。
 
 ```bash
-source ../bw-env.sh
-source ../bw-inputs.sh
+source examples/hygon_bw1000/env.sh
+if [[ -d "$BW_WORK/vllm-native/vllm" ]]; then export PYTHONPATH="$BW_WORK/vllm-native"; fi
 # 三选一，示例启动 FM9G
 bash "$BW/serve_w8a8.sh" fm8 21929
 # bash "$BW/serve_w8a8.sh" q2358 21929
@@ -29,8 +43,8 @@ curl -fsS http://127.0.0.1:21929/v1/models
 ```
 
 ```bash
-source ../bw-env.sh
-source ../bw-inputs.sh
+source examples/hygon_bw1000/env.sh
+if [[ -d "$BW_WORK/vllm-native/vllm" ]]; then export PYTHONPATH="$BW_WORK/vllm-native"; fi
 python -u "$BW/smoke.py" "$(mktemp -d ../bw-w8a8.XXXXXXXX)" fm8 q2358 ds
 ```
 
@@ -50,7 +64,18 @@ python -u "$BW/smoke.py" "$(mktemp -d ../bw-w8a8.XXXXXXXX)" fm8 q2358 ds
 
 ### 复测命令
 
-在两个终端分别从仓库根目录加载 `source ../bw-env.sh` 和 `source ../bw-inputs.sh`。服务端按[量化服务命令](#当前版本的-w8a8-服务)选择一个模型，确认就绪后，在客户端设置 `CORPUS` 为 UTF-8 语料的绝对路径，再执行以下命令。每次只运行一套权重。
+[语料脚本](../../examples/hygon_bw1000/prepare_wikitext.py)将 Salesforce/wikitext 的 wikitext-2-raw-v1 测试集 4358 条 text 原样按 LF 连接，编码为 UTF-8，不额外添加结尾换行。离线方式和联网方式二选一。env.sh 默认启用离线模式，第二种方式只对准备语料的子进程放开联网。已有文件会检查摘要，不覆盖不同内容。
+
+```bash
+source examples/hygon_bw1000/env.sh
+python "$BW/prepare_wikitext.py" --source "$BW_INPUTS/wikitext-2-raw-test.txt"
+# 或在可访问数据集的环境中执行
+# HF_HUB_OFFLINE=0 HF_DATASETS_OFFLINE=0 python "$BW/prepare_wikitext.py"
+```
+
+[历史 PPL 数据](results/ppl.csv)包含三套评分及上次基线。自动评分按 ds、fm8、q2358 依次启动。脚本核对窗口数、有效词元数和 `exp(NLL/tokens)`，不以历史值作为精度通过阈值。若使用不同的分词器或语料，应单独建档。下方的首窗重复评分与扰动实验为历史诊断，未并入常规 PPL 流程。
+
+在两个终端分别从仓库根目录加载 `source examples/hygon_bw1000/env.sh`。服务端按[量化服务命令](#当前版本的-w8a8-服务)选择一个模型，确认就绪后，在客户端设置 `CORPUS` 为 UTF-8 语料的绝对路径，再执行以下命令。每次只运行一套权重。
 
 ```bash
 set -eo pipefail
@@ -80,6 +105,9 @@ python scripts/test_ppl_service.py --base-url "$BASE" --model "$MODEL_ID" \
 FM9G 两项一致。Qwen3-235B 和 DeepSeek 的首窗复算存在波动，DeepSeek 的文本与 ID 评分也不一致。本轮还把 DeepSeek 首窗后 512 个词元逆序后重发，前 511 个有效位置的最大绝对差为 2.844795。由于相同输入本身也出现波动，单次差值不能证明后半段影响了前半段。历史检查使用另一段语料替换后半段，两个实验的扰动不同。这里保留完整实测值，尚不能据此判断差异来自通信、算子或其他环节。
 
 ## 历史版本与复现范围
+
+**以下均为归档。** 旧脚本的端口、模型路径、并行度和预设仅适用于列出的历史提交。当前跨服务器部署请回到[统一入口](README.md)。
+
 
 以下 2026-12-30 的答复、计数和动态库摘要对应表中不同源码版本。历史服务多为单请求，五个 BF16 模型的上限为 256 个新词元和 2048 个缓存词元。FM9G 与 Qwen3-30B 用 TP4。当前[五模型启动脚本](../../examples/hygon_bw1000/serve.sh)对这两个模型使用 TP8、专用通信库和不同的分页配置，不能用历史启动脚本复现 25 组吞吐。
 

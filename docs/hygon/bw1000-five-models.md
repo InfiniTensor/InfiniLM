@@ -4,7 +4,43 @@
 
 2027-01-01 · `feat-hygon/deepseek` · Graph 解码 · BF16
 
-**首轮 25/25 组主测均超过 20%，计入独立复测和追加两轮后，24/25 个配置在全部已测轮次中达标。** 首轮主测最低为 Qwen3-30B 的 16×128，InfiniLM 1684.08 tok/s，vLLM 1350.84 tok/s，领先 24.67%。另测的 5 组 16×128 有 4 组通过，Qwen3-30B 为 +16.09%。该模型未通过首轮包含复测的完整脚本检查，详见[追加测量](#53-qwen3-30b-追加测量)。
+**历史汇总覆盖 25 个配置，最低领先 25.51%。** Qwen3-30B 在尾页优化后单独复测，其他四个模型沿用前一阶段数据。新自动化脚本和异机部署尚未执行。第 5 节保留原始基线（含未达标结果），第 6 节保留专项复测。请按下面的命令独立验收目标机器。
+
+## 各模型最近实测
+
+[主测 CSV](results/performance.csv) · [短请求 CSV](results/stability.csv) · [运行环境](bw1000-environment.md)
+
+同一行按 **InfiniLM / vLLM** 显示。每步耗时是整批端到端时间除以生成长度，包含预填充和 HTTP 开销。Qwen3-30B 每个配置取三次主测中配对领先幅度居中的那一整行，保持双端原始数据对应；其他模型各有一次主测。最小值和通过计数覆盖对应阶段的全部同配置测量，包括短请求复测。严格用未舍入的吞吐判定。
+
+| 模型 | 并发×长度 | E2E 秒 | 吞吐 tok/s | 每步 ms | 主测领先 | 含复测最低 | 通过/已测 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| FM9G-80B | 16×128 | 3.370 / 4.296 | 607.67 / 476.75 | 26.330 / 33.561 | +27.46% | +27.46% | 2/2 |
+| FM9G-80B | 4×1024 | 9.521 / 27.090 | 430.23 / 151.20 | 9.297 / 26.455 | +184.55% | +184.55% | 1/1 |
+| FM9G-80B | 4×4096 | 44.259 / 132.885 | 370.18 / 123.29 | 10.805 / 32.443 | +200.24% | +200.24% | 1/1 |
+| FM9G-80B | 16×1024 | 21.571 / 37.648 | 759.53 / 435.19 | 21.066 / 36.766 | +74.53% | +74.53% | 1/1 |
+| FM9G-80B | 16×4096 | 134.182 / 256.872 | 488.41 / 255.13 | 32.759 / 62.713 | +91.44% | +91.44% | 1/1 |
+| Qwen3-30B-A3B | 16×128 | 0.856 / 1.473 | 2392.16 / 1390.21 | 6.689 / 11.509 | +72.07% | +62.70% | 21/21 |
+| Qwen3-30B-A3B | 4×1024 | 3.839 / 9.129 | 1067.08 / 448.67 | 3.749 / 8.915 | +137.83% | +133.15% | 3/3 |
+| Qwen3-30B-A3B | 4×4096 | 15.739 / 36.725 | 1040.99 / 446.12 | 3.842 / 8.966 | +133.34% | +131.57% | 3/3 |
+| Qwen3-30B-A3B | 16×1024 | 6.067 / 10.365 | 2700.34 / 1580.66 | 5.925 / 10.122 | +70.84% | +70.26% | 3/3 |
+| Qwen3-30B-A3B | 16×4096 | 26.699 / 48.299 | 2454.64 / 1356.88 | 6.518 / 11.792 | +80.90% | +80.37% | 3/3 |
+| Qwen3-235B-A22B | 16×128 | 3.139 / 4.099 | 652.40 / 499.59 | 24.525 / 32.026 | +30.59% | +28.59% | 2/2 |
+| Qwen3-235B-A22B | 4×1024 | 7.999 / 26.665 | 512.04 / 153.61 | 7.812 / 26.040 | +233.34% | +233.34% | 1/1 |
+| Qwen3-235B-A22B | 4×4096 | 30.438 / 108.734 | 538.28 / 150.68 | 7.431 / 26.546 | +257.24% | +257.24% | 1/1 |
+| Qwen3-235B-A22B | 16×1024 | 19.842 / 29.895 | 825.70 / 548.05 | 19.377 / 29.194 | +50.66% | +50.66% | 1/1 |
+| Qwen3-235B-A22B | 16×4096 | 79.881 / 180.022 | 820.42 / 364.04 | 19.502 / 43.951 | +125.36% | +125.36% | 1/1 |
+| Mamba-1.4B | 16×128 | 0.848 / 3.519 | 2414.39 / 582.01 | 6.627 / 27.491 | +314.84% | +314.84% | 2/2 |
+| Mamba-1.4B | 4×1024 | 4.543 / 5.971 | 901.69 / 685.99 | 4.436 / 5.831 | +31.44% | +31.44% | 1/1 |
+| Mamba-1.4B | 4×4096 | 18.087 / 22.701 | 905.84 / 721.72 | 4.416 / 5.542 | +25.51% | +25.51% | 1/1 |
+| Mamba-1.4B | 16×1024 | 6.624 / 10.904 | 2473.31 / 1502.55 | 6.469 / 10.649 | +64.61% | +64.61% | 1/1 |
+| Mamba-1.4B | 16×4096 | 26.575 / 35.075 | 2466.03 / 1868.44 | 6.488 / 8.563 | +31.98% | +31.98% | 1/1 |
+| VideoNSA | 16×128 | 0.955 / 2.056 | 2145.33 / 996.28 | 7.458 / 16.060 | +115.33% | +115.33% | 2/2 |
+| VideoNSA | 4×1024 | 4.386 / 14.674 | 933.95 / 279.14 | 4.283 / 14.330 | +234.58% | +234.58% | 1/1 |
+| VideoNSA | 4×4096 | 19.218 / 62.766 | 852.55 / 261.03 | 4.692 / 15.324 | +226.61% | +226.61% | 1/1 |
+| VideoNSA | 16×1024 | 7.714 / 16.942 | 2123.85 / 967.07 | 7.533 / 16.545 | +119.62% | +119.62% | 1/1 |
+| VideoNSA | 16×4096 | 40.937 / 84.673 | 1600.89 / 773.99 | 9.994 / 20.672 | +106.84% | +106.84% | 1/1 |
+
+[全量原始记录](bw1000-retest-20270101.csv)保留 42 次配对，包括旧 Qwen3-30B 的 18 次。汇总选取其中其他四个模型的 24 次，再加入[专项记录](bw1000-qwen3-30b-tail-replay.csv)的 33 次。短请求 CSV 包含所选 57 次中的 29 次 16×128，不能与主测 CSV 相加统计。优化前的 16×128 在 6 次中仅 1 次超过目标，优化后 21/21 次超过，最低领先 62.70%。跨阶段数字不能证明同一新版本在另一台服务器上也达到这一水平。
 
 同一台 8 卡 BW1000 主机先运行 vLLM，再运行 InfiniLM。每次只启动一个服务，退出后检查显存释放。正式表格仅收录同机结果。本文使用 Instruct-2507 和下表列出的模型，其他权重及早期 W8A8 测试见[此前的多模型验证](bw1000-multimodel-validation.md)。
 
@@ -13,7 +49,7 @@
 | 模型与配置 | TP | 主要改动 | 服务参数 |
 |---|---:|---|---|
 | [FM9G-80B](../../examples/hygon_bw1000/profiles/fm9g.cfg) | 8 | 对齐 MLP 矩阵，融合旋转位置编码，重排并切分输出头，使用 FM9G 版归约 | 260 个 512-token 块，最大长度 8192，分块预填充 2048 |
-| [Qwen3-30B-A3B](../../examples/hygon_bw1000/profiles/qwen3-30b.cfg) | 8 | 打包专家权重，按批量选择 MoE 内核，融合 QK 归一化与位置编码，直接使用 64-token 页 | 2304 个 64-token 块，最大长度 8448，每请求最多 132 页 |
+| [Qwen3-30B-A3B](../../examples/hygon_bw1000/profiles/qwen3-30b.cfg) | 8 | 打包专家权重，按批量选择 MoE 内核，融合 QK 归一化与位置编码，直接使用 64-token 页，完整命中短提示词时独占复用空闲尾页 | 2304 个 64-token 块，最大长度 8448，每请求最多 132 页 |
 | [Qwen3-235B-A22B](../../examples/hygon_bw1000/profiles/qwen3-235b.cfg) | 8 | 按专家分组计算，切分词嵌入与输出头，限制预填充预算以控制显存占用 | 512 个 256-token 块，最大长度 8448，分块预填充 1024 |
 | [Mamba-1.4B](../../examples/hygon_bw1000/profiles/mamba.cfg) | 1 | 合并单步卷积和状态访问所需的布局处理，优化小批量时间步投影、向量化扫描，融合残差与归一化 | 最大长度 8448，BF16 计算，FP32 残差累加和 SSM 状态，关闭前缀缓存 |
 | [VideoNSA](../../examples/hygon_bw1000/profiles/videonsa.cfg) | 1 | 图像注意力加速，复用解码页表，记录每条请求的页面归属，优化分组查询 | 576 个 256-token 块，最大长度 16384，图像上限 602112 像素，关闭前缀缓存 |
@@ -34,15 +70,15 @@ InfiniLM 负责 HTTP 服务、调度、模型执行和采样。[扩展加载器]
 仅检查五个 BF16 服务时，请使用下面的命令，运行前关闭手动启动的服务。该命令为每个模型发送四条请求，服务退出后再加载下一个模型。复测性能时单独执行第 3、4 节。
 
 ```bash
-source ../bw-env.sh
-source ../bw-inputs.sh
+source examples/hygon_bw1000/env.sh
+if [[ -d "$BW_WORK/vllm-native/vllm" ]]; then export PYTHONPATH="$BW_WORK/vllm-native"; fi
 python -u "$BW/smoke.py" "$(mktemp -d ../bw-bf16.XXXXXXXX)" fm9g qwen3-30b qwen3-235b mamba videonsa --image "$BUS_JPEG"
 ```
 ## 3. 启动和检查服务
 
 ### 3.1 InfiniLM
 
-在服务和客户端终端分别执行 `source ../bw-env.sh` 和 `source ../bw-inputs.sh`。确认 `MODEL_ROOT` 下有下表对应的目录，包含模型配置、权重和 `tokenizer.json`。每次从新终端选择一条前台命令。完成测试后用 Ctrl+C 停止，执行 `rocm-smi --showmeminfo vram` 确认设备已释放，再启动下一个模型。
+在服务和客户端终端分别执行 `source examples/hygon_bw1000/env.sh`。确认 `MODEL_ROOT` 下有下表对应的目录，包含模型配置、权重和 `tokenizer.json`。每次从新终端选择一条前台命令。完成测试后用 Ctrl+C 停止，执行 `rocm-smi --showmeminfo vram` 确认设备已释放，再启动下一个模型。
 
 | 模型目录 | 启动命令 |
 |---|---|
@@ -61,58 +97,38 @@ curl -fsS http://127.0.0.1:21929/v1/models
 
 ### 3.2 vLLM 对照服务
 
-以下函数保留对照端的显存预算、分块与缓存设置。在已加载 DTK 的 vLLM 环境中执行。FM9G 使用同一权重的分片副本及对应分词器，VideoNSA 使用已注册的模型目录和随附模板。两处路径需指向已准备好的本地文件，仓库不含权重、分词器或测试图片。
+[vLLM 启动脚本](../../examples/hygon_bw1000/serve_vllm.sh)使用与第 5 节相同的 TP、显存预算和分块参数。先完成[资源准备](bw1000-environment.md#4-资源清单)。服务端执行其中一个模型，完成第 4 节对应客户端命令后停止并确认释放显存，再启动 InfiniLM。
 
 ```bash
-serve_vllm() (
-  export OMP_NUM_THREADS=4 HF_HUB_OFFLINE=1 VLLM_NO_USAGE_STATS=1
-  local tp=8 maxlen=8448 model served gmu
-  local -a extra=()
-  case "$1" in
-    fm9g)
-      model=/dev/shm/fm9g_qwen2_st
-      served=fm9g-80b
-      maxlen=8192
-      gmu=0.90
-      extra=(--dtype bfloat16 --tokenizer /dev/shm/fm9g_qwen2_st_tok) ;;
-    qwen3-30b)
-      model="$MODEL_ROOT/Qwen3-30B-A3B-Instruct-2507"
-      served=qwen3-30b-a3b-instruct
-      gmu=0.92
-      extra=(--dtype bfloat16) ;;
-    qwen3-235b)
-      model="$MODEL_ROOT/Qwen3-235B-A22B-Instruct-2507"
-      served=qwen3-235b-a22b
-      gmu=0.95
-      extra=(--dtype bfloat16 --max-num-batched-tokens 2048) ;;
-    mamba)
-      model="$MODEL_ROOT/state-spaces_mamba-1.4B"
-      served=mamba-1.4b
-      tp=1
-      gmu=0.40
-      extra=(--no-enable-prefix-caching) ;;
-    videonsa)
-      model=/workspace_vllm/models/Enxin_VideoNSA
-      served=enxin-videonsa
-      tp=1
-      maxlen=16384
-      gmu=0.60
-      extra=(--max-num-batched-tokens 16384 --no-enable-chunked-prefill
-             --no-enable-prefix-caching --chat-template "$model/chat_template.jinja") ;;
-    *) return 2 ;;
-  esac
-  export HIP_VISIBLE_DEVICES=$(seq -s, 0 $((tp-1)))
-  vllm serve "$model" --served-model-name "$served" \
-    --tensor-parallel-size "$tp" --max-model-len "$maxlen" \
-    --max-num-seqs 16 --gpu-memory-utilization "$gmu" \
-    --host 127.0.0.1 --port 21928 "${extra[@]}"
-)
-serve_vllm qwen3-30b
+source examples/hygon_bw1000/env.sh
+if [[ -d "$BW_WORK/vllm-native/vllm" ]]; then export PYTHONPATH="$BW_WORK/vllm-native"; fi
+bash "$BW/serve_vllm.sh" qwen3-30b 21928
 ```
 
-最后一行可换为 `serve_vllm fm9g`、`serve_vllm qwen3-235b`、`serve_vllm mamba` 或 `serve_vllm videonsa`。客户端访问 `http://127.0.0.1:21928/v1/models` 确认服务就绪。
+| 参数 | TP | 最大长度 | 显存比例 | 其他设置 |
+|---|---:|---:|---:|---|
+| fm9g | 8 | 8192 | 0.90 | BF16 分片副本和独立分词器 |
+| qwen3-30b | 8 | 8448 | 0.92 | BF16 |
+| qwen3-235b | 8 | 8448 | 0.95 | BF16，批次词元上限 2048 |
+| mamba | 1 | 8448 | 0.40 | 关闭前缀缓存 |
+| videonsa | 1 | 16384 | 0.60 | 批次词元上限 16384，关闭分块预填充与前缀缓存，使用模型模板 |
 
 ## 4. 正常说话验证和复测方法
+
+### 自动执行
+
+在独立终端执行下面的命令。无需预先启动服务，脚本按表格顺序每次只启动一个引擎。每个模型先 vLLM 后 InfiniLM。两端使用同一个输入分词器，执行三组全局预热和每个计时批次前的 16-token 预热。使用 `--rounds 3 --models qwen3-30b` 可单独复现专项流程。
+
+```bash
+source examples/hygon_bw1000/env.sh
+if [[ -d "$BW_WORK/vllm-native/vllm" ]]; then export PYTHONPATH="$BW_WORK/vllm-native"; fi
+run=$(mktemp -d "$BW_WORK/compare.XXXXXXXX")
+python -u "$BW/run_validation.py" --performance --short-repeats 5 --output "$run/all"
+```
+
+查看 `$run/all/summary.md` 及两张 CSV。主测 25 项，默认每个模型还有 1 次独立复测和 5 次追加测量，总计 55 次。任何一项吞吐未严格超过基线 20% 均判未达标。若上游服务失败或输入摘要不匹配，汇总标注缺失或无效。命令行直接使用 bench.py 和 compare.py 时，两端及比较命令须传入相同的 `--short-repeats`。直接调用默认只做五组主测和一次独立复测。
+
+### 手工执行
 
 [客户端](../../examples/hygon_bw1000/bench.py)从 `/v1/models` 读取服务 ID，先按[请求清单](../../examples/hygon_bw1000/requests.json)验证回答，再执行性能测试。以下以 Qwen3-30B 为例。其他模型按第 3.1 节替换 `key` 和 `dir`。两个引擎使用同一个 `tokenizer.json`，每轮使用新输出目录。在同一个客户端终端依次执行下列两段。
 
@@ -174,6 +190,10 @@ Mamba 两端均把 17 + 25 答成了 32，部分续写存在重复。FM9G 的月
 Qwen3-30B 另做了[共享前缀测试](../../examples/hygon_bw1000/tests/shared_prefix.py)。每条请求输入 177 个词元，16 路使用不同标识，第二轮反序提交，32/32 条均返回自己的标识。
 
 ## 5. 性能对比
+
+**历史全量基线，保留旧版 Qwen3-30B 数据。** 最新分模型汇总见[各模型最近实测](#各模型最近实测)。
+
+此节保留尾页优化前的全部结果。用当前代码复查旧路径时，服务端执行 `BW_REPLAY_TAIL=0 bash "$BW/serve.sh" qwen3-30b 21929`。
 
 本轮在 bw1000-28 使用[重新编译安装的版本](README.md#6-本轮复现记录)和 [a6ead2fa](https://github.com/InfiniTensor/InfiniLM/commit/a6ead2fa5f23a32a8d77caf33d89c53c3f938ce5) 的脚本。每个模型依次运行 vLLM HCU `0.28.1+das.29071fe.dtk2610` 和 InfiniLM。两端均通过对话检查。已核验每组实际记录的输入摘要，并用同一分词器重建输入、从原始秒数复算吞吐。[CSV](bw1000-retest-20270101.csv)保留未按展示精度舍入的结果。
 
@@ -249,3 +269,59 @@ Qwen3-30B 另做了[共享前缀测试](../../examples/hygon_bw1000/tests/shared
 - 本轮五个模型均加载相同的 InfiniLM 扩展，核验了动态库路径和扩展 SHA-256。未调整调度、精度、并发或输出长度。部分模型加载使用了文件系统缓存，服务启动、加载与编译不计入吞吐。
 - Qwen3-235B 对照端报告 GPU KV 容量为 96,640 个词元。16×4096 的输入加最大输出共 131,072 个词元，实测日志中出现排队。E2E 包含这段等待时间。不同引擎按本页各自配置运行，吞吐差异包含缓存、调度和算子共同影响。
 - 旧版本的分轮数据可在[上次报告](https://github.com/InfiniTensor/InfiniLM/blob/a6ead2fa5f23a32a8d77caf33d89c53c3f938ce5/docs/hygon/bw1000-five-models.md)中查阅。
+
+## 6. Qwen3-30B 短提示词复测
+
+历史专项使用的尾页逻辑和回归测试现分别位于 `9c178b1a` 和 `b51e3a51`。本节数字来自原有记录，新编排程序尚未复测。
+
+2027-01-01 在 bw1000-28 复用第 5 节的干净安装，在隔离副本中更新 Python 调度器、缓存管理器和 Qwen3-30B 配置。逐轮检查服务加载的库，原生扩展 SHA-256 未变。TP8、BF16、Graph、FlashAttention、并发、输入、输出长度、KV 总容量、词元采样与预热方法均沿用第 3 至 5 节。vLLM 使用原有 HCU 默认 MoE 配置，编译缓存放在独立目录。服务启动和图编译在计时前完成。三轮 vLLM 日志均出现过 `fused_moe_kernel` 即时编译提示，客户端仍按原脚本预热并保留全部计时。
+
+### 6.1 缓存与正确性
+
+旧路径在 128 个输入词元全部命中时仍需重算最后一页的 64 个词元。现在每条符合条件的请求可复用 127 个词元，只重算最后 1 个位置以得到新 logits。16 条请求都命中时，本次预填充从 1024 个位置减至 16 个。每个输出仍由模型生成和验证。
+
+- [配置](../../examples/hygon_bw1000/profiles/qwen3-30b.cfg)默认开启 `BW_REPLAY_TAIL=1`。仅对本地、非分块、纯文本、页对齐且不超过四页（256 个词元）的完整命中尝试复用。其他模型配置默认关闭。
+- [调度器](../../python/infinilm/llm/scheduler.py)在准入前只查询尾页。准入成功后，[缓存管理器](../../python/infinilm/llm/cache_manager.py)再次核对前缀摘要、引用计数和可回收状态。尾页先退出共享索引，成为该请求的私有写页，前向成功后才重新发布。读者持有的页面保持只读，未命中时按原逻辑分配。
+- 早期试验对长输入也做尾页复用，4×1024 仅测得 490.37 tok/s。最终配置保留长提示词的完整尾页预填充。预填充形状可能改变 BF16 选词和后缀验证命中率，观察到的吞吐提升包含这两方面的影响。
+- 每轮双端均通过 4 条对话检查。InfiniLM 每轮通过 32 条 177-token 共享前缀检查，以及 64 条 128-token 编号检查，覆盖首次提交、逆序复用、并发重复和新旧编号混合。该检查不要求输出与旧版本逐词一致。调度、缓存及统计相关测试通过 49 项和 11 个子测试，含[尾页回归用例](../../test/runtime/test_cached_tail_replay.py)。
+
+### 6.2 同机配对结果
+
+每轮重启两端服务，先跑 vLLM，退出并释放显存后再跑 InfiniLM。每端依次跑五组主测、独立短请求复测和五次追加短请求。下表每项吞吐按 InfiniLM / vLLM 排列，单位为 tok/s。每次都使用未舍入吞吐检查是否严格超过 1.20 倍。表中范围含主测、独立复测和追加测量。
+
+| 轮次 | 16×128 主测 | 主测领先 | 16×128 独立复测 | 复测领先 | 七次领先范围 | 通过 |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | 2353.25 / 1427.70 | +64.83% | 2396.65 / 1433.04 | +67.24% | 64.83%–67.90% | 7/7 |
+| 2 | 2392.63 / 1303.10 | +83.61% | 2393.18 / 1344.35 | +78.02% | 65.71%–83.61% | 7/7 |
+| 3 | 2392.16 / 1390.21 | +72.07% | 2359.54 / 1438.49 | +64.03% | 62.70%–72.07% | 7/7 |
+
+在 21 次 16×128 测量中，InfiniLM 为 2349.06–2397.74 tok/s，vLLM 为 1303.10–1443.81 tok/s。取最慢 InfiniLM 和最快 vLLM 跨次比较，仍领先 62.70%。这是额外的保守估计，逐次结论见 [CSV](bw1000-qwen3-30b-tail-replay.csv)。
+
+| 其他主测 | InfiniLM 范围 (tok/s) | vLLM 范围 (tok/s) | 最低配对领先 |
+|---|---:|---:|---:|
+| 4×1024 | 1054.50–1067.08 | 390.41–456.85 | +133.15% |
+| 4×4096 | 1036.41–1040.99 | 442.58–447.56 | +131.57% |
+| 16×1024 | 2693.60–2769.19 | 1564.29–1582.09 | +70.26% |
+| 16×4096 | 2438.66–2454.64 | 1351.50–1356.88 | +80.37% |
+
+**输出差异。** 逐条比较 `choices[0].text`，三轮共 21 批 16×128 的输出按请求位置一致。对比第 5.3 节优化前的第三轮主测，16 条合成续写有 15 条全文不同，其中 2 条首词不同。按空格拆词后，对每条续写分别去重并汇总，旧版为 236，新版为 161。新版在该样本上重复程度更高，可能有利于基于历史后缀的多词元验证。该统计只描述合成负载，不能用于判断自然语言质量或定位数值差异的原因。
+
+**适用范围。** 每次计时前使用相同输入预热，合成提示词容易生成重复片段。以上结果仅覆盖该热服务流程。全新提示词、未命中缓存、共享页仍有读者或低重复度业务的收益需另测。
+
+### 6.3 复现命令
+
+按第 2 节安装，按第 3 节分别启动服务。每轮在客户端执行以下命令，切换服务前确认前一端已退出。首轮追加五次由外部脚本调用相同的 `measure` 函数，后续轮次使用下列参数。省略 `--short-repeats` 时保留原有五组主测和一次复测。
+
+```bash
+set -eo pipefail
+source examples/hygon_bw1000/env.sh
+if [[ -d "$BW_WORK/vllm-native/vllm" ]]; then export PYTHONPATH="$BW_WORK/vllm-native"; fi
+tok="$MODEL_ROOT/Qwen3-30B-A3B-Instruct-2507/tokenizer.json"
+runs=$(mktemp -d "$HOME/bw1000-tail.XXXXXXXX")
+# vLLM 就绪后执行
+python "$BW/bench.py" qwen3-30b "$tok" "$runs/vllm" --port 21928 --short-repeats 5
+# 在服务端停掉 vLLM，启动 InfiniLM，确认就绪后继续
+python "$BW/bench.py" qwen3-30b "$tok" "$runs/infinilm" --port 21929 --short-repeats 5
+python "$BW/tests/shared_prefix.py" "$runs/infinilm" --port 21929
+python "$BW/compare.py" "$runs/infinilm" "$runs/vllm" --short-repeats 5
+```
