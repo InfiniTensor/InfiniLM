@@ -653,6 +653,17 @@ class Scheduler:
         )
         self.connector = connector
         self.enable_prefix_caching = enable_prefix_caching
+        self._replay_short_tail = (
+            os.getenv("BW_REPLAY_TAIL") == "1"
+            and not _v4_profile
+            and enable_prefix_caching
+            and connector is None
+            and not has_mamba_cache
+            and not has_linear_attention_layers
+            and self._nsa_owner_clock is None
+            and not self.uniform_prefill_lengths
+            and not chunked_prefill_size
+        )
         if _v4_profile == "dynamic_offset":
             self._incremental_deepseek_v4_kv = (
                 enable_deepseek_v4_cache
@@ -1765,9 +1776,25 @@ class Scheduler:
                         else:
                             cached_block_table = []
                             num_local_computed_tokens = 0
+                    # Keep long prompts on their existing prefill path. For
+                    # a complete short hit, look up the idle final page but
+                    # leave it evictable until admission succeeds.
+                    tail = None
+                    prompt_len = req.get_prompt_length()
+                    if (
+                        self._replay_short_tail
+                        and not req.has_multimodal_inputs
+                        and prompt_len <= 4 * self.block_size
+                        and prompt_len - num_local_computed_tokens == self.block_size
+                        and len(cached_block_table) < len(req.block_hashes)
+                    ):
+                        tail = self.cache_manager.idle_cached_block(
+                            req.block_hashes[len(cached_block_table)]
+                        )
                     if self.enable_prefix_caching:
                         self._stats.record_prefix_query(
-                            req.get_prompt_length(), num_local_computed_tokens
+                            prompt_len,
+                            num_local_computed_tokens if tail is None else prompt_len - 1,
                         )
                     if self.connector is not None and not self.has_mamba_cache:
                         ext_tokens, load_kv_async = (
@@ -1847,13 +1874,20 @@ class Scheduler:
                         # already hold blocks.
                         continue
 
-                    allocation = self.cache_manager.allocate_slots(
-                        num_scheduled_tokens
-                        if num_scheduled_tokens is not None
-                        else num_new_tokens,
-                        num_computed_tokens=num_computed_tokens,
-                        cached_block_table=cached_block_table,
-                    )
+                    if tail is not None:
+                        slot = self.cache_manager.claim_cached_tail(
+                            tail, req.block_hashes[len(cached_block_table)]
+                        )
+                        num_computed_tokens = req.get_prompt_length() - 1
+                        allocation = (cached_block_table + [tail], [slot])
+                    else:
+                        allocation = self.cache_manager.allocate_slots(
+                            num_scheduled_tokens
+                            if num_scheduled_tokens is not None
+                            else num_new_tokens,
+                            num_computed_tokens=num_computed_tokens,
+                            cached_block_table=cached_block_table,
+                        )
 
                     if allocation is None:
                         logger.warning(

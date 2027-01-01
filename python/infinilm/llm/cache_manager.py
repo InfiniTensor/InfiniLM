@@ -122,6 +122,32 @@ class BlockManager:
     def get_total_usable_blocks(self) -> int:
         return len(self.free_block_ids) + len(self._evictable)
 
+    def idle_cached_block(self, block_hash: BlockHash) -> int | None:
+        """Look up an unreferenced page without changing admission or LRU state."""
+        for block_id in self.hash_to_block_ids.get(block_hash, ()):
+            if block_id in self._evictable and not self.blocks[block_id].ref_count:
+                return block_id
+        return None
+
+    def claim_cached_tail(self, block_id: int, block_hash: BlockHash) -> int:
+        """Make an idle prefix page private and return its last physical slot.
+
+        Only the scheduler thread may claim a page. A replay overwrites the
+        final KV slot, so withdraw the hash until the usual forward commit.
+        """
+        block = self.blocks[block_id]
+        if (
+            block.ref_count
+            or block_id not in self._evictable
+            or not block_hash
+            or block.hash != block_hash
+        ):
+            raise RuntimeError("cached tail is no longer available for replay")
+        self._remove_block_hash(block)
+        del self._evictable[block_id]
+        block.ref_count = 1
+        return (block_id + 1) * self.block_size - 1
+
     def get_computed_blocks(
         self,
         block_hashes: Sequence[BlockHash],
