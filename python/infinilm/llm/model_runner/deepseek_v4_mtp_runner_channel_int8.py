@@ -258,18 +258,16 @@ class DeepSeekV4MTPRunner:
         self.requests.update(zip(owners, requests))
         return anchors
 
-    def _proposal_request(self, candidate):
+    def _proposal_request(self, candidate, draft_tokens=()):
         request = candidate["req"]
         start = candidate["base_len"] - 1
         owner, anchor = request.request_id, request.generated_token_ids[-1]
-        eos = request.eos_token_ids or self.target.eos_token_id or ()
-        if isinstance(eos, int):
-            eos = (eos,)
         stop_ids = frozenset(request.sampling_params.stop_token_ids)
         if not request.sampling_params.ignore_eos:
-            stop_ids = stop_ids.union(eos)
+            eos = request.eos_token_ids or self.target.eos_token_id or ()
+            stop_ids = stop_ids.union((eos,) if isinstance(eos, int) else eos)
         return GreedyVerifyRequest(
-            owner, start, candidate["remaining"] + 1, anchor, (), stop_ids
+            owner, start, candidate["remaining"] + 1, anchor, draft_tokens, stop_ids
         )
 
     def _propose(self, candidate, table):
@@ -367,7 +365,21 @@ class DeepSeekV4MTPRunner:
                 )
             )
             with phase("mtp_draft", sum(row["draft_count"] for row in candidates)):
-                if batched:
+                seeded = None
+                if (
+                    batched
+                    and self.num_draft_tokens == 1
+                    and not self.branch_draft_lengths
+                    and not keep_final_graph
+                    and hasattr(type(self.transport), "take_seeded_k1")
+                ):
+                    seeded = self.transport.take_seeded_k1(candidates, tables)
+                if seeded is not None:
+                    requests = [
+                        self._proposal_request(row, proposal)
+                        for row, proposal in zip(candidates, seeded, strict=True)
+                    ]
+                elif batched:
                     proposals = [
                         self._proposal_request(candidate) for candidate in candidates
                     ]

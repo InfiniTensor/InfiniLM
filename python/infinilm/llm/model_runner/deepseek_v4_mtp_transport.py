@@ -1470,6 +1470,31 @@ class _V4Transport:
             return seed
         return None
 
+    def take_seeded_k1(self, candidates, tables):
+        """Consume one real Draft seed per owner or leave the batch untouched."""
+        ready = []
+        seen = set()
+        for candidate, table in zip(candidates, tables, strict=True):
+            req = candidate["req"]
+            owner = req.request_id
+            if candidate["draft_count"] != 1 or owner in seen:
+                return None
+            seen.add(owner)
+            state = self._ready_state(
+                owner, req.generated_token_ids[-1], candidate["base_len"] - 1
+            )
+            seed = state.seed
+            if seed is None or seed.pages != tuple(table[: len(seed.pages)]):
+                return None
+            ready.append((state, table, (seed.token,)))
+        # The scheduler thread owns these states. Publish only if every
+        # anchor, position and page lease matched at the start of the step.
+        for state, table, proposal in ready:
+            state.seed = None
+            state.proposal = proposal
+            state.proposal_table = table
+        return [proposal for _, _, proposal in ready]
+
     def propose_batched(
         self,
         requests,
@@ -1598,20 +1623,18 @@ class _V4Transport:
             start <= 0 or not 2 <= end - start <= 4 for start, end in spans
         ):
             return None
-        counts = tuple((end + self.page_size - 1) // self.page_size for _, end in spans)
-        actual = tuple(
-            table[:count] for table, count in zip(tables, counts, strict=True)
-        )
-        if any(
-            len(table) != count for table, count in zip(actual, counts, strict=True)
-        ):
+        actual, pages = [], []
+        size = self.page_size
+        for table, (_, end) in zip(tables, spans, strict=True):
+            count = (end + size - 1) // size
+            if len(table) < count:
+                return None
+            used = table[:count]
+            actual.append(used)
+            pages.extend(used)
+        if len(set(pages)) != len(pages) or min(pages) < 0:
             return None
-        pages = [page for table in actual for page in table]
-        return (
-            actual
-            if len(pages) == len(set(pages)) and all(page >= 0 for page in pages)
-            else None
-        )
+        return tuple(actual)
 
     @contextmanager
     def target_transaction(

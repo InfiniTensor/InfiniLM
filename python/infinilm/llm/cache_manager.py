@@ -306,12 +306,17 @@ class BlockManager:
             return pages
 
         def has_private_unpublished_pages(self, pages: Sequence[int]) -> bool:
-            return len(pages) == len(set(pages)) and all(
-                page in self.used_block_ids
-                and self.blocks[page].ref_count == 1
-                and self.blocks[page].hash == EMPTY_BLOCK_HASH
-                for page in pages
-            )
+            # Check the live lease on every submission. Use set operations
+            # for the two membership checks and fetch each block only once.
+            unique = set(pages)
+            if len(pages) != len(unique) or not unique.issubset(self.used_block_ids):
+                return False
+            blocks = self.blocks
+            for page in pages:
+                block = blocks[page]
+                if block.ref_count != 1 or block.hash != EMPTY_BLOCK_HASH:
+                    return False
+            return True
 
         def release_private_blocks(self, pages: Sequence[int]) -> None:
             if not self.has_private_unpublished_pages(pages):
