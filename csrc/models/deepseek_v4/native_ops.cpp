@@ -143,7 +143,18 @@ runtime::Tensor run_routed_experts(runtime::Runtime &runtime, const runtime::Ten
     const infini::ops::Config &config = unit_shared || accumulate
                                           ? static_cast<const infini::ops::Config &>(ep)
                                           : defaults;
-    auto output = accumulate ? accumulate : runtime::Tensor::empty(runtime, input->shape(), input->dtype());
+    auto output = accumulate;
+    if (!output) {
+#ifdef INFINI_OPS_BASE_ENCODE_EXPERT_ROWS_INFINILM_H_
+        if (unit_shared && input->dtype() == runtime::DataType::kUInt8
+            && input->size(1) == infini::ops::EncodeExpertRowsInfinilm::kRowBytes) {
+            output = runtime::Tensor::empty(runtime, {input->size(0), 4096}, runtime::DataType::kBFloat16);
+        } else
+#endif
+        {
+            output = runtime::Tensor::empty(runtime, input->shape(), input->dtype());
+        }
+    }
     const auto submit_rows = [&](const runtime::Tensor &rows, const RoutedExperts &routes,
                                  const runtime::Tensor &result) {
         execution::submit<Op>(runtime, execution::RecordingPolicy::DeviceOnly,

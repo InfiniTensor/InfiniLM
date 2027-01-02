@@ -2057,7 +2057,7 @@ class FeedForward final : public weights::ModelWeights {
 
 public:
     FeedForward(Runtime &rt, const V4Config &c, const Rank &rank, size_t layer)
-        : packed_int4_(c.packed_int4), topk_(c.topk), scale_(c.route_scale), limit_(c.swiglu_limit), comm_(rank.comm) {
+        : packed_int4_(c.packed_int4), tp_rank_(rank.tp_rank), topk_(c.topk), scale_(c.route_scale), limit_(c.swiglu_limit), comm_(rank.comm) {
         const auto bf = DataType::kBFloat16;
         gate_ = bind_child("gate", std::make_shared<Linear>(rt, c.hidden, c.experts, false, bf, DataType::kFloat32));
         if (layer < c.hash_layers) {
@@ -2117,6 +2117,54 @@ public:
     }
 
     Tensor forward(Runtime &rt, Tensor x, const Tensor &tokens, const BatchMetadata &batch) const {
+        if (batch.sequence_parallel) {
+#if defined(INFINI_OPS_BASE_ENCODE_EXPERT_ROWS_INFINILM_H_) && defined(INFINI_OPS_BASE_DECODE_EXPERT_ROUTES_INFINILM_H_)
+            using Encode = infini::ops::EncodeExpertRowsInfinilm;
+            using Decode = infini::ops::DecodeExpertRoutesInfinilm;
+            const size_t local = x->size(0), rows = local * kV4TensorParallelSize;
+            // Keep the router on BF16 input. Each rank owns whole rows and
+            // can prepare both expert activations before the collectives.
+            if (packed_int4_ && !rt.isGraphRecording() && topk_ == 6
+                && rt.device().type() == infini::rt::Device::Type::kIluvatar
+                && rows >= 1024 && rows <= 4096 && batch.query_offsets.size() == 2
+                && tokens->numel() == rows && tokens->is_contiguous()
+                && x->dtype() == DataType::kBFloat16 && x->is_contiguous()
+                && x->size(1) == 4096 && !env_enabled("INFINILM_DSV4_DISABLE_MOE_FOLD")
+                && execution::has_implementation<Encode>(rt.device().type())
+                && execution::has_implementation<Decode>(rt.device().type())) {
+                const auto logits = gate_->forward(rt, x);
+                using Opt = std::optional<Tensor>;
+                const Shape shape{local, topk_};
+                auto weights = Tensor::empty(rt, shape, DataType::kFloat32);
+                auto indices = Tensor::empty(rt, shape, DataType::kInt64);
+                Opt ids;
+                if (hash_) {
+                    ids = RequestRows{tp_rank_ * local, local}.slice(tokens->view({rows}));
+                }
+                submit<infini::ops::RouteInfinilm>(rt, logits, bias_ ? Opt{bias_} : Opt{},
+                                                   ids, hash_ ? Opt{hash_} : Opt{}, 1.0, weights, indices);
+                auto encoded = Tensor::empty(rt, {local, Encode::kRowBytes}, DataType::kUInt8);
+                submit<Encode>(rt, x, weights, indices, encoded);
+                auto gathered = gather_prefill_rows(rt, encoded, comm_, batch.stream_ordered_sp);
+                RoutedExperts routed{Tensor::empty(rt, {rows, topk_}, DataType::kFloat32),
+                                     Tensor::empty(rt, {rows, topk_}, DataType::kInt64)};
+                submit<Decode>(rt, gathered, routed.weights, routed.indices);
+                auto shared = run_routed_experts(rt, gathered, make_shared_expert_route(rt, rows),
+                                                 *shared_, limit_, std::nullopt, 0, true);
+                auto sum = run_routed_experts(rt, gathered, routed, *experts_, limit_, scale_, 0, false, shared);
+                if (env_enabled("INFINILM_DSV4_GRAPH_PLAN_LOG")) {
+                    static thread_local bool seen[2]{};
+                    if (!seen[bool(hash_)]) {
+                        seen[bool(hash_)] = true;
+                        std::fprintf(stderr, "DSV4_EXPERT_EXCHANGE rank=%zu rows=%zu bytes=%zu hash=%d\n",
+                                     tp_rank_, rows, gathered->nbytes(), int(bool(hash_)));
+                    }
+                }
+                return scatter_prefill_rows(rt, sum, comm_, batch.stream_ordered_sp);
+            }
+#endif
+            x = gather_prefill_rows(rt, x, comm_, batch.stream_ordered_sp);
+        }
         auto shared_route = batch.shared_expert_route                        ? *batch.shared_expert_route
                           : batch.packed_shared_constants || x->size(0) == 1 ? RoutedExperts{shared_one_, shared_zero_}
                                                                              : make_shared_expert_route(rt, x->size(0));
@@ -2216,7 +2264,7 @@ public:
     }
 
 private:
-    size_t topk_;
+    size_t tp_rank_, topk_;
     double scale_, limit_;
     infinicclComm_t comm_;
     Tensor hash_, bias_, shared_one_, shared_zero_;
@@ -2450,9 +2498,6 @@ public:
             },
             [&](const HyperConnectionMix &state) {
                 auto normalized = normalized_mix ? state.activation : ffn_norm_->forward(rt, state.activation);
-                if (batch.sequence_parallel) {
-                    normalized = gather_prefill_rows(rt, normalized, comm_, batch.stream_ordered_sp);
-                }
                 return ffn_->forward(rt, normalized, tokens, batch);
             },
             [&](Sublayer, const Tensor &input, const HyperConnectionMix &state, const Tensor &output) {
