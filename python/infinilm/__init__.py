@@ -1,6 +1,6 @@
 # Import torch before the extension so linked torch/FlashAttention DSOs see an
 # initialized torch installation.
-import torch
+import torch  # noqa: F401
 
 from . import _core as _core
 from . import base_config, cache, distributed, llm
