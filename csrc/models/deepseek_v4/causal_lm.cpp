@@ -484,7 +484,7 @@ static_assert(kTargetSpan * kMtpWideOwners < 128 && kV4PageSize >= 128);
 // Both optional tail plans leave the default two buckets unchanged.
 size_t pair_bucket(size_t capacity, size_t owners) {
     if (owners <= 2 && env_enabled("INFINILM_DSV4_SMALL_PAIR")) {
-        return 2;
+        return owners == 1 ? 1 : 2;
     }
     if (owners <= 4) {
         return 4;
@@ -3450,18 +3450,20 @@ private:
         // A single 64-entry bank would overflow common_decode_slots' mask.
         const bool scored_draft = retain_draft_shapes && packed_int4_ && !batch.c4_sequential
                                && env_enabled("INFINILM_DSV4_KEEP_C4_GRAPHS");
-        // Separate 2- and 8-owner plans from the usual buckets. The four
+        // Separate 1-, 2- and 8-owner plans from the usual buckets. The four
         // combinations of C4 scoring and C128 updates have different metadata.
         // The Draft model owns its own plan array. Do not alias compact or
         // variable-shape Target plans that also use this storage.
+        const bool single_pair = target_pad_owners_ && ids->numel() == 2 && env_enabled("INFINILM_DSV4_SMALL_PAIR");
         const bool small_pair = target_pad_owners_ && ids->numel() == 4 && env_enabled("INFINILM_DSV4_SMALL_PAIR");
         const bool mid_pair = target_pad_owners_ > 8 && ids->numel() == 16
                            && env_enabled("INFINILM_DSV4_MID_VERIFY");
         const bool mid_plan = packed_int4_ && classic_mtp && packed_direct && !cfg_.is_mtp
-                           && (small_pair || mid_pair)
+                           && (single_pair || small_pair || mid_pair)
                            && !retain_target_shapes && !batch.stage_c128
                            && env_enabled("INFINILM_DSV4_K1_TAIL");
-        const size_t mid_slot = 4 * unsigned(small_pair) + 2 * unsigned(!batch.c4_sequential) + unsigned(batch.c128_state_only);
+        const size_t mid_slot = (single_pair ? 8u : small_pair ? 4u : 0u)
+                                + 2 * unsigned(!batch.c4_sequential) + unsigned(batch.c128_state_only);
         auto *plans = mid_plan ? &packed_mtp_decode_plans_[mid_slot]
                     : scored_draft ? scored_draft_plans_.data()
                     : retain_draft_shapes || retain_target_shapes || compact_plans
