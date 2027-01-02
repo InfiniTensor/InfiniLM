@@ -15,6 +15,7 @@ from .deepseek_v4_mtp_verify import (
 )
 
 logger = logging.getLogger(__name__)
+_reported_host_snapshot = False
 
 
 def _slice_hidden(tensors, start, length):
@@ -794,7 +795,22 @@ class _V4Transport:
 
     @staticmethod
     def _decode(result, count):
-        tokens = tuple(result["output_ids"].to_numpy().tolist())
+        output = result["output_ids"]
+        tokens = None
+        if PROFILE == "packed_int4":
+            # For a completed 1-D host result, take one owning snapshot.
+            # Keep device transfers, non-contiguous tensors and test doubles
+            # on the general conversion path.
+            snapshot = getattr(getattr(output, "_underlying", None), "_host_ids", None)
+            if snapshot is not None:
+                tokens = snapshot()
+                global _reported_host_snapshot
+                if tokens is not None and not _reported_host_snapshot:
+                    _reported_host_snapshot = True
+                    if os.getenv("INFINILM_NEXTN_STATS") == "1":
+                        logger.info("NEXTN_HOST_IDS native=1 count=%d", len(tokens))
+        if tokens is None:
+            tokens = tuple(output.to_numpy().tolist())
         if len(tokens) != count or any(
             type(token) is not int or token < 0 for token in tokens
         ):

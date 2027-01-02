@@ -41,6 +41,23 @@ inline void bind(py::module &m) {
         .def("data_ptr", [](const Tensor &tensor) { return reinterpret_cast<std::uintptr_t>(tensor->data()); })
         .def("numel", [](const Tensor &tensor) { return tensor->numel(); })
         .def("is_contiguous", [](const Tensor &tensor) { return tensor->is_contiguous(); })
+        // InferEngine returns borrowed, completed host views. Materialize
+        // owning Python integers before another forward can reuse the bank.
+        .def("_host_ids", [](const Tensor &tensor) -> py::object {
+            if (!tensor || tensor->device().type() != Device::Type::kCpu
+                || tensor->dtype() != DataType::kInt64 || tensor->ndim() != 1
+                || !tensor->is_contiguous()) {
+                return py::none();
+            }
+            const auto *bytes = tensor->data();
+            py::tuple ids(tensor->numel());
+            for (size_t i = 0; i < tensor->numel(); ++i) {
+                std::int64_t id;
+                std::memcpy(&id, bytes + i * sizeof(id), sizeof(id));
+                ids[i] = py::int_(id);
+            }
+            return ids;
+        })
 
         .def("copy_", [](Tensor &tensor, const Tensor &other) { tensor->copy_from(other); })
         .def("to", [](const Tensor &tensor, const Device &device) { return tensor->to(device); })
