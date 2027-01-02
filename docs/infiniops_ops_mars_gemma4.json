@@ -10,7 +10,9 @@
     ]
   },
   "cast": {
-    "public_api_only": true
+    "implementations": [
+      0
+    ]
   },
   "cat": {
     "public_api_only": true
