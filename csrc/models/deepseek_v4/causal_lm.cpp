@@ -2063,6 +2063,31 @@ public:
         const bool late_join = parallel && env_enabled("INFINILM_DSV4_PARALLEL_EXPERTS");
         RoutedExperts route;
         auto select_experts = [&] {
+#ifdef INFINI_OPS_BASE_ROUTE_GATE_INFINILM_H_
+            // Preserve the hash-based layers and the regular projection when
+            // split-K or graph capture is disabled.
+            if (packed_int4_ && rt.isGraphRecording() && batch.packed_moe_gate && !hash_ && bias_
+                && topk_ == 6 && x->ndim() == 2 && x->size(0) && x->size(0) <= 64 && x->size(1) == 4096
+                && x->is_contiguous() && x->dtype() == DataType::kBFloat16
+                && gate_->weight()->shape() == Shape{256, 4096} && gate_->weight()->is_contiguous()
+                && gate_->weight()->dtype() == x->dtype() && bias_->dtype() == DataType::kFloat32
+                && bias_->is_contiguous() && rt.device().type() == infini::rt::Device::Type::kIluvatar
+                && env_enabled("INFINIOPS_DSV4_SPLIT_GATE") && env_enabled("INFINILM_DSV4_ROUTE_GATE")
+                && execution::has_implementation<infini::ops::RouteGateInfinilm>(rt.device().type())) {
+                const Shape routes{x->size(0), topk_};
+                route = {Tensor::empty(rt, routes, DataType::kFloat32),
+                         Tensor::empty(rt, routes, DataType::kInt64)};
+                submit<infini::ops::RouteGateInfinilm>(rt, x, gate_->weight(), bias_, route.weights, route.indices);
+                if (env_enabled("INFINILM_DSV4_GRAPH_PLAN_LOG")) {
+                    static thread_local bool seen[65]{};
+                    if (!seen[x->size(0)]) {
+                        seen[x->size(0)] = true;
+                        std::fprintf(stderr, "DSV4_ROUTE_GATE rows=%zu\n", static_cast<size_t>(x->size(0)));
+                    }
+                }
+                return;
+            }
+#endif
             auto logits = batch.packed_moe_gate
                             ? gate_->forward(rt, x)
                             : project_requests(rt, batch.query_offsets, [&](const RequestRows &part) {
