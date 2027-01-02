@@ -192,7 +192,57 @@ class Gemma4UnifiedProcessor(BasicLLMProcessor):
                     normalized_content.append(item)
             normalized.append({**message, "content": normalized_content})
 
-        return self.tokenizer.apply_chat_template(normalized, **kwargs)
+        if getattr(self.tokenizer, "chat_template", None):
+            return self.tokenizer.apply_chat_template(normalized, **kwargs)
+
+        return self._format_gemma4_turns(
+            normalized,
+            add_generation_prompt=bool(kwargs.get("add_generation_prompt", False)),
+            tokenize=bool(kwargs.get("tokenize", True)),
+        )
+
+    def _format_gemma4_turns(
+        self,
+        conversation,
+        add_generation_prompt: bool = False,
+        tokenize: bool = True,
+    ):
+        bos = getattr(self.tokenizer, "bos_token", None) or "<bos>"
+        image_token = getattr(self.tokenizer, "image_token", None) or "<|image|>"
+        audio_token = getattr(self.tokenizer, "audio_token", None) or "<|audio|>"
+        parts = [bos]
+        for message in conversation:
+            role = message.get("role", "user") if isinstance(message, dict) else "user"
+            if role == "assistant":
+                role = "model"
+            content = message.get("content", "") if isinstance(message, dict) else ""
+            if isinstance(content, list):
+                chunks = []
+                for item in content:
+                    if not isinstance(item, dict):
+                        chunks.append(str(item))
+                        continue
+                    item_type = item.get("type")
+                    if item_type == "text":
+                        chunks.append(str(item.get("text", "")))
+                    elif item_type == "image":
+                        chunks.append(image_token)
+                    elif item_type == "audio":
+                        chunks.append(audio_token)
+                    elif item_type == "video":
+                        raise NotImplementedError(
+                            "Gemma4Unified currently supports text, image and audio only"
+                        )
+                body = "".join(chunks)
+            else:
+                body = str(content)
+            parts.append(f"<|turn>{role}\n{body}<turn|>")
+        if add_generation_prompt:
+            parts.append("<|turn>model\n")
+        text = "".join(parts)
+        if tokenize:
+            return self.tokenizer.encode(text, add_special_tokens=False)
+        return text
 
     @override
     def build_model_inputs(
