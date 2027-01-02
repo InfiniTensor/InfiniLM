@@ -25,6 +25,55 @@ def _load_image(image_url):
     return Image.open(image_url).convert("RGB"), image_url
 
 
+def _read_pcm_f32_wav(wav_path):
+    """Read a mono IEEE-float32 WAV file using stdlib only (no soundfile required)."""
+    import struct
+
+    import numpy as np
+
+    with open(wav_path, "rb") as file:
+        data = file.read()
+    if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        raise ValueError("Invalid RIFF/WAVE output from ffmpeg.")
+    offset = 12
+    audio_format = None
+    channels = None
+    sampling_rate = None
+    bits_per_sample = None
+    pcm_bytes = None
+    while offset + 8 <= len(data):
+        chunk_id = data[offset : offset + 4]
+        chunk_size = struct.unpack_from("<I", data, offset + 4)[0]
+        offset += 8
+        chunk_end = offset + chunk_size
+        if chunk_end > len(data):
+            raise ValueError("Truncated WAV chunk from ffmpeg.")
+        if chunk_id == b"fmt " and chunk_size >= 16:
+            audio_format, channels, sampling_rate, _, _, bits_per_sample = (
+                struct.unpack_from("<HHIIHH", data, offset)
+            )
+        elif chunk_id == b"data":
+            pcm_bytes = data[offset:chunk_end]
+        offset = chunk_end + (chunk_size & 1)
+    if (
+        audio_format not in (3, 0xFFFE)
+        or bits_per_sample != 32
+        or sampling_rate is None
+        or channels is None
+        or channels < 1
+        or pcm_bytes is None
+    ):
+        raise ValueError(
+            f"Unsupported ffmpeg WAV format: fmt={audio_format}, "
+            f"bits={bits_per_sample}, ch={channels}, sr={sampling_rate}"
+        )
+    samples = np.frombuffer(pcm_bytes, dtype="<f4").copy()
+    if channels > 1:
+        usable = (samples.size // channels) * channels
+        samples = samples[:usable].reshape(-1, channels).mean(axis=-1)
+    return samples, int(sampling_rate)
+
+
 def _decode_audio(audio_source, *, audio_bytes=None):
     import os
     import shutil
@@ -32,10 +81,11 @@ def _decode_audio(audio_source, *, audio_bytes=None):
     import tempfile
 
     import numpy as np
-    import soundfile as sf
 
     sf_error = None
     try:
+        import soundfile as sf
+
         target = BytesIO(audio_bytes) if audio_bytes is not None else audio_source
         samples, sampling_rate = sf.read(target, always_2d=False)
         if isinstance(samples, np.ndarray) and samples.ndim > 1:
@@ -81,12 +131,7 @@ def _decode_audio(audio_source, *, audio_bytes=None):
                 check=False,
             )
             if proc.returncode == 0:
-                samples, sampling_rate = sf.read(
-                    out_path, dtype="float32", always_2d=False
-                )
-                if isinstance(samples, np.ndarray) and samples.ndim > 1:
-                    samples = samples.mean(axis=-1)
-                return samples, sampling_rate
+                return _read_pcm_f32_wav(out_path)
             ffmpeg_error = (
                 proc.stderr.decode("utf-8", errors="replace").strip()
                 or f"exit code {proc.returncode}"

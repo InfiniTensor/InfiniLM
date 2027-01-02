@@ -12,7 +12,6 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
-import soundfile as sf
 
 REPO = Path(__file__).resolve().parents[3]
 PROCESSOR_PATH = REPO / "python/infinilm/processors/gemma4_unified_processor.py"
@@ -139,6 +138,7 @@ def test_apply_chat_template_fallback_rejects_video():
 
 
 def test_load_audio_soundfile_stereo_downmix(tmp_path):
+    sf = pytest.importorskip("soundfile")
     mm = _load_multimodal_module()
     wav_path = tmp_path / "stereo.wav"
     stereo = np.stack(
@@ -172,17 +172,11 @@ def test_load_audio_falls_back_to_torchaudio(tmp_path):
     fake_torchaudio = types.SimpleNamespace(
         load=MagicMock(return_value=(torch.tensor([[1.0, 2.0], [3.0, 4.0]]), 22050))
     )
-    real_sf_read = sf.read
-
-    def fail_sf(target, *args, **kwargs):
-        raise sf.LibsndfileError(1, "Format not recognised.")
 
     with (
-        patch.object(sf, "read", side_effect=fail_sf),
-        patch.dict(sys.modules, {"torchaudio": fake_torchaudio}),
+        patch.dict(sys.modules, {"soundfile": None, "torchaudio": fake_torchaudio}),
     ):
         (samples, sr), audio_id = mm._load_audio(str(fake_path))
-    assert real_sf_read is not None
     assert audio_id == str(fake_path)
     assert sr == 22050
     assert samples.dtype == np.float32
@@ -190,6 +184,8 @@ def test_load_audio_falls_back_to_torchaudio(tmp_path):
 
 
 def test_load_audio_falls_back_to_ffmpeg(tmp_path):
+    import wave
+
     mm = _load_multimodal_module()
     if shutil.which("ffmpeg") is None:
         pytest.skip("ffmpeg not installed")
@@ -197,7 +193,14 @@ def test_load_audio_falls_back_to_ffmpeg(tmp_path):
     wav_path = tmp_path / "src.wav"
     mp3_path = tmp_path / "sample.mp3"
     t = np.linspace(0.0, 0.25, 4000, endpoint=False, dtype=np.float32)
-    sf.write(wav_path, 0.25 * np.sin(2 * np.pi * 440.0 * t), 16000)
+    pcm16 = np.clip(
+        0.25 * np.sin(2 * np.pi * 440.0 * t) * 32767.0, -32768, 32767
+    ).astype("<i2")
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(pcm16.tobytes())
     res = subprocess.run(
         ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(wav_path), str(mp3_path)],
         capture_output=True,
@@ -206,17 +209,7 @@ def test_load_audio_falls_back_to_ffmpeg(tmp_path):
     if res.returncode != 0:
         pytest.skip("ffmpeg lacks mp3 encoder in this environment")
 
-    real_sf_read = sf.read
-
-    def fail_only_mp3(target, *args, **kwargs):
-        if str(target).endswith(".mp3") or hasattr(target, "read"):
-            raise sf.LibsndfileError(1, "Simulated mp3 decode failure")
-        return real_sf_read(target, *args, **kwargs)
-
-    with (
-        patch.object(sf, "read", side_effect=fail_only_mp3),
-        patch.dict(sys.modules, {"torchaudio": None}),
-    ):
+    with patch.dict(sys.modules, {"soundfile": None, "torchaudio": None}):
         (samples, sr), audio_id = mm._load_audio(str(mp3_path))
         data_url = "data:audio/mp3;base64," + base64.b64encode(
             mp3_path.read_bytes()
@@ -240,8 +233,7 @@ def test_load_audio_raises_actionable_error_when_all_decoders_fail(tmp_path):
     bad_path.write_bytes(b"corrupt")
 
     with (
-        patch.object(sf, "read", side_effect=RuntimeError("sf boom")),
-        patch.dict(sys.modules, {"torchaudio": None}),
+        patch.dict(sys.modules, {"soundfile": None, "torchaudio": None}),
         patch.object(shutil, "which", return_value=None),
     ):
         with pytest.raises(RuntimeError, match="Install torchaudio or ffmpeg"):
