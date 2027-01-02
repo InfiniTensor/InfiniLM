@@ -1986,12 +1986,26 @@ private:
                                   take(gathered, 0, write_rows));
 
         const bool multi_request = batch.query_offsets.size() > 2;
-        // Hygon can project only this rank's W8A8 query rows. The BF16
-        // index weight projection remains request-local.
-        // Keep the same quantized query GEMM shape as the unsharded
-        // Iluvatar path. Only rotate and score this rank's suffix.
-        const bool project_full = packed_int4_
-                               || (multi_request && !env_enabled("INFINILM_DSV4_C4_PROJECT_LOCAL"));
+        // A fresh single-request prefill uses W8A8 with rowwise scales.
+        // Only the scored suffix is divided among the ranks. Project that
+        // rank's contiguous slice, keeping the full cache and the separate
+        // BF16 head-weight projection in their original request geometry.
+        const auto &weight = index_query_->weight();
+        const bool local_int8 = packed_int4_ && !multi_request && count >= 128
+                             && rt.device().type() == infini::rt::Device::Type::kIluvatar
+                             && q_lora->dtype() == DataType::kBFloat16 && q_lora->is_contiguous()
+                             && weight->dtype() == DataType::kInt8 && !index_query_->has_bias()
+                             && index_query_->alpha() == 1.f;
+        const bool project_full = packed_int4_ ? !local_int8
+                                              : (multi_request && !env_enabled("INFINILM_DSV4_C4_PROJECT_LOCAL"));
+        if (local_int8 && env_enabled("INFINILM_DSV4_GRAPH_PLAN_LOG")) {
+            static thread_local bool logged = false;
+            if (!logged) {
+                logged = true;
+                std::fprintf(stderr, "DSV4_LOCAL_INDEX rank=%zu full=%zu first=%zu count=%zu\n",
+                             tp_rank_, rows, first, count);
+            }
+        }
         auto query_input = project_full ? q_lora : take(q_lora, first, count);
         auto projected = index_query_->forward(rt, query_input);
         auto query = (project_full ? take(projected, first, count) : projected)
