@@ -2259,8 +2259,52 @@ public:
     Tensor forward(Runtime &rt, const Tensor &residual, const Tensor &tokens,
                    const BatchMetadata &batch, const LayerPagedCache &cache, const Tensor &frequencies,
                    size_t *packed_mhc_calls, bool cache_write_only) const {
+        bool normalized_mix = false;
+        Tensor mix_i8, mix_scale;
         auto prepare = [&](Sublayer branch, const Tensor &input) {
             const auto &weights = branch == Sublayer::Attention ? attn_mix_ : ffn_mix_;
+#ifdef INFINI_OPS_BASE_MHC_PRE_NORM_INFINILM_H_
+            // Only the graph path has a single contiguous batch of projections.
+            // Keep the head, sequence-parallel prefill and cache-only path unchanged.
+            const bool attention = branch == Sublayer::Attention;
+            const auto &norm = attention ? attn_norm_ : ffn_norm_;
+            const auto rows = input->size(0);
+            normalized_mix = packed_int4_ && rt.isGraphRecording() && !cache_write_only
+                             && !batch.sequence_parallel && !batch.vector_attention_rms
+                             && rt.device().type() == infini::rt::Device::Type::kIluvatar
+                             && rows >= 12 && rows <= 64 && iterations_ && input->ndim() == 3
+                             && input->size(1) == 4 && input->size(2) == 4096 && input->is_contiguous()
+                             && input->dtype() == DataType::kBFloat16 && norm->weight()->dtype() == input->dtype()
+                             && norm->weight()->is_contiguous() && reinterpret_cast<uintptr_t>(input->data()) % 16 == 0
+                             && reinterpret_cast<uintptr_t>(norm->weight()->data()) % 16 == 0
+                             && env_enabled("INFINILM_DSV4_MHC_NORM")
+                             && execution::has_implementation<infini::ops::MhcPreNormInfinilm>(rt.device().type());
+            if (normalized_mix) {
+                HyperConnectionMix out{Tensor::empty(rt, {rows, 4096}, input->dtype()),
+                                       Tensor::empty(rt, {rows, 4}, DataType::kFloat32),
+                                       Tensor::empty(rt, {rows, 4, 4}, DataType::kFloat32)};
+                std::optional<Tensor> packed, scale;
+                if (attention && batch.joined_decode_qkv && env_enabled("INFINILM_DSV4_INPUT_RMS_QUANT")) {
+                    mix_i8 = Tensor::empty(rt, {rows, 4096}, DataType::kInt8);
+                    mix_scale = Tensor::empty(rt, {rows, 1}, DataType::kFloat32);
+                    packed = mix_i8;
+                    scale = mix_scale;
+                }
+                submit<infini::ops::MhcPreNormInfinilm>(
+                    rt, input, weights.projection, weights.scale, weights.base, norm_eps_, mix_eps_,
+                    static_cast<int64_t>(iterations_), norm->weight(), static_cast<float>(norm->eps()),
+                    out.activation, out.post, out.combination, packed, scale);
+                if (env_enabled("INFINILM_DSV4_GRAPH_PLAN_LOG")) {
+                    static thread_local bool seen[65][2]{};
+                    if (!seen[rows][attention]) {
+                        seen[rows][attention] = true;
+                        std::fprintf(stderr, "DSV4_MHC_NORM rows=%zu attention=%d quant=%d\n",
+                                     static_cast<size_t>(rows), int(attention), int(packed.has_value()));
+                    }
+                }
+                return out;
+            }
+#endif
             return mix(rt, input, weights, batch, packed_mhc_calls);
         };
         auto normalize = [&](const HyperConnectionMix &state) {
@@ -2279,8 +2323,12 @@ public:
                 // Both graph branches consume the same rounded BF16 input. Prepare
                 // its quantized representation in the normalization pass before
                 // they diverge, and keep the compressor input in BF16.
-                if (packed_int4_ && rt.isGraphRecording()
-                    && batch.joined_decode_qkv && !cache_write_only && !batch.vector_attention_rms
+                if (normalized_mix) {
+                    normalized = activation;
+                    normalized_i8 = std::move(mix_i8);
+                    normalized_scale = std::move(mix_scale);
+                } else if (packed_int4_ && rt.isGraphRecording()
+                           && batch.joined_decode_qkv && !cache_write_only && !batch.vector_attention_rms
                     && activation->ndim() == 2 && activation->size(1) == 4096 && activation->is_contiguous()
                     && activation->dtype() == DataType::kBFloat16 && attn_norm_->weight()->dtype() == DataType::kBFloat16
                     && env_enabled("INFINILM_DSV4_INPUT_RMS_QUANT")) {
@@ -2298,7 +2346,7 @@ public:
                 return attn_->forward(rt, normalized, batch, cache, frequencies, normalized_i8, normalized_scale);
             },
             [&](const HyperConnectionMix &state) {
-                auto normalized = ffn_norm_->forward(rt, state.activation);
+                auto normalized = normalized_mix ? state.activation : ffn_norm_->forward(rt, state.activation);
                 if (batch.sequence_parallel) {
                     normalized = gather_prefill_rows(rt, normalized, comm_, batch.stream_ordered_sp);
                 }
