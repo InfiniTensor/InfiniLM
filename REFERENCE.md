@@ -1,7 +1,7 @@
 # 参考资源说明（REFERENCE.md）
 
 > 对应 `HONOR_CODE.md` 情况 2：本次提交参考了外部开源代码、模型实现与文档，以下逐条如实披露。
-> GitHub ID：`bluemoon-o2`；赛题：2026 秋季启元人工智能大赛推理引擎赛道 `model_type = gemma4_unified`（`google/gemma-4-12B-it`）。
+> 参赛者：张乐行（GitHub ID：`bluemoon-o2`）；赛题：2026 秋季启元人工智能大赛推理引擎赛道 `model_type = gemma4_unified`（`google/gemma-4-12B-it`）。
 > 本文件覆盖 `csrc/models/gemma4_unified/`、processor、checkpoint remap、测试与 InfiniCore/InfiniOps 子模块改动。
 
 ---
@@ -102,4 +102,4 @@
 
 ## 独立完成声明
 
-除上述明确列出的参考资源外，本次提交的所有模型代码、processor、checkpoint remap、测试与文档均为本人（GitHub ID：`bluemoon-o2`）在比赛期间独立编写。未复制其他参赛选手的代码或方案，未接受第三方代码支持；参考的开源实现仅在理解语义、对齐接口和核对数值行为时阅读，并已在对应位置与本文档标注。
+除上述明确列出的参考资源外，本次提交的所有模型代码、processor、checkpoint remap、测试与文档均为本人（张乐行，GitHub ID：`bluemoon-o2`）在比赛期间独立编写。未复制其他参赛选手的代码或方案，未接受第三方代码支持；参考的开源实现仅在理解语义、对齐接口和核对数值行为时阅读，并已在对应位置与本文档标注。
