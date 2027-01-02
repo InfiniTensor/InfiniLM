@@ -945,7 +945,18 @@ BatchMetadata make_batch(Runtime &rt, bool packed_int4_, const InfinilmModel::In
             }
         }
     }
-    BatchMetadata batch{input.position_ids.value()->view({positions->numel()}),
+    // The plan already has the validated CPU positions. Upload only the
+    // actual row set consumed by the graph, including any verification pad.
+    auto device_positions = input.position_ids.value()->view({positions->numel()});
+    if (padded_positions) {
+        if (device_positions->dtype() != padded_positions->dtype()) {
+            throw std::invalid_argument("Target position dtype changed during staging");
+        }
+        device_positions = device(padded_positions);
+    } else if (device_positions->device() == cpu) {
+        device_positions = device(device_positions);
+    }
+    BatchMetadata batch{device_positions,
                         fields[0], fields[1], fields[2], fields[3], fields[4], fields[5], fields[6],
                         fields[7], fields[8], fields[9], fields[10], fields[11], fields[12], fields[13],
                         fields[14], fields[15], std::move(query_offsets), packed_decode, c4_sequential,
@@ -960,12 +971,6 @@ BatchMetadata make_batch(Runtime &rt, bool packed_int4_, const InfinilmModel::In
         batch.close128 = closing(metadata.c128_out_loc);
     }
     batch.packed_decode_metadata = std::move(packed_metadata);
-    if (padded_positions) {
-        if (batch.position->dtype() != padded_positions->dtype()) {
-            throw std::invalid_argument("Target position dtype changed during staging");
-        }
-        batch.position = device(padded_positions);
-    }
     // Positions are the validated host-side metadata (not GPU position IDs).
     if (is_mtp && input.mtp_draft_cache_only && !packed_decode
         && !input.mtp_eager_c3_draft_repair_cache_only
@@ -3055,6 +3060,10 @@ public:
                                       && !cfg_.is_mtp && !input.return_draft_hidden_states && !input.mtp_scratch_step;
         return forward_logits(rt, ids, batch, hc, input.return_draft_hidden_states,
                               input.mtp_last_logits, nullptr, sampled_logits_only);
+    }
+
+    bool uses_host_paged_metadata() const override {
+        return packed_int4_;
     }
 
     bool owns_paged_decode_graph() const override {

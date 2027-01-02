@@ -1193,7 +1193,11 @@ void RankWorker::thread_loop() {
                                     snapshot_v4_sequence_lengths
                                         || attention_backend_ == backends::AttentionBackend::STATIC_ATTN,
                                     false,
-                                    logical_kv_upper_bound, nsa_proof);
+                                    logical_kv_upper_bound, nsa_proof, false,
+                                    graph_enabled && !finite_paged_decode_profile_ && !nsa_proof
+                                        && !device_mtp_proposal && !local_args.fuse_mtp_draft && !local_args.fuse_mtp_refresh
+                                        && (mtp_graph_candidate || (!classic_mtp && !local_args.sample_all_positions))
+                                        && model_->uses_host_paged_metadata());
                                 auto &model_args = *eager_model_args;
                                 model_args.return_all_hidden_states = prime_mtp;
                                 model_args.deepseek_v4_host_batch = local_v4_host_batch;

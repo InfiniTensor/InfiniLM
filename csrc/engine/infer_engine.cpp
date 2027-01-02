@@ -467,7 +467,8 @@ InferEngine::Input::to_model_input(
     bool preserve_target_hidden_device,
     size_t logical_kv_upper_bound,
     std::shared_ptr<const nsa::Proof> nsa_owner,
-    bool retain_host_graph_inputs) const {
+    bool retain_host_graph_inputs,
+    bool host_paged_metadata) const {
 
     forward_context.nsa_owner = std::move(nsa_owner);
     auto &runtime = forward_context.require_runtime();
@@ -507,6 +508,14 @@ InferEngine::Input::to_model_input(
                  ? t.value()->to(*source, device)
                  : t.value()->to(*source, runtime);
     };
+    // The submitting Input owns these buffers until the rank workers
+    // complete. Keep non-CPU inputs on the normal transfer path.
+    auto metadata = [&](const std::optional<infinilm::runtime::Tensor> &t) {
+        return host_paged_metadata && t && *t
+                       && (*t)->device().type() == infinilm::runtime::Device::Type::kCpu
+                   ? t
+                   : to_device(t);
+    };
     auto to_device_vec = [&](const std::optional<std::vector<infinilm::runtime::Tensor>> &vec)
         -> std::optional<std::vector<infinilm::runtime::Tensor>> {
         if (!vec.has_value()) {
@@ -538,17 +547,17 @@ InferEngine::Input::to_model_input(
 
     infinilm::InfinilmModel::Input input = {
         to_device(input_ids), // @todo: on device in the future
-        to_device(position_ids),
-        to_device(past_sequence_lengths), // @todo: on device in the future
-        to_device(total_sequence_lengths),
-        to_device(input_offsets),
-        to_device(cu_seqlens),
-        to_device(block_tables),
+        metadata(position_ids),
+        metadata(past_sequence_lengths), // @todo: on device in the future
+        metadata(total_sequence_lengths),
+        metadata(input_offsets),
+        metadata(cu_seqlens),
+        metadata(block_tables),
         to_device(ratio4_block_tables),
         to_device(ratio128_block_tables),
         to_device(state4_block_tables),
         to_device(state128_block_tables),
-        to_device(slot_mapping),
+        metadata(slot_mapping),
         to_device(mamba_init_state_indices),
         to_device(mamba_final_state_indices),
         to_device_vec(pixel_values),

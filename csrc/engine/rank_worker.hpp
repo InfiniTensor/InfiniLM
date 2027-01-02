@@ -153,7 +153,8 @@ public:
             bool preserve_target_hidden_device = false,
             size_t logical_kv_upper_bound = 0,
             std::shared_ptr<const nsa::Proof> nsa_owner = {},
-            bool retain_host_graph_inputs = false) const;
+            bool retain_host_graph_inputs = false,
+            bool host_paged_metadata = false) const;
         DSparkRequest dspark;
     };
 

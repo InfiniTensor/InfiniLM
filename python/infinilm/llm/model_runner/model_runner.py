@@ -496,6 +496,14 @@ class ModelRunner:
                 and self.speculative_runner.can_reuse_decode_rows(scheduler_output)
             ):
                 return self._model_forward_with_speculative(scheduler_output, None)
+        # Packed verification builds its own multi-row input from the live
+        # cache reservation. Only prefill and a standalone greedy last token
+        # consume the processor's ordinary single-step input.
+        if _v4_profile == "packed_int4" and not self._nsa_paged_owner:
+            runner = getattr(self, "deepseek_v4_mtp_runner", None)
+            if runner is not None and runner.uses_verification_inputs(scheduler_output):
+                return runner.forward(scheduler_output, {})
+
         # Build model inputs
         requests = scheduler_output.scheduled_requests
         first_params = requests[0].sampling_params if requests else self.config

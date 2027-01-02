@@ -133,6 +133,16 @@ class DeepSeekV4MTPRunner:
             self.failed = True
             raise
 
+    @staticmethod
+    def uses_verification_inputs(scheduler_output):
+        requests = scheduler_output.scheduled_requests
+        if scheduler_output.is_prefill or not requests:
+            return False
+        if len(requests) == 1:
+            request = requests[0]
+            return request.sampling_params.max_tokens - request.get_num_generated_tokens() > 1
+        return True
+
     def forward(self, scheduler_output, model_input):
         if self.failed:
             raise RuntimeError(

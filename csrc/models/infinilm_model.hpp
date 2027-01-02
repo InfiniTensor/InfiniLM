@@ -178,6 +178,9 @@ public:
     virtual bool prepare_graphs(global_state::ForwardContext &) { return false; }
     // Stateful models can own their decode plans and retain their full write set.
     virtual bool owns_paged_decode_graph() const { return false; }
+    // A model that plans paged attention on the host can consume the CPU
+    // sequence metadata directly. Token IDs and hidden states stay on device.
+    virtual bool uses_host_paged_metadata() const { return false; }
 
     // Return the cache views overwritten by synthetic paged decode preparation.
     // The default layout stores separate key/value tensors in a 5D view.
