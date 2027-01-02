@@ -23,6 +23,24 @@
   "chunk_gated_delta_rule": {
     "public_api_only": true
   },
+  "clover_block_conv1d": {
+    "public_api_only": true
+  },
+  "clover_coreset": {
+    "public_api_only": true
+  },
+  "clover_live_mask": {
+    "public_api_only": true
+  },
+  "clover_local_memory": {
+    "public_api_only": true
+  },
+  "clover_mask_routes": {
+    "public_api_only": true
+  },
+  "clover_merge_moe": {
+    "public_api_only": true
+  },
   "convolution": {
     "public_api_only": true
   },
@@ -97,6 +115,12 @@
   "moe_align_block_size": {
     "public_api_only": true
   },
+  "moe_append_shared_route": {
+    "public_api_only": true
+  },
+  "moe_decode_dense": {
+    "public_api_only": true
+  },
   "moe_fused_dense": {
     "public_api_only": true
   },
@@ -142,6 +166,9 @@
     "implementations": [
       0
     ]
+  },
+  "rms_norm_gate_mul": {
+    "public_api_only": true
   },
   "rotary_embedding": {
     "implementations": [
@@ -194,6 +221,9 @@
     "public_api_only": true
   },
   "topk_softmax": {
+    "public_api_only": true
+  },
+  "topk_softmax_shared_route": {
     "public_api_only": true
   },
   "trans_matmul_weight_nz": {
