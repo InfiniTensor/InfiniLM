@@ -406,7 +406,10 @@ class DeepSeekV4MTPRunner:
                             **proposal_options,
                         )
                     requests = [
-                        replace(request, draft_tokens=chain)
+                        GreedyVerifyRequest(
+                            request.owner, request.start, request.remaining,
+                            request.anchor, chain, request.eos_token_ids,
+                        )
                         for request, chain in zip(proposals, chains, strict=True)
                     ]
                 else:
@@ -512,16 +515,17 @@ class DeepSeekV4MTPRunner:
                         **direct_options,
                     ) as transaction,
                 ):
-                    intents = (
-                        transaction.resolve_stochastic()
-                        if any(
-                            row["req"].sampling_params.do_sample for row in candidates
-                        )
-                        else batch.resolve(
+                    if any(row["req"].sampling_params.do_sample for row in candidates):
+                        intents = transaction.resolve_stochastic()
+                    elif hasattr(transaction, "resolve_greedy"):
+                        # Keep the exact owner/row identity checks in the transaction.
+                        # Commit validates against these same immutable decisions.
+                        intents = transaction.resolve_greedy()
+                    else:
+                        intents = batch.resolve(
                             transaction.rows,
                             omit_terminal=getattr(transaction, "omit_terminal", False),
                         )
-                    )
                     with phase("mtp_apply", len(intents)):
                         transaction.commit(
                             intents[0] if len(candidates) == 1 else intents

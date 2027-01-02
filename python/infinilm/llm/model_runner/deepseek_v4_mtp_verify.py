@@ -110,17 +110,19 @@ class GreedyVerifyBatch:
                 request.start
             ) is not int or not 0 <= request.start <= max_context - len(tokens):
                 raise ValueError(f"classic MTP verify exceeds the context for {owner}")
-            if not all(_is_token(token) for token in (*tokens, *request.eos_token_ids)):
-                raise ValueError(f"invalid classic MTP token ID for {owner}")
-            if any(token in request.eos_token_ids for token in tokens[:-1]):
-                raise ValueError(f"classic MTP proposal continues past EOS for {owner}")
+            for token in tokens:
+                if not _is_token(token):
+                    raise ValueError(f"invalid classic MTP token ID for {owner}")
+            if request.eos_token_ids:
+                if not all(_is_token(token) for token in request.eos_token_ids):
+                    raise ValueError(f"invalid classic MTP token ID for {owner}")
+                if any(token in request.eos_token_ids for token in tokens[:-1]):
+                    raise ValueError(f"classic MTP proposal continues past EOS for {owner}")
 
             start = request.start
             end = start + len(tokens)
-            rows.extend(
-                VerifyRow(owner, offsets[-1] + local, start + local, token)
-                for local, token in enumerate(tokens)
-            )
+            for local, token in enumerate(tokens):
+                rows.append(VerifyRow(owner, len(rows), start + local, token))
             offsets.append(len(rows))
             past.append(start)
             total.append(end)

@@ -732,7 +732,8 @@ class _V4Transport:
         self.eager_packed_direct_available = eager_packed_direct_available
         self.eager_c3_serial_prefill_available = eager_c3_serial_prefill_available
         self._eager_packed_direct_commit = False
-        self._packed_layouts = {}
+        self._packed_tables = {}
+        self._packed_offsets = {}
         self.states = {}
         self.transaction = None
 
@@ -835,6 +836,13 @@ class _V4Transport:
     def _slots(self, table, start, end):
         if start < 0 or start >= end or end > self.page_size * len(table):
             raise ValueError("MTP token span exceeds the scheduler's page table")
+        block, offset = divmod(start, self.page_size)
+        first = table[block] * self.page_size + offset
+        if end == start + 1:
+            return [first]
+        if end == start + 2:
+            second = first + 1 if offset + 1 < self.page_size else table[block + 1] * self.page_size
+            return [first, second]
         return [
             table[pos // self.page_size] * self.page_size + pos % self.page_size
             for pos in range(start, end)
@@ -843,22 +851,27 @@ class _V4Transport:
     def _packed_layout(self, tables, offsets):
         # These CPU tensors describe the input layout. The native workers copy
         # metadata before replay, so the same layout can serve later rounds.
-        key = (tables, tuple(offsets))
-        layout = self._packed_layouts.get(key)
-        if layout is None:
+        # Verification and repair often share physical pages while the
+        # per-owner accept mask changes the query boundaries. Cache the two
+        # immutable CPU descriptors independently, never KV or output values.
+        key = tuple(offsets)
+        inputs = self._packed_offsets.get(key)
+        if inputs is None:
+            inputs = self.core.from_list(list(key), dtype=self.core.int32)
+            if len(self._packed_offsets) == 32:
+                self._packed_offsets.pop(next(iter(self._packed_offsets)))
+            self._packed_offsets[key] = inputs
+        pages = self._packed_tables.get(tables)
+        if pages is None:
             width = max(map(len, tables))
-            core = self.core
-            layout = (
-                core.from_list(list(offsets), dtype=core.int32),
-                core.from_list(
-                    [list(table) + [-1] * (width - len(table)) for table in tables],
-                    dtype=core.int32,
-                ),
+            pages = self.core.from_list(
+                [list(table) + [-1] * (width - len(table)) for table in tables],
+                dtype=self.core.int32,
             )
-            if len(self._packed_layouts) == 32:
-                self._packed_layouts.pop(next(iter(self._packed_layouts)))
-            self._packed_layouts[key] = layout
-        return layout
+            if len(self._packed_tables) == 32:
+                self._packed_tables.pop(next(iter(self._packed_tables)))
+            self._packed_tables[tables] = pages
+        return inputs, pages
 
     def _host_metadata_options(self):
         if self.shared_compression_plan:
@@ -1473,7 +1486,10 @@ class _V4Transport:
             states.append(state)
             chains.append([seed.token] if seed is not None else [])
             hidden.append(seed.hidden if seed is not None else state.hidden)
-        for depth in range(max(counts)):
+        # All requested proposals can already have been produced by the
+        # previous Draft step. Keep the per-owner seed/lease checks above.
+        first_depth = 1 if all(chains) else 0
+        for depth in range(first_depth, max(counts)):
             batch_final = (
                 keep_final_graph
                 and permit_final_batch is not None
