@@ -18,7 +18,12 @@ AttentionLayer::AttentionLayer(size_t num_heads,
                                infinilm::runtime::Tensor v_scale,
                                ::infinilm::backends::AttentionBackend attn_backend,
                                infinilm::quantization::KVQuantAlgo kv_quant_scheme,
-                               std::vector<int64_t> window_size) : window_size_(std::move(window_size)), k_scale_(k_scale), v_scale_(v_scale), layer_idx_(layer_idx), attn_backend_(attn_backend) {
+                               std::vector<int64_t> window_size,
+                               bool fuse_static_prefill,
+                               bool use_reference_sdpa)
+    : window_size_(std::move(window_size)), fuse_static_prefill_(fuse_static_prefill),
+      use_reference_sdpa_(use_reference_sdpa),
+      k_scale_(k_scale), v_scale_(v_scale), layer_idx_(layer_idx), attn_backend_(attn_backend) {
     if (window_size_.size() != 2
         || !(window_size_ == std::vector<int64_t>{-1, -1}
              || (window_size_[0] >= 0 && window_size_[0] <= std::numeric_limits<int>::max() - 127LL
@@ -64,12 +69,9 @@ infinilm::runtime::Tensor AttentionLayer::forward(
     auto &kv_cache = forward_context.kv_cache_vec[layer_idx_];
     auto &runtime = *forward_context.runtime;
 
-    if (const auto *flash_impl =
-            std::get_if<std::shared_ptr<backends::FlashAttentionImpl>>(
-                &attn_backend_impl_)) {
-        return (*flash_impl)->forward(*this, query, key, value, kv_cache,
-                                      attn_metadata, runtime,
-                                      forward_context.pre_transpose);
+    if (const auto *flash_impl = std::get_if<std::shared_ptr<backends::FlashAttentionImpl>>(
+            &attn_backend_impl_)) {
+        return (*flash_impl)->forward(*this, query, key, value, kv_cache, attn_metadata, runtime, forward_context.pre_transpose);
     }
 
     return std::visit(

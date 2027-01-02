@@ -37,6 +37,11 @@ infinilm::runtime::Tensor PagedAttentionImpl::forward(const AttentionLayer &laye
     if (runtime.device() != query->device() || runtime.device() != kv_cache->device()) {
         throw std::invalid_argument("Paged Attention Runtime and tensor devices differ");
     }
+    if (attn_metadata.bidirectional_visual_ranges
+        && !attn_metadata.bidirectional_visual_ranges->empty()) {
+        throw std::invalid_argument(
+            "PagedAttention does not support bidirectional_visual_ranges; use static attention backend");
+    }
     auto total_sequence_lengths = attn_metadata.total_sequence_lengths;
     auto input_offsets = attn_metadata.input_offsets;
     auto cu_seqlens = attn_metadata.cu_seqlens;

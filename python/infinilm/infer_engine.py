@@ -327,6 +327,9 @@ class InferEngine(_infinilm.InferEngine):
         self,
         input_ids,
         *,
+        pixel_position_ids=None,
+        audio_features=None,
+        audio_bound=None,
         position_ids=None,
         past_kv_lengths=None,
         total_kv_lengths=None,
@@ -381,6 +384,9 @@ class InferEngine(_infinilm.InferEngine):
 
         pixel_values = convert_tensor_list(pixel_values)
         image_bound = convert_tensor_list(image_bound)
+        pixel_position_ids = convert_tensor_list(pixel_position_ids)
+        audio_features = convert_tensor_list(audio_features)
+        audio_bound = convert_tensor_list(audio_bound)
         tgt_sizes = convert_tensor_list(tgt_sizes)
         image_grid_thw = convert_tensor_list(image_grid_thw)
 
@@ -401,6 +407,9 @@ class InferEngine(_infinilm.InferEngine):
             mamba_final_state_indices=mamba_final_state_indices,
             pixel_values=pixel_values,
             image_bound=image_bound,
+            pixel_position_ids=pixel_position_ids,
+            audio_features=audio_features,
+            audio_bound=audio_bound,
             tgt_sizes=tgt_sizes,
             image_grid_thw=image_grid_thw,
             image_req_ids=image_req_ids,
@@ -421,6 +430,9 @@ class InferEngine(_infinilm.InferEngine):
         self,
         input_ids,
         *,
+        pixel_position_ids=None,
+        audio_features=None,
+        audio_bound=None,
         position_ids=None,
         past_kv_lengths=None,
         total_kv_lengths=None,
@@ -488,6 +500,9 @@ class InferEngine(_infinilm.InferEngine):
 
             pixel_values = convert_tensor_list(pixel_values)
             image_bound = convert_tensor_list(image_bound)
+            pixel_position_ids = convert_tensor_list(pixel_position_ids)
+            audio_features = convert_tensor_list(audio_features)
+            audio_bound = convert_tensor_list(audio_bound)
             tgt_sizes = convert_tensor_list(tgt_sizes)
             image_grid_thw = convert_tensor_list(image_grid_thw)
 
@@ -507,6 +522,9 @@ class InferEngine(_infinilm.InferEngine):
                         mamba_final_state_indices=mamba_final_state_indices,
                         pixel_values=pixel_values,
                         image_bound=image_bound,
+                        pixel_position_ids=pixel_position_ids,
+                        audio_features=audio_features,
+                        audio_bound=audio_bound,
                         tgt_sizes=tgt_sizes,
                         image_grid_thw=image_grid_thw,
                         image_req_ids=image_req_ids,
@@ -530,6 +548,9 @@ class InferEngine(_infinilm.InferEngine):
         self,
         input_ids,
         *,
+        pixel_position_ids=None,
+        audio_features=None,
+        audio_bound=None,
         position_ids=None,
         past_kv_lengths=None,
         total_kv_lengths=None,
@@ -566,6 +587,9 @@ class InferEngine(_infinilm.InferEngine):
                     slot_mapping=slot_mapping,
                     pixel_values=pixel_values,
                     image_bound=image_bound,
+                    pixel_position_ids=pixel_position_ids,
+                    audio_features=audio_features,
+                    audio_bound=audio_bound,
                     tgt_sizes=tgt_sizes,
                     image_req_ids=image_req_ids,
                     visual_token_ranges=visual_token_ranges,
@@ -598,6 +622,9 @@ class InferEngine(_infinilm.InferEngine):
         *,
         pixel_values=None,
         image_bound=None,
+        pixel_position_ids=None,
+        audio_features=None,
+        audio_bound=None,
         tgt_sizes=None,
         image_grid_thw=None,
         image_req_ids=None,
@@ -810,6 +837,9 @@ class InferEngine(_infinilm.InferEngine):
                 mamba_init_state_indices=mamba_init_state_indices,
                 mamba_final_state_indices=mamba_final_state_indices,
                 image_bound=image_bound if iter == 0 else None,
+                pixel_position_ids=pixel_position_ids if iter == 0 else None,
+                audio_features=audio_features if iter == 0 else None,
+                audio_bound=audio_bound if iter == 0 else None,
                 tgt_sizes=tgt_sizes if iter == 0 else None,
                 image_grid_thw=image_grid_thw if iter == 0 else None,
                 image_req_ids=image_req_ids if iter == 0 else None,

@@ -24,6 +24,7 @@ __pycache__/
 
 # JSON
 *.json
+!test/models/gemma4_unified/fixtures/gemma4_12b_checkpoint_keys.json
 
 #GGUF
 *.gguf

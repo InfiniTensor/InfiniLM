@@ -30,6 +30,7 @@ private:
         InfinilmModel::Input input;
         Compiled compiled;
         StaticDecodeMetadata metadata;
+        std::shared_ptr<std::vector<int32_t>> host_sequence_lengths;
     };
 
     std::unordered_map<

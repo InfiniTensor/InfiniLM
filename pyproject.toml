@@ -13,6 +13,7 @@ dependencies = [
     "numpy",
     "Pillow",
     "safetensors",
+    "soundfile",
     "tokenizers",
     "tqdm",
     "transformers",

@@ -42,6 +42,12 @@ public:
      * @param mrope_section Optional MRoPE section sizes [t, h, w], whose sum must equal rotary_dim / 2.
      *                       When set, pair forward overloads apply MRoPE to q/k using positions [3, num_tokens].
      * @param mrope_interleaved Whether to interleave MRoPE axes/frequency sections.
+     * @param rope_angles Number of leading dimension pairs that are rotated; the
+     *                    remaining pairs get zero inverse frequency (identity).
+     *                    Defaults to `rotary_dim / 2` (classic RoPE). Gemma4
+     *                    proportional RoPE rotates `head_dim` with neox pairing
+     *                    but only `partial_rotary_factor * head_dim / 2` pairs
+     *                    active, so it passes that smaller count here.
      */
     RoPE(Runtime &runtime, size_t head_dim,
          size_t rotary_dim,
@@ -52,7 +58,8 @@ public:
          const Device &device = Device(),
          std::shared_ptr<RopeScalingConfig> scaling = nullptr,
          std::optional<std::vector<int>> mrope_section = std::nullopt,
-         bool mrope_interleaved = false);
+         bool mrope_interleaved = false,
+         size_t rope_angles = 0);
 
     /**
      * @brief Forward pass: apply standard RoPE to a tensor
@@ -62,7 +69,8 @@ public:
      * @param in_place If true, modify input tensor in place (default: false)
      * @return Rotated tensor with same shape as input
      */
-    Tensor forward(Runtime &runtime, const Tensor &x, const Tensor &pos, bool in_place = false) const;
+    Tensor forward(Runtime &runtime, const Tensor &x, const Tensor &pos, bool in_place = false,
+                   std::optional<size_t> implementation = std::nullopt) const;
 
     /**
      * @brief Apply MRoPE to q and k.
@@ -73,7 +81,8 @@ public:
      */
     std::pair<Tensor, Tensor> forward(Runtime &runtime, const Tensor &q, const Tensor &k, const Tensor &positions) const;
     std::pair<Tensor, Tensor> forward(Runtime &runtime, Tensor q_out, Tensor k_out,
-                                      const Tensor &q, const Tensor &k, const Tensor &positions) const;
+                                      const Tensor &q, const Tensor &k, const Tensor &positions,
+                                      std::optional<size_t> implementation = std::nullopt) const;
 
     /**
      * @brief Apply MRoPE to q and k into caller-provided outputs.
@@ -81,6 +90,7 @@ public:
 
     // Module information
     size_t rotary_dim() const { return rotary_dim_; }
+    size_t rope_angles() const { return rope_angles_; }
     size_t head_dim() const { return head_dim_; }
     size_t max_seq_len() const { return max_seq_len_; }
     double theta() const { return theta_; }
@@ -109,6 +119,7 @@ private:
     void initialize_cache(Runtime &runtime);
     std::shared_ptr<Runtime> cache_runtime_owner_;
     size_t rotary_dim_;                          // Number of dimensions to apply rotation to (must be even).
+    size_t rope_angles_;                         // Leading dimension pairs that rotate; the rest are identity.
     size_t head_dim_;                            // Dimension of each attention head
     size_t max_seq_len_;                         // Maximum sequence length
     double theta_;                               // Base frequency for rotary embeddings

@@ -24,7 +24,8 @@ get_rope(infinilm::runtime::Runtime &runtime, const std::shared_ptr<infinilm::co
          const infinilm::runtime::Device &device,
          std::shared_ptr<infinilm::layers::RopeScalingConfig> scaling = nullptr,
          std::optional<std::vector<int>> mrope_section = std::nullopt,
-         bool mrope_interleaved = false);
+         bool mrope_interleaved = false,
+         size_t rope_angles = 0);
 
 /**
  * @brief Public API to assemble and construct a complete RoPE module.
