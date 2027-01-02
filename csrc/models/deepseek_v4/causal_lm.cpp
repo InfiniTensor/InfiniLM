@@ -387,6 +387,7 @@ struct BatchMetadata {
     bool share_prefill_qkv_quant{};
     size_t first_prefill_page{}, prefill_pages{};
     bool sequence_parallel{};
+    bool stream_ordered_sp{};
 
     auto tensors() const {
         return std::array<const Tensor *, 17>{&position, &swa_indices, &swa_lengths, &swa_slots, &page_table,
@@ -397,21 +398,28 @@ struct BatchMetadata {
 
 // Only normalized activations enter TP attention and the experts. Keep
 // each residual row and its mHC coefficients on a single rank in between.
-Tensor scatter_prefill_rows(Runtime &rt, const Tensor &local, infinicclComm_t comm) {
+// Eager SP uses the owner Runtime's single stream for both CCL and Ops.
+// Pooled leases can be reused on that stream in submission order. The
+// final residual gather still drains before the batch is handed back.
+Tensor scatter_prefill_rows(Runtime &rt, const Tensor &local, infinicclComm_t comm, bool ordered) {
     auto shape = local->shape();
     shape[0] /= kV4TensorParallelSize;
     auto shard = Tensor::empty(rt, shape, local->dtype());
     engine::distributed::reduce_scatter_(rt, shard, local, infinicclSum, comm);
-    rt.syncStream();
+    if (!ordered) {
+        rt.syncStream();
+    }
     return shard;
 }
 
-Tensor gather_prefill_rows(Runtime &rt, const Tensor &shard, infinicclComm_t comm) {
+Tensor gather_prefill_rows(Runtime &rt, const Tensor &shard, infinicclComm_t comm, bool ordered = false) {
     auto shape = shard->shape();
     shape[0] *= kV4TensorParallelSize;
     auto full = Tensor::empty(rt, shape, shard->dtype());
     engine::distributed::allgather_(rt, full, shard, comm);
-    rt.syncStream();
+    if (!ordered) {
+        rt.syncStream();
+    }
     return full;
 }
 
@@ -1799,7 +1807,7 @@ public:
             contribution = static_cast<const nn::BaseLinear &>(*wo_b_).forward(rt, local);
         }
         if (batch.sequence_parallel) {
-            return scatter_prefill_rows(rt, contribution, comm_);
+            return scatter_prefill_rows(rt, contribution, comm_, batch.stream_ordered_sp);
         }
         if (!rt.isGraphRecording() && batch.fresh_short_pack && contribution->size(0) == 2048 && (env_enabled("IND03_ATTN_RN") || env_enabled("IND03_ATTN_BF16"))) {
             return prefill_sum(rt, packed_int4_, contribution, comm_, env_enabled("IND03_ATTN_BF16"));
@@ -2083,7 +2091,7 @@ public:
         }
         auto sum = fold && !late_join ? routed : add(rt, routed, shared);
         if (batch.sequence_parallel) {
-            return scatter_prefill_rows(rt, sum, comm_);
+            return scatter_prefill_rows(rt, sum, comm_, batch.stream_ordered_sp);
         }
         if (!rt.isGraphRecording() && batch.fresh_short_pack && sum->size(0) == 2048 && (env_enabled("IND03_FFN_RN") || env_enabled("IND03_FFN_BF16"))) {
             return prefill_sum(rt, packed_int4_, sum, comm_, env_enabled("IND03_FFN_BF16"));
@@ -2273,14 +2281,14 @@ public:
                     normalized = normalize_attention(rt, activation, batch.vector_attention_rms);
                 }
                 if (batch.sequence_parallel) {
-                    normalized = gather_prefill_rows(rt, normalized, comm_);
+                    normalized = gather_prefill_rows(rt, normalized, comm_, batch.stream_ordered_sp);
                 }
                 return attn_->forward(rt, normalized, batch, cache, frequencies, normalized_i8, normalized_scale);
             },
             [&](const HyperConnectionMix &state) {
                 auto normalized = ffn_norm_->forward(rt, state.activation);
                 if (batch.sequence_parallel) {
-                    normalized = gather_prefill_rows(rt, normalized, comm_);
+                    normalized = gather_prefill_rows(rt, normalized, comm_, batch.stream_ordered_sp);
                 }
                 return ffn_->forward(rt, normalized, tokens, batch);
             },
@@ -2434,8 +2442,9 @@ public:
             residual = RequestRows{tp_rank_ * count, count}.slice(residual);
             sharded.emplace(batch);
             sharded->sequence_parallel = true;
+            sharded->stream_ordered_sp = env_enabled("INFINILM_DSV4_ORDERED_SP");
             if (tp_rank_ == 0 && env_enabled("INFINILM_DSV4_GRAPH_PLAN_LOG")) {
-                std::fprintf(stderr, "DSV4_PREFILL_SP rows=%zu local=%zu layers=%zu\n", rows, count, layers_.size());
+                std::fprintf(stderr, "DSV4_PREFILL_SP rows=%zu local=%zu layers=%zu ordered=%d\n", rows, count, layers_.size(), int(sharded->stream_ordered_sp));
             }
         }
         residual = forward_decoder_layers(residual, layers_.size(), [&](size_t i, const Tensor &input) {
