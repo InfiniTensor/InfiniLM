@@ -1163,6 +1163,17 @@ public:
         if (ratio_ == 4 && packed_int4_
             && env_enabled("INFINILM_DSV4_JOIN_C4_PROJECTION")) {
             joined_compressor_ = compressor_->joined_weight(rt, *index_compressor_);
+            // The joined weight is used only by the small-row C4 projection.
+            // Transpose it once on load, retaining the KV then index column order.
+            if (joined_compressor_ && rt.device().type() == infini::rt::Device::Type::kIluvatar
+                && env_enabled("INFINILM_DSV4_C4_NN") && env_enabled("INFINIOPS_DSV4_C4_NN")
+                && env_enabled("INFINIOPS_DSV4_SPLIT_PROJECTION")) {
+                joined_compressor_ = joined_compressor_->permute({1, 0})->contiguous(rt);
+                if (tp_rank_ == 0 && env_enabled("INFINILM_DSV4_GRAPH_PLAN_LOG")) {
+                    std::fprintf(stderr, "DSV4_C4_NN packed rows=%zu cols=%zu\n",
+                                 joined_compressor_->size(0), joined_compressor_->size(1));
+                }
+            }
         }
         if (!env_enabled("INFINILM_DSV4_GRAPH_QKV_JOIN")) {
             return;
@@ -1373,7 +1384,8 @@ public:
                     // Both C4 branches consume the same BF16 rows. Keep FP32 outputs
                     // and independent state rings, including during MTP verification.
                     auto joined = layers::linear::dense_projection(
-                        rt, projected_input, joined_compressor_, std::nullopt, 1.f, DataType::kFloat32);
+                        rt, projected_input, joined_compressor_, std::nullopt, 1.f, DataType::kFloat32,
+                        joined_compressor_->size(0) == projected_input->size(1));
                     projected_kv = joined->narrow({{1, 0, 2048}});
                     projected_key = joined->narrow({{1, 2048, 512}});
                 }
