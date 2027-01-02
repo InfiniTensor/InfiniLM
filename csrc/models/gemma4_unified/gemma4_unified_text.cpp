@@ -80,13 +80,40 @@ Tensor Gemma4UnifiedDecoderLayer::forward(const Tensor &positions,
     h = post_attention_layernorm_->forward(runtime, h);
 
     const auto device_type = runtime.device().type();
-    infinilm::execution::submit<infini::ops::Add>(
-        runtime, infini::ops::Add::DefaultConfig(device_type),
-        h, residual, h);
-    INFINILM_TRACE_OP(Add, h);
+    const bool try_fused_norm = (device_type == infinilm::runtime::Device::Type::kMars
+                                 || device_type == infinilm::runtime::Device::Type::kMetax)
+                             && pre_feedforward_layernorm_->with_scale()
+                             && !infini::ops::FusedAddRmsNorm::active_implementation_indices(
+                                     device_type)
+                                     .empty();
+    bool did_fused = false;
+    if (try_fused_norm) {
+        const auto norm_cfg = infini::ops::FusedAddRmsNorm::DefaultConfig(device_type);
+        const auto w = pre_feedforward_layernorm_->weight();
+        const float eps = static_cast<float>(pre_feedforward_layernorm_->eps());
+        if (infini::ops::FusedAddRmsNorm::CanMake(
+                norm_cfg, infinilm::execution::detail::view(h),
+                infinilm::execution::detail::view(residual),
+                std::optional<infini::ops::Tensor>{
+                    infinilm::execution::detail::view(w)},
+                eps)) {
+            // Writes residual = h + residual and h = rms_norm(residual).
+            infinilm::execution::submit<infini::ops::FusedAddRmsNorm>(
+                runtime, norm_cfg, h, residual,
+                std::optional<infinilm::runtime::Tensor>{w}, eps);
+            INFINILM_TRACE_OP(AddRMSNorm, h);
+            did_fused = true;
+        }
+    }
+    if (!did_fused) {
+        infinilm::execution::submit<infini::ops::Add>(
+            runtime, infini::ops::Add::DefaultConfig(device_type),
+            h, residual, h);
+        INFINILM_TRACE_OP(Add, h);
 
-    residual = h;
-    h = pre_feedforward_layernorm_->forward(runtime, residual);
+        residual = h;
+        h = pre_feedforward_layernorm_->forward(runtime, residual);
+    }
 
     auto gate = gate_proj_->forward(runtime, h);
     infinilm::execution::submit<infini::ops::Gelu>(

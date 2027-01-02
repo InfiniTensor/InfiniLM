@@ -66,10 +66,14 @@
     "public_api_only": true
   },
   "flash_attn_with_kvcache": {
-    "public_api_only": true
+    "implementations": [
+      2
+    ]
   },
   "fused_add_rms_norm": {
-    "public_api_only": true
+    "implementations": [
+      0
+    ]
   },
   "fused_gated_delta_net_gating": {
     "public_api_only": true
@@ -150,7 +154,9 @@
     "public_api_only": true
   },
   "reshape_and_cache_flash": {
-    "public_api_only": true
+    "implementations": [
+      0
+    ]
   },
   "rms_norm": {
     "implementations": [
@@ -236,12 +242,12 @@
   },
   "div": {
     "implementations": [
-      8
+      0
     ]
   },
   "tanh": {
     "implementations": [
-      8
+      0
     ]
   },
   "scaled_dot_product_attention": {

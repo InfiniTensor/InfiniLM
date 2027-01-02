@@ -161,7 +161,8 @@ infinilm::runtime::Tensor StaticAttentionImpl::forward(const AttentionLayer &lay
 
     if (seq_len == 1) {
         if ((!layer.use_reference_sdpa()
-             || runtime.device().type() == infinilm::runtime::Device::Type::kNvidia)
+             || runtime.device().type() == infinilm::runtime::Device::Type::kNvidia
+             || runtime.device().type() == infinilm::runtime::Device::Type::kMetax)
             && kv_quant_scheme_ == infinilm::quantization::KVQuantAlgo::NONE
             && use_cache_decode_(q_reshaped, k_permuted, v_permuted, kv_cache, attn_metadata, runtime, window_size)) {
             return forward_decode_(q_reshaped, k_permuted, v_permuted, kv_cache, attn_metadata, runtime, window_size);
@@ -393,7 +394,7 @@ infinilm::runtime::Tensor StaticAttentionImpl::forward(const AttentionLayer &lay
         auto out_shape = q_reshaped->shape();
         out_shape.back() = value_head_dim;
         auto output = infinilm::runtime::Tensor::empty(runtime, out_shape, q_reshaped->dtype());
-        if (MetaXFlashAttention::applicable(runtime, q_reshaped, key, value, mask.value())
+        if (mask.has_value() && MetaXFlashAttention::applicable(runtime, q_reshaped, key, value, mask.value())
             && MetaXFlashAttention::forward(runtime, q_reshaped, key, value, mask.value(), output, scale_)) {
             INFINILM_TRACE_OP(ScaledDotProductAttention, output);
             return output->permute({0, 2, 1, 3})->contiguous(runtime)->view({batch_size, seq_len, num_heads_ * value_head_dim});
@@ -629,7 +630,8 @@ bool StaticAttentionImpl::use_cache_decode_(
     // physical strides. The CANN paged IncreFlash path caps the page size at
     // 512 (and has no sliding-window support), while FusedInferAttention V4
     // accepts the dense strided cache and the window directly.
-    const bool dense_cache = runtime.device().type() == infinilm::runtime::Device::Type::kAscend
+    const bool dense_cache = (runtime.device().type() == infinilm::runtime::Device::Type::kAscend
+                              || runtime.device().type() == infinilm::runtime::Device::Type::kMetax)
                           && query->size(0) == 1 && k_cache->size(0) == 1;
     DecodeChoice choice{{layout(query), layout(key), layout(value), layout(kv_cache),
                          layout(lengths), layout(blocks), layout(slots)},
@@ -702,7 +704,7 @@ infinilm::runtime::Tensor StaticAttentionImpl::forward_decode_(
     // Eager single-row decode already has the host cache position snapshot;
     // write the new token with a plain device Copy instead of the HND
     // ReshapeAndCacheFlash host fallback (which synchronizes every layer).
-    const bool direct_cache_copy = dense_cache && !runtime.isGraphRecording()
+    const bool direct_cache_copy = dense_cache && runtime.device().type() == infinilm::runtime::Device::Type::kAscend && !runtime.isGraphRecording()
                                 && query->size(0) == 1
                                 && attn_metadata.first_past_sequence_length.has_value();
     if (direct_cache_copy) {
@@ -766,7 +768,7 @@ infinilm::runtime::Tensor StaticAttentionImpl::forward_decode_(
     // it as a scalar avoids a per-layer device-to-host length copy and stream
     // synchronization; captured graphs keep the device tensor so the length
     // can be updated per replay.
-    const bool scalar_lengths = dense_cache && !runtime.isGraphRecording()
+    const bool scalar_lengths = dense_cache && runtime.device().type() == infinilm::runtime::Device::Type::kAscend && !runtime.isGraphRecording()
                              && query->size(0) == 1
                              && attn_metadata.first_total_sequence_length.has_value();
     if (scalar_lengths) {
