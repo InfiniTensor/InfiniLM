@@ -1749,16 +1749,33 @@ public:
         if (batch.batch_decode_wo_a && heads_ == 8 && tp_size_ == 8) {
             auto attended = packed_attention ? packed_attention
                                              : project_requests(rt, batch.query_offsets, attend_request);
-            apply_rotary_tail(rt, attended, batch.position, frequencies, true);
             auto flat = attended->view({rows, heads_ * kV4HeadDim});
             if (oa_nn_ && flat->is_contiguous() && flat->dtype() == DataType::kBFloat16) {
                 auto a = Tensor::empty(rt, flat->shape(), DataType::kInt8);
                 auto scale = Tensor::empty(rt, {rows, 1}, DataType::kFloat32);
                 local = Tensor::empty(rt, {rows, 1024}, DataType::kBFloat16);
-                submit<infini::ops::PerChannelQuantI8>(rt, flat, a, scale);
+#ifdef INFINI_OPS_BASE_INVERSE_ROPE_QUANT_INFINILM_H_
+                using RotateQuant = infini::ops::InverseRopeQuantInfinilm;
+                if (packed_int4_ && rt.isGraphRecording() && rows > 0 && rows <= 256
+                    && execution::has_implementation<RotateQuant>(rt.device().type())) {
+                    submit<RotateQuant>(rt, attended, batch.position, frequencies, a, scale);
+                    if (tp_rank_ == 0 && env_enabled("INFINILM_DSV4_GRAPH_PLAN_LOG")) {
+                        static thread_local bool seen[257]{};
+                        if (!seen[rows]) {
+                            seen[rows] = true;
+                            std::fprintf(stderr, "DSV4_INVERSE_ROPE_QUANT rows=%zu\n", static_cast<size_t>(rows));
+                        }
+                    }
+                } else
+#endif
+                {
+                    apply_rotary_tail(rt, attended, batch.position, frequencies, true);
+                    submit<infini::ops::PerChannelQuantI8>(rt, flat, a, scale);
+                }
                 submit<infini::ops::I8Gemm>(rt, local, a, scale, oa_nn_,
                                             wo_a_->get_parameter_ref("weight_scale").tensor(), std::optional<Tensor>{});
             } else {
+                apply_rotary_tail(rt, attended, batch.position, frequencies, true);
                 local = wo_a_->forward(rt, flat);
             }
         } else if (batch.direct_decode_wo_a && tp_size_ == 8 && heads_ == 8
