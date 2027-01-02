@@ -370,6 +370,7 @@ struct BatchMetadata {
     std::optional<CompressedStoreRows> c4_prefill_store;
     bool pack_mhc_prefill{};
     Tensor packed_decode_metadata;
+    bool packed_decode_inputs{};
     bool fresh_swa_only{};
     bool short_context_engine{};
     bool deferred{};
@@ -630,7 +631,7 @@ struct WindowPages {
     }
 };
 
-BatchMetadata make_batch(Runtime &rt, bool packed_int4_, const InfinilmModel::Input &input,
+BatchMetadata make_batch(Runtime &rt, Tensor &ids, bool packed_int4_, const InfinilmModel::Input &input,
                          bool classic_mtp_target, bool is_mtp, bool ordinary_graph,
                          PagedCacheWriteSet *writes, size_t page, size_t bucket, WindowPages &window) {
     const runtime::Device cpu{runtime::Device::Type::kCpu};
@@ -915,7 +916,7 @@ BatchMetadata make_batch(Runtime &rt, bool packed_int4_, const InfinilmModel::In
         compact_c128_store ? compact_c128_store->positions : metadata.c128_positions,
         metadata.c128_page_indices, metadata.c128_topk_lengths_clamp1,
         compact_c128_store ? compact_c128_store->sources : c128.sources, c128.state_slots};
-    Tensor packed_metadata;
+    Tensor packed_metadata, packed_positions;
     const bool compact_mtp_metadata = (packed_mtp_metadata || ((is_mtp || (classic_mtp_target && input.mtp_graph_direct_commit)) && rows <= kPackedSharedExpertRows && env_enabled("IND03_MTP_METADATA"))) && std::all_of(fields.begin(), fields.end(), [&](const Tensor &t) {
                                           return t && t->device() == cpu && t->dtype() == DataType::kInt32 && t->is_contiguous();
                                       });
@@ -928,12 +929,34 @@ BatchMetadata make_batch(Runtime &rt, bool packed_int4_, const InfinilmModel::In
             offsets[i] = total;
             total += (fields[i]->numel() + alignment - 1) / alignment * alignment;
         }
+        // Native host inputs, without physical padding, can share a single
+        // allocation and H2D copy. Keep both int64 arrays 256-byte aligned.
+        const auto &pos = *input.position_ids;
+        const bool pack_inputs = packed_int4_ && !padded_positions && ids->device() == cpu
+                              && pos->device() == cpu && ids->numel() == rows
+                              && pos->numel() == rows && ids->is_contiguous() && pos->is_contiguous()
+                              && ids->dtype() == DataType::kInt64 && pos->dtype() == DataType::kInt64;
+        const size_t stride = (2 * rows + alignment - 1) / alignment * alignment;
+        const size_t token_offset = total;
+        if (pack_inputs) {
+            total += 2 * stride;
+        }
         auto bytes = std::make_shared<std::vector<int32_t>>(total);
+        if (pack_inputs) {
+            std::memcpy(bytes->data() + token_offset, ids->data(), ids->nbytes());
+            std::memcpy(bytes->data() + token_offset + stride, pos->data(), pos->nbytes());
+        }
         for (size_t i = 0; i < fields.size(); ++i) {
             std::memcpy(bytes->data() + offsets[i], fields[i]->data(), fields[i]->nbytes());
         }
         auto host_pack = Tensor::from_blob(bytes->data(), {total}, DataType::kInt32, cpu, bytes);
         packed_metadata = device(host_pack);
+        if (pack_inputs) {
+            const auto owner = std::make_shared<Tensor>(packed_metadata);
+            auto *base = reinterpret_cast<int32_t *>(packed_metadata->data()) + token_offset;
+            ids = Tensor::from_blob(base, {rows}, DataType::kInt64, rt.device(), owner);
+            packed_positions = Tensor::from_blob(base + stride, {rows}, DataType::kInt64, rt.device(), owner);
+        }
         for (size_t i = 0; i < fields.size(); ++i) {
             fields[i] = packed_metadata->narrow({{0, offsets[i], fields[i]->numel()}})
                             ->view(fields[i]->shape());
@@ -947,7 +970,10 @@ BatchMetadata make_batch(Runtime &rt, bool packed_int4_, const InfinilmModel::In
     }
     // The plan already has the validated CPU positions. Upload only the
     // actual row set consumed by the graph, including any verification pad.
-    auto device_positions = input.position_ids.value()->view({positions->numel()});
+    if (ids->device() == cpu) {
+        ids = device(ids);
+    }
+    auto device_positions = packed_positions ? packed_positions : input.position_ids.value()->view({positions->numel()});
     if (padded_positions) {
         if (device_positions->dtype() != padded_positions->dtype()) {
             throw std::invalid_argument("Target position dtype changed during staging");
@@ -970,6 +996,7 @@ BatchMetadata make_batch(Runtime &rt, bool packed_int4_, const InfinilmModel::In
         batch.close4 = closing(metadata.c4_out_loc);
         batch.close128 = closing(metadata.c128_out_loc);
     }
+    batch.packed_decode_inputs = static_cast<bool>(packed_positions);
     batch.packed_decode_metadata = std::move(packed_metadata);
     // Positions are the validated host-side metadata (not GPU position IDs).
     if (is_mtp && input.mtp_draft_cache_only && !packed_decode
@@ -2668,7 +2695,7 @@ public:
             }
         }
         PagedCacheWriteSet writes;
-        auto batch = make_batch(rt, packed_int4_, input, cfg_.classic_mtp_target, cfg_.is_mtp, ctx.model_decode_barrier != nullptr,
+        auto batch = make_batch(rt, ids, packed_int4_, input, cfg_.classic_mtp_target, cfg_.is_mtp, ctx.model_decode_barrier != nullptr,
                                 input.rollback_v4_cache ? &writes : nullptr,
                                 target_pad_page_, ctx.mtp_graph_barrier ? target_pad_owners_ : 0, window_);
         if (ctx.model_decode_barrier && !batch.packed_decode && !cfg_.classic_mtp_target && !cfg_.is_mtp && !packed_int4_ && env_enabled("INFINILM_DSV4_RETIRE_DECODE")) {
@@ -3491,6 +3518,7 @@ private:
         // Captured request-local slices use the full vector of row boundaries.
         auto matches = [&](const std::optional<DecodePlan> &plan) {
             if (!plan
+                || plan->batch.packed_decode_inputs != batch.packed_decode_inputs
                 || plan->shard_greedy != shard_greedy
                 || plan->greedy != greedy
                 || plan->return_hc != return_hc
@@ -3574,9 +3602,13 @@ private:
             }
             // Every rank promotes the same slot and keeps the others in LRU order.
             std::rotate(plans, plans + selected, plans + selected + 1);
-            recent->ids->copy_from(rt, ids);
+            if (!batch.packed_decode_inputs) {
+                recent->ids->copy_from(rt, ids);
+            }
             if (batch.packed_decode_metadata) {
-                recent->batch.position->copy_from(rt, batch.position);
+                if (!batch.packed_decode_inputs) {
+                    recent->batch.position->copy_from(rt, batch.position);
+                }
                 recent->batch.packed_decode_metadata->copy_from(rt, batch.packed_decode_metadata);
             } else {
                 const auto held = recent->batch.tensors();
@@ -3606,8 +3638,13 @@ private:
             }
             plans[plan_count - 1].reset();
             // Keep the recorded pointers independent of caller-owned inputs.
-            ids = copy_graph_tensor(rt, ids);
-            batch.position = copy_graph_tensor(rt, batch.position);
+            // Packed IDs and positions already alias plan-owned storage.
+            if (!batch.packed_decode_inputs) {
+                ids = copy_graph_tensor(rt, ids);
+                batch.position = copy_graph_tensor(rt, batch.position);
+            } else if (env_enabled("INFINILM_DSV4_GRAPH_PLAN_LOG") && cfg_.is_mtp) {
+                std::fprintf(stderr, "DSV4_DRAFT_PACK_INPUTS rows=%zu\n", ids->numel());
+            }
             // Keep constant shared-expert routes outside the lifetime of an individual Graph.
             if (!classic_mtp && batch.packed_decode && ids->numel() > 1) {
                 batch.shared_expert_route = decode_shared_expert_route(rt, ids->numel());

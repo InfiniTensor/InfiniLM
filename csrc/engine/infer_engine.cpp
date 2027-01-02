@@ -546,7 +546,7 @@ InferEngine::Input::to_model_input(
     }
 
     infinilm::InfinilmModel::Input input = {
-        to_device(input_ids), // @todo: on device in the future
+        metadata(input_ids), // The host metadata path stages IDs together with paged inputs.
         metadata(position_ids),
         metadata(past_sequence_lengths), // @todo: on device in the future
         metadata(total_sequence_lengths),

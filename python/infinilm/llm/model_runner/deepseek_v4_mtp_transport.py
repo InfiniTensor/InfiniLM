@@ -948,6 +948,20 @@ class _V4Transport:
             **({"mtp_last_logits": True} if last_logits else {}),
             **({"mtp_graph_fresh_prefill": True} if graph_fresh_prefill else {}),
             **({"mtp_graph_draft_seed": True} if graph_draft_seed else {}),
+            **(
+                {"_draft_tokens_only": True}
+                if engine is self.draft
+                and self.graph_packed_draft
+                and draft_hidden
+                and len(tokens) == 2
+                and not (sample_all_positions or return_hidden or return_logits or rollback)
+                and not (cache_only or graph_draft_seed or graph_fresh_prefill)
+                and PROFILE == "packed_int4"
+                and os.getenv("INFINILM_MTP_K1_GRAPH_SEED") == "1"
+                and os.getenv("INFINILM_DSV4_SHARD_GREEDY") == "1"
+                and os.getenv("INFINILM_DSV4_DRAFT_SHARD_GREEDY") == "1"
+                else {}
+            ),
             **self._host_metadata_options(),
         )
         if graph_draft_seed:
