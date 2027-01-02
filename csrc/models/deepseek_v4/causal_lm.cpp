@@ -1554,7 +1554,14 @@ public:
             // Keep a single fork at Q expansion until the next actual emission.
             const bool emit_compressed = !(batch.deferred || (ratio_ == 128 && batch.stage_c128))
                                       || (ratio_ == 4 ? batch.close4 : batch.close128);
-            if (parallel && batch.joined_decode_qkv && joined_qkv_weight_
+            // On CoreX the C128 compressor competes with the first joined
+            // projection. Overlap it with query expansion and the SWA store
+            // instead. C4 still needs its independent index projection.
+            const bool window_fork = parallel && ratio_ == 128 && !batch.deferred && !batch.stage_c128
+                                  && rt.device().type() == infini::rt::Device::Type::kIluvatar
+                                  && batch.joined_decode_qkv && joined_qkv_weight_ && batch.fuse_q_lora_quant
+                                  && x->dtype() == DataType::kBFloat16 && rows >= 12 && rows <= 64;
+            if (parallel && !window_fork && batch.joined_decode_qkv && joined_qkv_weight_
                 && (emit_compressed || !env_enabled("INFINILM_DSV4_FORK_ON_PROJECTION"))
                 && batch.fuse_q_lora_quant && env_enabled("INFINILM_DSV4_PARALLEL_QKV_PREFIX")) {
                 if (ratio_ == 4 && !batch.c4_sequential) {
@@ -1589,6 +1596,14 @@ public:
                     select_indices();
                 };
                 if (parallel && quantized_q && swa_key && !prefill_input_i8) {
+                    if (window_fork && env_enabled("INFINILM_DSV4_GRAPH_PLAN_LOG")) {
+                        static thread_local bool seen[65][2]{};
+                        if (!seen[rows][batch.c128_state_only]) {
+                            seen[rows][batch.c128_state_only] = true;
+                            std::fprintf(stderr, "DSV4_C128_WINDOW_FORK rows=%zu state_only=%d\n",
+                                         static_cast<size_t>(rows), int(batch.c128_state_only));
+                        }
+                    }
                     rt.recordGraphParallelBranches(prepare_window, compress_and_select);
                 } else {
                     prepare_window();
