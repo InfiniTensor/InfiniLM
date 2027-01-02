@@ -1402,6 +1402,37 @@ public:
                 lengths = batch.c128_lengths;
             }
         };
+        // The query and its per-head weights do not depend on compression
+        // state. Keep their layout and quantization identical on both paths.
+        Tensor index_q, index_w;
+        const auto project_index = [&] {
+            const size_t shard = rows > tp_size_ ? rows / tp_size_ : 1;
+            const RequestRows row{tp_rank_ * shard % rows, shard};
+            // Both WqB projections quantize the same normalized rows.
+            // Keep the indexer's TP slice and its own weight scale. Each
+            // branch reads the immutable activation and per-row scale.
+            Tensor projected;
+            const auto weight = index_query_->weight();
+            if (quantized_q && packed_int4_
+                && env_enabled("INFINILM_DSV4_SHARE_INDEX_QUANT")
+                && weight->dtype() == DataType::kInt8 && weight->size(1) == input_i8->size(1)
+                && !index_query_->has_bias() && index_query_->alpha() == 1.f) {
+                using Gemm = infini::ops::I8Gemm;
+                projected = Tensor::empty(rt, {shard, weight->size(0)}, DataType::kBFloat16);
+                execution::submit<Gemm>(rt, execution::RecordingPolicy::DeviceOnly,
+                                        Gemm::DefaultConfig(rt.device().type()), projected,
+                                        row.slice(input_i8), row.slice(scale), weight->permute({1, 0}),
+                                        index_query_->get_parameter_ref("weight_scale").tensor(),
+                                        std::optional<Tensor>{});
+            } else {
+                auto query_input = row.slice(q_lora);
+                projected = index_query_->forward(rt, query_input);
+            }
+            index_q = projected->view({shard, index_heads_, kC4IndexWidth});
+            apply_rotary_tail(rt, index_q, row.slice(batch.position), frequencies);
+            auto weight_input = row.slice(x);
+            index_w = index_weights_->forward(rt, weight_input);
+        };
         const auto select_indices = [&] {
             if (!index_key) {
                 return;
@@ -1429,30 +1460,11 @@ public:
                 // Each TP rank projects and scores its contiguous part.
                 const size_t shard = rows > tp_size_ ? rows / tp_size_ : 1;
                 const RequestRows row{tp_rank_ * shard % rows, shard};
-                // Both WqB projections quantize the same normalized rows.
-                // Keep the indexer's TP slice and its own weight scale. Each
-                // branch reads the immutable activation and per-row scale.
-                Tensor projected;
-                const auto weight = index_query_->weight();
-                if (quantized_q && packed_int4_
-                    && env_enabled("INFINILM_DSV4_SHARE_INDEX_QUANT")
-                    && weight->dtype() == DataType::kInt8 && weight->size(1) == input_i8->size(1)
-                    && !index_query_->has_bias() && index_query_->alpha() == 1.f) {
-                    using Gemm = infini::ops::I8Gemm;
-                    projected = Tensor::empty(rt, {shard, weight->size(0)}, DataType::kBFloat16);
-                    execution::submit<Gemm>(rt, execution::RecordingPolicy::DeviceOnly,
-                                            Gemm::DefaultConfig(rt.device().type()), projected,
-                                            row.slice(input_i8), row.slice(scale), weight->permute({1, 0}),
-                                            index_query_->get_parameter_ref("weight_scale").tensor(),
-                                            std::optional<Tensor>{});
-                } else {
-                    auto query_input = row.slice(q_lora);
-                    projected = index_query_->forward(rt, query_input);
+                if (!index_q) {
+                    project_index();
                 }
-                auto query = projected->view({shard, index_heads_, kC4IndexWidth});
-                apply_rotary_tail(rt, query, row.slice(batch.position), frequencies);
-                auto weight_input = row.slice(x);
-                auto weights = index_weights_->forward(rt, weight_input);
+                const auto &query = index_q;
+                const auto &weights = index_w;
                 auto local = Tensor::empty(rt, {shard, kC4IndexTopK}, DataType::kInt32);
                 submit<infini::ops::C4IndexInfinilm>(
                     rt, key, key_slots, query, weights, row.slice(batch.page_table),
@@ -1526,7 +1538,22 @@ public:
                 && (emit_compressed || !env_enabled("INFINILM_DSV4_FORK_ON_PROJECTION"))
                 && batch.fuse_q_lora_quant && env_enabled("INFINILM_DSV4_PARALLEL_QKV_PREFIX")) {
                 if (ratio_ == 4 && !batch.c4_sequential) {
-                    rt.recordGraphParallelBranches(project_qkv, prepare_compressed);
+                    // With row-sharded scoring, let the query branch continue
+                    // through RoPE while the main stream stores compressed keys.
+                    // The second fork still joins both producers before scoring.
+                    const bool early = batch.c4_decode_row_shard && !batch.short_c4_index
+                                    && tp_size_ == kV4TensorParallelSize && index_heads_ == 64
+                                    && !batch.deferred && !batch.short_context_engine
+                                    && env_enabled("INFINILM_DSV4_EARLY_INDEX");
+                    if (early && tp_rank_ == 0 && env_enabled("INFINILM_DSV4_GRAPH_PLAN_LOG")) {
+                        std::fprintf(stderr, "DSV4_EARLY_INDEX capture rows=%zu\n", rows);
+                    }
+                    rt.recordGraphParallelBranches([&] {
+                        project_qkv();
+                        if (early) {
+                            project_index();
+                        }
+                    }, prepare_compressed);
                     rt.recordGraphParallelBranches(prepare_window, select_indices);
                 } else {
                     rt.recordGraphParallelBranches([&] {
