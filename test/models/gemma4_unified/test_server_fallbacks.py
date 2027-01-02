@@ -107,18 +107,26 @@ def test_apply_chat_template_fallback_formats_text_and_multimodal_turns():
     )
     assert rendered == (
         "<bos>"
-        "<|turn>user\n<|image|><|audio|>What is this?<turn|>"
-        "<|turn>model\nA sample.<turn|>"
-        "<|turn>user\nFollow up<turn|>"
-        "<|turn>model\n"
+        "<|turn>user\n<|image|><|audio|>What is this?<turn|>\n"
+        "<|turn>model\nA sample.<turn|>\n"
+        "<|turn>user\nFollow up<turn|>\n"
+        "<|turn>model\n<|channel>thought\n<channel|>"
     )
+
+    thinking = proc.apply_chat_template(
+        [{"role": "user", "content": "Hello"}],
+        add_generation_prompt=True,
+        enable_thinking=True,
+        tokenize=False,
+    )
+    assert thinking == "<bos><|turn>user\nHello<turn|>\n<|turn>model\n"
 
     no_prompt = proc.apply_chat_template(
         [{"role": "user", "content": "Hello"}],
         add_generation_prompt=False,
         tokenize=False,
     )
-    assert no_prompt == "<bos><|turn>user\nHello<turn|>"
+    assert no_prompt == "<bos><|turn>user\nHello<turn|>\n"
 
     ids = proc.apply_chat_template(
         [{"role": "user", "content": "Hi"}],
@@ -225,6 +233,23 @@ def test_load_audio_falls_back_to_ffmpeg(tmp_path):
     assert data_sr == 16000
     assert data_samples.dtype == np.float32
     assert data_samples.shape[0] > 0
+
+    stereo_wav = tmp_path / "stereo_mean.wav"
+    stereo = np.stack(
+        [np.full(400, 0.2, dtype=np.float32), np.full(400, 0.6, dtype=np.float32)],
+        axis=-1,
+    )
+    pcm_stereo = np.clip(stereo * 32767.0, -32768, 32767).astype("<i2")
+    with wave.open(str(stereo_wav), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(pcm_stereo.tobytes())
+    with patch.dict(sys.modules, {"soundfile": None, "torchaudio": None}):
+        (mean_samples, mean_sr), _ = mm._load_audio(str(stereo_wav))
+    assert mean_sr == 16000
+    assert mean_samples.dtype == np.float32
+    assert np.allclose(mean_samples, 0.4, atol=1e-4)
 
 
 def test_load_audio_raises_actionable_error_when_all_decoders_fail(tmp_path):

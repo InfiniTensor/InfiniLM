@@ -199,6 +199,7 @@ class Gemma4UnifiedProcessor(BasicLLMProcessor):
             normalized,
             add_generation_prompt=bool(kwargs.get("add_generation_prompt", False)),
             tokenize=bool(kwargs.get("tokenize", True)),
+            enable_thinking=bool(kwargs.get("enable_thinking", False)),
         )
 
     def _format_gemma4_turns(
@@ -206,6 +207,7 @@ class Gemma4UnifiedProcessor(BasicLLMProcessor):
         conversation,
         add_generation_prompt: bool = False,
         tokenize: bool = True,
+        enable_thinking: bool = False,
     ):
         bos = getattr(self.tokenizer, "bos_token", None) or "<bos>"
         image_token = getattr(self.tokenizer, "image_token", None) or "<|image|>"
@@ -236,9 +238,11 @@ class Gemma4UnifiedProcessor(BasicLLMProcessor):
                 body = "".join(chunks)
             else:
                 body = str(content)
-            parts.append(f"<|turn>{role}\n{body}<turn|>")
+            parts.append(f"<|turn>{role}\n{body}<turn|>\n")
         if add_generation_prompt:
             parts.append("<|turn>model\n")
+            if not enable_thinking:
+                parts.append("<|channel>thought\n<channel|>")
         text = "".join(parts)
         if tokenize:
             return self.tokenizer.encode(text, add_special_tokens=False)

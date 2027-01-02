@@ -120,8 +120,6 @@ def _decode_audio(audio_source, *, audio_bytes=None):
                     "-y",
                     "-i",
                     input_arg,
-                    "-ac",
-                    "1",
                     "-c:a",
                     "pcm_f32le",
                     out_path,
